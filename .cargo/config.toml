@@ -1,0 +1,6 @@
+# Builds never reach the network. A new crate needs the owner's yes first.
+[net]
+offline = true
+
+[alias]
+xtask = "run --quiet --locked -p xtask --"

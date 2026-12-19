@@ -1,0 +1,106 @@
+# Allowed dependencies between the parts of Master Forge.
+#
+# Each [row.*] copies one row of the package table of the design, in its order.
+# `text` is the cell "Allowed direct internal dependencies" word for word.
+# `allowed` is the same list in machine form. A first-party edge outside it is refused.
+# `external` lists the third-party crates a package may name directly.
+# `members` names the workspace packages that belong to the row.
+# A row with no member is planned and has no package yet.
+#
+# `xtask edges` checks every resolved dependency of every member, of every kind
+# (normal, build and dev), against this file, and refuses share-alike licences in
+# the whole locked graph.
+
+[row.mf-types]
+text = "none"
+members = ["mf-types"]
+allowed = []
+external = ["blake3"]
+
+[row.mf-air]
+text = "mf-types"
+members = ["mf-air"]
+allowed = ["mf-types"]
+external = ["blake3"]
+
+[row.mf-check]
+text = "mf-types"
+# forge-decision is the old tested checker kept unchanged inside mf-check.
+members = ["mf-check", "forge-decision"]
+allowed = ["mf-types", "forge-decision"]
+external = ["num-bigint", "num-rational", "num-traits", "sha2", "hex", "serde", "serde_json"]
+
+[row.mf-verify]
+text = "mf-types, mf-air, mf-check"
+module = "mf-daemon::mf_verify"
+path = "crates/mf-daemon/src/verify"
+allowed = ["mf-types", "mf-air", "mf-check"]
+
+[row.mf-research]
+text = "mf-types, mf-air, mf-check, private mf-verify API"
+module = "mf-daemon::mf_research"
+path = "crates/mf-daemon/src/research"
+allowed = ["mf-types", "mf-air", "mf-check", "mf_verify"]
+
+[row.mf-wire]
+text = "mf-types"
+members = ["mf-wire"]
+allowed = ["mf-types"]
+external = []
+
+[row.mf-platform]
+text = "mf-types, mf-wire, mf-os only if required"
+members = ["mf-platform"]
+allowed = ["mf-types", "mf-wire"]
+external = ["blake3", "rusqlite"]
+
+[row.mf-os]
+text = "mf-types"
+members = ["mf-os"]
+allowed = ["mf-types"]
+external = []
+
+[row.mf-daemon]
+text = "mf-types, mf-wire, mf-air, mf-check, mf-platform. Controller-only compiler modules use mf-types and mf-air"
+members = ["mf-daemon"]
+allowed = ["mf-types", "mf-wire", "mf-air", "mf-check", "mf-platform"]
+external = []
+
+[row.mf-client]
+text = "mf-types, mf-wire"
+members = ["mf-client"]
+allowed = ["mf-types", "mf-wire"]
+external = []
+
+[row.mf-site]
+text = "mf-types, mf-wire, mf-os if required"
+members = ["mf-site"]
+allowed = ["mf-types", "mf-wire"]
+external = []
+
+[row.mf-evaluator]
+text = "mf-types, mf-wire, mf-check, only the declared safe subset of mf-air needed by an identified consumer"
+members = ["mf-evaluator"]
+allowed = ["mf-types", "mf-wire", "mf-check", "mf-air"]
+external = []
+
+[row.workers]
+text = "mf-types, mf-wire and only required safe mf-air or mf-check, plus private worker shims. No privileged library or controller dependency"
+members = []
+allowed = ["mf-types", "mf-wire", "mf-air", "mf-check"]
+
+[row.standalone]
+text = "No path back to control infrastructure or workspace"
+members = []
+allowed = []
+
+# Not a row of the design table: the build tool of this repository.
+[row.xtask]
+text = "build tool, no product dependency"
+members = ["xtask"]
+allowed = []
+external = ["serde_json", "toml"]
+
+[licences]
+# Share-alike licences are refused anywhere in the locked graph (licence rule, point 1).
+refused_words = ["GPL"]

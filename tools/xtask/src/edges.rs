@@ -1,0 +1,408 @@
+//! The edge table check: resolved dependencies, module imports and the licence ban.
+
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// One row of the edge table.
+#[derive(Debug, Default)]
+pub struct Row {
+    pub name: String,
+    pub members: Vec<String>,
+    pub allowed: BTreeSet<String>,
+    pub external: BTreeSet<String>,
+    pub module: Option<(String, String)>,
+}
+
+/// The whole edge table.
+#[derive(Debug, Default)]
+pub struct Table {
+    pub rows: Vec<Row>,
+    pub refused_words: Vec<String>,
+}
+
+fn strings(v: Option<&toml::Value>, what: &str) -> Result<Vec<String>, String> {
+    match v {
+        None => Ok(Vec::new()),
+        Some(toml::Value::Array(a)) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{what} must list text values"))
+            })
+            .collect(),
+        Some(_) => Err(format!("{what} must be a list")),
+    }
+}
+
+impl Table {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let doc: toml::Table =
+            toml::from_str(text).map_err(|e| format!("edges.toml is not valid: {e}"))?;
+        let mut table = Table::default();
+        let rows = doc
+            .get("row")
+            .and_then(toml::Value::as_table)
+            .ok_or("edges.toml has no [row.*] tables")?;
+        for (name, v) in rows {
+            let t = v
+                .as_table()
+                .ok_or_else(|| format!("row {name} is not a table"))?;
+            let what = |k: &str| format!("row {name}: {k}");
+            let module = match (t.get("module"), t.get("path")) {
+                (Some(m), Some(p)) => Some((
+                    m.as_str().ok_or_else(|| what("module"))?.to_string(),
+                    p.as_str().ok_or_else(|| what("path"))?.to_string(),
+                )),
+                (None, None) => None,
+                _ => return Err(what("module and path go together")),
+            };
+            table.rows.push(Row {
+                name: name.clone(),
+                members: strings(t.get("members"), &what("members"))?,
+                allowed: strings(t.get("allowed"), &what("allowed"))?
+                    .into_iter()
+                    .collect(),
+                external: strings(t.get("external"), &what("external"))?
+                    .into_iter()
+                    .collect(),
+                module,
+            });
+        }
+        table.refused_words = strings(
+            doc.get("licences")
+                .and_then(|l| l.as_table())
+                .and_then(|l| l.get("refused_words")),
+            "licences.refused_words",
+        )?;
+        if table.refused_words.is_empty() {
+            return Err("edges.toml must name refused licence words".into());
+        }
+        Ok(table)
+    }
+}
+
+/// Checks the resolved graph of `cargo metadata --format-version 1` against the table.
+pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let empty = Vec::new();
+    let packages = meta["packages"].as_array().unwrap_or(&empty);
+    let by_id: BTreeMap<&str, &Value> = packages
+        .iter()
+        .filter_map(|p| Some((p["id"].as_str()?, p)))
+        .collect();
+    let name_of = |id: &str| {
+        by_id
+            .get(id)
+            .and_then(|p| p["name"].as_str())
+            .unwrap_or(id)
+            .to_string()
+    };
+    let members: BTreeSet<String> = meta["workspace_members"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(Value::as_str)
+        .map(name_of)
+        .collect();
+
+    // Every member belongs to exactly one row, and every named member exists.
+    let mut row_of: BTreeMap<&str, &Row> = BTreeMap::new();
+    for row in &table.rows {
+        for m in &row.members {
+            if row_of.insert(m, row).is_some() {
+                reasons.push(format!("package {m} is listed in more than one row"));
+            }
+            if !members.contains(m) {
+                reasons.push(format!(
+                    "row {} names package {m}, which is not in the workspace",
+                    row.name
+                ));
+            }
+        }
+    }
+    for m in &members {
+        if !row_of.contains_key(m.as_str()) {
+            reasons.push(format!(
+                "package {m} has no row in edges.toml; add its row before it is built"
+            ));
+        }
+    }
+
+    let nodes = meta["resolve"]["nodes"].as_array().unwrap_or(&empty);
+    if nodes.is_empty() {
+        reasons.push("cargo metadata gave no resolved graph".into());
+    }
+    for node in nodes {
+        let id = node["id"].as_str().unwrap_or_default();
+        let from = name_of(id);
+
+        // Licence ban over the whole locked graph.
+        match by_id.get(id).and_then(|p| p["license"].as_str()) {
+            None => reasons.push(format!(
+                "package {from} declares no licence; it cannot be checked and is refused"
+            )),
+            Some(l) => {
+                let upper = l.to_uppercase();
+                for w in &table.refused_words {
+                    if upper.contains(&w.to_uppercase()) {
+                        reasons.push(format!(
+                            "package {from} has the share-alike licence \"{l}\"; it is refused"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let Some(row) = row_of.get(from.as_str()) else {
+            continue;
+        };
+        for dep in node["deps"].as_array().unwrap_or(&empty) {
+            let to = name_of(dep["pkg"].as_str().unwrap_or_default());
+            let kinds: Vec<String> = dep["dep_kinds"]
+                .as_array()
+                .unwrap_or(&empty)
+                .iter()
+                .map(|k| k["kind"].as_str().unwrap_or("normal").to_string())
+                .collect();
+            let kinds = kinds.join("+");
+            if members.contains(&to) {
+                if !row.allowed.contains(&to) {
+                    reasons.push(format!(
+                        "{from} depends on {to} ({kinds}); row {} of the table does not allow it",
+                        row.name
+                    ));
+                }
+            } else if !row.external.contains(&to) {
+                reasons.push(format!(
+                    "{from} depends on the outside crate {to} ({kinds}), which row {} does not list",
+                    row.name
+                ));
+            }
+        }
+    }
+    reasons
+}
+
+/// Reads every `.rs` file below a folder, as (relative path, text).
+pub fn read_rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&d).map_err(|e| format!("cannot read {}: {e}", d.display()))?;
+        for e in entries {
+            let p = e
+                .map_err(|e| format!("cannot read {}: {e}", d.display()))?
+                .path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+                out.push((p.display().to_string(), text));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Checks that the source of each module row names no first-party crate or sibling
+/// module outside its allowed list. Line comments are ignored.
+pub fn check_modules(
+    table: &Table,
+    read: &dyn Fn(&str) -> Result<Vec<(String, String)>, String>,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let mut idents: BTreeSet<String> = table
+        .rows
+        .iter()
+        .flat_map(|r| r.members.iter().map(|m| m.replace('-', "_")))
+        .collect();
+    for r in &table.rows {
+        if let Some((m, _)) = &r.module {
+            idents.insert(m.rsplit("::").next().unwrap_or(m).to_string());
+        }
+    }
+    for row in &table.rows {
+        let Some((module, path)) = &row.module else {
+            continue;
+        };
+        let own = module.rsplit("::").next().unwrap_or(module);
+        let allowed: BTreeSet<String> = row.allowed.iter().map(|a| a.replace('-', "_")).collect();
+        let files = match read(path) {
+            Ok(f) => f,
+            Err(e) => {
+                reasons.push(format!("module {module}: {e}"));
+                continue;
+            }
+        };
+        for (file, text) in files {
+            for (n, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                for word in code.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+                    if idents.contains(word) && word != own && !allowed.contains(word) {
+                        reasons.push(format!(
+                            "{file}:{}: module {module} uses {word}; row {} does not allow it",
+                            n + 1,
+                            row.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    reasons
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const TABLE: &str = r#"
+[row.a]
+text = "none"
+members = ["a"]
+allowed = []
+external = ["ok-crate"]
+
+[row.b]
+text = "a"
+members = ["b"]
+allowed = ["a"]
+external = []
+
+[row.r]
+text = "a"
+module = "b::mf_research"
+path = "research"
+allowed = ["a"]
+
+[row.v]
+text = "a"
+module = "b::mf_verify"
+path = "verify"
+allowed = ["a"]
+
+[licences]
+refused_words = ["GPL"]
+"#;
+
+    fn pkg(name: &str, license: Option<&str>) -> Value {
+        json!({ "id": format!("{name}-id"), "name": name, "license": license })
+    }
+
+    fn dep(name: &str, kind: Option<&str>) -> Value {
+        json!({ "pkg": format!("{name}-id"), "dep_kinds": [{ "kind": kind }] })
+    }
+
+    fn meta(extra_pkgs: Vec<Value>, a_deps: Vec<Value>, b_deps: Vec<Value>) -> Value {
+        let mut packages = vec![
+            pkg("a", Some("MIT OR Apache-2.0")),
+            pkg("b", Some("MIT OR Apache-2.0")),
+            pkg("ok-crate", Some("MIT")),
+        ];
+        let mut nodes = vec![
+            json!({ "id": "a-id", "deps": a_deps }),
+            json!({ "id": "b-id", "deps": b_deps }),
+            json!({ "id": "ok-crate-id", "deps": [] }),
+        ];
+        for p in extra_pkgs {
+            nodes.push(json!({ "id": p["id"].clone(), "deps": [] }));
+            packages.push(p);
+        }
+        json!({
+            "packages": packages,
+            "workspace_members": ["a-id", "b-id"],
+            "resolve": { "nodes": nodes }
+        })
+    }
+
+    fn table() -> Table {
+        Table::parse(TABLE).unwrap()
+    }
+
+    #[test]
+    fn clean_graph_passes() {
+        let m = meta(vec![], vec![dep("ok-crate", None)], vec![dep("a", None)]);
+        assert_eq!(check_graph(&m, &table()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn forbidden_first_party_edge_is_named() {
+        let m = meta(vec![], vec![dep("b", Some("dev"))], vec![]);
+        let r = check_graph(&m, &table());
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains("a depends on b (dev)"), "{r:?}");
+    }
+
+    #[test]
+    fn unlisted_outside_crate_is_named_also_as_build_dependency() {
+        let m = meta(
+            vec![pkg("sneaky", Some("MIT"))],
+            vec![],
+            vec![dep("a", None), dep("sneaky", Some("build"))],
+        );
+        let r = check_graph(&m, &table());
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains("outside crate sneaky (build)"), "{r:?}");
+    }
+
+    #[test]
+    fn share_alike_and_missing_licences_are_refused() {
+        let m = meta(
+            vec![pkg("gpl", Some("LGPL-3.0-or-later")), pkg("none", None)],
+            vec![],
+            vec![],
+        );
+        let r = check_graph(&m, &table());
+        assert!(
+            r.iter().any(|x| x.contains("gpl has the share-alike")),
+            "{r:?}"
+        );
+        assert!(
+            r.iter().any(|x| x.contains("none declares no licence")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn member_without_row_is_refused() {
+        let mut m = meta(vec![], vec![], vec![]);
+        m["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(pkg("c", Some("MIT")));
+        m["workspace_members"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("c-id"));
+        let r = check_graph(&m, &table());
+        assert!(
+            r.iter().any(|x| x.contains("package c has no row")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn module_import_outside_its_row_is_named() {
+        let read = |p: &str| -> Result<Vec<(String, String)>, String> {
+            Ok(match p {
+                "research" => vec![(
+                    "research/x.rs".into(),
+                    "use a::T;\n// b is fine in a comment\nuse crate::mf_verify::V;\n".into(),
+                )],
+                _ => vec![("verify/y.rs".into(), "use a::T;\n".into())],
+            })
+        };
+        let r = check_modules(&table(), &read);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(
+            r[0].contains("research/x.rs:3: module b::mf_research uses mf_verify"),
+            "{r:?}"
+        );
+    }
+}

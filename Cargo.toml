@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mf-types",
+    "crates/mf-wire",
+    "crates/mf-air",
+    "crates/mf-check",
+    "crates/mf-check/legacy",
+    "crates/mf-os",
+    "crates/mf-platform",
+    "crates/mf-daemon",
+    "crates/mf-client",
+    "crates/mf-evaluator",
+    "crates/mf-site",
+    "tools/xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+mf-types = { path = "crates/mf-types" }
+mf-wire = { path = "crates/mf-wire" }
+mf-air = { path = "crates/mf-air" }
+mf-check = { path = "crates/mf-check" }
+mf-os = { path = "crates/mf-os" }
+mf-platform = { path = "crates/mf-platform" }
+blake3 = { version = "=1.8.9", default-features = false, features = ["std"] }
+rusqlite = { version = "=0.41.0", features = ["bundled"] }
+serde_json = "=1.0.157"
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+
+# The old tested checker was built in release with line tables. Keep it so.
+[profile.release]
+debug = "line-tables-only"
