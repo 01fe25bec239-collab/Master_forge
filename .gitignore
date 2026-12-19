@@ -1,0 +1,91 @@
+# Only the product goes into this repository.
+# Everything at the top level is ignored, then the product is let in by name.
+# A new top-level folder stays out until it gets its own line here.
+/*
+
+!/.gitignore
+!/.gitattributes
+!/.github/
+!/README.md
+!/LICENSE
+!/LICENSE-MIT
+!/Cargo.toml
+!/Cargo.lock
+!/rust-toolchain.toml
+!/rustfmt.toml
+!/clippy.toml
+!/deny.toml
+!/.cargo/
+!/assets/
+!/apps/
+!/crates/
+!/examples/
+!/formal/
+!/gates/
+!/release/
+!/schemas/
+!/sdk/
+!/tools/
+!/trace/
+!/workers/
+
+# Working notes and agent files, wherever they are
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+SKILL.md
+SKILLS.md
+memory.md
+MEMORY.md
+.claude/
+.codex/
+.agents/
+
+# Build output
+target/
+node_modules/
+dist/
+.vite/
+.lake/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+
+# Local data, models and databases
+*.safetensors
+*.gguf
+*.pt
+*.onnx
+*.mlpackage/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+mlruns/
+wandb/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# System, editors and logs
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
