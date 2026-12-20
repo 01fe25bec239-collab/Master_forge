@@ -401,3 +401,66 @@ impl AirBuilder {
             && right.iter().all(|b| left.iter().any(|a| a.same(b))))
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    Block,
+    Mechanism,
+    Region,
+    Operation,
+}
+
+/// Reported evidence references only. They grant no permission to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    Package {
+        package: [u8; 32],
+        interface: [u8; 32],
+    },
+    Extracted {
+        graph: [u8; 32],
+    },
+    Checked(RootId),
+    Property {
+        root: RootId,
+        name: String,
+        evidence: [u8; 32],
+    },
+}
+impl Coverage {
+    pub fn covers(&self, property: &str) -> bool {
+        matches!(self,Self::Property{name,..} if !name.is_empty()&&name==property)
+    }
+    pub fn replace(
+        &self,
+        arena: &mut Arena,
+        size: Size,
+        path: &[usize],
+        new: (&AirBuilder, usize),
+    ) -> Result<Self, Error> {
+        let root = match self {
+            Self::Checked(r) | Self::Property { root: r, .. } => *r,
+            _ => return Err(Error::Unsupported("validate the design before editing")),
+        };
+        let g = arena.read(root)?.graph();
+        let mut row = g.rows.last().ok_or(Error::Binding)?;
+        for &edge in path {
+            if matches!(&row.kind,Kind::Op(o) if o.opaque.is_some()) {
+                return Err(Error::Unsupported("closed part"));
+            }
+            row = &g.rows[*row.links.get(edge).ok_or(Error::Binding)?];
+        }
+        let actual = match &row.kind {
+            Kind::Region(_) => Size::Region,
+            Kind::Op(o) if o.opaque.is_some() => return Err(Error::Unsupported("closed part")),
+            Kind::Op(o) if matches!(o.role, Role::Mechanism(_)) => Size::Mechanism,
+            Kind::Op(o) if o.def.name == "call" => Size::Block,
+            Kind::Op(_) => Size::Operation,
+        };
+        if size != actual {
+            return Err(Error::Invalid("select the requested kind of part"));
+        }
+        // The previous proof remains scoped to the old root.
+        arena.replace(root, path, new).map(Self::Checked)
+    }
+}

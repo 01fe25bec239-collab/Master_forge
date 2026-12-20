@@ -82,4 +82,5 @@ pub mod inspection {
 }
 mod memory;
 mod storage;
+pub use edit::{Coverage, Size};
 pub use storage::*;
