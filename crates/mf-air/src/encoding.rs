@@ -91,7 +91,7 @@ fn compute(row: &Row, prior: &[Computed], want_view: bool) -> Result<Computed, E
             (true, true, false)
         }
         Kind::Op(op) => {
-            if op.role != Role::Value || op.control.is_some() {
+            if op.role != Role::Value || op.control.is_some() || op.opaque.is_some() {
                 return Err(Error::Unsupported("role has no original encoding"));
             }
             let name = op.def.name.as_str();
