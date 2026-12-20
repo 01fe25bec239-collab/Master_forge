@@ -93,6 +93,8 @@ impl VerifiedObject {
 #[inline]
 fn cut(_name: &str) {
     #[cfg(test)]
+    tests::publication::record(std::path::Path::new(_name));
+    #[cfg(test)]
     if std::env::var("MF_TEST_CUT").as_deref() == Ok(_name)
         && std::env::var_os("MF_TEST_ACTION").is_some()
     {

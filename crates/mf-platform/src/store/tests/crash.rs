@@ -455,7 +455,13 @@ fn orphan_collection() {
 fn interrupted_stream_never_publishes_a_prefix() {
     let root = Fixture::new();
     kill_at(&root.0, "stream", "partial stream");
-    let stage = root.0.join("domains/1/incoming/pending");
+    let stage = fs::read_dir(root.0.join("domains/1/incoming"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("pending");
     let partial = fs::metadata(&stage).unwrap().len();
     assert!(partial > 0 && partial < 131_072);
     let mut store = open(&root);

@@ -136,7 +136,7 @@ impl Store {
             payload.extend(air.ordered_root.as_bytes());
         }
         for object in objects() {
-            self.files.verified(object)?;
+            self.files.durable(object)?;
             payload.extend(object.id().as_bytes());
         }
         if let Some(keys) = change.discovery {

@@ -110,7 +110,7 @@ impl Store {
     }
 
     pub fn pin(&mut self, object: VerifiedObject) -> Result<Pin> {
-        self.files.verified(object)?;
+        self.files.durable(object)?;
         self.reap();
         let tx = self.db.transaction().map_err(sql)?;
         let pin = add_pin(&tx, object)?;

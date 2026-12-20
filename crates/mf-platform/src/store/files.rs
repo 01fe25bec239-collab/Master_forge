@@ -11,7 +11,7 @@ pub(super) struct Files {
     _lock: File,
     pub(super) domain: DomainId,
     pub(super) objects: PathBuf,
-    stage: PathBuf,
+    incoming: PathBuf,
 }
 
 fn local(root: &Path) -> Result<()> {
@@ -55,7 +55,12 @@ fn local(root: &Path) -> Result<()> {
 }
 
 pub(super) fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir).and_then(|f| f.sync_all()).map_err(io_error)
+    File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(io_error)?;
+    #[cfg(test)]
+    tests::publication::record(dir);
+    Ok(())
 }
 
 pub(super) fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
@@ -138,19 +143,24 @@ impl Files {
         let domains = directory(&root, "domains")?;
         let domain = directory(&domains, &grant.domain.raw().to_string())?;
         let incoming = directory(&domain, "incoming")?;
-        let stage = incoming.join("pending");
-        // Only one writer owns this staging area. It was never published.
-        match fs::remove_file(&stage) {
-            Ok(()) => sync_dir(&incoming)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(io_error(e)),
+        // The catalog lock excludes active uploads. Clear only this staging format.
+        for entry in fs::read_dir(&incoming).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            if entry.file_type().map_err(io_error)?.is_dir() && name.to_str().is_some_and(is_upload)
+            {
+                clean_upload(&entry.path())?;
+            } else if name == "pending" && entry.file_type().map_err(io_error)?.is_file() {
+                fs::remove_file(entry.path()).map_err(io_error)?;
+            }
         }
+        sync_dir(&incoming)?;
         let objects = directory(&directory(&domain, "b3-v1")?, "objects")?;
         Ok(Self {
             _lock: lock,
             domain: grant.domain,
             objects,
-            stage,
+            incoming,
         })
     }
 
@@ -175,6 +185,13 @@ impl Files {
         Ok(file)
     }
 
+    // A token may predate collection and a subsequent crash between rename
+    // and directory sync. Verify the current bytes and persist the current name.
+    pub(super) fn durable(&self, object: VerifiedObject) -> Result<()> {
+        self.verified(object)?;
+        sync_dir(self.path(object.id()).parent().unwrap())
+    }
+
     pub(super) fn put(
         &mut self,
         spec: ObjectSpec,
@@ -192,8 +209,11 @@ impl Files {
             spec,
         };
         cut("before stage");
-        let mut stage = File::create_new(&self.stage).map_err(io_error)?;
+        let upload = self.incoming.join(upload_uuid()?);
+        fs::create_dir(&upload).map_err(io_error)?;
+        let pending = upload.join("pending");
         let result = (|| {
+            let mut stage = File::create_new(&pending).map_err(io_error)?;
             cut("after stage");
             stream(input, &mut stage, spec)?;
             cut("after write");
@@ -205,20 +225,53 @@ impl Files {
                 self.verified(object)?;
             } else {
                 cut("before rename");
-                fs::rename(&self.stage, &dest).map_err(io_error)?;
+                fs::rename(&pending, &dest).map_err(io_error)?;
                 cut("after rename");
             }
             sync_dir(&bucket)?;
             cut("after directory sync");
             Ok(object)
         })();
-        drop(stage);
-        match fs::remove_file(&self.stage) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(io_error(e)),
-        }
-        sync_dir(self.stage.parent().unwrap())?;
+        clean_upload(&upload)?;
+        sync_dir(&self.incoming)?;
         result
     }
+}
+
+fn upload_uuid() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(io_error)?;
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+fn is_upload(name: &str) -> bool {
+    name.len() == 36
+        && name.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn clean_upload(path: &Path) -> Result<()> {
+    match fs::remove_file(path.join("pending")) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(io_error(e)),
+    }
+    sync_dir(path)?;
+    fs::remove_dir(path).map_err(io_error)
 }

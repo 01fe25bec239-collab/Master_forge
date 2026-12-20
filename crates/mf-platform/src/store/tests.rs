@@ -699,4 +699,5 @@ fn bounded_discovery_and_lineage() {
     }
 }
 
+pub(super) mod publication;
 mod segments;
