@@ -85,7 +85,9 @@ fn region_ports_and_flow() {
         }
         let y = c.op(op, &[]);
         let q = c.region(&[], &[y]);
-        assert!(a.replace(root, &[], (&c, q)).is_err())
+        // An unclassified region can introduce a valid slot. Its output
+        // must still match the original region signature.
+        assert_eq!(a.replace(root, &[], (&c, q)).is_err(), change_type)
     }
 }
 #[test]

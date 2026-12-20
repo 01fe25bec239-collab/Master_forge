@@ -417,7 +417,7 @@ fn derived(scans: &[bool], tag: bool, in_arm: bool) -> (AirBuilder, usize) {
 #[test]
 fn derived_bound_body() {
     for tag in [false, true] {
-        assert!(!check_root(
+        assert!(check_root(
             derived(&[false], tag, false),
             derived(&[true], tag, false)
         ))
@@ -425,12 +425,12 @@ fn derived_bound_body() {
 }
 
 #[test]
-fn inferred_limits_are_per_invocation() {
+fn ordinary_calls_use_the_enclosing_class() {
     for tag in [false, true] {
         for nested in [false, true] {
             let make = |scans: &[bool]| derived(scans, tag, nested);
-            // An unrelated scan must neither widen nor lower the other call's limit.
-            assert!(!check_root(make(&[false, true]), make(&[true, true])));
+            // The enclosing global slot permits either implementation.
+            assert!(check_root(make(&[false, true]), make(&[true, true])));
             assert!(check_root(make(&[false, true]), make(&[false, false])));
             assert!(check_root(make(&[false]), make(&[false, true])));
             assert!(check_root(make(&[]), make(&[false])));

@@ -1,6 +1,6 @@
-//! Substitution contracts for already validated, projected graphs. Each
-//! call instance owns its formal ports. Operand order and sharing of a
-//! callee are independent of the identity of those ports.
+//! Substitution contracts for validated, projected graphs. Only explicit
+//! identities bind across an edit. Each holds a set of compatible schemas,
+//! independent of operand order, sharing and invocation counts.
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -42,24 +42,33 @@ enum Channel<'a> {
     Rng,
 }
 
-#[derive(Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Port<'a> {
-    Instance(&'a Role, u32),
-    Source(&'a Role, &'a str, u32),
-    Arm(&'a str, usize, usize),
+    Call(u32),
+    Slot(&'a str, u32),
+    Source(&'a Role, u32),
     State(&'a str, bool),
     Named(&'a Role),
 }
 
 impl Op {
+    // Param annotations belong to a call signature, never to the local
+    // expression boundary of a control arm.
+    fn boundary_role(&self) -> &Role {
+        if self.def.name == "param" && self.role == Role::Input {
+            &Role::Value
+        } else {
+            &self.role
+        }
+    }
+
     fn port(&self) -> Option<Port<'_>> {
         match (&self.role, self.def.name.as_str()) {
-            (Role::Mechanism(_), _) => Some(Port::Instance(&self.role, self.words[1])),
-            (Role::Input, kind @ ("input" | "param")) => {
-                Some(Port::Source(&self.role, kind, self.words[0]))
-            }
-            (_, "input") if self.ty.linear() => {
-                Some(Port::Source(&self.role, "input", self.words[0]))
+            (Role::Mechanism(name), _) => Some(Port::Slot(name, self.words[1])),
+            (_, "call") => Some(Port::Call(self.words[1])),
+            (Role::Input, "param") => None,
+            (_, "input") if self.role == Role::Input || self.ty.linear() => {
+                Some(Port::Source(&self.role, self.words[0]))
             }
             (Role::State(name), kind @ ("state_in" | "state_out")) => {
                 Some(Port::State(name, kind == "state_out"))
@@ -70,33 +79,45 @@ impl Op {
     }
 }
 
-// For owners with no persistent bindings, match only the occurrences
-// present on both sides. A vector position identifies a particular owner
-// in the local operand walk, independently of the builder's row order.
-#[derive(Debug, Hash, PartialEq, Eq)]
-enum Local<'a> {
-    Call(u32),
-    Control(&'a str),
+// Keep actual types as well as region signatures. For example, changing
+// a scan axis can change its item type without changing its data input.
+struct Schema<'a> {
+    result: &'a Type,
+    inputs: Vec<&'a Type>,
+    regions: Vec<(&'a [Type], Vec<&'a Type>)>,
+    roles: HashSet<(u32, &'a Role)>,
+    state: Option<&'a Control>,
 }
+
+impl Schema<'_> {
+    fn same(&self, other: &Self) -> bool {
+        self.result.compatible(other.result)
+            && self.roles == other.roles
+            && self.state == other.state
+            && ports::same(self.inputs.iter().copied(), other.inputs.iter().copied())
+            && self.regions.len() == other.regions.len()
+            && self
+                .regions
+                .iter()
+                .zip(&other.regions)
+                .all(|((p, r), (q, s))| {
+                    ports::same(*p, *q) && ports::same(r.iter().copied(), s.iter().copied())
+                })
+    }
+}
+
+type Bindings<'a> = HashMap<Port<'a>, Vec<usize>>;
+type Alternatives<'a> = HashMap<Vec<(&'a str, u32)>, [Bindings<'a>; 2]>;
 
 #[derive(Default)]
 struct Site<'a> {
-    level: u8,
-    locals: HashMap<Local<'a>, Vec<usize>>,
     channels: HashSet<Channel<'a>>,
-    ports: HashMap<Port<'a>, Vec<usize>>,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Hash)]
-enum Scope {
-    Replacement,
-    Body,
-    ArmBindings,
+    ports: Bindings<'a>,
 }
 
 struct Facts {
     level: u8,
-    persistent: bool,
+    slot: bool,
     fault: bool,
 }
 
@@ -112,7 +133,7 @@ impl AirBuilder {
             let level = |links: &[usize]| links.iter().map(|&j| facts[j].level).max().unwrap_or(0);
             let mut f = Facts {
                 level: level(args),
-                persistent: row.links.iter().any(|&j| facts[j].persistent),
+                slot: row.links.iter().any(|&j| facts[j].slot),
                 fault: row.links.iter().any(|&j| facts[j].fault),
             };
             if let Kind::Op(op) = &row.kind {
@@ -122,9 +143,7 @@ impl AirBuilder {
                     return Err(FLOW);
                 }
                 f.level = f.level.max(class);
-                // Formals bind only inside their own invocation. A named
-                // slot, state or external source also binds its parent.
-                f.persistent |= !matches!(op.port(), None | Some(Port::Source(_, "param", _)));
+                f.slot |= matches!(op.role, Role::Mechanism(_));
                 f.fault |= op.def.effect.split(',').any(|s| s.trim() == "may-fail")
                     || op.def.name == "while" && self.must_sequence(row, op);
             }
@@ -137,39 +156,74 @@ impl AirBuilder {
         self.facts().map(drop)
     }
 
-    // Each control arm has a separate binding scope. Their effects and
-    // flow still belong to the containing site as a whole.
-    fn site(&self, root: usize, body: bool, facts: &[Facts]) -> Site<'_> {
-        let mut site = Site::default();
-        let mut todo = vec![];
-        let mut owners = HashMap::new();
-        if body {
-            let r = &self.rows[root];
-            for (arm, &j) in r.links[..r.regions].iter().enumerate() {
-                site.level = site.level.max(facts[j].level);
-                if r.regions > 1 {
-                    site.ports
-                        .entry(Port::Arm("body", 0, arm))
-                        .or_default()
-                        .push(j);
-                }
-                todo.push((j, r.regions == 1));
-            }
-        } else {
-            site.level = facts[root].level;
-            todo.push((root, true))
-        }
+    // A formal is identified by its argument number within its own call.
+    // Missing uses denote the default role. Do not follow child regions:
+    // a conditional or scan introduces its own unrelated formals.
+    fn formal_roles(&self, region: usize) -> HashSet<(u32, &Role)> {
+        let mut roles = HashSet::new();
         let mut seen = HashSet::new();
-        while let Some((i, local)) = todo.pop() {
-            if !seen.insert((i, local)) {
+        let mut todo = vec![region];
+        while let Some(i) = todo.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let row = &self.rows[i];
+            if let Kind::Op(op) = &row.kind
+                && op.def.name == "param"
+                && op.role != Role::Value
+            {
+                roles.insert((op.words[0], &op.role));
+            }
+            todo.extend_from_slice(&row.links[row.regions..]);
+        }
+        roles
+    }
+
+    fn schema(&self, i: usize) -> Result<Schema<'_>, Error> {
+        let row = &self.rows[i];
+        let Kind::Op(op) = &row.kind else {
+            return Err(Error::Binding);
+        };
+        let (children, args) = row.links.split_at(row.regions);
+        let mut schema = Schema {
+            result: &op.ty,
+            inputs: vec![],
+            regions: vec![],
+            roles: HashSet::new(),
+            state: None,
+        };
+        match op.port() {
+            Some(Port::State(..)) => schema.state = op.control.as_ref(),
+            Some(Port::Slot(..) | Port::Call(_)) => {
+                for &arg in args {
+                    schema.inputs.push(self.value_type(arg)?);
+                }
+                for &r in children {
+                    schema.regions.push(self.signature(r)?);
+                }
+                if op.def.name == "call" {
+                    schema.roles = self.formal_roles(children[0]);
+                }
+            }
+            _ => (),
+        }
+        Ok(schema)
+    }
+
+    // Walk each reachable row once, including through anonymous controls
+    // and removable wrappers. Removing a wrapper cannot hide a lost slot.
+    fn site(&self, mut todo: Vec<usize>, facts: &[Facts]) -> Site<'_> {
+        let mut site = Site::default();
+        let mut seen = HashSet::new();
+        while let Some(i) = todo.pop() {
+            if !seen.insert(i) {
                 continue;
             }
             if facts[i].fault {
                 site.channels.insert(Channel::Fault);
             }
             let row = &self.rows[i];
-            let (children, args) = row.links.split_at(row.regions);
-            todo.extend(args.iter().map(|&j| (j, local)));
+            todo.extend_from_slice(&row.links);
             let Kind::Op(op) = &row.kind else { continue };
             for item in op.def.effect.split(',').map(str::trim) {
                 let chan = match item {
@@ -179,50 +233,59 @@ impl AirBuilder {
                 };
                 site.channels.insert(chan);
             }
-            todo.extend(children.iter().map(|&j| (j, false)));
-            if !local {
-                continue;
-            }
             if let Some(key) = op.port() {
                 site.ports.entry(key).or_default().push(i);
             }
-            if matches!(op.role, Role::Mechanism(_)) {
-                continue;
-            }
-            if op.def.name == "call" {
-                if facts[children[0]].persistent {
-                    site.ports
-                        .entry(Port::Instance(&op.role, op.words[1]))
-                        .or_default()
-                        .push(i);
-                } else {
-                    site.locals
-                        .entry(Local::Call(op.words[1]))
-                        .or_default()
-                        .push(i);
-                }
-            } else if children.iter().any(|&j| facts[j].persistent) {
-                // Number binding owners in the site's operand walk, not by
-                // row index. All arms of one control share that owner.
-                let kind = op.def.name.as_str();
-                let owner = owners.entry(kind).or_insert(0);
-                for (arm, &j) in children.iter().enumerate() {
-                    site.ports
-                        .entry(Port::Arm(kind, *owner, arm))
-                        .or_default()
-                        .push(j);
-                }
-                *owner += 1;
-            } else if !children.is_empty() {
-                // Even arms without persistent bindings can contain calls
-                // whose inferred flow must be compared when retained.
-                site.locals
-                    .entry(Local::Control(&op.def.name))
-                    .or_default()
-                    .push(i);
-            }
         }
         site
+    }
+
+    fn bodies(&self, instances: &[usize], facts: &[Facts]) -> Site<'_> {
+        let roots = instances
+            .iter()
+            .flat_map(|&i| {
+                let row = &self.rows[i];
+                &row.links[..row.regions]
+            })
+            .copied()
+            .collect();
+        self.site(roots, facts)
+    }
+
+    // The same conditional may move as a unit. Preserve the distinction
+    // between its two alternatives when both bind slots, anchoring that
+    // relationship to the participating slot names and instance numbers.
+    fn alternatives(&self, facts: &[Facts]) -> Alternatives<'_> {
+        let mut groups = Alternatives::new();
+        for row in &self.rows {
+            if !matches!(&row.kind, Kind::Op(op) if op.def.name == "cond") {
+                continue;
+            }
+            let (a, b) = (row.links[0], row.links[1]);
+            if !facts[a].slot || !facts[b].slot {
+                continue;
+            }
+            let arms = [a, b].map(|i| self.site(vec![i], facts).ports);
+            let mut ids: Vec<_> = arms
+                .iter()
+                .flat_map(|arm| arm.keys())
+                .filter_map(|key| match key {
+                    Port::Slot(name, id) => Some((*name, *id)),
+                    _ => None,
+                })
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let group = groups.entry(ids).or_default();
+            for (side, arm) in group.iter_mut().zip(arms) {
+                for (key, uses) in arm {
+                    if matches!(key, Port::Slot(..)) {
+                        side.entry(key).or_default().extend(uses);
+                    }
+                }
+            }
+        }
+        groups
     }
 
     fn same_region(&self, at: usize, other: &Self, target: usize) -> Result<bool, Error> {
@@ -235,7 +298,6 @@ impl AirBuilder {
         let before = self.facts()?;
         let after = other.facts()?;
         let (mut site, mut target) = (self.rows.len() - 1, other.rows.len() - 1);
-        let mut allowance = None;
         for &edge in path {
             // Visible names and Rng propagate by union with unchanged
             // siblings. Only Fault can be introduced by an ancestor itself,
@@ -244,122 +306,98 @@ impl AirBuilder {
                 return Err(CHANNELS);
             }
             let parent = &self.rows[site];
-            allowance = match &parent.kind {
-                Kind::Op(op) if edge < parent.regions => declared(&op.role),
-                _ => None,
-            };
             site = parent.links[edge];
             target = other.rows[target].links[edge];
         }
         match (&self.rows[site].kind, &other.rows[target].kind) {
-            (Kind::Op(a), Kind::Op(b)) if a.ty.compatible(&b.ty) && a.role == b.role => (),
+            (Kind::Op(a), Kind::Op(b))
+                if a.ty.compatible(&b.ty) && a.boundary_role() == b.boundary_role() => {}
             (Kind::Region(_), Kind::Region(_)) if self.same_region(site, other, target)? => (),
             _ => return Err(Error::Invalid("match the replacement port type and role")),
         }
         let mismatch = Error::Invalid("match each instance's typed ports and state specification");
-        let mut work = vec![(site, target, allowance, Scope::Replacement)];
-        let mut seen = HashSet::new();
-        while let Some((old, new, allowance, scope)) = work.pop() {
-            if !seen.insert((old, new, allowance, scope)) {
-                continue;
+        // The fresh validator has already checked each declared class
+        // on the composed graph. Ordinary calls impose no flow ceiling.
+        if !path.is_empty() {
+            let left = self.site(vec![site], &before);
+            let right = other.site(vec![target], &after);
+            if !right.channels.is_subset(&left.channels) {
+                return Err(CHANNELS);
             }
-            let body = scope == Scope::Body;
-            let left = self.site(old, body, &before);
-            let right = other.site(new, body, &after);
-            if scope != Scope::ArmBindings {
-                if right.level > allowance.unwrap_or(left.level) {
-                    return Err(FLOW);
-                }
-                if !right.channels.is_subset(&left.channels) {
-                    return Err(CHANNELS);
-                }
-            }
-            // A retained ordinary invocation keeps its own inferred body
-            // contract. New invocations have already passed signature and
-            // enclosing-class validation, and inherit no sibling's limit.
-            for (key, owners) in left.locals {
-                let Some(next) = right.locals.get(&key) else {
+        }
+        // Check the full identities even on a narrow edit: changing only
+        // a body can still change the roles of its caller's formals.
+        let left = self.site(vec![self.rows.len() - 1], &before);
+        let right = other.site(vec![other.rows.len() - 1], &after);
+        if !right.channels.is_subset(&left.channels) {
+            return Err(CHANNELS);
+        }
+        for (key, old) in &left.ports {
+            let Some(new) = right.ports.get(key) else {
+                if matches!(key, Port::Call(_)) {
                     continue;
-                };
-                // The walk visits a caller before its operands. Pair from
-                // the inputs so an appended use does not displace one.
-                for (i, &j) in owners.into_iter().rev().zip(next.iter().rev()) {
-                    let a = &self.rows[i];
-                    let b = &other.rows[j];
-                    match key {
-                        Local::Call(_) => {
-                            if !self.same_region(a.links[0], other, b.links[0])? {
-                                return Err(mismatch);
-                            }
-                            work.push((i, j, None, Scope::Body));
-                        }
-                        Local::Control(_) => {
-                            for (&r, &s) in a.links[..a.regions].iter().zip(&b.links[..b.regions]) {
-                                work.push((r, s, None, Scope::ArmBindings));
-                            }
-                        }
-                    }
                 }
-            }
-            if left.ports.len() != right.ports.len() {
+                return Err(mismatch);
+            };
+            if !self.same_schemas(old, other, new)? {
                 return Err(mismatch);
             }
-            for (key, instances) in left.ports {
-                let replacements = right.ports.get(&key).ok_or_else(|| mismatch.clone())?;
-                // Match corresponding occurrences before checking any
-                // extra copies against the original binding. Two owners
-                // with the same tag can have different arm-local ports.
-                // A source or state, however, is one binding shared by
-                // all uses. Check every use against the same reference.
-                let paired = if matches!(key, Port::Instance(..)) {
-                    instances.len().min(replacements.len())
-                } else {
-                    1
-                };
-                let pairs = instances[..paired]
-                    .iter()
-                    .copied()
-                    .zip(replacements.iter().copied())
-                    .chain(instances[paired..].iter().map(|&i| (i, replacements[0])))
-                    .chain(replacements[paired..].iter().map(|&j| (instances[0], j)));
-                for (i, j) in pairs {
-                    if matches!(key, Port::Arm(..)) {
-                        work.push((i, j, None, Scope::ArmBindings));
-                        continue;
-                    }
-                    let a = &self.rows[i];
-                    let b = &other.rows[j];
-                    let (Kind::Op(op), Kind::Op(next)) = (&a.kind, &b.kind) else {
+            if matches!(key, Port::Call(_) | Port::Slot(..)) {
+                let a = self.bodies(old, &before);
+                let b = other.bodies(new, &after);
+                if !b.channels.is_subset(&a.channels) {
+                    return Err(CHANNELS);
+                }
+                if !self.keep_slots(&a.ports, other, &b.ports)? {
+                    return Err(mismatch);
+                }
+            }
+        }
+        let alternatives = other.alternatives(&after);
+        for (ids, arms) in self.alternatives(&before) {
+            if let Some(next) = alternatives.get(&ids) {
+                for (a, b) in arms.iter().zip(next) {
+                    if !self.keep_slots(a, other, b)? {
                         return Err(mismatch);
-                    };
-                    if !op.ty.compatible(&next.ty)
-                        || (matches!(key, Port::State(..)) && op.control != next.control)
-                    {
-                        return Err(mismatch);
-                    }
-                    if matches!(key, Port::Instance(..)) {
-                        let (regions, inputs) = a.links.split_at(a.regions);
-                        let (children, args) = b.links.split_at(b.regions);
-                        if regions.len() != children.len() || inputs.len() != args.len() {
-                            return Err(mismatch);
-                        }
-                        for (&x, &y) in inputs.iter().zip(args) {
-                            if !self.value_type(x)?.compatible(other.value_type(y)?) {
-                                return Err(mismatch);
-                            }
-                        }
-                        for (&r, &s) in regions.iter().zip(children) {
-                            if !self.same_region(r, other, s)? {
-                                return Err(mismatch);
-                            }
-                        }
-                        if !regions.is_empty() {
-                            work.push((i, j, declared(&op.role), Scope::Body));
-                        }
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn keep_slots(
+        &self,
+        old: &Bindings<'_>,
+        other: &Self,
+        new: &Bindings<'_>,
+    ) -> Result<bool, Error> {
+        for (key, uses) in old {
+            if !matches!(key, Port::Slot(..)) {
+                continue;
+            }
+            let Some(next) = new.get(key) else {
+                return Ok(false);
+            };
+            if !self.same_schemas(uses, other, next)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn same_schemas(&self, old: &[usize], other: &Self, new: &[usize]) -> Result<bool, Error> {
+        let left = old
+            .iter()
+            .map(|&i| self.schema(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let right = new
+            .iter()
+            .map(|&i| other.schema(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Membership in both directions ignores multiplicity. Use type
+        // compatibility rather than hashing raw symbolic dimensions.
+        Ok(left.iter().all(|a| right.iter().any(|b| a.same(b)))
+            && right.iter().all(|b| left.iter().any(|a| a.same(b))))
     }
 }

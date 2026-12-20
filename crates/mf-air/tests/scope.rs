@@ -597,10 +597,17 @@ mod classes {
                         "keep information flow within the site's class"
                     ))
                 );
-                assert_eq!(rejected_for_flow, level > max);
-                if matches!(incoming, "derived" | "tokenwise" | "opaque" | "scan/state") {
-                    assert_eq!(result.is_ok(), level <= max)
-                }
+                let fits = owner == "derived" || level <= max;
+                assert_eq!(rejected_for_flow, !fits);
+                // These candidates tag a primitive with instance zero.
+                // Reusing the owner's name adds a second, different schema.
+                let changes_schema =
+                    incoming == owner && matches!(incoming, "global" | "causal-mix" | "stochastic");
+                assert_eq!(
+                    result.is_ok(),
+                    fits && !changes_schema,
+                    "{owner} <- {incoming}: {result:?}"
+                );
             }
         }
     }
@@ -621,7 +628,7 @@ mod classes {
                         let result = replace(&a, x, &path, &b, new);
                         assert_eq!(
                             result.is_ok(),
-                            level <= max && incoming != "rng",
+                            (owner == "derived" || level <= max) && incoming != "rng",
                             "{owner} <- {incoming} at depth {depth}, path {path:?}, {result:?}"
                         )
                     }
