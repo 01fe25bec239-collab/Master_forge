@@ -1276,6 +1276,16 @@ fn notice_advice_by_version_and_alternative() {
             "SPDX-License-Identifier: GPL-3.0-only\nSPDX-License-Identifier: GPL-2.0-only",
             false,
         ),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier: MIT\nSPDX-License-Identifier: GPL-3.0-only",
+            false,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier: GPL-3.0-only\nSPDX-License-Identifier: MIT",
+            false,
+        ),
         ("MIT / GPL-3.0-only", id, true),
         ("MIT/GPL-3.0-only", id, true),
         (
