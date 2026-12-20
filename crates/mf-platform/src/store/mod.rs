@@ -99,7 +99,7 @@ fn cut(_name: &str) {
         && std::env::var_os("MF_TEST_ACTION").is_some()
     {
         use std::io::Write;
-        println!("at cut");
+        println!("\n\x1eMF-CUT:{_name}\x1f");
         io::stdout().flush().unwrap();
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();

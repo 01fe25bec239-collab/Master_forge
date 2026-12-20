@@ -72,3 +72,91 @@ fn damaged_during_reseal() {
     );
     assert_eq!(fs::read(store.files.path(segment_id())).unwrap(), DAMAGED);
 }
+
+#[test]
+fn replay_precedes_reduced_limit() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let released = store.seal(seal_request(R1)).unwrap();
+    let live = store.seal(seal_request(R2)).unwrap();
+    SegmentStore::release(&mut store, released).unwrap();
+    drop(store);
+    let mut cfg = config();
+    cfg.segment_limit = Bytes::new(1);
+    let mut store = Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap();
+    assert_eq!(store.seal(seal_request(R1)), Err(Released));
+    assert_eq!(
+        store.seal(SealRequest {
+            bytes: DAMAGED,
+            ..seal_request(R1)
+        }),
+        Err(Released)
+    );
+    assert_eq!(store.seal(seal_request(R2)), Ok(live));
+    assert_eq!(
+        store.seal(SealRequest {
+            bytes: DAMAGED,
+            ..seal_request(R2)
+        }),
+        Err(Conflict { request: R2 })
+    );
+    SegmentStore::release(&mut store, live).unwrap();
+    assert_eq!(store.gc(1).unwrap(), 1);
+    assert_eq!(store.seal(seal_request(R2)), Err(Released));
+}
+
+#[test]
+fn sync_failure_cleans_new_segment_only() {
+    require_local_store!();
+    for target in ["pending", "bucket", "incoming"] {
+        let root = Fixture::new();
+        let mut store = open(&root);
+        let path = store.files.path(segment_id());
+        publication::fail_sync(if target == "bucket" {
+            path.parent().unwrap()
+        } else {
+            Path::new(target)
+        });
+        assert!(matches!(store.seal(seal_request(R1)), Err(Unavailable(_))));
+        assert!(!path.try_exists().unwrap(), "orphan after {target}");
+        assert_eq!(store.gc(1).unwrap(), 0);
+        store.seal(seal_request(R1)).unwrap();
+    }
+}
+
+#[test]
+fn sync_failure_preserves_existing_segment() {
+    require_local_store!();
+    for missing in [false, true] {
+        let root = Fixture::new();
+        let mut store = open(&root);
+        let live = store.seal(seal_request(R1)).unwrap();
+        let path = store.files.path(segment_id());
+        if missing {
+            fs::remove_file(&path).unwrap();
+        }
+        publication::fail_sync(path.parent().unwrap());
+        assert!(matches!(store.seal(seal_request(R2)), Err(Unavailable(_))));
+        assert_eq!(SegmentStore::read(&store, &live).unwrap(), SEGMENT);
+        assert_eq!(store.gc(1).unwrap(), 0);
+    }
+}
+
+#[test]
+fn sync_failure_preserves_unregistered_bytes() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let spec = ObjectSpec {
+        kind: ObjectType::AIR_SEGMENT,
+        expected: segment_id(),
+        length: Bytes::new(SEGMENT.len() as u64),
+    };
+    store.put(spec, SEGMENT, spec.length).unwrap();
+    let path = store.files.path(segment_id());
+    publication::fail_sync(path.parent().unwrap());
+    assert!(matches!(store.seal(seal_request(R1)), Err(Unavailable(_))));
+    assert_eq!(fs::read(path).unwrap(), SEGMENT);
+    assert_eq!(store.gc(1).unwrap(), 1);
+}

@@ -29,13 +29,6 @@ impl Store {
 
 impl SegmentStore for Store {
     fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
-        let size = Bytes::new(request.bytes.len() as u64);
-        let limit = self.config.segment_limit;
-        if size > limit {
-            return Err(SegmentError::TooLarge { limit, size });
-        }
-        let kind = ObjectType::AIR_SEGMENT;
-        let actual = kind.id_of(request.bytes);
         let key = request.request.raw().to_le_bytes();
         let domain = self.domain();
         let prior = self
@@ -54,6 +47,16 @@ impl SegmentStore for Store {
             .optional()
             .map_err(sql)
             .map_err(unavailable)?;
+        if prior.is_some_and(|(_, _, released)| released) {
+            return Err(SegmentError::Released);
+        }
+        let size = Bytes::new(request.bytes.len() as u64);
+        let limit = self.config.segment_limit;
+        if prior.is_none() && size > limit {
+            return Err(SegmentError::TooLarge { limit, size });
+        }
+        let kind = ObjectType::AIR_SEGMENT;
+        let actual = kind.id_of(request.bytes);
         if prior.is_some_and(|(id, _, _)| id != actual) {
             return Err(SegmentError::Conflict {
                 request: request.request,
@@ -65,11 +68,8 @@ impl SegmentStore for Store {
                 actual,
             });
         }
-        if let Some((id, pin, released)) = prior {
+        if let Some((id, pin, _)) = prior {
             let handle = SegmentHandle::new(id, pin);
-            if released {
-                return Err(SegmentError::Released);
-            }
             SegmentStore::read(self, &handle)?;
             return Ok(handle);
         }
@@ -81,15 +81,9 @@ impl SegmentStore for Store {
         // The root lock excludes any competing publication until cleanup ends.
         let path = self.files.path(actual);
         let existed = path.try_exists().map_err(|e| unavailable(io_error(e)))?;
-        let object = self.put(spec, request.bytes, limit).map_err(|e| {
-            if e.code == ErrorCode::of(Area::Store, 4) {
-                SegmentError::Damaged { id: actual }
-            } else {
-                unavailable(e)
-            }
-        })?;
-        self.reap();
         let result = (|| -> Result<SegmentHandle> {
+            let object = self.put(spec, request.bytes, limit)?;
+            self.reap();
             let tx = self.db.transaction().map_err(sql)?;
             let pin = add_pin(&tx, object)?;
             write(
@@ -113,12 +107,18 @@ impl SegmentStore for Store {
                 )
                 .map_err(sql)
                 .map_err(unavailable)?;
-            if !registered {
+            if !registered && path.try_exists().map_err(|e| unavailable(io_error(e)))? {
                 std::fs::remove_file(&path).map_err(|e| unavailable(io_error(e)))?;
                 files::sync_dir(path.parent().unwrap()).map_err(unavailable)?;
             }
         }
-        result.map_err(unavailable)
+        result.map_err(|e| {
+            if e.code == ErrorCode::of(Area::Store, 4) {
+                SegmentError::Damaged { id: actual }
+            } else {
+                unavailable(e)
+            }
+        })
     }
 
     fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {

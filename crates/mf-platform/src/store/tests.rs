@@ -86,15 +86,32 @@ fn kill_at(root: &Path, action: &str, point: &str) {
         .spawn()
         .unwrap();
     // wait() closes stdin before reaping. Keep the barrier open through SIGKILL.
-    let _barrier = child.stdin.take().unwrap();
-    let reached = BufReader::new(child.stdout.take().unwrap())
-        .lines()
-        .any(|line| line.unwrap() == "at cut");
-    if reached {
-        child.kill().unwrap();
-    }
+    let barrier = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let marker = format!("\x1eMF-CUT:{point}\x1f");
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if line == marker {
+                let _ = send.send(());
+                break;
+            }
+        }
+    });
+    let reached = receive.recv_timeout(std::time::Duration::from_secs(20));
+    // A missing marker must also terminate and reap the blocked child.
+    let killed = child.kill();
+    drop(barrier);
     let status = child.wait().unwrap();
-    assert!(reached, "writer missed {action}/{point}: {status}");
+    reader.join().unwrap();
+    assert!(
+        reached.is_ok(),
+        "writer missed {action}/{point}: {reached:?}, {status}"
+    );
+    killed.unwrap();
     #[cfg(unix)]
     assert_eq!(status.signal(), Some(9));
 }

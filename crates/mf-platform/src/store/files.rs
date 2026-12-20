@@ -58,13 +58,17 @@ fn local(root: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(io_error)?;
+fn sync_file(file: File, _path: &Path) -> Result<()> {
+    #[cfg(all(test, unix))]
+    let file = tests::publication::sync_target(file, _path);
+    file.sync_all().map_err(io_error)?;
     #[cfg(test)]
-    tests::publication::record(dir);
+    tests::publication::record(_path);
     Ok(())
+}
+
+pub(super) fn sync_dir(dir: &Path) -> Result<()> {
+    sync_file(File::open(dir).map_err(io_error)?, dir)
 }
 
 pub(super) fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
@@ -227,7 +231,7 @@ impl Files {
             cut("after stage");
             stream(input, &mut stage, spec)?;
             cut("after write");
-            stage.sync_all().map_err(io_error)?;
+            sync_file(stage, &pending)?;
             cut("after sync");
             let dest = self.path(object.id());
             let bucket = directory(&self.objects, &object.id().to_hex()[..2])?;
