@@ -462,3 +462,40 @@ fn measured_pilot_defers_until_capacity_returns() {
         Reason::Pilot
     );
 }
+
+fn check_excluded_leader(eligibility: Eligibility, expected: Reason) {
+    let mut rows = candidates();
+    let mut plan = lease();
+    plan.new_families.clear();
+    plan.seed = 2;
+    plan.objectives.push((Unit::Count, Preference::Maximize));
+    for c in &mut rows {
+        c.scores.push(Some(Value {
+            unit: Unit::Count,
+            amount: if c.id == 8 { 2. } else { 1. },
+        }));
+    }
+    rows[3].tie = 0;
+    rows[8].eligibility = eligibility;
+    if let Reason::Duplicate(id) = expected {
+        rows[8].design = rows[id as usize].design.clone();
+    }
+    let result = select(&rows, &plan).unwrap();
+    assert_eq!(result.decisions[8].reason, expected);
+    assert_eq!(result.decisions[3].reason, Reason::Promote);
+}
+
+#[test]
+fn unauthorized_cannot_dominate() {
+    check_excluded_leader(Eligibility::Unauthorized, Reason::Unauthorized);
+}
+
+#[test]
+fn infeasible_cannot_dominate() {
+    check_excluded_leader(Eligibility::Infeasible, Reason::Infeasible);
+}
+
+#[test]
+fn duplicate_cannot_dominate() {
+    check_excluded_leader(Eligibility::Eligible, Reason::Duplicate(2));
+}
