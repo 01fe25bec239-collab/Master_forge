@@ -578,6 +578,7 @@ fn binding_on_input() {
         instance: 4,
     };
     let make = |role| producer("input", 17, role, false);
+    assert!(check_root(make(param.clone()), make(param.clone())));
     assert!(!check_root(make(param), make(Role::Value)));
 }
 
