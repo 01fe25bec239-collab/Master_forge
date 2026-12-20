@@ -1,2 +1,108 @@
-//! The safe store: content store, catalog, commit order and crash harness.
-//! Built in wave 1 lane 5.
+//! Local immutable objects and their transactional catalog.
+mod catalog;
+mod commit;
+mod files;
+mod queries;
+pub use queries::{Discovery, Filter};
+mod handles;
+mod migration;
+mod segment;
+pub use catalog::{Config, Snapshot, Store};
+pub use commit::{AirIdentity, Change, Head, RevisionType};
+use files::Files;
+pub use handles::Pin;
+use mf_types::ProjectId;
+use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};
+use mf_types::{BackingId, RequestId, RevisionId, SemDigest};
+use std::io;
+
+#[cfg(test)]
+mod tests;
+
+pub type Result<T> = std::result::Result<T, Diagnostic>;
+
+fn error(n: u16, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(ErrorCode::of(Area::Store, n), message)
+}
+
+fn io_error(e: io::Error) -> Diagnostic {
+    error(
+        1,
+        format!("Store I/O failed ({e}). Check the local volume and retry."),
+    )
+}
+
+/// JOIN: fixed fixture grant until the broker supplies scoped lifetime grants.
+#[derive(Clone, Copy, Debug)]
+pub struct Grant {
+    domain: DomainId,
+    scope: Option<(ObjectId, u64, u64)>,
+}
+
+impl Grant {
+    pub fn fixed(domain: DomainId) -> Self {
+        Self {
+            domain,
+            scope: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectSpec {
+    pub kind: ObjectType,
+    pub length: Bytes,
+    pub expected: ObjectId,
+}
+
+impl ObjectSpec {
+    /// Ingest only names for which the object contract defines an identity.
+    pub fn new(name: &str, length: Bytes, expected: ObjectId) -> Result<Self> {
+        let kind = ObjectType::ALL
+            .into_iter()
+            .find(|t| t.name() == name)
+            .ok_or_else(|| {
+                error(
+                    2,
+                    "Unsupported object type. Supply blob, manifest or air-segment bytes.",
+                )
+            })?;
+        Ok(Self {
+            kind,
+            length,
+            expected,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedObject {
+    domain: DomainId,
+    spec: ObjectSpec,
+}
+
+impl VerifiedObject {
+    pub fn id(self) -> ObjectId {
+        self.spec.expected
+    }
+    pub fn spec(self) -> ObjectSpec {
+        self.spec
+    }
+}
+
+#[inline]
+fn cut(_name: &str) {
+    #[cfg(test)]
+    tests::publication::record(std::path::Path::new(_name));
+    #[cfg(test)]
+    if std::env::var("MF_TEST_CUT").as_deref() == Ok(_name)
+        && std::env::var_os("MF_TEST_ACTION").is_some()
+    {
+        use std::io::Write;
+        println!("\n\x1eMF-CUT:{_name}\x1f");
+        io::stdout().flush().unwrap();
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).unwrap();
+        panic!("parent disconnected at {_name}");
+    }
+}

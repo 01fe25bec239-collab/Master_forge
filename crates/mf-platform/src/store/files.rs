@@ -1,0 +1,310 @@
+use super::*;
+use mf_types::ObjectIdHasher;
+use std::fs::{self, File};
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::process::Command;
+
+// A concurrent process launch can briefly duplicate the descriptor until
+// exec. Release the lock explicitly when this writer closes, including on
+// open errors. Closing the file remains the fallback if unlock fails.
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Only the broker chooses the root. Hold its writer lock through publication
+/// and catalog commit, including orphan collection.
+pub(super) struct Files {
+    _lock: WriterLock,
+    pub(super) domain: DomainId,
+    pub(super) objects: PathBuf,
+    incoming: PathBuf,
+}
+
+fn local(root: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let ok = {
+        let info = Command::new("/bin/df")
+            .arg("-lP")
+            .arg(root)
+            .output()
+            .map_err(io_error)?;
+        info.status.success()
+            && info
+                .stdout
+                .split(|&b| b == b'\n')
+                .nth(1)
+                .is_some_and(|line| line.starts_with(b"/dev/disk"))
+    };
+    #[cfg(target_os = "linux")]
+    let ok = {
+        let info = Command::new("/usr/bin/stat")
+            .args(["-f", "-c", "%T"])
+            .arg(root)
+            .output()
+            .map_err(io_error)?;
+        info.status.success()
+            && matches!(
+                String::from_utf8_lossy(&info.stdout).trim(),
+                "ext2/ext3" | "xfs" | "btrfs" | "overlayfs" | "zfs"
+            )
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let ok = {
+        let _ = root;
+        false
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(error(
+            3,
+            "The catalog needs a verified local disk. Choose a local store directory.",
+        ))
+    }
+}
+
+fn sync_file(file: File, _path: &Path) -> Result<()> {
+    #[cfg(all(test, unix))]
+    let file = tests::publication::sync_target(file, _path);
+    file.sync_all().map_err(io_error)?;
+    #[cfg(test)]
+    tests::publication::record(_path);
+    Ok(())
+}
+
+pub(super) fn sync_dir(dir: &Path) -> Result<()> {
+    sync_file(File::open(dir).map_err(io_error)?, dir)
+}
+
+pub(super) fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
+    let path = parent.join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => (),
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && path.symlink_metadata().map_err(io_error)?.is_dir() => {}
+        Err(e) => return Err(io_error(e)),
+    }
+    // A previous process may have died just after mkdir.
+    sync_dir(parent)?;
+    Ok(path)
+}
+
+fn damaged() -> Diagnostic {
+    error(
+        4,
+        "Object length or digest differs. Restore the correct bytes before use.",
+    )
+}
+
+fn missing() -> Diagnostic {
+    error(
+        5,
+        "Object unavailable in this domain. Supply verified bytes first.",
+    )
+}
+
+fn stream(mut input: impl Read, mut output: impl Write, spec: ObjectSpec) -> Result<()> {
+    let mut hash = ObjectIdHasher::new(spec.kind, spec.length.get());
+    let mut left = spec.length.get();
+    let mut buffer = [0; 64 * 1024];
+    while left != 0 {
+        let n = left.min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..n]).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                damaged()
+            } else {
+                io_error(e)
+            }
+        })?;
+        output.write_all(&buffer[..n]).map_err(io_error)?;
+        hash.update(&buffer[..n]);
+        left -= n as u64;
+        if left > 0 {
+            cut("partial stream");
+        }
+    }
+    if input.read(&mut buffer[..1]).map_err(io_error)? != 0 || hash.finish() != Ok(spec.expected) {
+        return Err(damaged());
+    }
+    Ok(())
+}
+
+impl Files {
+    #[cfg(test)]
+    pub(super) fn duplicate_writer_file(&self) -> File {
+        self._lock.0.try_clone().unwrap()
+    }
+
+    pub(super) fn open(root: &Path, grant: Grant) -> Result<Self> {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(error(
+                15,
+                "Durable publication is unsupported on this platform. Use a supported local volume on macOS or Linux.",
+            ));
+        }
+        if grant.scope.is_some() {
+            return Err(error(
+                14,
+                "A partial grant cannot open a store. Use a bounded read.",
+            ));
+        }
+        let root = root.canonicalize().map_err(io_error)?;
+        local(&root)?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("writer.lock"))
+            .map_err(io_error)?;
+        lock.try_lock().map_err(|_| {
+            error(
+                6,
+                "Cannot lock the catalog. Close the other writer and retry.",
+            )
+        })?;
+        let lock = WriterLock(lock);
+        let domains = directory(&root, "domains")?;
+        let domain = directory(&domains, &grant.domain.raw().to_string())?;
+        let incoming = directory(&domain, "incoming")?;
+        // The catalog lock excludes active uploads. Clear only this staging format.
+        for entry in fs::read_dir(&incoming).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            if entry.file_type().map_err(io_error)?.is_dir() && name.to_str().is_some_and(is_upload)
+            {
+                clean_upload(&entry.path())?;
+            } else if name == "pending" && entry.file_type().map_err(io_error)?.is_file() {
+                fs::remove_file(entry.path()).map_err(io_error)?;
+            }
+        }
+        sync_dir(&incoming)?;
+        let objects = directory(&directory(&domain, "b3-v1")?, "objects")?;
+        Ok(Self {
+            _lock: lock,
+            domain: grant.domain,
+            objects,
+            incoming,
+        })
+    }
+
+    pub(super) fn path(&self, id: ObjectId) -> PathBuf {
+        let hex = id.to_hex();
+        self.objects.join(&hex[..2]).join(hex)
+    }
+
+    pub(super) fn verified(&self, object: VerifiedObject) -> Result<File> {
+        if object.domain != self.domain {
+            return Err(missing());
+        }
+        let mut file = File::open(self.path(object.id())).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                missing()
+            } else {
+                io_error(e)
+            }
+        })?;
+        stream(&mut file, io::sink(), object.spec)?;
+        file.rewind().map_err(io_error)?;
+        Ok(file)
+    }
+
+    // A token may predate collection and a subsequent crash between rename
+    // and directory sync. Verify the current bytes and persist the current name.
+    pub(super) fn durable(&self, object: VerifiedObject) -> Result<()> {
+        self.verified(object)?;
+        sync_dir(self.path(object.id()).parent().unwrap())
+    }
+
+    pub(super) fn put(
+        &mut self,
+        spec: ObjectSpec,
+        input: impl Read,
+        limit: Bytes,
+    ) -> Result<VerifiedObject> {
+        if spec.length > limit {
+            return Err(error(
+                7,
+                "Object exceeds its byte limit. Submit a smaller object.",
+            ));
+        }
+        let object = VerifiedObject {
+            domain: self.domain,
+            spec,
+        };
+        cut("before stage");
+        let upload = self.incoming.join(upload_uuid()?);
+        fs::create_dir(&upload).map_err(io_error)?;
+        let pending = upload.join("pending");
+        let result = (|| {
+            let mut stage = File::create_new(&pending).map_err(io_error)?;
+            cut("after stage");
+            stream(input, &mut stage, spec)?;
+            cut("after write");
+            sync_file(stage, &pending)?;
+            cut("after sync");
+            let dest = self.path(object.id());
+            let bucket = directory(&self.objects, &object.id().to_hex()[..2])?;
+            if dest.try_exists().map_err(io_error)? {
+                self.verified(object)?;
+            } else {
+                cut("before rename");
+                fs::rename(&pending, &dest).map_err(io_error)?;
+                cut("after rename");
+            }
+            sync_dir(&bucket)?;
+            cut("after directory sync");
+            Ok(object)
+        })();
+        // Attempt both cleanup steps, preserving the first error.
+        let cleanup = clean_upload(&upload).and(sync_dir(&self.incoming));
+        let object = result?;
+        cleanup?;
+        Ok(object)
+    }
+}
+
+fn upload_uuid() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(io_error)?;
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+fn is_upload(name: &str) -> bool {
+    name.len() == 36
+        && name.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn clean_upload(path: &Path) -> Result<()> {
+    match fs::remove_file(path.join("pending")) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(io_error(e)),
+    }
+    let synced = sync_dir(path);
+    synced.and(fs::remove_dir(path).map_err(io_error))
+}
