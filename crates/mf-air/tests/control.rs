@@ -11,6 +11,7 @@ fn explicit_delay_carry_and_reset() {
         (0, vec![old, good], false),
         (1, vec![old, bad], false),
         (1, vec![good], false),
+        (1, vec![good, good], false),
     ] {
         let mut next = Op::builtin("state_out", ty.clone(), 0);
         next.role = Role::State("cache".into());

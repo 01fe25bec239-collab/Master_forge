@@ -93,3 +93,16 @@ fn repeated_yield_and_unordered_fault() {
     let f = b.op(fault, &[]);
     assert!(b.validate(f).is_err());
 }
+
+#[test]
+fn unused_visible_occurrence_cannot_disappear() {
+    let mut b = AirBuilder::new();
+    let t = Type::Token("log".into());
+    let start = b.op(Op::builtin("input", t.clone(), 1), &[]);
+    let mut write = Op::builtin("emit", t, 0);
+    write.def.effect = "visible(log)".into();
+    b.op(write, &[start]);
+    let value = b.op(Op::builtin("const", Type::f32([]), 0), &[]);
+    let root = b.region(&[], &[value]);
+    assert!(b.validate(root).is_err());
+}

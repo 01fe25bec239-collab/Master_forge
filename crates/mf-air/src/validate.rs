@@ -45,8 +45,10 @@ impl Type {
                                 _ => (),
                             }
                         }
-                        if let Dim::Lit(n) = d {
-                            volume = volume.checked_mul(*n as usize).ok_or(Error::Limit)?
+                        if let Some(n) = d.extent(&Default::default())? {
+                            volume = volume
+                                .checked_mul(usize::try_from(n).map_err(|_| Error::Limit)?)
+                                .ok_or(Error::Limit)?
                         }
                     }
                     volume
@@ -197,10 +199,10 @@ impl AirBuilder {
                     ));
                 }
             }
-            if let Some(Control::While { .. }) = op.control {
-                if let Some(&test) = children.first() {
-                    conditions.insert(test);
-                }
+            if let Some(Control::While { .. }) = op.control
+                && let Some(&test) = children.first()
+            {
+                conditions.insert(test);
             }
             if let Some(c) = &op.control {
                 let name = match c {

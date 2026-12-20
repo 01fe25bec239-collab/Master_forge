@@ -54,7 +54,7 @@ impl AirBuilder {
                 op.ty.clone(),
             );
             let channel = Type::Token("foreign".into());
-            if op != &expected
+            if **op != expected
                 || row.regions != 0
                 || row.derivative.is_some()
                 || !boundary.inputs.contains(&channel)

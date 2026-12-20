@@ -143,3 +143,45 @@ impl Type {
         )
     }
 }
+
+impl Dim {
+    /// Evaluate a concrete specialization. Missing variables remain unresolved.
+    /// Intermediate affine expressions may be signed, final extents may not.
+    pub fn extent(
+        &self,
+        bindings: &std::collections::BTreeMap<String, u32>,
+    ) -> Result<Option<u64>, Error> {
+        self.value(bindings)?
+            .map(|v| {
+                u64::try_from(v)
+                    .map_err(|_| Error::Invalid("dimension extent must be nonnegative and fit u64"))
+            })
+            .transpose()
+    }
+    fn value(&self, b: &std::collections::BTreeMap<String, u32>) -> Result<Option<i128>, Error> {
+        let bounded = |v: &BoundedDim| -> Result<Option<i128>, Error> {
+            match b.get(&v.name) {
+                Some(x) if !(v.min..=v.max).contains(x) => {
+                    Err(Error::Invalid("dimension lies outside its declared range"))
+                }
+                x => Ok(x.copied().map(i128::from)),
+            }
+        };
+        Ok(match self {
+            Self::Lit(n) => Some(i128::from(*n)),
+            Self::Var(s) => b.get(s).copied().map(i128::from),
+            Self::Scale(n, d) => d
+                .value(b)?
+                .map(|v| v.checked_mul(i128::from(*n)).ok_or(Error::Limit))
+                .transpose()?,
+            Self::Add(x, y) => x
+                .value(b)?
+                .zip(y.value(b)?)
+                .map(|(x, y)| x.checked_add(y).ok_or(Error::Limit))
+                .transpose()?,
+            Self::Product(x, y) => bounded(x)?.zip(bounded(y)?).map(|(x, y)| x * y),
+            Self::FloorDiv(v, d) => v.value(b)?.map(|x| x.div_euclid(i128::from(d.get()))),
+            Self::Mod(v, d) => v.value(b)?.map(|x| x.rem_euclid(i128::from(d.get()))),
+        })
+    }
+}

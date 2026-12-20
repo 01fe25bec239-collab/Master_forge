@@ -1,6 +1,6 @@
 //! Ordered hash inputs, separate from the container used to seal local data.
 use crate::{meaning::derive, *};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 const NODE: &str = "w1 air-se/2 node ordered";
 const REGION: &str = "w1 air-se/2 region ordered";
@@ -202,14 +202,7 @@ impl AirBuilder {
         let p = self.project(root)?;
         p.check_graph()?;
         let mut result = Vec::new();
-        let mut defs = HashMap::new();
         for row in &p.rows {
-            if let Kind::Op(op) = &row.kind {
-                let d = &op.def;
-                if let Some(prev) = defs.insert((&d.name, d.version), d) {
-                    prev.check_registration(d)?
-                }
-            }
             result.push(compute(row, &result, view)?);
         }
         Ok(result)
@@ -239,22 +232,34 @@ impl AirBuilder {
 }
 impl Arena {
     pub fn se_root(&self, id: RootId) -> Result<SemDigest, Error> {
-        let b = self.read(id)?.graph();
-        b.ordered(b.rows.len() - 1)
+        if let Some(d) = self.lookup(id) {
+            return Ok(d);
+        }
+        let reader = self.read(id)?;
+        let _work = self.reserve(memory::scratch(reader.bytes()))?;
+        let b = reader.graph();
+        let d = b.ordered(b.rows.len() - 1)?;
+        self.remember(id, d);
+        Ok(d)
     }
     pub fn nc_view(&self, id: RootId) -> Result<SemDigest, Error> {
-        let b = self.read(id)?.graph();
+        let reader = self.read(id)?;
+        let _work = self.reserve(memory::scratch(reader.bytes()))?;
+        let b = reader.graph();
         b.candidate(b.rows.len() - 1)
     }
     /// The first matching primal. No occurrence or derivative permission follows.
     pub fn root(&self, digest: SemDigest) -> Option<RootId> {
-        (0..self.roots.len())
-            .map(|i| RootId::from_raw(i as u32))
+        self.roots
+            .keys()
+            .copied()
             .find(|&id| self.se_root(id) == Ok(digest))
     }
     pub fn meanings(&self, id: RootId, deriv: bool) -> Result<Vec<MeaningDigest>, Error> {
         let mut set = BTreeSet::new();
-        for row in self.read(id)?.graph().rows {
+        let reader = self.read(id)?;
+        let _work = self.reserve(memory::scratch(reader.bytes()))?;
+        for row in reader.graph().rows {
             if let Kind::Op(op) = row.kind {
                 set.insert(if deriv {
                     let rule = match row.derivative {
@@ -274,5 +279,21 @@ impl Arena {
             }
         }
         Ok(set.into_iter().collect())
+    }
+}
+
+impl Definition {
+    /// For a definition backed by a closed reference region, verify the
+    /// reference digest and any assertion of payload independence together.
+    pub fn check_reference(&self, body: &AirBuilder, root: usize) -> Result<(), Error> {
+        let computed = body.compute_all(root, true)?;
+        let reference = computed.last().unwrap();
+        if !reference.record.region
+            || self.reference != reference.ordered
+            || self.respects_nan && !reference.respects
+        {
+            return Err(Error::Binding);
+        }
+        Ok(())
     }
 }

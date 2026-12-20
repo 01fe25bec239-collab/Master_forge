@@ -66,6 +66,12 @@ fn corrupt_input_never_publishes() {
     assert!(decode(&bytes, id, &[], LIMIT).is_err());
     assert!(decode(&bytes, id, &lock, Limits { depth: 2, ..LIMIT }).is_err());
     let mut arena = Arena::default();
+    assert!(
+        arena
+            .load(&bytes, ObjectType::BLOB.id_of(&bytes), &lock, LIMIT)
+            .is_err()
+    );
+    assert_eq!(arena.node_count(), 0);
     for n in 0..bytes.len() {
         let mut damaged = bytes.clone();
         damaged[n] ^= 1;
@@ -80,4 +86,44 @@ fn corrupt_input_never_publishes() {
     let root = arena.load(&bytes, id, &lock, LIMIT).unwrap();
     assert_eq!(arena.root(arena.se_root(root).unwrap()), Some(root));
     assert_eq!(arena.root(arena.nc_view(root).unwrap()), None);
+}
+
+#[test]
+fn reuse_checks_the_resident_binding() {
+    let (b, lock) = graph();
+    let mut arena = Arena::default();
+    arena.intern(&b, 2).unwrap();
+    let before = arena.node_count();
+    for field in 0..2 {
+        let mut changed = b.clone();
+        let mut row = b.rows()[1].clone();
+        let Kind::Op(op) = &mut row.kind else {
+            unreachable!()
+        };
+        if field == 0 {
+            op.def.numerics = Numerics::Opaque
+        } else {
+            op.def.commutative_operands.clear()
+        }
+        assert_eq!(op.def.meaning(), lock[1].meaning());
+        let n = changed.push(row);
+        let r = changed.region(&[], &[n]);
+        assert_eq!(arena.intern(&changed, r), Err(Error::Binding));
+        assert_eq!(before, arena.node_count());
+    }
+}
+
+#[test]
+fn payload_observer_cannot_claim_to_respect_nan() {
+    let mut b = AirBuilder::new();
+    let p = b.op(Op::builtin("param", Type::f32([]), 0), &[]);
+    let y = b.op(Op::builtin("bitcast", Type::f32([]), 0), &[p]);
+    let r = b.region(&[Type::f32([])], &[y]);
+    let mut d = Op::builtin("reference", Type::f32([]), 0).def;
+    d.reference = *b.ordered(r).unwrap().as_bytes();
+    assert_eq!(d.check_reference(&b, r), Err(Error::Binding));
+    d.respects_nan = false;
+    assert_eq!(d.check_reference(&b, r), Ok(()));
+    d.reference[0] ^= 1;
+    assert_eq!(d.check_reference(&b, r), Err(Error::Binding));
 }

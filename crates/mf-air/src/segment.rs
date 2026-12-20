@@ -106,7 +106,7 @@ impl Cursor<'_> {
         let mut dims = vec![];
         for _ in 0..self.size()? {
             dims.push(match self.get()? {
-                [1] if self.get::<1>()? == [b'T'] => Dim::Var("T".into()),
+                [1] if self.get::<1>()? == *b"T" => Dim::Var("T".into()),
                 [2] => Dim::Lit(self.num()?),
                 _ => return Err(self.error("unknown dimension")),
             })
@@ -198,7 +198,7 @@ pub fn decode(
                 }
                 Kind::Region(params)
             }
-            [tag @ (1 | 2)] => Kind::Op(input.op(&lock, tag == 2)?),
+            [tag @ (1 | 2)] => Kind::Op(Box::new(input.op(&lock, tag == 2)?)),
             _ => return Err(input.error("unknown row kind")),
         };
         let derivative = match input.get()? {
@@ -247,6 +247,10 @@ impl Arena {
         lock: &[Definition],
         limits: Limits,
     ) -> Result<RootId, Error> {
+        if bytes.len() > limits.bytes {
+            return Err(Error::Limit);
+        }
+        let _work = self.reserve(memory::decode_work(bytes.len(), lock, limits))?;
         let b = decode(bytes, id, lock, limits)?;
         self.intern(&b, b.rows.len() - 1)
     }

@@ -1,5 +1,9 @@
+use crate::memory::{Charge, Memory, scratch};
 use crate::{Error, MeaningDigest, RootId, Type};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Numerics {
@@ -65,7 +69,7 @@ impl Op {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    Op(Op),
+    Op(Box<Op>),
     Region(Vec<Type>),
 }
 
@@ -96,7 +100,7 @@ impl AirBuilder {
     }
     pub fn apply(&mut self, op: Op, regions: &[usize], args: &[usize]) -> usize {
         self.push(Row {
-            kind: Kind::Op(op),
+            kind: Kind::Op(Box::new(op)),
             links: [regions, args].concat(),
             regions: regions.len(),
             derivative: None,
@@ -127,7 +131,11 @@ impl AirBuilder {
 
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
-        if self.rows.iter().any(|row|matches!(&row.kind,Kind::Op(op) if op.interaction!=crate::Interaction::FirstOrder)) { return Err(Error::UnsupportedInteraction) }
+        if self.rows.iter().any(|row| {
+            matches!(&row.kind, Kind::Op(op) if op.interaction != crate::Interaction::FirstOrder)
+        }) {
+            return Err(Error::UnsupportedInteraction);
+        }
         let mut state = vec![None; self.rows.len()];
         let mut stack = vec![(root, 0)];
         let mut out = Self::new();
@@ -161,6 +169,11 @@ impl AirBuilder {
                 state[i] = Some(out.push(copy));
             }
         }
+        if self.rows.iter().zip(state).any(|(row,visited)|{
+            visited.is_none() && matches!(&row.kind, Kind::Op(op) if !matches!(op.def.effect.as_str(),"pure"|"explicit-key"))
+        }){
+            return Err(Error::Invalid("return the terminal dependency of each mandatory effect"))
+        }
         Ok(out)
     }
 }
@@ -181,8 +194,14 @@ struct Site {
     derivative: Option<[u8; 32]>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reader(Arc<[Site]>);
+#[derive(Clone, Debug)]
+pub struct Reader(Arc<[Site]>, Arc<Charge>);
+impl PartialEq for Reader {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Reader {}
 impl Reader {
     pub fn class(&self, at: usize) -> Option<u32> {
         self.0.get(at).map(|s| s.class)
@@ -200,7 +219,10 @@ impl Reader {
         }
         Ok(i)
     }
-    pub fn graph(&self) -> AirBuilder {
+    pub(crate) fn bytes(&self) -> usize {
+        self.1.bytes
+    }
+    pub(crate) fn graph(&self) -> AirBuilder {
         AirBuilder {
             rows: self
                 .0
@@ -219,24 +241,53 @@ impl Reader {
 pub type EditError = Error;
 #[derive(Default)]
 pub struct Arena {
-    classes: HashMap<Arc<Key>, u32>,
-    pub(crate) roots: Vec<Reader>,
+    classes: HashMap<Arc<Key>, (u32, usize)>,
+    pub(crate) roots: BTreeMap<RootId, Reader>,
+    next_root: u32,
+    next_class: u32,
+    pub(crate) memory: Memory,
 }
 impl Arena {
+    pub fn with_limit(bytes: usize) -> Self {
+        Self {
+            memory: Memory::new(bytes),
+            ..Self::default()
+        }
+    }
     pub fn node_count(&self) -> usize {
         self.classes.len()
     }
     pub fn read(&self, id: RootId) -> Result<Reader, Error> {
         self.roots
-            .get(id.raw() as usize)
+            .get(&id)
             .cloned()
             .ok_or(Error::Invalid("select an existing root"))
     }
     pub fn intern(&mut self, b: &AirBuilder, root: usize) -> Result<RootId, Error> {
+        let _work = self.reserve(scratch(b.footprint()))?;
         let projected = b.project(root)?;
         projected.check_graph()?;
-        let id = RootId::from_raw(self.roots.len().try_into().map_err(|_| Error::Limit)?);
-        if self.classes.len().saturating_add(projected.rows.len()) > u32::MAX as usize {
+        // The same name and version can arrive in a different root. Check
+        // before interning, even when the ordered digest is already known.
+        let incoming: HashMap<_, _> = projected
+            .rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                Kind::Op(op) => Some(((&op.def.name, op.def.version), &op.def)),
+                Kind::Region(_) => None,
+            })
+            .collect();
+        for key in self.classes.keys() {
+            if let Kind::Op(op) = &key.kind
+                && let Some(candidate) = incoming.get(&(&op.def.name, op.def.version))
+            {
+                candidate.check_reuse(Some(&op.def))?;
+            }
+        }
+        let id = RootId::from_raw(self.next_root);
+        let next = self.next_root.checked_add(1).ok_or(Error::Limit)?;
+        let charge = self.reserve(projected.footprint())?;
+        if (self.next_class as usize).saturating_add(projected.rows.len()) > u32::MAX as usize {
             return Err(Error::Limit);
         }
         let mut sites: Vec<Site> = Vec::new();
@@ -249,11 +300,16 @@ impl Arena {
                 distinct: distinct.then_some((id, i)),
             };
             let (body, class) = match self.classes.get_key_value(&key) {
-                Some((body, &c)) => (body.clone(), c),
+                Some((body, &(c, _))) => {
+                    let body = body.clone();
+                    self.classes.get_mut(&body).unwrap().1 += 1;
+                    (body, c)
+                }
                 None => {
-                    let class = self.classes.len() as u32;
+                    let class = self.next_class;
+                    self.next_class += 1;
                     let body = Arc::new(key);
-                    self.classes.insert(body.clone(), class);
+                    self.classes.insert(body.clone(), (class, 1));
                     (body, class)
                 }
             };
@@ -264,8 +320,23 @@ impl Arena {
                 derivative: row.derivative,
             });
         }
-        self.roots.push(Reader(sites.into()));
+        self.roots
+            .insert(id, Reader(sites.into(), Arc::new(charge)));
+        self.next_root = next;
         Ok(id)
+    }
+
+    pub(crate) fn retire(&mut self, id: RootId) {
+        let root = self.roots.remove(&id).expect("root checked before seal");
+        for site in root.0.iter() {
+            let entry = self.classes.get_mut(&site.body).unwrap();
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                self.classes.remove(&site.body);
+            }
+        }
+        self.classes.shrink_to_fit();
+        self.clear_cache();
     }
 
     /// Copy the selected path only. A second use of a shared node keeps its
@@ -276,7 +347,9 @@ impl Arena {
         path: &[usize],
         new: (&AirBuilder, usize),
     ) -> Result<RootId, EditError> {
-        let mut graph = self.read(root)?.graph();
+        let source = self.read(root)?;
+        let _work = self.reserve(scratch(source.bytes().saturating_add(new.0.footprint())))?;
+        let mut graph = source.graph();
         let mut at = graph.rows.len() - 1;
         let mut parents = Vec::new();
         for &edge in path {

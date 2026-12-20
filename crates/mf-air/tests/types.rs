@@ -29,3 +29,28 @@ fn widths_floors_and_exact_attributes() {
     assert!(FloatBits::new(F16, 65536).is_err());
     assert!(FloatBits::new(U16, 0).is_err());
 }
+
+#[test]
+fn checked_extents_and_symbolic_ranges() {
+    use std::collections::BTreeMap;
+    let bindings = BTreeMap::from([("T".to_string(), 5u32)]);
+    let d = Dim::Add(Box::new(Dim::Var("T".into())), Box::new(Dim::Lit(1)))
+        .floor_div(2)
+        .unwrap();
+    assert_eq!(d.extent(&bindings), Ok(Some(3)));
+    assert_eq!(d.extent(&BTreeMap::new()), Ok(None));
+    let bad = Dim::Scale(-1, Box::new(Dim::Lit(3)));
+    let mut b = AirBuilder::new();
+    let x = b.op(Op::builtin("input", Type::f32([bad]), 0), &[]);
+    assert!(b.validate(x).is_err());
+    let factor = BoundedDim {
+        name: "T".into(),
+        min: 1,
+        max: 4,
+    };
+    assert!(
+        Dim::Product(factor.clone(), factor)
+            .extent(&bindings)
+            .is_err()
+    );
+}
