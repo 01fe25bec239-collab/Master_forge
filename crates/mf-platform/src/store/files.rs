@@ -64,10 +64,7 @@ pub(super) fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
         Ok(()) => (),
         Err(e)
             if e.kind() == io::ErrorKind::AlreadyExists
-                && path.symlink_metadata().map_err(io_error)?.is_dir() =>
-        {
-            ()
-        }
+                && path.symlink_metadata().map_err(io_error)?.is_dir() => {}
         Err(e) => return Err(io_error(e)),
     }
     // A previous process may have died just after mkdir.
@@ -105,6 +102,9 @@ fn stream(mut input: impl Read, mut output: impl Write, spec: ObjectSpec) -> Res
         output.write_all(&buffer[..n]).map_err(io_error)?;
         hash.update(&buffer[..n]);
         left -= n as u64;
+        if left > 0 {
+            cut("partial stream");
+        }
     }
     if input.read(&mut buffer[..1]).map_err(io_error)? != 0 || hash.finish() != Ok(spec.expected) {
         return Err(damaged());

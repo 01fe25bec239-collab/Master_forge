@@ -119,8 +119,12 @@ impl Store {
         }
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA trusted_schema=OFF;").map_err(sql)?;
         migration::upgrade(&mut db, &path)?;
-        db.execute("INSERT INTO domain(id,scope,owner) VALUES(?,'private','local') ON CONFLICT(id) DO NOTHING",
-            [files.domain.raw() as i64]).map_err(sql)?;
+        commit::write(
+            &db,
+            "domain",
+            "INSERT INTO domain(id,scope,owner) VALUES(?,'private','local') ON CONFLICT(id) DO NOTHING",
+            [files.domain.raw() as i64],
+        )?;
         Ok(Self {
             db,
             files,
@@ -160,12 +164,12 @@ impl Store {
 
     pub fn create_project(&mut self, project: ProjectId) -> Result<()> {
         self.reap();
-        self.db
-            .execute(
-                "INSERT INTO project(domain,external,label,manifest_version) VALUES(?,?,'',1)",
-                params![self.domain(), project.raw() as i64],
-            )
-            .map_err(sql)?;
+        commit::write(
+            &self.db,
+            "project",
+            "INSERT INTO project(domain,external,label,manifest_version) VALUES(?,?,'',1)",
+            params![self.domain(), project.raw() as i64],
+        )?;
         Ok(())
     }
 

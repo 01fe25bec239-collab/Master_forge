@@ -1,3 +1,4 @@
+mod crash;
 use super::*;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -54,6 +55,8 @@ fn recorded_object_vector() {
 }
 
 fn kill_at(root: &Path, action: &str, point: &str) {
+    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SLOT.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::process::ExitStatusExt;
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "store::tests::killed_file", "--nocapture"])
@@ -99,6 +102,10 @@ fn killed_file() {
                 .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
                 .unwrap();
             panic!("commit missed cut");
+        }
+        if action != "file" {
+            crash::child(&root, &action);
+            panic!("writer missed cut");
         }
         assert_eq!(action, "file");
         let mut files = Files::open(&root, Grant::fixed(DOMAIN)).unwrap();
