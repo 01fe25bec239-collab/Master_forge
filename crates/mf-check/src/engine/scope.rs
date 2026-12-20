@@ -116,7 +116,8 @@ pub fn scope_check(work: &Workload, oracle: Oracle<'_>) -> Result<Regime, OutOfS
     validate_workload(work)?;
     match oracle {
         Oracle::TierP(calibration) => {
-            if calibration.id.is_empty()
+            if forge_decision::wire::format(&work.dtype).is_none()
+                || calibration.id.is_empty()
                 || &calibration.workload != work
                 || !calibration.threshold.is_finite()
                 || calibration.threshold < 0.

@@ -483,3 +483,170 @@ fn calibrated_regimes_keep_endpoint_slack_and_whole_populations() {
     w.device = "gpu".into();
     assert!(scope_check(&w, Oracle::Magnitude).is_err());
 }
+
+fn frame(tag: u8, bytes: &[u8]) -> Vec<u8> {
+    [&[tag][..], &(bytes.len() as u64).to_be_bytes(), bytes].concat()
+}
+
+fn field(name: &str, value: Vec<u8>) -> Vec<u8> {
+    [frame(b's', name.as_bytes()), value].concat()
+}
+
+fn declaration(dtype: &str) -> Vec<u8> {
+    frame(
+        b'm',
+        &[
+            field("dtype", frame(b's', dtype.as_bytes())),
+            field("shape", frame(b'l', &frame(b'i', &[1]))),
+        ]
+        .concat(),
+    )
+}
+
+fn token(value: i64) -> Observation {
+    let data = frame(
+        b't',
+        &[
+            frame(b's', b"int64"),
+            frame(b'l', &frame(b'i', &[1])),
+            frame(b'y', &value.to_le_bytes()),
+        ]
+        .concat(),
+    );
+    Observation {
+        run: run(),
+        output: "a".into(),
+        data: Data::Document(data),
+    }
+}
+
+fn discrete(check: &str, scope: &str) -> Discrete {
+    Discrete {
+        name: "a".into(),
+        check: check.into(),
+        declaration: declaration("int64"),
+        accepted_scopes: vec![scope.into()],
+    }
+}
+
+#[test]
+fn sampled_requests_cannot_select_any_public_check() {
+    for kind in [
+        "coupled-replay",
+        "rejection-screen",
+        "sampled",
+        "both",
+        "CoupledReplay",
+        "RejectionScreen",
+        "coupled-replay,rejection-screen",
+        "rejection-screen,coupled-replay",
+    ] {
+        let output = Output::Discrete(discrete(kind, "exact"));
+        assert!(
+            Policy::new("v", 1, vec![output]).is_err(),
+            "unexpected approval of sampled check {kind}"
+        );
+    }
+    for kind in ["tokens", "argmax", "topk"] {
+        for scope in ["coupled-replay", "rejection-screen", "sampled"] {
+            let output = Output::Discrete(discrete(kind, scope));
+            assert!(
+                Policy::new("v", 1, vec![output]).is_err(),
+                "unexpected approval of {kind} with sampled scope {scope}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sampled_fields_do_not_activate_sampling_through_native_checks() {
+    for kind in ["tokens", "argmax", "topk"] {
+        let output = Output::Discrete(discrete(kind, "exact"));
+        let p = Policy::new("v", 1, vec![output]).unwrap();
+        let input = [token(1)];
+        for name in [
+            "ref_replay",
+            "ref_probs",
+            "cdf_allow",
+            "replay",
+            "alpha",
+            "prob_allow",
+            "counts_of",
+            "counts",
+            "sampler",
+            "profile",
+            "check",
+        ] {
+            let mut e = Evidence::new(run(), "a");
+            e.records = vec![frame(b'm', &field(name, frame(b's', b"coupled-replay")))];
+            let context = Context {
+                run: run(),
+                evidence: vec![e],
+            };
+            let group = check(&input, &input, &p, &work(), &context).unwrap();
+            assert_eq!(group.len(), 1);
+            assert_eq!(group[0].view().check(), kind);
+            assert_eq!(group[0].view().reason(), format!("InvalidPolicy({name})"));
+            assert_eq!(consume(&group, group.required()).status(), "Unknown");
+
+            let mut d = discrete(kind, "exact");
+            d.declaration = frame(b'm', &field(name, frame(b's', b"rejection-screen")));
+            let other = Policy::new("v", 1, vec![Output::Discrete(d)]).unwrap();
+            let g = check(&input, &input, &other, &work(), &ctx()).unwrap();
+            assert_eq!(g[0].view().reason(), format!("InvalidPolicy({name})"));
+            assert_eq!(consume(&g, g.required()).status(), "Unknown");
+        }
+    }
+}
+
+fn reject_float8(dtype: &str) {
+    for reference in [true, false] {
+        let Output::Continuous(mut c) = target("a") else {
+            unreachable!()
+        };
+        if reference {
+            c.reference_dtype = dtype.into();
+        } else {
+            c.candidate_dtype = dtype.into();
+        }
+        assert!(
+            Policy::new("v", 1, vec![Output::Continuous(c)]).is_err(),
+            "unexpected approval of {dtype}"
+        );
+    }
+    let mut w = work();
+    w.dtype = dtype.into();
+    let cal = Calibration {
+        id: "fit".into(),
+        workload: w.clone(),
+        threshold: 0.,
+    };
+    assert!(tier_p_threshold(&cal, &w).is_err());
+    assert!(scope_check(&w, Oracle::Magnitude).is_err());
+    let mut d = discrete("tokens", "exact");
+    d.declaration = declaration(dtype);
+    let p = Policy::new("v", 1, vec![Output::Discrete(d)]).unwrap();
+    let input = [token(0)];
+    let g = check(&input, &input, &p, &work(), &ctx()).unwrap();
+    assert_eq!(g[0].view().reason(), "InvalidPolicy(dtype)");
+    assert_eq!(consume(&g, g.required()).status(), "Unknown");
+    let p = Policy::new("v", 1, vec![target("a")]).unwrap();
+    let fp8 = Observation::native(run(), "a", Tensor::new(dtype, vec![1], vec![0]));
+    let g = check(&[obs("a", 0.)], &[fp8], &p, &work(), &ctx()).unwrap();
+    assert_eq!(g[0].view().reason(), "Structural(DTypeMismatch)");
+    assert_eq!(consume(&g, g.required()).status(), "Fail");
+}
+
+#[test]
+fn no_e4m3_approval() {
+    for dtype in ["float8_e4m3fn", "float8_e4m3fnuz", "E4M3", "fp8_e4m3"] {
+        reject_float8(dtype);
+    }
+}
+
+#[test]
+fn no_e5m2_approval() {
+    for dtype in ["float8_e5m2", "float8_e5m2fnuz", "E5M2", "fp8_e5m2"] {
+        reject_float8(dtype);
+    }
+}

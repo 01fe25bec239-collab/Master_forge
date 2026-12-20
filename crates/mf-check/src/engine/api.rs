@@ -200,6 +200,13 @@ impl Output {
     }
 }
 
+fn float8(dtype: &str) -> bool {
+    let key = dtype.to_ascii_lowercase();
+    ["float8", "fp8", "e4m3", "e5m2"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
 /// Immutable comparison policy, independent of receipt delivery.
 #[derive(Debug)]
 pub struct Policy {
@@ -246,6 +253,12 @@ impl Policy {
                     }
                 }
                 Output::Continuous(c) => {
+                    if float8(&c.reference_dtype) || float8(&c.candidate_dtype) {
+                        return Err(refusal(
+                            14,
+                            "Eight-bit floats have no numerical approval. Supply a supported native output.",
+                        ));
+                    }
                     let mut seen = BTreeSet::new();
                     if c.checks.is_empty() || c.checks.iter().any(|p| !seen.insert(p.index())) {
                         return Err(refusal(
