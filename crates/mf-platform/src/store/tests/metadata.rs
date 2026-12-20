@@ -66,7 +66,7 @@ fn legacy_catalog_constraints_upgrade() {
     let root = Fixture::new();
     drop(legacy(&root));
     let mut store = open(&root);
-    assert_eq!(version(&store.db), 4);
+    assert_eq!(version(&store.db), 5);
     assert!(store.snapshot().unwrap().has_project(PROJECT).unwrap());
     assert_eq!(
         store
@@ -339,7 +339,7 @@ fn migrate_grants_intact() {
     let before = grants(&db);
     drop(db);
     let store = open(&root);
-    assert_eq!(version(&store.db), 4);
+    assert_eq!(version(&store.db), 5);
     assert_eq!(grants(&store.db), before);
 }
 
@@ -411,7 +411,7 @@ fn migrate_explicit_domain_quotas() {
         .insert(DomainId::from_raw(37), Bytes::new(9999));
     drop(db);
     let store = Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap();
-    assert_eq!(version(&store.db), 4);
+    assert_eq!(version(&store.db), 5);
     let quotas = store
         .db
         .prepare("SELECT quota_bytes FROM domain ORDER BY id")

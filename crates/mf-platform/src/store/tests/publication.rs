@@ -101,12 +101,16 @@ fn upload_directories_are_unique() {
 }
 
 thread_local! {
-    static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static FAIL_SYNC: RefCell<Option<(PathBuf,usize)>> = const { RefCell::new(None) };
 }
 
 pub(super) fn fail_sync(path: &Path) {
+    fail_nth_sync(path, 1);
+}
+
+pub(super) fn fail_nth_sync(path: &Path, n: usize) {
     FAIL_SYNC.with_borrow_mut(|target| {
-        assert!(target.replace(path.to_owned()).is_none());
+        assert!(target.replace((path.to_owned(), n)).is_none());
     });
 }
 
@@ -116,7 +120,17 @@ pub(super) fn fail_sync(path: &Path) {
 pub(in crate::store) fn sync_target(file: fs::File, path: &Path) -> fs::File {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     FAIL_SYNC.with_borrow_mut(|target| {
-        if target.as_ref().is_some_and(|p| path.ends_with(p)) {
+        let Some((p, left)) = target.as_mut() else {
+            return file;
+        };
+        // The generated UUID is the directory immediately under incoming.
+        let upload = p == Path::new("current upload")
+            && path.parent().is_some_and(|dir| dir.ends_with("incoming"));
+        if upload || path.ends_with(&*p) {
+            *left -= 1;
+            if *left > 0 {
+                return file;
+            }
             target.take();
             let (socket, _) = UnixStream::pair().unwrap();
             return fs::File::from(OwnedFd::from(socket));
@@ -204,4 +218,8 @@ fn bucket_sync_failure_prevents_registration() {
         store.snapshot().unwrap().head(PROJECT).unwrap(),
         Head::EMPTY
     );
+}
+
+pub(super) fn clear_fault() -> bool {
+    FAIL_SYNC.with_borrow_mut(|target| target.take().is_some())
 }

@@ -92,6 +92,7 @@ const REVISION: &[&str] = &[
     "object",
     "artifact",
     "air_identity",
+    "identity_decision",
     "revision",
     "execution_index",
     "revision_object",
@@ -203,7 +204,7 @@ fn schema_cut_inventory() {
     for version in 1..=migration::STEPS.len() {
         points.extend(sides(&[&format!("version {version}")]));
     }
-    points.extend(sides(&["legacy quota"]));
+    points.extend(sides(&["legacy quota", "backfill decisions"]));
     for table in ["domain", "artifact", "revision", "grant_record"] {
         for step in [
             "before rebuild",
@@ -266,6 +267,9 @@ fn migration_publication() {
         "before copy artifact",
         "after rebuild revision",
         "after version 4",
+        "before backfill decisions",
+        "after backfill decisions",
+        "after version 5",
         "before validation",
         "after validation",
         "migration published",
@@ -279,7 +283,7 @@ fn migration_publication() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            if published { 4 } else { 1 }
+            if published { 5 } else { 1 }
         );
         assert_eq!(tables(&db).contains("execution_index"), published);
         drop(db);
@@ -350,7 +354,14 @@ fn revision_writes() {
         for &table in REVISION {
             let old = i64::from(matches!(
                 table,
-                "object" | "artifact" | "revision" | "event" | "outbox" | "receipt" | "head"
+                "object"
+                    | "identity_decision"
+                    | "artifact"
+                    | "revision"
+                    | "event"
+                    | "outbox"
+                    | "receipt"
+                    | "head"
             ));
             let increment = i64::from(published && table != "head");
             assert_eq!(count(&db, table), old + increment, "{point} {table}");
@@ -411,12 +422,21 @@ fn request() -> SealRequest<'static> {
 fn pins_and_releases() {
     require_local_store!();
     for (action, steps) in [
-        ("seal", &["object", "pin", "segment_request", "commit"][..]),
+        (
+            "seal",
+            &[
+                "object",
+                "identity_decision",
+                "pin",
+                "segment_request",
+                "commit",
+            ][..],
+        ),
         (
             "release",
             &["release segment", "drop segment pin", "commit"][..],
         ),
-        ("pin", &["object", "pin", "commit"][..]),
+        ("pin", &["object", "identity_decision", "pin", "commit"][..]),
         ("unpin", &["release"][..]),
     ] {
         for point in sides(steps) {
@@ -436,6 +456,10 @@ fn pins_and_releases() {
                 "{action} {point}"
             );
             assert_eq!(count(&db, "object"), i64::from(releasing || done));
+            assert_eq!(
+                count(&db, "identity_decision"),
+                i64::from(releasing || done)
+            );
             assert_eq!(
                 count(&db, "segment_request"),
                 i64::from(action == "release" || action == "seal" && done)
@@ -468,6 +492,7 @@ fn orphan_collection() {
         drop(db);
         let mut store = open(&root);
         let live = store.files.path(blob().expected);
+        assert_eq!(count(&store.db, "identity_decision"), 1);
         let trash = root.0.join("domains/1/trash/3").join(BLOB_ID);
         assert_ne!(live.exists(), trash.exists());
         assert_eq!(store.gc(3).unwrap(), u64::from(point != "after tombstone"));

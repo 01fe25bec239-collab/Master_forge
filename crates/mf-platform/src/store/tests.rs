@@ -590,7 +590,7 @@ fn reject_domain_on_read() {
 fn downgrade_fixture(root: &Fixture) {
     let db = rusqlite::Connection::open(root.0.join("catalog.sqlite")).unwrap();
     db.execute_batch(
-        "PRAGMA foreign_keys=OFF; BEGIN; DROP TABLE execution_index;
+        "PRAGMA foreign_keys=OFF; BEGIN; DROP TABLE identity_decision; DROP TABLE execution_index;
         DROP INDEX by_digest; DROP INDEX descend; DROP INDEX runs_by_arch;
         DROP INDEX tagged; DROP INDEX ranges; DROP INDEX receipt_event; PRAGMA user_version=1;",
     )
@@ -786,6 +786,7 @@ fn bounded_discovery_and_lineage() {
 }
 
 mod guards;
+mod lifecycle;
 mod metadata;
 pub(super) mod publication;
 mod segments;

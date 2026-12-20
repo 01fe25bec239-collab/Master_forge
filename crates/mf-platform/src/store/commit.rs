@@ -117,7 +117,11 @@ pub(super) fn write(
     Ok(n)
 }
 
-pub(super) fn register(db: &Connection, object: VerifiedObject) -> Result<BackingId> {
+pub(super) fn register(
+    db: &Connection,
+    object: VerifiedObject,
+    air: Option<AirIdentity>,
+) -> Result<BackingId> {
     let spec = object.spec;
     let length = i64::try_from(spec.length.get()).map_err(|_| {
         error(
@@ -132,6 +136,16 @@ pub(super) fn register(db: &Connection, object: VerifiedObject) -> Result<Backin
         "INSERT INTO object(domain,digest,kind,bytes,born) VALUES(?,?,?,?,unixepoch())
         ON CONFLICT(domain,digest) DO NOTHING",
         params![domain, spec.expected.as_bytes(), spec.kind.name(), length],
+    )?;
+    write(
+        db,
+        "identity_decision",
+        "INSERT INTO identity_decision VALUES(?,?,?) ON CONFLICT(domain,digest) DO NOTHING",
+        params![
+            domain,
+            spec.expected.as_bytes(),
+            air.map(|a| *a.ordered_root.as_bytes())
+        ],
     )?;
     db.query_row(
         "SELECT backing FROM object WHERE domain=? AND digest=? AND kind=? AND bytes=?",
@@ -210,10 +224,7 @@ impl Store {
         // registrations made by pins and dependencies in other projects.
         let registered = tx
             .query_row(
-                "SELECT s.semantic_root FROM object o LEFT JOIN air_identity s
-             ON s.domain=o.domain AND s.digest=o.digest
-             AND s.profile='ordered' AND s.schema_version='air-se/2'
-             WHERE o.domain=? AND o.digest=?",
+                "SELECT semantic_root FROM identity_decision WHERE domain=? AND digest=?",
                 params![domain, body.as_bytes()],
                 |r| r.get::<_, Option<[u8; 32]>>(0),
             )
@@ -271,7 +282,7 @@ impl Store {
             .and_then(|n| i64::try_from(n).ok())
             .ok_or_else(|| error(24, "No generation remains. Keep the prior revision."))?;
         for o in objects() {
-            register(&tx, o)?;
+            register(&tx, o, if o == change.body { change.air } else { None })?;
             let written = write(
                 &tx,
                 "artifact",

@@ -128,19 +128,14 @@ fn sync_failure_cleans_new_segment_only() {
 #[test]
 fn sync_failure_preserves_existing_segment() {
     require_local_store!();
-    for missing in [false, true] {
-        let root = Fixture::new();
-        let mut store = open(&root);
-        let live = store.seal(seal_request(R1)).unwrap();
-        let path = store.files.path(segment_id());
-        if missing {
-            fs::remove_file(&path).unwrap();
-        }
-        publication::fail_sync(path.parent().unwrap());
-        assert!(matches!(store.seal(seal_request(R2)), Err(Unavailable(_))));
-        assert_eq!(SegmentStore::read(&store, &live).unwrap(), SEGMENT);
-        assert_eq!(store.gc(1).unwrap(), 0);
-    }
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let live = store.seal(seal_request(R1)).unwrap();
+    let path = store.files.path(segment_id());
+    publication::fail_sync(path.parent().unwrap());
+    assert!(matches!(store.seal(seal_request(R2)), Err(Unavailable(_))));
+    assert_eq!(SegmentStore::read(&store, &live).unwrap(), SEGMENT);
+    assert_eq!(store.gc(1).unwrap(), 0);
 }
 
 #[test]
@@ -159,4 +154,130 @@ fn sync_failure_preserves_unregistered_bytes() {
     assert!(matches!(store.seal(seal_request(R1)), Err(Unavailable(_))));
     assert_eq!(fs::read(path).unwrap(), SEGMENT);
     assert_eq!(store.gc(1).unwrap(), 1);
+}
+
+#[test]
+fn seal_cannot_repair_registered_bytes() {
+    require_local_store!();
+    for missing in [true, false] {
+        for released in [false, true] {
+            let root = Fixture::new();
+            let mut store = open(&root);
+            let live = store.seal(seal_request(R1)).unwrap();
+            let path = store.files.path(segment_id());
+            if released {
+                SegmentStore::release(&mut store, live).unwrap();
+            }
+            if missing {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::write(&path, DAMAGED).unwrap();
+            }
+            publication::fail_sync(path.parent().unwrap());
+            let result = store.seal(seal_request(R2));
+            let unused = publication::clear_fault();
+            assert_eq!(result, Err(Damaged { id: segment_id() }));
+            assert!(unused);
+            let expected = Err(if released {
+                Released
+            } else {
+                Damaged { id: segment_id() }
+            });
+            assert_eq!(SegmentStore::read(&store, &live), expected);
+            drop(store);
+            let mut store = open(&root);
+            assert_eq!(SegmentStore::read(&store, &live), expected);
+            assert_eq!(
+                store.seal(seal_request(R2)),
+                Err(Damaged { id: segment_id() })
+            );
+            if missing {
+                assert!(!path.try_exists().unwrap());
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), DAMAGED);
+            }
+        }
+    }
+}
+
+fn assert_sync_failed(store: &mut Store) {
+    let Err(Unavailable(why)) = store.seal(seal_request(R1)) else {
+        panic!("sync was skipped")
+    };
+    assert!(why.contains("MF6001"), "{why}");
+    assert!(!publication::clear_fault());
+    assert!(!store.files.path(segment_id()).try_exists().unwrap());
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM object", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn objects_parent_sync_failure() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    publication::fail_sync(&store.files.objects);
+    assert_sync_failed(&mut store);
+}
+
+#[test]
+fn upload_directory_sync_failure() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    publication::fail_sync(Path::new("current upload"));
+    assert_sync_failed(&mut store);
+}
+
+#[test]
+fn rollback_deletion_sync_failure() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    store.db.execute_batch("PRAGMA query_only=ON").unwrap();
+    let path = store.files.path(segment_id());
+    publication::fail_nth_sync(path.parent().unwrap(), 2);
+    assert_sync_failed(&mut store);
+}
+
+#[test]
+fn failed_uploads_do_not_accumulate() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let incoming = root.0.join("domains/1/incoming");
+    for _ in 0..4 {
+        publication::fail_sync(Path::new("current upload"));
+        assert_sync_failed(&mut store);
+    }
+    store.seal(seal_request(R1)).unwrap();
+    assert_eq!(fs::read_dir(&incoming).unwrap().count(), 0);
+}
+
+#[test]
+fn cleanup_preserves_original_failure() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    publication::fail_sync(Path::new("current upload"));
+    assert_eq!(
+        store
+            .put(blob(), &b"bad"[..], blob().length)
+            .unwrap_err()
+            .code
+            .get(),
+        6004
+    );
+    assert!(!publication::clear_fault());
+    assert_eq!(
+        fs::read_dir(root.0.join("domains/1/incoming"))
+            .unwrap()
+            .count(),
+        0
+    );
 }

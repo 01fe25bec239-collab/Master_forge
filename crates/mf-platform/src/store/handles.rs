@@ -45,7 +45,7 @@ impl Pin {
 }
 
 pub(super) fn add_pin(db: &Connection, object: VerifiedObject) -> Result<Pin> {
-    let backing = register(db, object)?;
+    let backing = register(db, object, None)?;
     cut("before pin");
     let owner = db
         .query_row(

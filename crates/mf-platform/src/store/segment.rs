@@ -79,6 +79,25 @@ impl SegmentStore for Store {
             expected: actual,
         };
         // The root lock excludes any competing publication until cleanup ends.
+        // A new request may add a pin, but it cannot repair previously
+        // registered bytes. Check them before doing any staging or rename.
+        let registered: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM object WHERE domain=? AND digest=?)",
+                params![domain, actual.as_bytes()],
+                |r| r.get(0),
+            )
+            .map_err(sql)
+            .map_err(unavailable)?;
+        if registered {
+            self.files
+                .verified(VerifiedObject {
+                    domain: self.files.domain,
+                    spec,
+                })
+                .map_err(|_| SegmentError::Damaged { id: actual })?;
+        }
         let path = self.files.path(actual);
         let existed = path.try_exists().map_err(|e| unavailable(io_error(e)))?;
         let result = (|| -> Result<SegmentHandle> {

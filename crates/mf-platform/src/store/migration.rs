@@ -9,6 +9,11 @@ pub(super) const STEPS: &[&str] = &[
     "CREATE UNIQUE INDEX receipt_event ON receipt(project,seq);",
     include_str!("indexes.sql"),
     include_str!("constraints.sql"),
+    // Decisions outlive physical backings, including the decision of no AIR root.
+    "CREATE TABLE identity_decision (
+       domain INTEGER REFERENCES domain, digest BLOB CHECK(length(digest)=32),
+       semantic_root BLOB CHECK(length(semantic_root)=32), PRIMARY KEY(domain,digest)
+     ) STRICT;",
 ];
 
 pub(super) fn definitions(script: &str) -> impl Iterator<Item = String> {
@@ -197,6 +202,16 @@ pub(super) fn upgrade(
                 tx.execute_batch(&statement).map_err(sql)?;
                 cut(&format!("after create {name}"));
             }
+        }
+        if i == 4 {
+            // Released request records may be the only remaining evidence
+            // of a segment that was collected by the previous version.
+            commit::write(&tx,"backfill decisions",
+                "INSERT INTO identity_decision
+                 SELECT ids.domain,ids.digest,s.semantic_root
+                 FROM (SELECT domain,digest FROM object UNION SELECT domain,digest FROM segment_request) ids
+                 LEFT JOIN air_identity s ON s.domain=ids.domain AND s.digest=ids.digest
+                 AND s.profile='ordered' AND s.schema_version='air-se/2'", [])?;
         }
         cut(&format!("before version {}", i + 1));
         tx.pragma_update(None, "user_version", i as i64 + 1)

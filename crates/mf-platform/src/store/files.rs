@@ -263,9 +263,11 @@ impl Files {
             cut("after directory sync");
             Ok(object)
         })();
-        clean_upload(&upload)?;
-        sync_dir(&self.incoming)?;
-        result
+        // Attempt both cleanup steps, preserving the first error.
+        let cleanup = clean_upload(&upload).and(sync_dir(&self.incoming));
+        let object = result?;
+        cleanup?;
+        Ok(object)
     }
 }
 
@@ -303,6 +305,6 @@ fn clean_upload(path: &Path) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(io_error(e)),
     }
-    sync_dir(path)?;
-    fs::remove_dir(path).map_err(io_error)
+    let synced = sync_dir(path);
+    synced.and(fs::remove_dir(path).map_err(io_error))
 }
