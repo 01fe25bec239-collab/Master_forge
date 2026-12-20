@@ -1,21 +1,19 @@
-//! The one list of builder calls behind every language. Makes proposals only.
+//! Inactive proposal builder. All languages use the same typed calls.
 use mf_types::{Reason, RequestId};
-pub use mf_wire::record::ElementType;
 use mf_wire::record::*;
+pub use mf_wire::record::{ElementType, PartGroup, RoleKind, Scope, SignalKind};
 use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Dim(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ty(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Port(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Block(pub u32);
+use serde_json::Value;
+mod args;
+mod reachable;
+use args::Field;
+pub use args::{Block, Dim, Param, Port, State, Ty, hex, unhex};
 
 #[derive(Default, Clone, Debug)]
 pub struct Builder {
     proposal: Proposal,
+    calls: Vec<Value>,
+    error: Option<&'static str>,
 }
 
 fn push<T>(rows: &mut Vec<T>, row: T) -> u32 {
@@ -24,8 +22,91 @@ fn push<T>(rows: &mut Vec<T>, row: T) -> u32 {
     id
 }
 
+/// Define typed methods, their line adapter and their replay arguments together.
+macro_rules! calls {
+    ($( $(#[$meta:meta])* fn $name:ident($b:ident $(,$arg:ident:$ty:ty)* $(,)?) -> $ret:ty $body:block)*)=>{
+        pub const CALLS:&[&str]=&[$(stringify!($name)),*];
+        impl Builder{
+            $( $(#[$meta])* pub fn $name(&mut $b,$($arg:<$ty as Field>::View<'_>),*)->$ret{
+                $b.calls.push(Value::Array(vec![Value::from(stringify!($name)),$(<$ty>::write($arg)),*]));
+                $body
+            })*
+            pub fn apply_json(&mut self,line:&str)->Result<Value,&'static str>{
+                if line.len()>MAX_BYTES{return Err("ProposalTooLarge")}
+                let fields:Vec<Value>=serde_json::from_str(line).map_err(|_|"expected one JSON array")?;
+                let (call,args)=fields.split_first().ok_or("missing call")?;
+                let mut it=args.iter();
+                let reply=match call.as_str().ok_or("invalid call")?{
+                    $(stringify!($name)=>{
+                        $(let $arg=<$ty>::read(it.next().ok_or("missing argument")?).ok_or(concat!("invalid ",stringify!($arg)))?;)*
+                        if it.next().is_some(){return Err("extra argument")}
+                        <$ret>::write(self.$name($($arg.view()),*))
+                    })*
+                    _=>return Err("unknown builder call")
+                };
+                match self.error{Some(e)=>Err(e),None=>Ok(reply)}
+            }
+        }
+    };
+}
+
 impl Builder {
-    pub fn variable(&mut self, name: &str) -> Dim {
+    fn node(&mut self, name: &str, ty: Ty, word: u32, inputs: &[Port]) -> Port {
+        Port(push(
+            &mut self.proposal.nodes,
+            Node {
+                operation: Some(name.into()),
+                version: Some(1),
+                r#type: Some(ty.0),
+                setting: Some(word.into()),
+                operands: inputs.iter().map(|p| p.0).collect(),
+                ..Default::default()
+            },
+        ))
+    }
+    fn value(
+        &mut self,
+        kind: ValueKind,
+        element: ElementType,
+        floor: Option<ElementType>,
+        shape: &[Dim],
+    ) -> Ty {
+        Ty(push(
+            &mut self.proposal.types,
+            ValueType {
+                kind: Some(kind as i32),
+                element: Some(element as i32),
+                floor: floor.map(|x| x as i32),
+                dimensions: shape.iter().map(|d| d.0).collect(),
+                ..Default::default()
+            },
+        ))
+    }
+    fn edit(&mut self, p: Port, f: impl FnOnce(&mut Node)) {
+        if let Some(n) = self.proposal.nodes.get_mut(p.0 as usize) {
+            f(n)
+        } else {
+            self.error = Some("unknown node")
+        }
+    }
+    pub fn inspect(&self) -> &Proposal {
+        &self.proposal
+    }
+    pub fn finish(mut self) -> Result<Proposal, Reason> {
+        if self.error.is_some() {
+            return Err(Reason::Malformed);
+        }
+        reachable::compact(&mut self.proposal)?;
+        Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])?.encode(Frame {
+            request: RequestId::from_raw(1),
+            body: Message::Proposal(self.proposal.clone()),
+        })?;
+        Ok(self.proposal)
+    }
+}
+
+calls! {
+    fn variable(self, name: String) -> Dim {
         Dim(push(
             &mut self.proposal.dimensions,
             Dimension {
@@ -35,7 +116,7 @@ impl Builder {
             },
         ))
     }
-    pub fn literal(&mut self, n: u32) -> Dim {
+    fn literal(self, n: u32) -> Dim {
         Dim(push(
             &mut self.proposal.dimensions,
             Dimension {
@@ -45,41 +126,281 @@ impl Builder {
             },
         ))
     }
-    pub fn tensor(
-        &mut self,
-        element: ElementType,
-        floor: Option<ElementType>,
-        shape: &[Dim],
-    ) -> Ty {
+    fn dimension(
+        self,
+        kind: String,
+        left: Dim,
+        right: Option<Dim>,
+        number: Option<i64>,
+    ) -> Dim {
+        let k = match kind {
+            "scale" => DimensionKind::Scale,
+            "add" => DimensionKind::Add,
+            "product" => DimensionKind::Product,
+            "floordiv" => DimensionKind::FloorDiv,
+            "mod" => DimensionKind::Modulo,
+            _ => {
+                self.error = Some("unknown dimension expression");
+                return Dim(u32::MAX);
+            }
+        };
+        if matches!(k, DimensionKind::FloorDiv | DimensionKind::Modulo)
+            && number.is_none_or(|n| n <= 0)
+        {
+            self.error = Some("dimension expression: divisor must be positive")
+        }
+        Dim(push(
+            &mut self.proposal.dimensions,
+            Dimension {
+                kind: Some(k as i32),
+                left: Some(left.0),
+                right: right.map(|x| x.0),
+                number,
+                ..Default::default()
+            },
+        ))
+    }
+    fn range(self, name: String, least: u32, most: u32) -> Dim {
+        Dim(push(
+            &mut self.proposal.dimensions,
+            Dimension {
+                kind: Some(DimensionKind::Range as i32),
+                name: Some(name.into()),
+                least: Some(least),
+                most: Some(most),
+                ..Default::default()
+            },
+        ))
+    }
+    fn tensor(self, element: ElementType, floor: Option<ElementType>, shape: Vec<Dim>) -> Ty {
+        self.value(ValueKind::Tensor, element, floor, shape)
+    }
+    fn scalar(self, element: ElementType, floor: Option<ElementType>) -> Ty {
+        self.value(ValueKind::Scalar, element, floor, &[])
+    }
+    fn key(self, name: String, version: u32) -> Ty {
         Ty(push(
             &mut self.proposal.types,
             ValueType {
-                kind: Some(ValueKind::Tensor as i32),
-                element: Some(element as i32),
-                floor: floor.map(|x| x as i32),
-                dimensions: shape.iter().map(|d| d.0).collect(),
+                kind: Some(ValueKind::Key as i32),
+                name: Some(name.into()),
+                version: Some(version),
                 ..Default::default()
             },
         ))
     }
-    pub fn input(&mut self, ty: Ty, slot: u32) -> Port {
-        self.op("input", ty, slot, &[])
-    }
-    pub fn op(&mut self, name: &str, ty: Ty, setting: u32, inputs: &[Port]) -> Port {
-        Port(push(
-            &mut self.proposal.nodes,
-            Node {
-                operation: Some(name.into()),
-                version: Some(1),
-                r#type: Some(ty.0),
-                setting: Some(setting.into()),
-                operands: inputs.iter().map(|p| p.0).collect(),
+    fn token(self, name: String) -> Ty {
+        Ty(push(
+            &mut self.proposal.types,
+            ValueType {
+                kind: Some(ValueKind::Token as i32),
+                name: Some(name.into()),
                 ..Default::default()
             },
         ))
     }
-    /// The last region is the default entry point.
-    pub fn region(&mut self, params: &[Ty], results: &[Port]) -> Block {
+    fn tuple(self, parts: Vec<Ty>) -> Ty {
+        Ty(push(
+            &mut self.proposal.types,
+            ValueType {
+                kind: Some(ValueKind::Tuple as i32),
+                parts: parts.iter().map(|p| p.0).collect(),
+                ..Default::default()
+            },
+        ))
+    }
+    fn state(self, ty: Ty) -> State {
+        State(push(
+            &mut self.proposal.types,
+            ValueType {
+                kind: Some(ValueKind::State as i32),
+                parts: vec![ty.0],
+                ..Default::default()
+            },
+        ))
+    }
+    fn input(self, ty: Ty, slot: u32) -> Port {
+        self.node("input", ty, slot, &[])
+    }
+    fn count(self, n: u32) -> u32 {
+        n
+    }
+    fn implementation(self, abi: u32) -> () {
+        if abi != mf_types::VERSION {
+            self.error = Some("implementation resolution: unknown ABI")
+        }
+    }
+    fn guard(self, ty: Ty, width: u32) -> () {
+        let last = self
+            .proposal
+            .types
+            .get(ty.0 as usize)
+            .and_then(|v| v.dimensions.last())
+            .and_then(|d| self.proposal.dimensions.get(*d as usize));
+        if last.and_then(|d| d.number) != Some(width.into())
+            || !last.is_some_and(|d| d.kind() == DimensionKind::Literal)
+        {
+            self.error = Some("guard declaration: wrong width")
+        }
+    }
+    fn floor(self, ty: Ty, element: ElementType) -> () {
+        if let Some(t) = self.proposal.types.get_mut(ty.0 as usize) {
+            t.floor = Some(element as i32)
+        } else {
+            self.error = Some("unknown type")
+        }
+    }
+    fn constant(self, ty: Ty, bits: String) -> Port {
+        let Some(word) = unhex(bits).filter(|v| v.len() == 4) else {
+            self.error = Some("constant needs eight hexadecimal digits");
+            return Port(u32::MAX);
+        };
+        self.node(
+            "const",
+            ty,
+            u32::from_be_bytes(word.try_into().expect("four bytes")),
+            &[],
+        )
+    }
+    fn param(self, ty: Ty, position: u32) -> Port {
+        self.node("param", ty, position, &[])
+    }
+    fn weight(self, ty: Ty, slot: u32, instance: u32) -> Port {
+        let p = self.node("weight", ty, slot, &[]);
+        self.edit(p, |n| {
+            n.role = Some(Role {
+                kind: Some(RoleKind::Parameter as i32),
+                slot: Some(slot),
+                instance: Some(instance),
+                name: None,
+            })
+        });
+        p
+    }
+    fn op(self, name: String, ty: Ty, setting: u32, inputs: Vec<Port>) -> Port {
+        self.node(name, ty, setting, inputs)
+    }
+    fn bind(self, port: Port, derivative: [u8; 32]) -> () {
+        self.edit(port, |n| n.derivative = Some(derivative.to_vec()))
+    }
+    fn role(self, port: Port, role: RoleKind, name: String) -> () {
+        self.edit(port, |n| {
+            n.role = Some(Role {
+                kind: Some(role as i32),
+                name: (!name.is_empty()).then(|| name.into()),
+                ..Default::default()
+            })
+        })
+    }
+    fn state_in(self, state: State, name: String) -> Port {
+        let p = self.node("state_in", Ty(state.0), 0, &[]);
+        self.edit(p, |n| n.role = Some(state_role(name)));
+        p
+    }
+    fn state_out(
+        self,
+        state: State,
+        name: String,
+        prior: Port,
+        value: Port,
+        delay: u32,
+    ) -> Port {
+        let p = self.node("state_out", Ty(state.0), 0, &[prior, value]);
+        self.edit(p, |n| {
+            n.role = Some(state_role(name));
+            n.flow = Some(Flow {
+                kind: Some(FlowKind::State as i32),
+                delay: Some(delay),
+                ..Default::default()
+            })
+        });
+        p
+    }
+    fn call(self, ty: Ty, body: Block, instance: u32, args: Vec<Port>) -> Port {
+        let p = self.node("call", ty, 0, args);
+        self.edit(p, |n| {
+            n.regions.push(body.0);
+            n.setting = Some(u64::from(instance) << 32)
+        });
+        p
+    }
+    fn branch(self, ty: Ty, yes: Block, no: Block, args: Vec<Port>) -> Port {
+        let outputs = |r: Block| {
+            self.proposal.regions.get(r.0 as usize).map(|r| {
+                r.results
+                    .iter()
+                    .map(|&p| {
+                        self.proposal
+                            .nodes
+                            .get(p as usize)
+                            .and_then(|n| self.proposal.types.get(n.r#type() as usize))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        if outputs(yes) != outputs(no) {
+            self.error = Some("branch join: incompatible results")
+        }
+        let p = self.node("cond", ty, 0, args);
+        self.edit(p, |n| {
+            n.regions = vec![yes.0, no.0];
+            n.flow = Some(Flow {
+                kind: Some(FlowKind::Cond as i32),
+                ..Default::default()
+            })
+        });
+        p
+    }
+    fn repeat(
+        self,
+        ty: Ty,
+        test: Block,
+        body: Block,
+        maximum: u64,
+        carry: u32,
+        args: Vec<Port>,
+    ) -> Port {
+        let p = self.node("while", ty, 0, args);
+        self.edit(p, |n| {
+            n.regions = vec![test.0, body.0];
+            n.flow = Some(Flow {
+                kind: Some(FlowKind::While as i32),
+                maximum: Some(maximum),
+                carry: Some(carry),
+                ..Default::default()
+            })
+        });
+        p
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each scan attribute is explicit on both routes"
+    )]
+    fn scan(
+        self,
+        ty: Ty,
+        body: Block,
+        steps: Dim,
+        axis: u32,
+        reverse: bool,
+        carry: u32,
+        args: Vec<Port>,
+    ) -> Port {
+        let p = self.node("scan", ty, 0, args);
+        self.edit(p, |n| {
+            n.regions.push(body.0);
+            n.flow = Some(Flow {
+                kind: Some(FlowKind::Scan as i32),
+                steps: Some(steps.0),
+                axis: Some(axis),
+                reverse: Some(reverse),
+                carry: Some(carry),
+                ..Default::default()
+            })
+        });
+        p
+    }
+    fn region(self, params: Vec<Ty>, results: Vec<Port>) -> Block {
         let id = push(
             &mut self.proposal.regions,
             Region {
@@ -90,11 +411,69 @@ impl Builder {
         self.proposal.root = Some(id);
         Block(id)
     }
-    pub fn finish(self) -> Result<Proposal, Reason> {
-        Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])?.encode(Frame {
-            request: RequestId::from_raw(1),
-            body: Message::Proposal(self.proposal.clone()),
-        })?;
-        Ok(self.proposal)
+    fn learning(self, model: Block, objective: Option<Block>) -> () {
+        self.proposal.root = Some(model.0);
+        self.proposal.learning = Some(Learning {
+            model: Some(model.0),
+            objective: objective.map(|r| r.0),
+            ..Default::default()
+        })
+    }
+    fn signal(self, kind: SignalKind, node: Port, port: u32, ty: Ty) -> u32 {
+        push(
+            &mut self.proposal.learning.get_or_insert_default().signals,
+            Signal {
+                kind: Some(kind as i32),
+                node: Some(node.0),
+                port: Some(port),
+                r#type: Some(ty.0),
+            },
+        )
+    }
+    fn part(self, slot: u32, instance: u32, group: PartGroup) -> Param {
+        Param(push(
+            &mut self.proposal.learning.get_or_insert_default().parts,
+            Part {
+                slot: Some(slot),
+                instance: Some(instance),
+                group: Some(group as i32),
+            },
+        ))
+    }
+    fn context(self, name: String, scope: Scope, ty: Ty) -> u32 {
+        push(
+            &mut self.proposal.learning.get_or_insert_default().contexts,
+            Context {
+                name: Some(name.into()),
+                scope: Some(scope as i32),
+                r#type: Some(ty.0),
+            },
+        )
+    }
+    fn update(
+        self,
+        rule: Block,
+        signals: Vec<u32>,
+        writes: Vec<Param>,
+        contexts: Vec<u32>,
+        after: Option<u32>,
+    ) -> u32 {
+        push(
+            &mut self.proposal.learning.get_or_insert_default().updates,
+            Update {
+                rule: Some(rule.0),
+                signals: signals.to_vec(),
+                writes: writes.iter().map(|p| p.0).collect(),
+                contexts: contexts.to_vec(),
+                after,
+            },
+        )
+    }
+}
+fn state_role(name: &str) -> Role {
+    Role {
+        kind: Some(RoleKind::State as i32),
+        name: Some(name.into()),
+        ..Default::default()
     }
 }
