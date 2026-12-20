@@ -328,7 +328,12 @@ fn remove_fault_below_root() {
     }
 }
 
-fn cond_site(duplicate: bool, reverse: bool) -> (AirBuilder, usize) {
+fn cond_site(
+    tag: Option<u32>,
+    call_role: Role,
+    call_id: u32,
+    reverse: bool,
+) -> (AirBuilder, usize) {
     let mut b = AirBuilder::new();
     let guard = op(&mut b, "input", Type::boolean(), 0, &[]);
     let mut arms = [1, 2].map(|j| {
@@ -336,8 +341,8 @@ fn cond_site(duplicate: bool, reverse: bool) -> (AirBuilder, usize) {
         let y = op(&mut b, "const", f(), 0, &[]);
         let body = b.region(&[v(j)], &[y]);
         let mut o = Op::builtin("call", f(), 0);
-        o.role = Role::Mechanism("gate".into());
-        o.words[1] = if duplicate { 0 } else { j };
+        o.role = call_role.clone();
+        o.words[1] = call_id;
         let c = b.apply(o, &[body], &[x]);
         b.region(&[], &[c])
     });
@@ -346,7 +351,10 @@ fn cond_site(duplicate: bool, reverse: bool) -> (AirBuilder, usize) {
     }
     let mut o = Op::builtin("cond", f(), 0);
     o.control = Some(Control::Cond);
-    o.role = Role::Mechanism("tokenwise".into());
+    if let Some(id) = tag {
+        o.role = Role::Mechanism("tokenwise".into());
+        o.words[1] = id;
+    }
     let y = b.apply(o, &arms, &[guard]);
     let root = b.region(&[], &[y]);
     b.validate(root).unwrap();
@@ -355,8 +363,19 @@ fn cond_site(duplicate: bool, reverse: bool) -> (AirBuilder, usize) {
 
 #[test]
 fn tagged_arm() {
-    assert!(edit(cond_site(true, false), &[], cond_site(true, false)));
-    assert!(!edit(cond_site(true, false), &[], cond_site(true, true)))
+    let make = |reverse| cond_site(Some(0), Role::Mechanism("gate".into()), 0, reverse);
+    assert!(check_root(make(false), make(false)));
+    assert!(!check_root(make(false), make(true)));
+}
+
+#[test]
+fn ordered_by_tag() {
+    for role in [Role::Value, Role::Mechanism("gate".into())] {
+        let make = |tag, reverse| cond_site(tag, role.clone(), 7, reverse);
+        // Both arms yield scalars. Only the call's argument width changes sides.
+        assert!(!check_root(make(Some(31), false), make(Some(31), true)));
+        assert!(check_root(make(None, false), make(None, true)));
+    }
 }
 
 fn computation(b: &mut AirBuilder, scan: bool, tag: bool) -> usize {
@@ -523,6 +542,43 @@ fn numbered_source_type() {
         let make = |boolean| producer("input", 17, role.clone(), boolean);
         assert!(!check_root(make(false), make(true)));
     }
+}
+
+#[test]
+fn retain_number_across_annotations() {
+    let old = || producer("input", 17, Role::Value, false);
+    let boolean = |number| producer("input", number, Role::Input, true);
+    assert!(!check_root(old(), boolean(17)));
+    assert!(check_root(old(), boolean(18)));
+}
+
+#[test]
+fn retain_input() {
+    let make = |role: Option<Role>| {
+        let mut b = AirBuilder::new();
+        let y = if let Some(role) = role {
+            let mut input = Op::builtin("input", f(), 17);
+            input.role = role;
+            let x = b.op(input, &[]);
+            op(&mut b, "neg", f(), 0, &[x])
+        } else {
+            op(&mut b, "const", f(), 0, &[])
+        };
+        let root = b.region(&[], &[y]);
+        (b, root)
+    };
+    assert!(!check_root(make(Some(Role::Input)), make(None)));
+    assert!(check_root(make(Some(Role::Value)), make(None)));
+}
+
+#[test]
+fn binding_on_input() {
+    let param = Role::Parameter {
+        slot: 11,
+        instance: 4,
+    };
+    let make = |role| producer("input", 17, role, false);
+    assert!(!check_root(make(param), make(Role::Value)));
 }
 
 #[test]
