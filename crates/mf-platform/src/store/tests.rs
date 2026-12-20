@@ -104,7 +104,11 @@ fn kill_at(root: &Path, action: &str, point: &str) {
     let reached = receive.recv_timeout(std::time::Duration::from_secs(20));
     // A missing marker must also terminate and reap the blocked child.
     let killed = child.kill();
-    drop(barrier);
+    // A successful kill request can return before signal delivery. Keep
+    // stdin open until wait confirms the child can no longer resume.
+    if killed.is_err() {
+        drop(barrier);
+    }
     let status = child.wait().unwrap();
     reader.join().unwrap();
     assert!(
