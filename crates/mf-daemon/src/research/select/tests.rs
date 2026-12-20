@@ -1,0 +1,203 @@
+use super::super::canon::Design;
+use super::*;
+
+fn candidates() -> Vec<Candidate> {
+    (0..10)
+        .map(|id| Candidate {
+            id,
+            family: id / 2,
+            tie: 10 - id,
+            checkpoint: id * 2,
+            design: Design::new(vec![id as u32], vec![]).unwrap(),
+            eligibility: Eligibility::Eligible,
+            scores: vec![Some(Value {
+                unit: Unit::Seconds,
+                amount: 1.,
+            })],
+        })
+        .collect()
+}
+fn lease() -> Lease {
+    Lease {
+        slots: 8,
+        factor: 2,
+        controls: 1,
+        pilots: 1,
+        new_families: vec![2, 3, 4],
+        confirm: vec![0],
+        chosen: vec![1],
+        seed: 803,
+        objectives: vec![(Unit::Seconds, Preference::Minimize)],
+    }
+}
+
+#[test]
+fn reserves_controls_and_rotates_families() {
+    let mut candidates = candidates();
+    let mut lease = lease();
+    let result = select(&candidates, &lease).unwrap();
+    let rows = &result.decisions;
+    assert_eq!(rows[0].reason, Reason::Confirm);
+    assert_eq!(rows[1].reason, Reason::Chosen);
+    let control = rows
+        .iter()
+        .find(|d| d.reason == Reason::Control)
+        .unwrap()
+        .id;
+    assert_eq!(
+        rows[control as usize].probability,
+        Probability::new(1, 8).unwrap()
+    );
+    for row in &rows[2..] {
+        assert_eq!(row.control_probability, Probability::new(1, 8).unwrap());
+    }
+    let pilot = rows.iter().find(|d| d.reason == Reason::Pilot).unwrap();
+    assert_eq!(pilot.id / 2, 2);
+    assert_eq!(result.next_families, vec![3, 4, 2]);
+    assert_eq!(
+        rows.iter().filter(|r| r.reason == Reason::Promote).count(),
+        3
+    );
+    assert_eq!(rows.iter().filter(|r| r.reason.funded()).count(), 7);
+    let best = rows
+        .iter()
+        .rev()
+        .find(|r| !matches!(r.reason, Reason::Control | Reason::Pilot))
+        .unwrap();
+    assert_eq!(best.reason, Reason::Promote);
+    candidates.reverse();
+    assert_eq!(result, select(&candidates, &lease).unwrap());
+    for c in &mut candidates {
+        c.scores[0].as_mut().unwrap().amount = c.id as f64;
+    }
+    let changed = select(&candidates, &lease).unwrap();
+    assert_eq!(changed.decisions[control as usize].reason, Reason::Control);
+    lease.new_families = result.next_families;
+    lease.slots = 4;
+    let next = select(&candidates, &lease).unwrap();
+    assert_eq!(next.next_families, vec![4, 2, 3]);
+    assert_eq!(
+        next.decisions.iter().filter(|r| r.reason.funded()).count(),
+        4
+    );
+}
+
+#[test]
+fn aliases_do_not_buy_more_draws() {
+    let mut rows = candidates();
+    rows[8].design = rows[9].design.clone();
+    rows[6].eligibility = Eligibility::Infeasible;
+    rows[7].eligibility = Eligibility::Unauthorized;
+    let result = select(&rows, &lease()).unwrap();
+    assert_eq!(result.decisions[9].reason, Reason::Duplicate(8));
+    assert_eq!(result.decisions[6].reason, Reason::Infeasible);
+    assert_eq!(result.decisions[7].reason, Reason::Unauthorized);
+    assert_eq!(
+        result.decisions[8].control_probability,
+        Probability::new(1, 5).unwrap()
+    );
+}
+
+#[test]
+fn pending_is_not_dominated() {
+    let mut rows = candidates();
+    let mut plan = lease();
+    plan.objectives.push((Unit::Count, Preference::Maximize));
+    for c in &mut rows {
+        c.scores.push(Some(Value {
+            unit: Unit::Count,
+            amount: c.id as f64,
+        }));
+    }
+    let first = select(&rows, &plan).unwrap();
+    let id = first
+        .decisions
+        .iter()
+        .find(|r| r.reason == Reason::Dominated)
+        .unwrap()
+        .id as usize;
+    rows[id].scores[1] = None;
+    let next = select(&rows, &plan).unwrap();
+    assert_eq!(next.decisions[id].reason, Reason::Pending);
+    rows[id].scores[1] = Some(Value {
+        unit: Unit::Seconds,
+        amount: 2.,
+    });
+    assert!(select(&rows, &plan).is_err());
+}
+
+#[test]
+fn invalid_reservations_are_refused() {
+    let mut lease = lease();
+    let mut rows = candidates();
+    lease.controls = 0;
+    assert!(select(&rows, &lease).is_err());
+    lease.controls = 1;
+    lease.pilots = 0;
+    assert!(select(&rows, &lease).is_err());
+    lease.pilots = 1;
+    lease.slots = 2;
+    assert!(select(&rows, &lease).is_err());
+    lease.slots = 8;
+    rows[1].eligibility = Eligibility::Unauthorized;
+    assert!(select(&rows, &lease).is_err());
+}
+
+#[test]
+fn independent_draw_and_fixed_rung_budget() {
+    let rows = candidates();
+    let mut plan = lease();
+    plan.controls = 3;
+    plan.slots = 7;
+    let result = select(&rows, &plan).unwrap();
+    let decisions = &result.decisions;
+    let controls: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.reason == Reason::Control)
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(controls, [3, 4, 9]);
+    assert_eq!(decisions[5].reason, Reason::Pilot);
+    assert_eq!(decisions[8].reason, Reason::Promote);
+    assert_eq!(decisions[7].reason, Reason::Budget);
+    assert_eq!(decisions[6].reason, Reason::RungLimit);
+    assert_eq!(
+        decisions[9].control_probability,
+        Probability::new(3, 8).unwrap()
+    );
+    assert_eq!(decisions.iter().filter(|d| d.reason.funded()).count(), 7);
+}
+
+#[test]
+fn a_mandatory_representative_keeps_its_reservation() {
+    let mut rows = candidates();
+    let mut plan = lease();
+    rows[9].design = rows[2].design.clone();
+    plan.chosen = vec![9];
+    let result = select(&rows, &plan).unwrap();
+    assert_eq!(result.decisions[2].reason, Reason::Duplicate(9));
+    assert_eq!(result.decisions[9].reason, Reason::Chosen);
+    plan.confirm = vec![2];
+    assert!(select(&rows, &plan).is_err());
+}
+
+#[test]
+fn completed_only_and_directional_ranking() {
+    let mut rows = candidates();
+    for c in &mut rows {
+        c.scores[0].as_mut().unwrap().amount = c.id as f64;
+    }
+    rows[8].scores[0] = None;
+    let mut plan = lease();
+    plan.new_families.clear();
+    plan.factor = 3;
+    let result = select(&rows, &plan).unwrap();
+    assert_eq!(result.decisions[8].reason, Reason::Pending);
+    assert_eq!(result.decisions[2].reason, Reason::Promote);
+    assert_eq!(result.decisions[3].reason, Reason::Promote);
+    assert_eq!(result.decisions[4].reason, Reason::RungLimit);
+    plan.objectives[0].1 = Preference::Maximize;
+    let result = select(&rows, &plan).unwrap();
+    assert_eq!(result.decisions[7].reason, Reason::Promote);
+    assert_eq!(result.decisions[6].reason, Reason::Promote);
+}
