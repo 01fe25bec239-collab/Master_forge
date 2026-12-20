@@ -116,6 +116,9 @@ impl<'a> Pairs<'a> {
             passes: false,
             in_scope: false,
         });
+        if scope::validate_workload(w).is_err() {
+            return refused;
+        }
         let Ok(regime) = policy::scope_check(&scope::workload_key(w).w) else {
             return refused;
         };
@@ -253,7 +256,7 @@ impl Comparison<'_> {
                         let Some(V::Ratio(q)) = ratio(t) else {
                             unreachable!("finite calibration threshold")
                         };
-                        norms().w1(&q, attested)
+                        norms().w1(&q, attested && pairs.candidate.dtype == work.dtype)
                     });
                     let second = e
                         .magnitude

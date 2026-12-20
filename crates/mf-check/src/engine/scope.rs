@@ -79,10 +79,41 @@ pub(super) fn workload_key(w: &Workload) -> gate::Key {
     key
 }
 
-pub fn scope_check(work: &Workload, oracle: Oracle<'_>) -> Result<Regime, OutOfScope> {
-    if work.id.is_empty() {
-        return Err(reason("Supply the calibrated workload ID."));
+fn ordered(population: &Population) -> bool {
+    match population {
+        Population::Number(n) => n.is_finite(),
+        Population::Bounds(xs) => {
+            matches!(xs.as_slice(), [lo, hi] if lo.is_finite() && hi.is_finite() && lo <= hi)
+        }
+        Population::Categories(xs) => !xs.is_empty() && xs.iter().all(|s| !s.is_empty()),
     }
+}
+
+pub(super) fn validate_workload(work: &Workload) -> Result<(), OutOfScope> {
+    if [
+        &work.id,
+        &work.op,
+        &work.dtype,
+        &work.device,
+        &work.implementation,
+    ]
+    .iter()
+    .any(|s| s.is_empty())
+        || [work.t, work.d, work.c].contains(&0)
+        || work.population.is_empty()
+    {
+        return Err(reason(
+            "Supply the full calibrated workload and its population.",
+        ));
+    }
+    if !work.population.values().all(ordered) {
+        return Err(reason("Supply finite ordered population bounds."));
+    }
+    Ok(())
+}
+
+pub fn scope_check(work: &Workload, oracle: Oracle<'_>) -> Result<Regime, OutOfScope> {
+    validate_workload(work)?;
     match oracle {
         Oracle::TierP(calibration) => {
             if calibration.id.is_empty()
@@ -123,4 +154,36 @@ pub fn scope_check(work: &Workload, oracle: Oracle<'_>) -> Result<Regime, OutOfS
 pub fn tier_p_threshold(policy: &Calibration, ctx: &Workload) -> Result<f64, OutOfScope> {
     scope_check(ctx, Oracle::TierP(policy))?;
     Ok(policy.threshold)
+}
+
+/// Check only the algebraic side condition for copying a dyadic weight k times.
+/// With parts supplied, every k·part must recover its weight exactly. Otherwise
+/// 1/k must itself be dyadic and every resulting part representable.
+pub fn check_widening(
+    k: u64,
+    weights: &[Dyadic],
+    parts: Option<&[Dyadic]>,
+) -> Result<(), Diagnostic> {
+    let factor = Dyadic::from_parts(i128::from(k), 0).expect("u64 fits the dyadic carrier");
+    let valid = match parts {
+        Some(parts) => {
+            parts.len() == weights.len()
+                && parts
+                    .iter()
+                    .zip(weights)
+                    .all(|(a, w)| factor.checked_mul(*a) == Ok(*w))
+        }
+        None if k.is_power_of_two() => {
+            let inverse = Dyadic::from_parts(1, -(k.trailing_zeros() as i32)).expect("u64 shift");
+            weights.iter().all(|w| w.checked_mul(inverse).is_ok())
+        }
+        None => false,
+    };
+    if k == 0 || weights.is_empty() || !valid {
+        return Err(refusal(
+            13,
+            "Provide an exact dyadic part for every weight or use a representable dyadic inverse.",
+        ));
+    }
+    Ok(())
 }

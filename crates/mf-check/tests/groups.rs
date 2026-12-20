@@ -18,7 +18,14 @@ fn run() -> Run {
 fn work() -> Workload {
     Workload {
         id: "probe".into(),
-        ..Workload::default()
+        op: "linear".into(),
+        t: 1024,
+        d: 1,
+        c: 1,
+        dtype: "float64".into(),
+        device: "cpu".into(),
+        implementation: "linear".into(),
+        population: [("sigma".into(), Population::Number(1.))].into(),
     }
 }
 
@@ -307,4 +314,172 @@ fn screen_records_only_selected_oracles() {
             assert_eq!(r.calibrations().collect::<Vec<_>>(), ["fit-v1"]);
         }
     }
+}
+
+fn scan() -> Workload {
+    Workload {
+        op: "chunked_scan".into(),
+        implementation: "impls.scan_chunked".into(),
+        t: 128,
+        d: 4,
+        c: 8,
+        dtype: "float32".into(),
+        population: [
+            ("decay".into(), Population::Bounds(vec![0.5, 1.])),
+            ("b_scale".into(), Population::Number(1.)),
+        ]
+        .into(),
+        ..work()
+    }
+}
+
+#[test]
+fn only_finite_ordered_populations_can_be_calibrated() {
+    let mut w = scan();
+    assert_eq!(scope_check(&w, Oracle::Magnitude), Ok(Regime::ScanRandom));
+    for invalid in [
+        Population::Bounds(vec![1., 0.5]),
+        Population::Bounds(vec![0.5, f64::INFINITY]),
+        Population::Bounds(vec![f64::NEG_INFINITY, 1.]),
+        Population::Bounds(vec![0.5]),
+        Population::Bounds(vec![0.5, 0.75, 1.]),
+        Population::Number(f64::NAN),
+    ] {
+        w.population.insert("decay".into(), invalid);
+        let record = Calibration {
+            id: "probe".into(),
+            workload: w.clone(),
+            threshold: 0.,
+        };
+        assert!(tier_p_threshold(&record, &w).is_err());
+        assert!(scope_check(&w, Oracle::Magnitude).is_err());
+    }
+    let mut w = scan();
+    w.population
+        .insert("decay".into(), Population::Bounds(vec![0.005, 0.99]));
+    assert!(scope_check(&w, Oracle::Magnitude).is_err());
+    let missing = Workload {
+        id: "probe".into(),
+        ..Default::default()
+    };
+    let record = Calibration {
+        id: "probe".into(),
+        workload: missing.clone(),
+        threshold: 0.,
+    };
+    assert!(tier_p_threshold(&record, &missing).is_err());
+}
+
+#[test]
+fn joint_screen_checks_both_runs_and_selected_dtype() {
+    let test = |w: Workload, joint, mag: Option<f64>, threshold: f64, replay: bool| {
+        let mut c = continuous(vec![Check::EmpiricalScreen {
+            calibration: Calibration {
+                id: "screen".into(),
+                workload: w.clone(),
+                threshold,
+            },
+            joint,
+        }]);
+        c.candidate_dtype = "float32".into();
+        let p = Policy::new("joint", 1, vec![Output::Continuous(c)]).unwrap();
+        let mut e = Evidence::new(run(), "a");
+        e.tier_p_attested = Some(true);
+        e.magnitude = mag.map(|m| Magnitudes {
+            n: 1,
+            values: vec![m],
+            in_scope: true,
+        });
+        let words = Tensor::new("float32", vec![1], 1_f32.next_up().to_le_bytes().to_vec());
+        if replay {
+            e.witness = Some(Replay {
+                id: "seen".into(),
+                words: words.clone(),
+            });
+        }
+        let candidate = Observation::native(run(), "a", words);
+        let context = Context {
+            run: run(),
+            evidence: vec![e],
+        };
+        check(&[obs("a", 1.)], &[candidate], &p, &w, &context).unwrap()[0]
+            .view()
+            .reason()
+            .to_owned()
+    };
+    let epsilon = f32::EPSILON as f64;
+    assert_eq!(test(scan(), true, Some(1.), epsilon, false), "Validated");
+    assert_eq!(
+        test(scan(), true, Some(0.), epsilon, false),
+        "OracleDisagreement"
+    );
+    assert_eq!(
+        test(scan(), true, Some(0.), epsilon.next_down(), false),
+        "WitnessNotReplayed"
+    );
+    assert_eq!(
+        test(scan(), true, Some(0.), epsilon.next_down(), true),
+        "ThresholdExceeded"
+    );
+    assert_eq!(
+        test(work(), true, None, epsilon, false),
+        "MissingRequiredEvidence"
+    );
+    assert_eq!(
+        test(work(), true, Some(1.), epsilon, false),
+        "NoCalibratedPolicyForScope"
+    );
+    assert_eq!(
+        test(work(), false, None, epsilon, false),
+        "NoCalibratedPolicyForScope"
+    );
+}
+
+#[test]
+fn widening_needs_an_exact_part_for_every_weight_or_a_dyadic_inverse() {
+    use mf_types::Dyadic;
+    let one = Dyadic::from_int(1);
+    let three = Dyadic::from_int(3);
+    let rounded = Dyadic::from_f64(1. / 3.).unwrap();
+    assert!(check_widening(3, &[one], None).is_err());
+    assert!(check_widening(3, &[one], Some(&[rounded])).is_err());
+    assert!(check_widening(3, &[three, one], Some(&[one])).is_err());
+    assert!(check_widening(3, &[three, one], Some(&[one, one])).is_err());
+    assert!(check_widening(3, &[three], Some(&[one])).is_ok());
+    assert!(check_widening(2, &[one], None).is_ok());
+    assert!(check_widening(2, &[one], Some(&[one])).is_err());
+    assert!(check_widening(0, &[Dyadic::ZERO], Some(&[one])).is_err());
+    assert!(check_widening(2, &[Dyadic::from_parts(1, i32::MIN).unwrap()], None).is_err());
+}
+
+#[test]
+fn calibrated_regimes_keep_endpoint_slack_and_whole_populations() {
+    let mut w = scan();
+    w.op = "attention".into();
+    w.implementation = "impls.attn_online".into();
+    w.t = 64;
+    w.population = [("dist".into(), Population::Categories(vec!["normal".into()]))].into();
+    let ceiling = 100.0_f64 * (1. + 1. / 8388608.);
+    for (x, valid) in [
+        (ceiling.next_down(), true),
+        (ceiling, true),
+        (ceiling.next_up(), false),
+    ] {
+        w.population.insert("sigma".into(), Population::Number(x));
+        assert_eq!(scope_check(&w, Oracle::Magnitude).is_ok(), valid);
+    }
+    w.population.insert("sigma".into(), Population::Number(1.));
+    w.population.insert(
+        "dist".into(),
+        Population::Categories(vec!["normal".into(), "spike".into()]),
+    );
+    assert!(scope_check(&w, Oracle::Magnitude).is_err());
+    let mut w = scan();
+    w.population
+        .insert("decay".into(), Population::Bounds(vec![0.0001, 0.01]));
+    assert_eq!(scope_check(&w, Oracle::Magnitude), Ok(Regime::ScanGrid));
+    w.population.insert("decay".into(), Population::Number(0.1));
+    assert_eq!(scope_check(&w, Oracle::Magnitude), Ok(Regime::ScanBand));
+    w.device = "gpu".into();
+    assert!(scope_check(&w, Oracle::Magnitude).is_err());
 }
