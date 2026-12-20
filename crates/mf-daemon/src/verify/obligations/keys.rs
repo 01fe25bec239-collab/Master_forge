@@ -77,7 +77,7 @@ pub(super) fn claim(
     r.field(id);
     r.field(o.baseline.unwrap_or("local"));
     r.field(o.diagnostic.unwrap_or(""));
-    r.field([u8::from(o.failed_rule)]);
+    r.field([u8::from(o.failed_rule())]);
     for dep in &o.deps {
         r.field(dep);
         r.field(keys[dep].as_bytes());

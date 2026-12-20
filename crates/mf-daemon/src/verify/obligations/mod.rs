@@ -1,5 +1,7 @@
 //! Generate every local check before applying policy.
 mod air;
+mod state;
+pub use state::{Assessment, Condition, Reason, State, conjunction};
 mod keys;
 pub use air::from_air;
 #[cfg(test)]
@@ -85,9 +87,12 @@ pub struct Obligation {
     /// None denotes the local template.
     pub baseline: Option<&'static str>,
     pub diagnostic: Option<&'static str>,
-    pub failed_rule: bool,
+    state: State,
 }
 impl Obligation {
+    pub fn failed_rule(&self) -> bool {
+        self.state == State::Inconclusive(Reason::SufficientConditionFailed)
+    }
     fn new(class: Class, route: Route, deps: &[String]) -> Self {
         Self {
             class,
@@ -96,7 +101,7 @@ impl Obligation {
             edge: None,
             baseline: None,
             diagnostic: None,
-            failed_rule: false,
+            state: State::Unverified,
         }
     }
 }
@@ -229,7 +234,9 @@ impl ObligationGraph {
                 }
                 o.deps
                     .extend(children.iter().filter_map(|c| c.flow.clone()));
-                o.failed_rule = !children.is_empty() && !sufficient;
+                if !children.is_empty() && !sufficient {
+                    o.state = State::Inconclusive(Reason::SufficientConditionFailed);
+                }
             } else if matches!(clause, Clause::Reset(_)) {
                 if let Some(id) = &carry {
                     o.deps = vec![String::clone(id)]
@@ -238,7 +245,7 @@ impl ObligationGraph {
                     o.diagnostic = Some("MissingCarry");
                 }
             }
-            let fallback = o.failed_rule;
+            let fallback = o.failed_rule();
             let mut id = self.add(subject, format!("{}.{port}/{name}", n.id), o)?;
             if fallback {
                 id = self.add(

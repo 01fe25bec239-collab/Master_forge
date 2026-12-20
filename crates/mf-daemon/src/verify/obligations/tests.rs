@@ -146,7 +146,7 @@ fn enumerated_designs() {
                 Route::Person => "person",
                 Route::Unresolved => "unresolved",
             };
-            let state = if o.failed_rule {
+            let state = if o.failed_rule() {
                 "Inconclusive(SufficientConditionFailed)"
             } else {
                 "-"
@@ -228,7 +228,7 @@ fn bad_selectors_are_independent_and_subset_is_intentional() {
     assert_eq!(g.checks["s.*/numeric"].diagnostic, Some("AmbiguousPort"));
     assert_eq!(g.checks["s.out/numeric"].route, Route::Numbers);
     assert!(!g.checks.contains_key("s.state/causality"));
-    assert!(g.checks["s.out/causality"].failed_rule);
+    assert!(g.checks["s.out/causality"].failed_rule());
     assert_eq!(g.checks["s.out/whole_causality"].route, Route::Unresolved);
 }
 
@@ -260,4 +260,63 @@ fn only_dependent_keys_change() {
     assert_ne!(after.key("x/shape"), other.key("x/shape"));
     assert_eq!(after.key("z/shape"), other.key("z/shape"));
     assert_ne!(after.key("x/shape"), after.key("x.out/causality"));
+}
+
+#[test]
+fn strength_and_conjunction_are_separate() {
+    use State::{
+        ConditionallyProven, Disproven, EmpiricallyValidated, Inconclusive, NotApplicable, Proven,
+        Unverified,
+    };
+    let a = ConditionallyProven([Condition::NativeEval].into());
+    let b = ConditionallyProven([Condition::Solver].into());
+    let both = ConditionallyProven([Condition::Solver, Condition::NativeEval].into());
+    assert!(a.dominates(&both));
+    assert!(!a.dominates(&b));
+    assert!(Proven.dominates(&a));
+    assert!(a.dominates(&EmpiricallyValidated));
+    assert!(EmpiricallyValidated.dominates(&Inconclusive(Reason::Budget)));
+    assert!(Inconclusive(Reason::Budget).dominates(&Unverified));
+    assert_eq!(conjunction(&[&a, &b]).state, both);
+    let result = conjunction(&[&a, &b, &Unverified]);
+    assert_eq!(result.state, Unverified);
+    assert_eq!(result.conditions.len(), 2);
+    assert_eq!(
+        conjunction(&[&Unverified, &Disproven, &Proven]).state,
+        Disproven
+    );
+    assert_eq!(conjunction(&[]).state, Unverified);
+    let na = NotApplicable {
+        known: true,
+        reason: "no reachable site".into(),
+    };
+    assert_eq!(conjunction(&[&na]).state, Unverified);
+    assert_eq!(conjunction(&[&na, &Proven]).state, Proven);
+    for bad in [
+        NotApplicable {
+            known: false,
+            reason: "missing".into(),
+        },
+        NotApplicable {
+            known: true,
+            reason: "".into(),
+        },
+    ] {
+        assert_eq!(
+            conjunction(&[&bad, &Proven]).state,
+            Inconclusive(Reason::UnjustifiedNotApplicable)
+        );
+    }
+}
+#[test]
+fn failed_flow_is_only_inconclusive() {
+    let mut n = width5(4);
+    n.children[1].kind = Kind::Reverse;
+    let g = generate(&n).unwrap();
+    assert_eq!(
+        g.status("r.out/flow_class_compose"),
+        Some(&State::Inconclusive(Reason::SufficientConditionFailed))
+    );
+    assert_eq!(g.status("r.out/whole_causality"), Some(&State::Unverified));
+    assert_eq!(g.status("absent"), None);
 }
