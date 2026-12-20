@@ -1,6 +1,8 @@
 //! Exact identity for finite directed coloured designs. A refinement mark is
 //! a hint for a later retry and never authorizes removing either design.
+mod encoding;
 mod search;
+pub use encoding::{Connection, Node, Role};
 
 const LIMIT: usize = 20_000;
 

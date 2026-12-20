@@ -92,3 +92,111 @@ fn learned_symmetry_bounds_branching() {
     assert!(matches!(same(&g, &g), Comparison::Mapping(_)));
     assert!(matches!(compare(&g, &g, 2), Comparison::Undecided(_)));
 }
+
+fn typed(commutes: bool) -> Vec<Node> {
+    ["left", "right", "combine"]
+        .map(|op| Node {
+            operation: op.as_bytes().to_vec(),
+            commutative: commutes && op == "combine",
+            ..Default::default()
+        })
+        .to_vec()
+}
+
+fn inputs() -> Vec<Connection> {
+    (0..2)
+        .map(|i| Connection {
+            from: i,
+            output: 0,
+            to: 2,
+            input: i as u32,
+            role: Role::Operand,
+        })
+        .collect()
+}
+
+#[test]
+fn ordered_operands_are_distinct() {
+    let mut swapped = inputs();
+    swapped[0].input = 1;
+    swapped[1].input = 0;
+    for commutes in [false, true] {
+        let left = Design::encode(&typed(commutes), &inputs()).unwrap();
+        let right = Design::encode(&typed(commutes), &swapped).unwrap();
+        assert_eq!(canonical(&left) == canonical(&right), commutes);
+        assert_eq!(
+            matches!(same(&left, &right), Comparison::Mapping(_)),
+            commutes
+        );
+    }
+    swapped[0].input = 0;
+    assert!(Design::encode(&typed(false), &swapped).is_err());
+}
+
+#[test]
+fn settings_ports_and_sharing_survive_relabeling() {
+    let nodes = typed(false);
+    let a = Design::encode(&nodes, &inputs()).unwrap();
+    let mut reversed = nodes.clone();
+    reversed.swap(0, 1);
+    let mut links = inputs();
+    links[0].from = 1;
+    links[1].from = 0;
+    assert!(matches!(
+        same(&a, &Design::encode(&reversed, &links).unwrap()),
+        Comparison::Mapping(_)
+    ));
+    for change in 0..8 {
+        let mut edited = nodes.clone();
+        let n = &mut edited[1];
+        match change {
+            0 => n.shape.push(3),
+            1 => n.dtype.push(1),
+            2 => n.numeric.push(2),
+            3 => n.code.push(3),
+            4 => n.abi.push(4),
+            5 => n.effects.push(5),
+            6 => n.rng.push(6),
+            _ => n.operation.push(0),
+        }
+        assert_eq!(
+            same(&a, &Design::encode(&edited, &inputs()).unwrap()),
+            Comparison::Different
+        );
+    }
+    let mut changed = inputs();
+    changed[1].output = 1;
+    assert_eq!(
+        same(&a, &Design::encode(&nodes, &changed).unwrap()),
+        Comparison::Different
+    );
+    for role in [Role::Alias, Role::Parameter] {
+        let mut equal = nodes.clone();
+        equal[1] = equal[0].clone();
+        let mut links = inputs();
+        for link in &mut links {
+            link.role = role.clone();
+        }
+        let independent = Design::encode(&equal, &links).unwrap();
+        links[1].from = 0;
+        assert_eq!(
+            same(&independent, &Design::encode(&equal, &links).unwrap()),
+            Comparison::Different
+        );
+    }
+}
+
+#[test]
+fn state_cycles_keep_initialization_and_delay() {
+    let make = |delay, byte| {
+        let mut links = inputs();
+        links[0].from = 2;
+        links[0].role = Role::State {
+            delay,
+            initial: vec![byte],
+        };
+        Design::encode(&typed(true), &links).unwrap()
+    };
+    assert_eq!(same(&make(1, 0), &make(2, 0)), Comparison::Different);
+    assert_eq!(same(&make(1, 0), &make(1, 1)), Comparison::Different);
+}
