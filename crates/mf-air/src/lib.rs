@@ -37,4 +37,8 @@ impl std::error::Error for Error {}
 mod graph;
 pub use graph::*;
 pub use mf_types::{MeaningDigest, RootId, SemDigest};
+mod encoding;
 mod meaning;
+pub use encoding::*;
+mod segment;
+pub use segment::*;

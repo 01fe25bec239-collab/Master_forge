@@ -32,3 +32,43 @@ impl Op {
         Self::new(def, ty, [attr, 0])
     }
 }
+
+use crate::{Error, MeaningDigest};
+impl Definition {
+    pub fn meaning(&self) -> MeaningDigest {
+        MeaningDigest::from_bytes(derive(
+            "w1 air-se/2 op meaning",
+            &[
+                self.name.as_bytes(),
+                &self.version.to_le_bytes(),
+                self.rule.as_bytes(),
+                self.effect.as_bytes(),
+                &[self.respects_nan as u8],
+                &self.reference,
+            ],
+        ))
+    }
+
+    pub fn derivative_meaning(&self, rule: [u8; 32]) -> MeaningDigest {
+        MeaningDigest::from_bytes(derive(
+            "w1 air-se/2 op derivative meaning",
+            &[self.meaning().as_bytes(), &rule],
+        ))
+    }
+    /// Compare against the original lock after resolving defaults under its
+    /// schema. Never include these two policy fields in the meaning preimage.
+    pub fn check_registration(&self, candidate: &Self) -> Result<(), Error> {
+        if self.meaning() != candidate.meaning()
+            || self.numerics != candidate.numerics
+            || self.commutative_operands != candidate.commutative_operands
+        {
+            return Err(Error::Binding);
+        }
+        Ok(())
+    }
+    pub fn check_reuse(&self, locked: Option<&Self>) -> Result<(), Error> {
+        locked
+            .ok_or(Error::Unsupported("missing definition, inspect only"))?
+            .check_registration(self)
+    }
+}

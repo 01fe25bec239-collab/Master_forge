@@ -1,0 +1,12 @@
+Ordered preimage bank v1, 100000 subjects. Independent of research cases.
+Outer seeds in order 103, 107, 109, 113, 127. Inner i in 0..20000 exclusive.
+All types f32[1]. k = 20000 * seed + i. Built-ins version 1, attribute 2 zero.
+Start with input(k). For j in 0..(1+k%7) exclusive:
+  z = low 32 bits of (k*2654435761 + j*2246822519).
+  c = const(raw bits z). Use add, mul, sub respectively for z%3=0,1,2.
+  New value is op(previous,c) for even z and op(c,previous) for odd z.
+  Arithmetic ops have first attribute zero.
+The final value is the subject. Emit each reachable node once in left-to-right
+postorder. For each subject emit u32 LE record count, then for each node u32 LE
+preimage byte count, full ordered preimage, 32 raw ordered digest bytes.
+No container bytes, process IDs or view digests. No shared state between subjects.
