@@ -1,0 +1,145 @@
+use crate::Error;
+use std::num::NonZeroU64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DType {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
+    F8E4M3,
+    F8E5M2,
+    F16,
+    BF16,
+    F32,
+    F64,
+}
+
+impl DType {
+    pub fn bits(self) -> u8 {
+        use DType::*;
+        match self {
+            Bool => 1,
+            U8 | I8 | F8E4M3 | F8E5M2 => 8,
+            U16 | I16 | F16 | BF16 => 16,
+            U32 | I32 | F32 => 32,
+            U64 | I64 | F64 => 64,
+        }
+    }
+    pub fn floating(self) -> bool {
+        use DType::*;
+        matches!(self, F8E4M3 | F8E5M2 | F16 | BF16 | F32 | F64)
+    }
+    /// The two 8-bit formats, and half and bfloat16, are incomparable.
+    pub fn with_floor(self, floor: Self) -> Result<Self, Error> {
+        if !self.floating() || !floor.floating() {
+            return Err(Error::Invalid("apply precision floors to floats only"));
+        }
+        Ok(match self.bits().cmp(&floor.bits()) {
+            std::cmp::Ordering::Equal if self != floor => Self::F32,
+            std::cmp::Ordering::Less => floor,
+            _ => self,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FloatBits {
+    format: DType,
+    word: u64,
+}
+impl FloatBits {
+    pub fn new(format: DType, word: u64) -> Result<Self, Error> {
+        if !format.floating() || word.checked_shr(format.bits().into()).unwrap_or(0) != 0 {
+            return Err(Error::Invalid(
+                "use exactly the declared float format's bits",
+            ));
+        }
+        Ok(Self { format, word })
+    }
+    pub fn bits(self) -> u64 {
+        self.word
+    }
+    pub fn format(self) -> DType {
+        self.format
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Dim {
+    Var(String),
+    Lit(u32),
+    Add(Box<Dim>, Box<Dim>),
+    Scale(i64, Box<Dim>),
+    FloorDiv(Box<Dim>, NonZeroU64),
+    Mod(Box<Dim>, NonZeroU64),
+    /// Both factors have a declared inclusive finite range.
+    Product(BoundedDim, BoundedDim),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BoundedDim {
+    pub name: String,
+    pub min: u32,
+    pub max: u32,
+}
+impl Dim {
+    fn divisor(n: i64) -> Result<NonZeroU64, Error> {
+        u64::try_from(n)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Invalid(
+                "dimension divisor must be a positive integer literal",
+            ))
+    }
+    pub fn floor_div(self, n: i64) -> Result<Self, Error> {
+        Ok(Self::FloorDiv(Box::new(self), Self::divisor(n)?))
+    }
+    pub fn modulo(self, n: i64) -> Result<Self, Error> {
+        Ok(Self::Mod(Box::new(self), Self::divisor(n)?))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Precision {
+    pub requested: DType,
+    pub floor: Option<DType>,
+    pub unit: Option<String>,
+}
+impl Precision {
+    pub fn selected(&self) -> Result<DType, Error> {
+        match self.floor {
+            None => Ok(self.requested),
+            Some(f) => self.requested.with_floor(f),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    Tensor(Precision, Vec<Dim>),
+    Scalar(Precision),
+    Key(String, u16),
+    Token(String),
+    State(Box<Type>),
+    Tuple(Vec<Type>),
+    Term(String),
+    Set(Box<Type>),
+    Opaque(String, [u8; 32]),
+    Dist(Box<Type>),
+}
+impl Type {
+    pub fn f32(dims: impl Into<Vec<Dim>>) -> Self {
+        Self::Tensor(
+            Precision {
+                requested: DType::F32,
+                floor: None,
+                unit: None,
+            },
+            dims.into(),
+        )
+    }
+}
