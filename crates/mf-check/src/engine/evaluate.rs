@@ -38,6 +38,26 @@ fn word(t: &Tensor, i: usize) -> Option<V> {
     Some(exact_dyadic(signed, scale))
 }
 
+// Interpret the device type only for bound eligibility. The original
+// device string remains part of the workload commitment.
+fn bound_device(work: &Workload, candidate: &str) -> bool {
+    let device = work.device.trim();
+    let kind = match device.split_once(':') {
+        None => device,
+        Some((kind, index)) if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) => {
+            kind
+        }
+        Some(_) => return false,
+    };
+    kind.eq_ignore_ascii_case("cpu")
+        || (kind.eq_ignore_ascii_case("mps")
+            && ![work.dtype.as_str(), candidate].iter().any(|dtype| {
+                ["float32", "bfloat16", "f32", "bf16"]
+                    .iter()
+                    .any(|t| dtype.trim().eq_ignore_ascii_case(t))
+            }))
+}
+
 struct Pairs<'a> {
     reference: &'a Tensor,
     candidate: &'a Tensor,
@@ -86,10 +106,7 @@ impl<'a> Pairs<'a> {
             id: Some(&b.id),
             verified: b.hypotheses_checked
                 && b.radii.len() == self.count
-                && !(work.device.eq_ignore_ascii_case("mps")
-                    && [work.dtype.as_str(), self.candidate.dtype.as_str()]
-                        .iter()
-                        .any(|s| matches!(*s, "float32" | "bfloat16"))),
+                && bound_device(work, &self.candidate.dtype),
             disposition: "vacuous",
             witness: None,
         };

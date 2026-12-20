@@ -1500,3 +1500,81 @@ fn invalid_reference_has_no_witness() {
         }
     }
 }
+
+#[test]
+fn tier_w_checks_device_type_before_deciding_either_check() {
+    let mut errors = Vec::new();
+    for (dtype, bytes) in [
+        ("float32", 2f32.to_le_bytes().to_vec()),
+        ("bfloat16", 0x4000u16.to_le_bytes().to_vec()),
+        ("float64", 2f64.to_le_bytes().to_vec()),
+    ] {
+        let words = Tensor::new(dtype, vec![1], bytes);
+        for radius in [0., 0.5, 1., 2.] {
+            let (mut c, mut e) = with_bound(radius);
+            c.candidate_dtype = dtype.into();
+            e.witness.as_mut().unwrap().words = words.clone();
+            let p = Policy::new("v", 1, vec![Output::Continuous(c)]).unwrap();
+            let context = Context {
+                run: run(),
+                evidence: vec![e],
+            };
+            for device in [
+                "mps",
+                "MPS:0",
+                "mps:0",
+                " MPS ",
+                " mPs:12 ",
+                "",
+                "   ",
+                ":0",
+                "unknown",
+                "unknown:1",
+                "cpu:",
+                "cpu:-1",
+                "cpu:1:2",
+                "cpu:one",
+                "cpu",
+                " CPU:0 ",
+                "cPu:12",
+            ] {
+                let w = Workload {
+                    device: device.into(),
+                    dtype: dtype.into(),
+                    ..work()
+                };
+                let g = check(
+                    &[obs("a", 1.)],
+                    &[Observation::native(run(), "a", words.clone())],
+                    &p,
+                    &w,
+                    &context,
+                )
+                .unwrap();
+                let allowed = matches!(device, "cpu" | " CPU:0 " | "cPu:12")
+                    || (dtype == "float64"
+                        && device.trim().to_ascii_lowercase().starts_with("mps"));
+                let expected = match (allowed, radius < 1.) {
+                    (true, true) => ("BoundExceeded", "BoundExceeded", "Fail"),
+                    (true, false) => ("ScheduleNotIdentified", "WithinBound", "Unknown"),
+                    (false, _) => (
+                        "ScheduleNotIdentified",
+                        "BoundInapplicable(hypothesis)",
+                        "Unknown",
+                    ),
+                };
+                let got = (
+                    g[0].view().reason(),
+                    g[1].view().reason(),
+                    consume(&g, g.required()).status(),
+                );
+                if got != expected {
+                    errors.push(format!(
+                        "{device:?} {dtype} radius {radius} got {got:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
