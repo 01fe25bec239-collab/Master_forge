@@ -318,6 +318,10 @@ class CompiledInputs(unittest.TestCase):
         pub mod module { pub struct A; pub struct B; }
         pub use module::{A,B};
         use std::cmp::Ordering;
+        use std::println;
+        use core::concat as join_strings;
+        use std::arch::{asm as assembly};
+        use core::mem::size_of; use core::module_path;
         use std::{vec::{Vec},env::{args},path::Path};
         use std::collections::{BTreeMap, BTreeSet};
         use self::module::A as Local;
@@ -339,17 +343,13 @@ class CompiledInputs(unittest.TestCase):
             "use std::include;",
             "use core::include_str as load;",
             "use std::{include_bytes as load};",
-            "use std::println;",
-            "use core::concat as join_strings;",
-            "use std::{cmp::Ordering, env as read_env};",
-            "use std::arch::{asm as assembly};",
-            "use core::mem::size_of; use core::module_path;",
             "use std::*;",
             "use core::{cmp::Ordering, *};",
             "use mf_air::*;",
-            "use mf_air::emit_probe;",
-            "use mf_air::emit_probe as render;",
-            "use mf_air::{emit_probe as render};",
+            "use mf_air::emit_probe as format;",
+            "use mf_air::{emit_probe as join};",
+            "use mf_air::emit_probe as Debug;",
+            "use mf_air::emit_probe as inline;",
             "#[macro_use] extern crate mf_air;",
             "#[macro_use] mod local {}",
         ]:
@@ -420,6 +420,119 @@ class CompiledInputs(unittest.TestCase):
                 "crates/mf-daemon/tests/cells.bin": "/* macro_rules! cells {}",
             },
             None,
+        )
+
+    def test_daemon_invocations(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        air = "crates/mf-air/src/lib.rs"
+        orig = (self.root / air).read_text()
+        paste = "pub use std::include as paste;"
+        draw = "#[macro_export] macro_rules! draw { () => {pub mod compiler {pub use mf_platform::store;}} }"
+        for dep, code, reason in [
+            (paste, 'use mf_air::paste; paste!("piece.rs");', "macro"),
+            (paste, 'use mf_air::paste as output; output!("piece.rs");', "macro"),
+            (paste, "pub mod x {pub use mf_air::paste as join;} pub use self::x::join;", "macro"),
+            (draw, "use mf_air as air; use self::air::*; draw!();", "glob"),
+            (draw, "use mf_air as air; use crate::air::*;", "glob"),
+            (draw, "mf_air::draw!();", "macro"),
+            (paste, 'mf_air::paste!("piece.rs");', "macro"),
+            ("", 'mod x {pub use std::format;} fn probe(){let _=crate::x::format!("x");}', "macro"),
+            ("", "extern crate alloc as std;", "shadows"),
+            ("", "mod std {}", "shadows"),
+            ("", "use std::fmt::Debug as D; #[derive(D)] pub struct Example;", "derive"),
+            ("", "#[derive(std::fmt::Debug)] pub struct Example;", "derive"),
+            (
+                "",
+                "use std::fmt::Debug as D; #[cfg_attr(all(),derive(D))] pub struct Example;",
+                "derive",
+            ),
+            ("", "#[cfg_attr(any(),custom)] pub struct Example;", "attribute"),
+        ]:
+            with self.subTest(code=code):
+                self.plant(
+                    {
+                        air: orig + "\n" + dep,
+                        base + "lib.rs": lib + code,
+                        base + "piece.rs": "pub mod compiler {pub use mf_platform::store;}",
+                    },
+                    reason,
+                )
+
+    def test_daemon_ordinary_items(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        air = "crates/mf-air/src/lib.rs"
+        orig = (self.root / air).read_text()
+        for code in [
+            "pub use std::fs::write; pub use std::fmt::format;",
+            "std::thread_local! { static A: u8 = 1; } pub fn f() { ::core::assert!(true); }",
+            "pub mod x { pub fn join(){} pub fn format(){} } pub use self::x::join; use self::x::format; pub fn f(){join();format();}",
+            "pub mod x { pub fn render(){} } pub use x::render;",
+            "pub fn r#use() {} pub fn f(){ r#use(); }",
+            "pub mod inner { pub fn f(){} } use self::inner::*;",
+            "#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Hash,Default)] pub struct Example;",
+        ]:
+            with self.subTest(code=code):
+                self.plant(
+                    {
+                        air: orig + "\n#[macro_export] macro_rules! render { () => { 42 } }",
+                        base + "lib.rs": lib + code,
+                    },
+                    None,
+                )
+
+    def test_rust_data_conflicts(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        for cfg in ["", "#[cfg(any())]"]:
+            for source in ["pub mod both;", 'include!("both.rs");']:
+                for data in ["include_str", "include_bytes"]:
+                    ty = "str" if data == "include_str" else "[u8]"
+                    with self.subTest(cfg=cfg, source=source, data=data):
+                        self.plant(
+                            {
+                                base
+                                + "lib.rs": lib
+                                + cfg
+                                + source
+                                + f'pub const TEXT:&{ty}={data}!("both.rs");',
+                                base + "both.rs": "/*" if cfg else "pub fn allowed(){}",
+                            },
+                            "file used as both Rust and data",
+                        )
+        self.plant(
+            {
+                base
+                + "lib.rs": lib
+                + '#[cfg(any())] pub mod compiler; pub const X:&str=include_str!("compiler.rs");',
+                base + "compiler.rs": "/*",
+            },
+            "file used as both Rust and data",
+        )
+        air = "crates/mf-air/src/"
+        self.plant(
+            {
+                air + "lib.rs": 'pub const TEXT:&str=include_str!("book.txt");',
+                air + "book.txt": "macro_export /*",
+            },
+            None,
+        )
+
+    def test_workspace_lock_data(self):
+        for macro, ty in [("include_str", "str"), ("include_bytes", "[u8]")]:
+            with self.subTest(macro=macro):
+                self.plant(
+                    {
+                        "crates/mf-check/legacy/tests/identity.rs": f'pub const DATA:&{ty}={macro}!("../../../../Cargo.lock");'
+                    },
+                    None,
+                )
+        self.plant(
+            {
+                "crates/mf-daemon/src/main.rs": '#[cfg(any())] include!("../../../Cargo.lock"); fn main(){}'
+            },
+            "Cargo.lock",
         )
 
     def test_release_lint(self):

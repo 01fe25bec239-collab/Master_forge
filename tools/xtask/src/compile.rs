@@ -32,11 +32,50 @@ struct Artifacts {
     daemon_inputs: BTreeSet<PathBuf>,
 }
 
+// The nested --workspace build publishes its own debug/xtask. Launch rustc
+// via an independent copy outside Cargo's outputs, published atomically.
+fn compiler_wrapper(exe: &Path, target: &Path) -> Result<PathBuf, String> {
+    let dir = target.join("checked-wrapper");
+    let wrapper = dir.join("xtask");
+    let temp = dir.join(format!("xtask-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::copy(exe, &temp))
+        .and_then(|_| std::fs::rename(&temp, &wrapper))
+        .map_err(|e| format!("cannot publish compiler wrapper: {e}"))?;
+    Ok(wrapper)
+}
+
+#[test]
+fn wrapper_survives_workspace_relink() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("relink-{}", std::process::id()));
+    let exe = dir.join("debug/xtask");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"running").unwrap();
+    let wrapper = compiler_wrapper(&exe, &dir).unwrap();
+    // Cargo removes the top-level artifact while linking the workspace binary.
+    std::fs::remove_file(&exe).unwrap();
+    let during = std::fs::read(&wrapper);
+    std::fs::write(&exe, b"rebuilt").unwrap();
+    let after = std::fs::read(&wrapper);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(during.unwrap(), b"running");
+    assert_eq!(after.unwrap(), b"running");
+}
+
 fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<Artifacts, String> {
     let out = cargo(root)
         .env(
             "RUSTC_WORKSPACE_WRAPPER",
-            std::env::current_exe().map_err(|e| e.to_string())?,
+            compiler_wrapper(
+                &std::env::current_exe().map_err(|e| e.to_string())?,
+                Path::new(
+                    meta["target_directory"]
+                        .as_str()
+                        .ok_or("missing target directory")?,
+                ),
+            )?,
         )
         .env("MF_CHECK_UNIT", "1")
         .args([
@@ -66,13 +105,7 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
     )
     .map_err(|e| e.to_string())?;
     let mut built = Artifacts::default();
-    let daemon = table
-        .rows
-        .iter()
-        .find(|row| row.members.iter().any(|m| m == "mf-daemon"))
-        .ok_or("no daemon row")?;
-    let mut targets = Vec::new();
-    let mut dependencies = BTreeSet::new();
+    let mut roles = InputRoles::default();
     let mut imports = Vec::new();
     for line in out.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
         let msg: Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
@@ -132,11 +165,15 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
             .ok_or_else(|| format!("{name}: missing dep-info for {files:?}"))?;
         let deps = std::fs::read_to_string(file.with_extension("d")).map_err(|e| e.to_string())?;
         let paths = inputs(root, &deps)?;
-        sources(&paths, name, table, meta)?;
+        sources(root, &paths, name, table, meta)?;
         if name == "mf-daemon" {
-            targets.push((msg["target"].clone(), paths));
-        } else if daemon.allowed.contains(name) {
-            dependencies.extend(paths);
+            built.daemon_inputs.extend(bind_roots(
+                root,
+                &msg["target"],
+                &paths,
+                table,
+                &mut roles,
+            )?);
         }
         for file in files
             .iter()
@@ -147,13 +184,6 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
                 .libs
                 .insert(name.replace('-', "_"), PathBuf::from(file));
         }
-    }
-    // Collect exports before resolving imports, irrespective of Cargo message order.
-    let macros = macro_names(dependencies)?;
-    for (unit, paths) in targets {
-        built
-            .daemon_inputs
-            .extend(bind_roots(root, &unit, &paths, table, &macros)?);
     }
     std::fs::write(
         target.join(format!("checked-imports-{profile}.txt")),
@@ -309,6 +339,7 @@ pub fn check(root: &Path, table: &Table, meta: &Value, target: &str) -> Result<(
                 let paths = inputs(root, std::str::from_utf8(&deps).map_err(|e| e.to_string())?)?;
                 for file in paths {
                     if file != entry
+                        && file != root.join("Cargo.lock")
                         && !file.starts_with(root.join(path))
                         && !(row.allowed.contains("mf_verify")
                             && file.starts_with(root.join("crates/mf-daemon/src/verify")))
@@ -412,7 +443,7 @@ fn bind_roots(
     target: &Value,
     paths: &[PathBuf],
     table: &Table,
-    macros: &BTreeSet<String>,
+    roles: &mut InputRoles,
 ) -> Result<BTreeSet<PathBuf>, String> {
     let daemon = root.join("crates/mf-daemon");
     let lib = daemon.join("src/lib.rs");
@@ -434,8 +465,12 @@ fn bind_roots(
     }
     let mut bound = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    let mut pending = vec![(src.clone(), src.parent().unwrap().to_owned())];
-    while let Some((file, dir)) = pending.pop() {
+    let mut declarations = Declarations::default();
+    declarations.modules.insert(Vec::new());
+    let mut invalid_call = None;
+    roles.record(&src, true)?;
+    let mut pending = vec![(src.clone(), src.parent().unwrap().to_owned(), Vec::new())];
+    while let Some((file, dir, scope)) = pending.pop() {
         if !seen.insert(file.clone()) {
             continue;
         }
@@ -450,7 +485,7 @@ fn bind_roots(
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let tokens = module_tokens(&text)?;
-        let mut dirs = vec![dir];
+        let mut dirs = vec![(dir, scope, true)];
         let mut attribute = None;
         let mut depth = 0;
         for (i, &token) in tokens.iter().enumerate() {
@@ -466,39 +501,93 @@ fn bind_roots(
                     rest[..rest.len().min(8)].join(" ")
                 )
             };
+            let (dir, scope, direct) = dirs.last().unwrap();
+            let name = ident(token);
+            if matches!(rest, [_, "!", "(" | "[" | "{", ..])
+                && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                && !matches!(
+                    token,
+                    "if" | "while"
+                        | "return"
+                        | "break"
+                        | "yield"
+                        | "match"
+                        | "in"
+                        | "as"
+                        | "let"
+                        | "else"
+                )
+                && (!toolchain_path(&tokens[..i]) || !listed(TOOLCHAIN_MACROS, name))
+            {
+                invalid_call.get_or_insert_with(|| {
+                    fail("expected a listed macro by bare name or std/core path")
+                });
+            }
+            let item = match rest {
+                ["extern", "crate", _, "as", alias, ..] => Some(*alias),
+                ["static", "mut", item, ..] => Some(*item),
+                [
+                    "fn" | "mod" | "const" | "static" | "struct" | "enum" | "type" | "trait"
+                    | "union",
+                    item,
+                    ..,
+                ] => Some(*item),
+                _ => None,
+            };
+            if item.is_some_and(|item| matches!(ident(item), "std" | "core")) {
+                return Err(fail("item shadows a toolchain macro path"));
+            }
             match token {
                 "[" | "(" | "{" => {
-                    if token == "[" && i > 0 && matches!(tokens[i - 1], "#" | "!") {
-                        attribute = Some(depth);
+                    if token == "["
+                        && (tokens[..i].ends_with(&["#"]) || tokens[..i].ends_with(&["#", "!"]))
+                    {
+                        attribute = Some((depth, i + 1));
                     }
                     if token == "{" {
-                        let mut next = dirs.last().unwrap().clone();
-                        if i >= 2 && tokens[i - 2] == "mod" {
-                            next.push(tokens[i - 1]);
+                        let mut next = dir.clone();
+                        let mut child = scope.clone();
+                        let module = i >= 2 && tokens[i - 2] == "mod";
+                        if module {
+                            let name = ident(tokens[i - 1]);
+                            next.push(name);
+                            child.push(name.to_owned());
                         }
-                        dirs.push(next);
+                        dirs.push((next, child, *direct && module));
                     }
                     depth += 1;
                 }
                 "]" | ")" | "}" => {
                     depth -= 1;
-                    if attribute == Some(depth) {
+                    if let Some((at, first)) = attribute
+                        && at == depth
+                    {
+                        check_attribute(&tokens[first..i]).map_err(fail)?;
                         attribute = None;
                     }
                     if token == "}" {
                         dirs.pop();
                     }
                 }
-                "macro_rules" if rest.get(1) == Some(&"!") => {
+                "fn" | "const" | "static" | "struct" | "enum" | "type" | "trait"
+                    if *direct && depth + 1 == dirs.len() =>
+                {
+                    if let Some(item) = item {
+                        let mut path = scope.clone();
+                        path.push(ident(item).to_owned());
+                        declarations.items.insert(path);
+                    }
+                }
+                _ if name == "macro_rules" && rest.get(1) == Some(&"!") => {
                     return Err(fail("macro_rules! is forbidden in daemon targets"));
                 }
                 "macro_use" if attribute.is_some() => {
                     return Err(fail("#[macro_use] is forbidden in daemon targets"));
                 }
                 "use" if rest.get(1) != Some(&"<") => {
-                    check_use(&rest[1..], macros).map_err(|e| fail(&e))?;
+                    check_use(&rest[1..], scope, &mut declarations).map_err(|e| fail(&e))?;
                 }
-                "path" if attribute.is_some() && rest.get(1) == Some(&"=") => {
+                _ if name == "path" && attribute.is_some() && rest.get(1) == Some(&"=") => {
                     if file != lib
                         || depth != 1
                         || i < 2
@@ -507,28 +596,43 @@ fn bind_roots(
                         return Err(fail("unapproved #[path]"));
                     }
                 }
-                "include" | "include_str" | "include_bytes" if rest.get(1) == Some(&"!") => {
+                _ if matches!(name, "include" | "include_str" | "include_bytes")
+                    && rest.get(1) == Some(&"!") =>
+                {
                     let literal = plain_path(rest).ok_or_else(|| {
                         fail("expected a plain string literal path without escapes or raw strings")
                     })?;
-                    if token != "include" {
-                        continue;
-                    }
-                    if let Ok(child) = file.parent().unwrap().join(literal).canonicalize()
-                        && paths.contains(&child)
-                    {
+                    if let Ok(child) = file.parent().unwrap().join(literal).canonicalize() {
+                        let rust = name == "include";
+                        if rust && child == root.join("Cargo.lock") {
+                            return Err(fail("Cargo.lock is data only"));
+                        }
+                        roles.record(&child, rust)?;
+                        if !rust || !paths.contains(&child) {
+                            continue;
+                        }
                         if restricted.values().flatten().any(|entry| entry == &child)
                             || child == lib
                         {
                             return Err(fail("include! cannot rebind a restricted module root"));
                         }
-                        pending.push((child.clone(), child.parent().unwrap().to_owned()));
+                        pending.push((
+                            child.clone(),
+                            child.parent().unwrap().to_owned(),
+                            scope.clone(),
+                        ));
                     }
                 }
                 "mod" => {
                     let Some(&name) = rest.get(1) else {
                         return Err(fail("unresolved module"));
                     };
+                    let name = ident(name);
+                    let mut module = scope.clone();
+                    module.push(name.to_owned());
+                    if *direct && depth + 1 == dirs.len() {
+                        declarations.modules.insert(module.clone());
+                    }
                     if let Some(entry) = restricted.get(name) {
                         if file != lib
                             || !library
@@ -561,12 +665,16 @@ fn bind_roots(
                         } else {
                             entry.with_extension("")
                         };
-                        pending.push((entry.clone(), dir));
+                        roles.record(entry, true)?;
+                        pending.push((entry.clone(), dir, module));
                     } else if rest.get(2) == Some(&";") {
-                        let base = dirs.last().unwrap().join(name);
+                        let base = dir.join(name);
                         for child in [base.with_extension("rs"), base.join("mod.rs")] {
-                            if paths.contains(&child) {
-                                pending.push((child, base.clone()));
+                            if let Ok(child) = child.canonicalize() {
+                                roles.record(&child, true)?;
+                                if paths.contains(&child) {
+                                    pending.push((child, base.clone(), module.clone()));
+                                }
                             }
                         }
                     }
@@ -574,6 +682,10 @@ fn bind_roots(
                 _ => {}
             }
         }
+    }
+    declarations.check()?;
+    if let Some(error) = invalid_call {
+        return Err(error);
     }
     if library {
         for name in restricted.keys().copied() {
@@ -628,69 +740,216 @@ offset_of option_env panic pattern_type pin place print println ready return_add
 selector simd_swizzle stringify thread_local todo trace_macros try type_ascribe
 unimplemented unreachable unwrap_binder vec wrap_binder write writeln";
 
-fn macro_names(files: BTreeSet<PathBuf>) -> Result<BTreeSet<String>, String> {
-    let mut names: BTreeSet<_> = TOOLCHAIN_MACROS
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
-    for file in files {
-        let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if !text.contains("macro_export") {
-            continue;
+const DERIVES: &str = "Debug Clone Copy PartialEq Eq PartialOrd Ord Hash Default";
+const ATTRIBUTES: &str = "
+allow automatically_derived cfg cfg_attr cold collapse_debuginfo crate_name crate_type default
+deny deprecated derive doc expect export_name forbid global_allocator ignore inline
+instruction_set link link_name link_ordinal link_section must_use no_implicit_prelude no_link
+no_main no_mangle no_std non_exhaustive panic_handler path recursion_limit repr should_panic
+target_feature test track_caller type_length_limit unsafe used warn windows_subsystem";
+
+fn ident(token: &str) -> &str {
+    token.strip_prefix("r#").unwrap_or(token)
+}
+
+// A leading :: is fine, but a longer path ending in ::std or ::core
+// can point at an unrelated module.
+fn toolchain_path(prefix: &[&str]) -> bool {
+    let [head @ .., ":", ":"] = prefix else {
+        return true;
+    };
+    let Some((owner, head)) = head.split_last() else {
+        return false;
+    };
+    if !matches!(ident(owner), "std" | "core") {
+        return false;
+    }
+    match head {
+        [.., parent, ":", ":"] => {
+            !parent.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                || matches!(
+                    *parent,
+                    "return" | "if" | "match" | "while" | "break" | "in"
+                )
         }
-        let tokens = module_tokens(text)?;
-        let mut export = false;
-        for (i, token) in tokens.iter().enumerate() {
-            match *token {
-                "macro_export" => export = true,
-                "macro_rules" if export => {
-                    if let ["macro_rules", "!", name, ..] = &tokens[i..] {
-                        names.insert((*name).to_owned());
-                    }
-                    export = false;
-                }
-                ";" | "{" | "}" => export = false,
-                _ => {}
+        _ => true,
+    }
+}
+
+fn listed(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|item| item == name)
+}
+
+// Split only at top-level commas. A cfg_attr condition can contain nested
+// predicates and each following attribute is subject to the same rules.
+fn check_attribute(tokens: &[&str]) -> Result<(), &'static str> {
+    let Some((name, args)) = tokens.split_first() else {
+        return Err("missing attribute");
+    };
+    let name = ident(name);
+    if !listed(ATTRIBUTES, name) || args.first() == Some(&":") {
+        return Err("unsupported macro or attribute");
+    }
+    if !matches!(name, "derive" | "cfg_attr" | "unsafe") {
+        return Ok(());
+    }
+    let ["(", args @ .., ")"] = args else {
+        return Err("expected attribute arguments");
+    };
+    let mut depth = 0;
+    let parts = args.split(|token| match *token {
+        "(" | "[" | "{" => {
+            depth += 1;
+            false
+        }
+        ")" | "]" | "}" => {
+            depth -= 1;
+            false
+        }
+        _ => *token == "," && depth == 0,
+    });
+    for part in parts
+        .skip(usize::from(name == "cfg_attr"))
+        .filter(|p| !p.is_empty())
+    {
+        if name == "derive" {
+            if !matches!(part, [item] if listed(DERIVES, ident(item))) {
+                return Err("expected a bare built-in derive");
             }
+        } else {
+            check_attribute(part)?;
         }
     }
-    Ok(names)
+    Ok(())
+}
+
+#[derive(Default)]
+struct InputRoles {
+    rust: BTreeSet<PathBuf>,
+    data: BTreeSet<PathBuf>,
+}
+
+impl InputRoles {
+    fn record(&mut self, path: &Path, rust: bool) -> Result<(), String> {
+        let (own, other) = if rust {
+            (&mut self.rust, &self.data)
+        } else {
+            (&mut self.data, &self.rust)
+        };
+        if other.contains(path) {
+            return Err(format!(
+                "file used as both Rust and data: {}",
+                path.display()
+            ));
+        }
+        own.insert(path.to_owned());
+        Ok(())
+    }
+}
+
+// Resolve only literal module declarations and directly declared items. Never
+// follow a use alias or infer macros from another crate's exported names.
+#[derive(Default)]
+struct Declarations {
+    modules: BTreeSet<Vec<String>>,
+    items: BTreeSet<Vec<String>>,
+    imports: Vec<(Vec<String>, String)>,
+}
+
+impl Declarations {
+    fn import(
+        &mut self,
+        scope: &[String],
+        path: &[&str],
+        alias: Option<&str>,
+    ) -> Result<(), String> {
+        let path = match path {
+            [prefix @ .., "self"] if !prefix.is_empty() => prefix,
+            _ => path,
+        };
+        let leaf = *path.last().ok_or("empty macro import")?;
+        let bound = alias.unwrap_or(leaf);
+        if matches!(bound, "std" | "core") {
+            return Err(format!("import shadows a toolchain macro path: {bound}"));
+        }
+        if listed("include include_str include_bytes", leaf)
+            || listed("include include_str include_bytes", bound)
+        {
+            return Err(format!(
+                "include macro import {} is not allowed",
+                path.join("::")
+            ));
+        }
+        if leaf != "*"
+            && (matches!(path, ["std" | "core", ..] | ["", "std" | "core", ..])
+                || ![TOOLCHAIN_MACROS, DERIVES, ATTRIBUTES]
+                    .iter()
+                    .any(|list| listed(list, bound)))
+        {
+            return Ok(());
+        }
+        let mut local = scope.to_vec();
+        let mut rest = path;
+        match rest {
+            ["crate", tail @ ..] => {
+                local.clear();
+                rest = tail;
+            }
+            ["self", tail @ ..] => rest = tail,
+            ["super", ..] => {
+                while let ["super", tail @ ..] = rest {
+                    local.pop().ok_or("macro import outside crate")?;
+                    rest = tail;
+                }
+            }
+            _ if leaf == "*" => {}
+            _ => return Err(format!("macro import {} is not allowed", path.join("::"))),
+        }
+        local.extend(rest.iter().map(|s| (*s).to_owned()));
+        self.imports.push((local, path.join("::")));
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), String> {
+        for (local, path) in &self.imports {
+            if let Some((leaf, module)) = local.split_last() {
+                if leaf == "*" {
+                    if !self.modules.contains(module) {
+                        return Err(format!("macro glob outside a declared module: {path}"));
+                    }
+                } else if !self.items.contains(local) {
+                    return Err(format!("macro import is not a direct local item: {path}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // Keep the prefix at each brace so aliases and nested use groups are checked
 // against the imported item, even when it is renamed to an unrelated name.
-fn check_use(tokens: &[&str], macros: &BTreeSet<String>) -> Result<(), String> {
+fn check_use(
+    tokens: &[&str],
+    scope: &[String],
+    declarations: &mut Declarations,
+) -> Result<(), String> {
     let mut path = Vec::new();
     let mut groups = Vec::new();
     let mut items = tokens.iter().copied();
     let mut closed_group = false;
+    let mut alias = None;
     while let Some(token) = items.next() {
         match token {
+            ":" if path.is_empty() => path.push(""),
             ":" => {}
             "as" => {
-                items.next();
+                alias = items.next().map(ident);
             }
             "{" => groups.push(path.len()),
             "," | "}" | ";" => {
                 let depth = groups.last().copied().unwrap_or(0);
                 if !closed_group && path.len() > depth {
-                    let leaf = match path.as_slice() {
-                        [.., parent, "self"] => *parent,
-                        [.., leaf] => *leaf,
-                        [] => unreachable!(),
-                    };
-                    if leaf == "*" && !matches!(path.first(), Some(&"super" | &"self" | &"crate")) {
-                        return Err(format!(
-                            "external glob may import macros: {}",
-                            path.join("::")
-                        ));
-                    }
-                    if macros.contains(leaf) {
-                        return Err(format!("macro import {} is not allowed", path.join("::")));
-                    }
+                    declarations.import(scope, &path, alias.take())?;
                 }
                 path.truncate(depth);
                 if token == "}" {
@@ -700,7 +959,7 @@ fn check_use(tokens: &[&str], macros: &BTreeSet<String>) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            _ => path.push(token),
+            _ => path.push(ident(token)),
         }
         closed_group = token == "}";
     }
@@ -780,17 +1039,19 @@ fn module_tokens(mut text: &str) -> Result<Vec<&str>, String> {
             c.len_utf8()
         };
         let (token, rest) = text.split_at(end);
-        tokens.push(if token.contains('"') {
-            token
-        } else {
-            token.strip_prefix("r#").unwrap_or(token)
-        });
+        tokens.push(token);
         text = rest;
     }
     Ok(tokens)
 }
 
-fn sources(paths: &[PathBuf], owner: &str, table: &Table, meta: &Value) -> Result<(), String> {
+fn sources(
+    root: &Path,
+    paths: &[PathBuf],
+    owner: &str,
+    table: &Table,
+    meta: &Value,
+) -> Result<(), String> {
     let packages = meta["packages"].as_array().unwrap();
     let row = table
         .rows
@@ -798,6 +1059,11 @@ fn sources(paths: &[PathBuf], owner: &str, table: &Table, meta: &Value) -> Resul
         .find(|r| r.members.iter().any(|m| m == owner))
         .ok_or("missing owner")?;
     for path in paths {
+        // The locked workspace graph is a reviewed build input. rustc rejects
+        // it as Rust, and the daemon binding walk checks inactive includes too.
+        if path == &root.join("Cargo.lock") {
+            continue;
+        }
         let source = packages
             .iter()
             .filter(|p| p["source"].is_null())
@@ -823,4 +1089,56 @@ fn sources(paths: &[PathBuf], owner: &str, table: &Table, meta: &Value) -> Resul
         }
     }
     Ok(())
+}
+
+#[test]
+fn daemon_toolchain_paths() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("macro-paths-{}", std::process::id()));
+    let src = root.join("crates/mf-daemon/src/main.rs");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, "").unwrap();
+    let root = root.canonicalize().unwrap();
+    let src = src.canonicalize().unwrap();
+    let unit = serde_json::json!({"src_path":src, "kind":["bin"]});
+    let table = Table::parse(include_str!("../edges.toml")).unwrap();
+    let mut failed = Vec::new();
+    for (code, ok) in [
+        ("std::thread_local! { static A: u8 = 0; }", true),
+        (
+            "fn f() { ::core::assert!(true); ::std::println!(); core::panic!() }",
+            true,
+        ),
+        ("mf_air::paste!();", false),
+        ("crate::x::format!();", false),
+        ("crate::std::format!();", false),
+        ("extern crate alloc as std;", false),
+        ("mod std {}", false),
+        ("r#macro_rules! format { () => {} }", false),
+        ("mod mf_air {} use ::mf_air::*;", false),
+        ("pub use ::std::fs::write;", true),
+        ("pub struct r#core;", false),
+        ("use mf_air as core;", false),
+        ("use mf_air::{self as std};", false),
+        (
+            "pub mod x { pub use std::fmt::format; } use self::x::format;",
+            false,
+        ),
+        ("pub mod x { pub fn format(){} } use self::x::format;", true),
+    ] {
+        std::fs::write(&src, code).unwrap();
+        let result = bind_roots(
+            &root,
+            &unit,
+            std::slice::from_ref(&src),
+            &table,
+            &mut InputRoles::default(),
+        );
+        if result.is_ok() != ok {
+            failed.push((code, result));
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
 }

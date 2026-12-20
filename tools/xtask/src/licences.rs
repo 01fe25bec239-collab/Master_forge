@@ -178,36 +178,88 @@ fn manifest_licence(name: &str, text: &str) -> Option<String> {
 }
 
 fn matches_notice(text: &str, licence: &str) -> bool {
-    let expected = normalize(licence);
-    if expected.is_empty() {
+    let Some(first) = lines(text).next() else {
         return false;
+    };
+    let title = normalize(first);
+    let id = normalize(licence);
+    if let Some((label, value)) = title.split_once(':') {
+        return label.trim() == "SPDX-LICENSE-IDENTIFIER" && value.trim() == id;
     }
-    // An explicit identifier takes precedence over a title or standard text.
-    let declared = declarations(text);
-    if !declared.is_empty() {
-        return declared.iter().any(|d| normalize(d) == expected);
+    matches!(
+        (id.as_str(), title.as_str()),
+        ("MIT", "MIT LICENSE" | "THE MIT LICENSE (MIT)")
+            | ("APACHE-2.0", "APACHE LICENSE" | "APACHE LICENSE 2.0")
+            | (
+                "BSD-2-CLAUSE",
+                "BSD 2-CLAUSE LICENSE" | "BSD 2-CLAUSE \"SIMPLIFIED\" LICENSE"
+            )
+            | (
+                "BSD-3-CLAUSE",
+                "BSD 3-CLAUSE LICENSE" | "BSD 3-CLAUSE \"NEW\" OR \"REVISED\" LICENSE"
+            )
+            | ("ZLIB", "ZLIB LICENSE" | "ZLIB/LIBPNG LICENSE")
+            | ("MIT-0", "MIT NO ATTRIBUTION")
+            | ("0BSD", "BSD ZERO CLAUSE LICENSE" | "ZERO-CLAUSE BSD")
+    )
+}
+
+fn lines(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.split([
+        '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}',
+    ])
+    .map(|s| s.trim_matches(preamble))
+    .filter(|s| !s.is_empty())
+}
+
+// Validate the entire expression even when an earlier alternative succeeds.
+// AND binds tighter than OR. A slash is the legacy spelling of OR.
+fn component_policy(
+    role: &str,
+    expression: &str,
+    notice: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    if role == "source" || expression.trim().is_empty() {
+        return policy(role, expression, true).map_err(str::to_owned);
     }
-    let body = normalize(text.trim_start_matches(preamble));
-    if body == expected || body.starts_with(&format!("{expected} LICENSE")) {
-        return true;
-    }
-    match expected.as_str() {
-        "MIT" => {
-            body.contains("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE")
-                && body.contains("THE ABOVE COPYRIGHT NOTICE")
+    let unsupported = || format!("unsupported licence expression {expression}");
+    let text = expression.replace('/', " OR ");
+    let mut words = text.split_whitespace();
+    let mut accepted = false;
+    let mut group = true;
+    let mut errors = Vec::new();
+    loop {
+        let id = words.next().ok_or_else(unsupported)?;
+        if !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+            || matches!(id.to_ascii_uppercase().as_str(), "AND" | "OR" | "WITH")
+        {
+            return Err(unsupported());
         }
-        "MIT-0" => body.contains("MIT NO ATTRIBUTION"),
-        "APACHE-2.0" => body.contains("APACHE LICENSE") && body.contains("VERSION 2.0"),
-        "BSD-2-CLAUSE" | "BSD-3-CLAUSE" => {
-            let clauses = if expected == "BSD-2-CLAUSE" { 2 } else { 3 };
-            body.contains(&format!("BSD {clauses}-CLAUSE"))
-                || (body.contains("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS")
-                    && body.contains("REDISTRIBUTIONS IN BINARY FORM")
-                    && (body.contains("NEITHER THE NAME") == (clauses == 3)))
+        if let Err(reason) = policy(role, id, true) {
+            group = false;
+            errors.push(reason.to_owned());
+        } else if role == "library" && !notice(id) {
+            group = false;
+            errors.push(format!(
+                "missing notice for {id} (supply the third-party licence notice)"
+            ));
         }
-        "ZLIB" => body.contains("THE ORIGIN OF THIS SOFTWARE MUST NOT BE MISREPRESENTED"),
-        "0BSD" => body.contains("ZERO-CLAUSE BSD") || body.contains("BSD ZERO CLAUSE"),
-        _ => false,
+        match words.next().map(str::to_ascii_uppercase).as_deref() {
+            Some("AND") => {}
+            Some("OR") => {
+                accepted |= group;
+                group = true;
+            }
+            None => break,
+            _ => return Err(unsupported()),
+        }
+    }
+    if accepted || group {
+        Ok(())
+    } else {
+        Err(errors.join(", "))
     }
 }
 
@@ -231,10 +283,7 @@ fn matching_notice(dir: &Path, root: &Path, licence: &str) -> bool {
 
 fn declarations(text: &str) -> Vec<String> {
     let mut licences = Vec::new();
-    let mut lines = text
-        .split([
-            '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}',
-        ])
+    let mut lines = lines(text)
         .map(|line| {
             line.trim_start_matches(|c| {
                 preamble(c) || matches!(c, '/' | '#' | '*' | ';' | '<' | '!' | '-')
@@ -363,15 +412,11 @@ fn scan_component(
             licences.push(component.map_or("", |(_, licence)| licence).to_owned());
         }
         for l in licences {
-            if let Err(e) = policy(role, &l, true) {
+            let root = component.map_or(dir, |(root, _)| root);
+            if let Err(e) = component_policy(role, &l, |id| {
+                notice_document(&path) || matching_notice(dir, root, id)
+            }) {
                 reasons.push(format!("{} ({l}): {e}", path.display()));
-            } else if role == "library"
-                && !matching_notice(dir, component.map_or(dir, |(root, _)| root), &l)
-            {
-                reasons.push(format!(
-                    "{}: missing notice for {l} (supply the third-party licence notice)",
-                    path.display()
-                ));
             }
         }
     }
@@ -897,4 +942,84 @@ fn bsd_vendor_licences() {
     }
     fs::remove_dir_all(root).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn first_notice_line() {
+    for text in [
+        "This component does not use the BSD 2-Clause license.",
+        "MIT License\nBSD 2-Clause License",
+        "MIT License\nSPDX-License-Identifier: BSD-2-Clause",
+        "BSD 2-Clause License for another component",
+    ] {
+        assert!(!matches_notice(text, "BSD-2-Clause"), "{text}");
+    }
+    for text in [
+        "\u{feff}  \r\n  bsd   2-Clause License\nSPDX-License-Identifier: Apache-2.0",
+        "\u{2028}\tSPDX-License-Identifier: BSD-2-Clause",
+    ] {
+        assert!(matches_notice(text, "BSD-2-Clause"), "{text}");
+    }
+}
+
+#[test]
+fn component_expressions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("dual-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("lib.rs"), "pub fn item(){}").unwrap();
+    let mut failed = Vec::new();
+    for (mit, apache) in [(true, true), (true, false), (false, true), (false, false)] {
+        for (present, source, dest) in [
+            (mit, "LICENSE-MIT", "LICENSE-MIT"),
+            (apache, "LICENSE", "LICENSE-APACHE"),
+        ] {
+            if present {
+                fs::copy(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../..")
+                        .join(source),
+                    root.join(dest),
+                )
+                .unwrap();
+            } else if root.join(dest).exists() {
+                fs::remove_file(root.join(dest)).unwrap();
+            }
+        }
+        for (expression, ok) in [
+            ("MIT OR Apache-2.0", mit || apache),
+            ("Apache-2.0 OR MIT", mit || apache),
+            ("MIT/Apache-2.0", mit || apache),
+            ("MIT AND Apache-2.0", mit && apache),
+            ("MIT OR GPL-3.0-only", mit),
+            ("MIT AND GPL-3.0-only", false),
+            ("MIT XOR Apache-2.0", false),
+            ("MIT WITH LLVM-exception", false),
+        ] {
+            fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nlicense='{expression}'"),
+            )
+            .unwrap();
+            let mut errors = Vec::new();
+            scan(&root, "library", &[], &mut errors).unwrap();
+            if errors.is_empty() != ok
+                || (expression.contains("XOR") || expression.contains("WITH"))
+                    && !errors.iter().any(|e| e.contains("unsupported"))
+            {
+                failed.push((expression, mit, apache));
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(
+        policy(
+            "library",
+            "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+            true
+        )
+        .is_ok()
+    );
 }
