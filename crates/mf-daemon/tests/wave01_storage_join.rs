@@ -6,7 +6,10 @@ mod support;
 use mf_air::{Arena, inspection};
 use mf_types::{
     Bytes, ObjectType,
-    segment::{SealRequest, SegmentError, SegmentStore, examples::*},
+    segment::{
+        SealRequest, SegmentError, SegmentStore,
+        examples::{Answer, Call, LIMIT, R1, R2, R3, SCRIPT, SEGMENT_ID_HEX, segment_id},
+    },
 };
 use support::{Fixture, LIMITS, open, sum};
 
