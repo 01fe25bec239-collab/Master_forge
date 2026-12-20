@@ -517,3 +517,48 @@ impl Ledger {
         Closed
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Open(u64, u64, Amounts),
+    Request(u64, Request),
+    Admit(u64, Key),
+    Settle(u64, Key, Posting),
+    Release(u64, Key, u64),
+    Stop(u64),
+    Close(u64),
+    Uncertain(u64),
+    Expire(u64, Key),
+}
+impl Ledger {
+    pub fn apply(&mut self, event: Event) -> Answer {
+        match event {
+            Event::Open(parent, n, l) => self.open(parent, n, l),
+            Event::Request(n, r) => self.admit_op(n, r),
+            Event::Admit(n, k) => self.admit(n, k),
+            Event::Settle(n, k, p) => self.settle(n, k, p),
+            Event::Release(n, k, w) => self.release(n, k, w),
+            Event::Stop(n) => self.stop(n),
+            Event::Close(n) => self.close(n),
+            Event::Uncertain(n) => self.mark_uncertain(n),
+            Event::Expire(n, k) => self.expire(n, k),
+        }
+    }
+    pub fn trace(
+        &mut self,
+        events: impl IntoIterator<Item = Event>,
+    ) -> Vec<(Answer, BTreeMap<u64, State>)> {
+        events
+            .into_iter()
+            .map(|e| {
+                (
+                    self.apply(e),
+                    self.nodes
+                        .iter()
+                        .map(|(&n, node)| (n, node.state.clone()))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+}
