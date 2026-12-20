@@ -41,7 +41,7 @@ fn external(op: &Op, args: &[&Type]) -> Result<(), Error> {
     {
         return Err(Error::Binding);
     }
-    if marker(&op.ty) {
+    if d.rule.trim_start().starts_with('(') || d.rule.contains("->") || marker(&op.ty) {
         let (input, result) = d
             .rule
             .strip_prefix('(')
@@ -56,10 +56,12 @@ fn external(op: &Op, args: &[&Type]) -> Result<(), Error> {
         if fields(input) != Some(args.len())
             || fields(result) != Some(n)
             || !args.iter().all(|a| word(a))
+            || (!marker(&op.ty) && !outputs(&op.ty).iter().all(word))
         {
             return Err(Error::Binding);
         }
-    } else if outputs(&op.ty).len() != n {
+    }
+    if !marker(&op.ty) && outputs(&op.ty).len() != n {
         return Err(Error::Binding);
     }
     Ok(())
@@ -127,7 +129,17 @@ impl AirBuilder {
         let valid = match name {
             "input" => simple && pure && args.is_empty() && !ty.contains_state(),
             "param" => simple && pure && args.is_empty(),
-            "const" | "weight" => simple && pure && args.is_empty() && value,
+            "const" | "weight" => {
+                if name == "const"
+                    && let Type::Tensor(p, _) | Type::Scalar(p) = ty
+                {
+                    let bits = p.requested.bits();
+                    if (bits < 32 && op.words[0] >> bits != 0) || (bits <= 32 && op.words[1] != 0) {
+                        return Err(Error::Invalid("literal does not fit its declared dtype"));
+                    }
+                }
+                simple && pure && args.is_empty() && value
+            }
             "state_in" => {
                 simple
                     && pure
@@ -176,7 +188,9 @@ impl AirBuilder {
                 simple
                     && pure
                     && value
-                    && matches!(args,[c,x,y] if x.compatible(ty) && y.compatible(ty) && (**c==Type::boolean() || c.compatible(ty)))
+                    && matches!(args,[c,x,y] if x.compatible(ty) && y.compatible(ty)
+                        && (**c==Type::boolean() || (word(c) && word(ty)
+                        && matches!(&self.rows[inputs[0]].kind,Kind::Op(mask) if matches!(mask.def.name.as_str(),"lt"|"ge")))))
             }
             "tuple" => {
                 simple
@@ -355,6 +369,7 @@ impl AirBuilder {
                         // list by one vector whose elements are represented as f32[1].
                         let n = y.len();
                         legacy
+                            && op.words == [0, 0]
                             && n > 0
                             && n < p.len()
                             && same(&p[..n], y.iter().copied())

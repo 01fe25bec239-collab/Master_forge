@@ -99,6 +99,74 @@ impl AirBuilder {
     }
 
     pub(crate) fn check_graph(&self) -> Result<(), Error> {
+        let graph = self.resolved_types()?;
+        graph.check_resolved_ports()?;
+        self.check_opaque()
+    }
+
+    // Collect the entire constraint set before checking any use. Specialize
+    // only the validation copy, preserving the original identity preimage.
+    pub(crate) fn resolved_types(&self) -> Result<std::borrow::Cow<'_, Self>, Error> {
+        let mut ranges = Ranges::new();
+        for row in &self.rows {
+            match &row.kind {
+                Kind::Region(params) => {
+                    for t in params {
+                        t.check(false, &mut ranges)?
+                    }
+                }
+                Kind::Op(op) => {
+                    op.ty.check(
+                        matches!(op.role, Role::State(_) | Role::Decay | Role::RuleState)
+                            || matches!(
+                                op.def.numerics,
+                                Numerics::Reduction(_) | Numerics::Softmax
+                            ),
+                        &mut ranges,
+                    )?;
+                    if let Some(Control::Scan { steps, .. }) = &op.control {
+                        Type::f32([steps.clone()]).check(false, &mut ranges)?
+                    }
+                    if let Some(boundary) = &op.opaque {
+                        for t in &boundary.inputs {
+                            t.check(false, &mut ranges)?
+                        }
+                    }
+                }
+            }
+        }
+        let pins: std::collections::BTreeMap<_, _> = ranges
+            .into_iter()
+            .filter_map(|(name, (lo, hi))| (lo == hi).then_some((name, lo)))
+            .collect();
+        if pins.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let mut resolved = self.clone();
+        for row in &mut resolved.rows {
+            match &mut row.kind {
+                Kind::Region(params) => {
+                    for t in params {
+                        t.specialize(&pins)?
+                    }
+                }
+                Kind::Op(op) => {
+                    op.ty.specialize(&pins)?;
+                    if let Some(Control::Scan { steps, .. }) = &mut op.control {
+                        steps.specialize(&pins)
+                    }
+                    if let Some(boundary) = &mut op.opaque {
+                        for t in &mut boundary.inputs {
+                            t.specialize(&pins)?
+                        }
+                    }
+                }
+            }
+        }
+        Ok(std::borrow::Cow::Owned(resolved))
+    }
+
+    fn check_resolved_ports(&self) -> Result<(), Error> {
         let mut defs = HashMap::new();
         let mut ranges = Ranges::new();
         for row in &self.rows {
@@ -116,11 +184,6 @@ impl AirBuilder {
                 if row.derivative.is_some() || row.regions != 0 {
                     return Err(Error::Invalid("regions may only yield values"));
                 }
-                if let Kind::Region(params) = &row.kind {
-                    for t in params {
-                        t.check(false, &mut ranges)?
-                    }
-                }
                 continue;
             };
             let d = &op.def;
@@ -132,17 +195,8 @@ impl AirBuilder {
             if let Some(old) = defs.insert((&d.name, d.version), d) {
                 old.check_registration(d)?
             }
-            op.ty.check(
-                matches!(op.role, Role::State(_) | Role::Decay | Role::RuleState)
-                    || matches!(d.numerics, Numerics::Reduction(_) | Numerics::Softmax),
-                &mut ranges,
-            )?;
-            if let Some(Control::Scan { steps, .. }) = &op.control {
-                Type::f32([steps.clone()]).check(false, &mut ranges)?;
-            }
             self.check_ports(row, op, &args, &mut ranges)?;
         }
-        self.check_opaque()?;
         self.trace(false)?;
         Ok(())
     }
@@ -163,6 +217,48 @@ impl Type {
             Type::Tuple(v) => v.iter().any(Type::contains_state),
             Type::Set(t) | Type::Dist(t) => t.contains_state(),
             _ => false,
+        }
+    }
+}
+
+impl Type {
+    fn specialize(&mut self, pins: &std::collections::BTreeMap<String, u32>) -> Result<(), Error> {
+        match self {
+            Self::Tuple(ts) => {
+                for t in ts {
+                    t.specialize(pins)?
+                }
+            }
+            Self::Tensor(_, dims) => {
+                for d in dims {
+                    d.specialize(pins)
+                }
+            }
+            Self::Set(t) | Self::Dist(t) | Self::State(t) => t.specialize(pins)?,
+            _ => (),
+        }
+        self.check(false, &mut Ranges::new())
+    }
+}
+impl Dim {
+    fn specialize(&mut self, pins: &std::collections::BTreeMap<String, u32>) {
+        match self {
+            Self::Var(n) => {
+                if let Some(value) = pins.get(n) {
+                    *self = Self::Lit(*value)
+                }
+            }
+            Self::Product(a, b) => {
+                if let (Some(&x), Some(&y)) = (pins.get(&a.name), pins.get(&b.name)) {
+                    *self = Self::Scale(i64::from(x), Box::new(Self::Lit(y)));
+                }
+            }
+            Self::Add(a, b) => {
+                a.specialize(pins);
+                b.specialize(pins)
+            }
+            Self::Scale(_, x) | Self::Mod(x, _) | Self::FloorDiv(x, _) => x.specialize(pins),
+            _ => (),
         }
     }
 }

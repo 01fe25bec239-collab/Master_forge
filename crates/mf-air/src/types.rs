@@ -267,8 +267,30 @@ impl Type {
 
 impl Dim {
     pub(crate) fn equivalent(&self, other: &Self) -> bool {
+        fn reduced(mut d: &Dim) -> &Dim {
+            loop {
+                d = match d {
+                    Dim::Scale(1, x) => x,
+                    Dim::FloorDiv(x, k) if k.get() == 1 => x,
+                    Dim::Add(x, y) if matches!(**y, Dim::Lit(0)) => x,
+                    Dim::Add(x, y) if matches!(**x, Dim::Lit(0)) => y,
+                    _ => return d,
+                }
+            }
+        }
+        let (a, b) = (reduced(self), reduced(other));
         let empty = Default::default();
-        self == other
-            || matches!((self.extent(&empty),other.extent(&empty)),(Ok(Some(a)),Ok(Some(b))) if a==b)
+        if a == b || matches!((a.extent(&empty),b.extent(&empty)),(Ok(Some(x)),Ok(Some(y))) if x==y)
+        {
+            return true;
+        }
+        match (a, b) {
+            (Self::Add(x, y), Self::Add(u, v)) => x.equivalent(u) && y.equivalent(v),
+            (Self::Scale(m, x), Self::Scale(n, y)) => m == n && x.equivalent(y),
+            (Self::FloorDiv(x, m), Self::FloorDiv(y, n)) | (Self::Mod(x, m), Self::Mod(y, n)) => {
+                m == n && x.equivalent(y)
+            }
+            _ => false,
+        }
     }
 }

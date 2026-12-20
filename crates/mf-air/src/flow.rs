@@ -2,22 +2,96 @@
 //! resource origin. Substitution at a call maps formal positions to actual
 //! fields, without expanding the call DAG. Edits also compare data sources.
 use crate::*;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 enum Source {
     Formal(usize, usize),
     Input(u32, usize),
-    State(String),
-    Slot(Role, String, u32),
+    State(Arc<str>),
+    // The two alternatives remain separate in the referenced conditional.
+    // Neither arm is an unconditional use of the other arm's key.
+    Choice(usize, usize),
 }
 #[derive(Clone, Default, Eq, PartialEq)]
-pub(crate) struct Field {
+struct Field {
     origin: Option<Source>,
     finished: bool,
-    deps: HashSet<Source>,
+    label: Option<Arc<str>>,
 }
 type Fields = Vec<Field>;
+
+// One entry per row, including zero-result slots. Keep ordered links instead
+// of copying the transitive set of inputs into every downstream field.
+pub(crate) struct Summary {
+    fields: Fields,
+    latest: Option<usize>,
+    predecessor: Option<usize>,
+    pub(crate) contract: [u8; 32],
+}
+
+// An ephemeral comparison within one edit. Never serialized or used as a
+// semantic identity. A plain data constant can change its payload.
+struct Local(blake3::Hasher);
+impl Hasher for Local {
+    fn write(&mut self, b: &[u8]) {
+        self.0.update(&(b.len() as u64).to_le_bytes());
+        self.0.update(b);
+    }
+    fn finish(&self) -> u64 {
+        u64::from_le_bytes(self.0.finalize().as_bytes()[..8].try_into().unwrap())
+    }
+}
+fn contract(row: &Row, prior: &[Summary]) -> [u8; 32] {
+    let mut h = Local(blake3::Hasher::new());
+    match &row.kind {
+        Kind::Region(params) => ("region", params.len()).hash(&mut h),
+        Kind::Op(op) => {
+            let name = op.def.name.as_str();
+            // Preserve the operation and instance of each slot, the predicate,
+            // ordered branches, loop transfer and projection/split positions.
+            let words = if name == "const" && op.role == Role::Value {
+                [0, 0]
+            } else {
+                op.words
+            };
+            (
+                "value",
+                name,
+                words,
+                &op.role,
+                &op.control,
+                op.def.external_outputs,
+            )
+                .hash(&mut h);
+            if op.external || op.role != Role::Value || op.def.effect != "pure" {
+                op.def.meaning().as_bytes().hash(&mut h);
+            }
+        }
+    }
+    (row.regions, row.links.len()).hash(&mut h);
+    for &j in &row.links {
+        prior[j].contract.hash(&mut h)
+    }
+    *h.0.finalize().as_bytes()
+}
+impl Field {
+    fn constrain(&mut self, label: &Arc<str>) -> Result<(), Error> {
+        if self.label.as_ref().is_some_and(|s| s != label)
+            || matches!(&self.origin,Some(Source::State(s)) if s!=label)
+        {
+            return Err(Error::Invalid(
+                "preserve the state role from its source through its terminal port",
+            ));
+        }
+        self.label = Some(label.clone());
+        Ok(())
+    }
+}
 impl Type {
     fn fields<'a>(&'a self, out: &mut Vec<&'a Type>) {
         if let Type::Tuple(ts) = self {
@@ -46,26 +120,20 @@ impl Type {
     }
 }
 
-fn substitute(fields: &[Field], args: &[usize], prior: &[Fields]) -> Result<Fields, Error> {
+fn substitute(yields: &[usize], args: &[usize], prior: &[Summary]) -> Result<Fields, Error> {
     let actual = |i: usize, k: usize| {
         args.get(i)
-            .and_then(|&arg| prior[arg].get(k))
+            .and_then(|&arg| prior[arg].fields.get(k))
             .ok_or(Error::Invalid("bind each formal field to an actual port"))
     };
-    let mut result = Vec::with_capacity(fields.len());
-    for field in fields {
-        let mut next = Field::default();
-        if let Some(Source::Formal(i, k)) = field.origin {
-            let value = actual(i, k)?;
-            next.origin = value.origin.clone();
-            next.finished = value.finished;
-        }
-        for dep in &field.deps {
-            if let Source::Formal(i, k) = *dep {
-                next.deps.extend(actual(i, k)?.deps.iter().cloned())
-            } else {
-                next.deps.insert(dep.clone());
-            }
+    let mut result = Vec::new();
+    for field in yields.iter().flat_map(|&j| &prior[j].fields) {
+        let mut next = match field.origin {
+            Some(Source::Formal(i, k)) => actual(i, k)?.clone(),
+            _ => field.clone(),
+        };
+        if let Some(label) = &field.label {
+            next.constrain(label)?
         }
         result.push(next)
     }
@@ -77,7 +145,7 @@ fn substitute(fields: &[Field], args: &[usize], prior: &[Fields]) -> Result<Fiel
 fn effect(
     op: &Op,
     args: &[usize],
-    prior: &[Fields],
+    prior: &[Summary],
     b: &AirBuilder,
     types: &[&Type],
     out: &mut [Field],
@@ -88,7 +156,9 @@ fn effect(
         b.value_type(j)?.fields(&mut ts);
         for (k, t) in ts.iter().enumerate() {
             if let Type::Token(name) = t
-                && incoming.insert(name.as_str(), &prior[j][k]).is_some()
+                && incoming
+                    .insert(name.as_str(), &prior[j].fields[k])
+                    .is_some()
             {
                 return Err(Error::Invalid("use one token chain per channel"));
             }
@@ -96,7 +166,14 @@ fn effect(
     }
     let mut declared = HashSet::new();
     for item in op.def.effect.split(',').map(str::trim) {
-        if item.starts_with("visible") {
+        if !item.starts_with("visible") {
+            match item {
+                "pure" if op.def.effect == "pure" => continue,
+                "may-fail" => continue,
+                "nondeterministic" | "replay=none" if op.opaque.is_some() => continue,
+                _ => return Err(Error::Invalid("unsupported effect descriptor")),
+            }
+        } else {
             let name = item
                 .strip_prefix("visible(")
                 .and_then(|s| s.strip_suffix(')'))
@@ -107,7 +184,7 @@ fn effect(
             }
         }
     }
-    if incoming.is_empty() && !matches!(op.def.effect.as_str(), "pure" | "explicit-key") {
+    if incoming.is_empty() && op.def.effect != "pure" {
         return Err(Error::Invalid("sequence the effect on a token"));
     }
     for (t, field) in types.iter().zip(out) {
@@ -126,9 +203,15 @@ fn effect(
 }
 
 impl AirBuilder {
-    fn trace_op(&self, row: &Row, op: &Op, prior: &[Fields], edit: bool) -> Result<Fields, Error> {
+    fn trace_op(&self, row: &Row, op: &Op, prior: &[Summary]) -> Result<Fields, Error> {
         let (children, args) = row.links.split_at(row.regions);
         let name = op.def.name.as_str();
+        if args
+            .iter()
+            .any(|&j| prior[j].fields.iter().any(|f| f.finished))
+        {
+            return Err(Error::Invalid("state_out may only reach the root yield"));
+        }
         let mut ts = vec![];
         op.ty.fields(&mut ts);
         let mut out = vec![Field::default(); ts.len()];
@@ -137,85 +220,73 @@ impl AirBuilder {
                 for (k, (t, field)) in ts.iter().zip(&mut out).enumerate() {
                     let source = match (&op.role, name) {
                         (_, "param") => Source::Formal(op.words[0] as usize, k),
-                        (Role::State(s), "state_in") => Source::State(s.clone()),
+                        (Role::State(s), "state_in") => Source::State(Arc::from(s.as_str())),
                         _ => Source::Input(op.words[0], k),
                     };
                     if t.tracked() {
                         field.origin = Some(source.clone())
-                    }
-                    if edit {
-                        field.deps.insert(source);
                     }
                 }
             }
             "tuple" => {
                 out = args
                     .iter()
-                    .flat_map(|&j| prior[j].iter().cloned())
+                    .flat_map(|&j| prior[j].fields.iter().cloned())
                     .collect()
             }
             "proj" => {
                 let port = op.words[0] as usize;
                 let start = match self.value_type(args[0])? {
                     Type::Tuple(fields) => fields[..port].iter().map(Type::width).sum(),
+                    // A declared legacy external has homogeneous, untracked
+                    // results. Port bounds were checked against its rule.
+                    _ if matches!(&self.rows[args[0]].kind, Kind::Op(src) if src.external) => 0,
                     _ => port,
                 };
                 out = prior[args[0]]
+                    .fields
                     .get(start..start + ts.len())
                     .ok_or(Error::Invalid("missing projected fields"))?
                     .to_vec();
             }
-            "call" => out = substitute(&prior[children[0]], args, prior)?,
+            "call" => out = substitute(&self.rows[children[0]].links, args, prior)?,
             "cond" => {
-                out = substitute(&prior[children[0]], &args[1..], prior)?;
-                let other = substitute(&prior[children[1]], &args[1..], prior)?;
-                for (field, alt) in out.iter_mut().zip(other) {
+                out = substitute(&self.rows[children[0]].links, &args[1..], prior)?;
+                let other = substitute(&self.rows[children[1]].links, &args[1..], prior)?;
+                for (k, (field, alt)) in out.iter_mut().zip(other).enumerate() {
                     if field.origin != alt.origin {
-                        return Err(Error::Invalid("match branch resource origins"));
+                        if !matches!(ts.get(k), Some(Type::Key(..))) {
+                            return Err(Error::Invalid("match branch resource origins"));
+                        }
+                        field.origin = Some(Source::Choice(prior.len(), k));
                     }
-                    field.deps.extend(alt.deps);
-                    field
-                        .deps
-                        .extend(prior[args[0]].iter().flat_map(|f| f.deps.iter().cloned()));
                 }
             }
             "scan" | "while" => {
                 let body = *children.last().unwrap();
-                out = substitute(&prior[body], args, prior)?;
+                out = substitute(&self.rows[body].links, args, prior)?;
                 let carry = match op.control {
                     Some(Control::Scan { carry, .. } | Control::While { carry, .. }) => carry,
                     _ => self.rows[body].links.len(),
                 };
                 for (result, initial) in out
                     .iter_mut()
-                    .zip(args[..carry].iter().flat_map(|&j| &prior[j]))
+                    .zip(args[..carry].iter().flat_map(|&j| &prior[j].fields))
                 {
-                    if result.origin != initial.origin {
+                    if result.origin != initial.origin
+                        && !matches!(result.origin, Some(Source::Choice(..)))
+                    {
                         return Err(Error::Invalid("preserve carry resource origins"));
-                    }
-                    result.deps.extend(initial.deps.iter().cloned());
-                }
-                if edit && name == "while" {
-                    let condition = substitute(&prior[children[0]], args, prior)?;
-                    for field in &mut out {
-                        field
-                            .deps
-                            .extend(condition.iter().flat_map(|f| f.deps.iter().cloned()))
                     }
                 }
             }
             "state_out" => {
-                let previous = &prior[args[0]][0];
-                if previous.finished || !matches!(previous.origin, Some(Source::State(_))) {
+                let previous = &prior[args[0]].fields[0];
+                if !matches!(previous.origin, Some(Source::State(_))) {
                     return Err(Error::Invalid("state_out needs an unfinished state_in"));
                 }
                 out[0] = previous.clone();
                 out[0].finished = true;
-                if edit {
-                    out[0]
-                        .deps
-                        .extend(prior[args[1]].iter().flat_map(|f| f.deps.iter().cloned()))
-                }
             }
             _ => {
                 if op.external || matches!(name, "emit" | "fault") {
@@ -223,80 +294,66 @@ impl AirBuilder {
                 }
                 if matches!(name, "rng_split" | "fold_in") {
                     for field in &mut out {
-                        field.origin = prior[args[0]][0].origin.clone()
+                        field.origin = prior[args[0]].fields[0].origin.clone()
                     }
-                }
-                if edit {
-                    for field in &mut out {
-                        field.deps.extend(
-                            args.iter()
-                                .flat_map(|&j| prior[j].iter())
-                                .flat_map(|f| f.deps.iter().cloned()),
-                        );
-                    }
-                }
-                if let Some(n) = op.def.external_outputs
-                    && n > 1
-                    && !matches!(op.ty, Type::Tuple(_))
-                {
-                    out.resize(n, out[0].clone())
                 }
             }
         }
-        for field in &mut out {
-            if let (Role::State(label), Some(Source::State(source))) = (&op.role, &field.origin)
-                && label != source
-            {
-                return Err(Error::Invalid(
-                    "preserve the state role from its source through its terminal port",
-                ));
-            }
-            if edit
-                && (op.role != Role::Value
-                    || op.external
-                    || op.def.effect != "pure"
-                    || op.control.is_some()
-                    || name == "weight")
-            {
-                field.deps.insert(Source::Slot(
-                    op.role.clone(),
-                    op.def.meaning().to_hex(),
-                    if name == "call" {
-                        op.words[1]
-                    } else {
-                        op.words[0]
-                    },
-                ));
+        if let Role::State(label) = &op.role {
+            let label: Arc<str> = Arc::from(label.as_str());
+            for (field, t) in out.iter_mut().zip(ts) {
+                if matches!(t, Type::State(_)) {
+                    field.constrain(&label)?
+                }
             }
         }
         Ok(out)
     }
 
-    pub(crate) fn trace(&self, edit: bool) -> Result<Vec<Fields>, Error> {
-        let mut prior: Vec<Fields> = Vec::with_capacity(self.rows.len());
+    pub(crate) fn trace(&self, edit: bool) -> Result<Vec<Summary>, Error> {
+        let mut prior: Vec<Summary> = Vec::with_capacity(self.rows.len());
         let mut tests = HashSet::new();
         let mut scans = HashSet::new();
-        for row in &self.rows {
-            let fields = match &row.kind {
-                Kind::Region(_) => row
-                    .links
-                    .iter()
-                    .flat_map(|&i| prior[i].iter().cloned())
-                    .collect(),
+        for (i, row) in self.rows.iter().enumerate() {
+            let (children, args) = row.links.split_at(row.regions);
+            let predecessor = args.iter().filter_map(|&j| prior[j].latest).max();
+            let (fields, mandatory) = match &row.kind {
+                Kind::Region(_) => {
+                    if i + 1 != self.rows.len()
+                        && row
+                            .links
+                            .iter()
+                            .any(|&j| prior[j].fields.iter().any(|f| f.finished))
+                    {
+                        return Err(Error::Invalid("state_out may only reach the root yield"));
+                    }
+                    // Keep yields as links. Repeating a large value at the
+                    // root must not multiply the summary by its width.
+                    (vec![], false)
+                }
                 Kind::Op(op) => {
                     match op.def.name.as_str() {
                         "scan" => {
-                            scans.insert(row.links[0]);
+                            scans.insert(children[0]);
                         }
                         "while" => {
-                            tests.insert(row.links[0]);
+                            tests.insert(children[0]);
                         }
                         _ => (),
                     }
-                    self.trace_op(row, op, &prior, edit)?
+                    let mandatory = !matches!(op.def.effect.as_str(), "pure" | "explicit-key")
+                        || children.iter().any(|&j| prior[j].latest.is_some());
+                    (self.trace_op(row, op, &prior)?, mandatory)
                 }
             };
-            prior.push(fields);
+            let latest = if mandatory { Some(i) } else { predecessor };
+            let contract = if edit { contract(row, &prior) } else { [0; 32] };
+            prior.push(Summary {
+                fields,
+                latest,
+                predecessor,
+                contract,
+            });
         }
         for (i, row) in self.rows.iter().enumerate() {
             let outer = i + 1 == self.rows.len();
@@ -318,7 +375,7 @@ impl AirBuilder {
         params: &[Type],
         outer: bool,
         predicate: bool,
-        prior: &[Fields],
+        prior: &[Summary],
     ) -> Result<(), Error> {
         let mut required = HashSet::new();
         let mut channels = HashSet::new();
@@ -379,7 +436,9 @@ impl AirBuilder {
             if !outer && matches!(name, "input" | "state_in") {
                 return Err(Error::Invalid("pass free values through region parameters"));
             }
-            if predicate && (op.ty.tracked() || op.def.effect != "pure") {
+            if predicate
+                && (op.ty.tracked() || op.def.effect != "pure" || prior[i].latest == Some(i))
+            {
                 return Err(Error::Invalid(
                     "predicates may only read unrestricted inputs",
                 ));
@@ -387,7 +446,7 @@ impl AirBuilder {
             if op.ty.tracked() && matches!(name, "input" | "param" | "state_in") {
                 let mut fields = vec![];
                 op.ty.fields(&mut fields);
-                for (ty, field) in fields.into_iter().zip(&prior[i]) {
+                for (ty, field) in fields.into_iter().zip(&prior[i].fields) {
                     if let Some(origin) = &field.origin {
                         if !sources.insert(origin.clone()) {
                             return Err(Error::Invalid("do not duplicate an affine input"));
@@ -403,6 +462,21 @@ impl AirBuilder {
                 work.push(j)
             }
         }
+        // The projection order is topological, never a sequencing edge on
+        // its own. Each mandatory occurrence must depend on its predecessor.
+        let mut effects: Vec<_> = seen
+            .iter()
+            .copied()
+            .filter(|&i| prior[i].latest == Some(i))
+            .collect();
+        effects.sort_unstable();
+        for pair in effects.windows(2) {
+            if prior[pair[1]].predecessor != Some(pair[0]) {
+                return Err(Error::Invalid(
+                    "sequence conflicting effects across channels",
+                ));
+            }
+        }
         for i in seen {
             for (k, t) in control::outputs(self.value_type(i)?).iter().enumerate() {
                 if t.required() && !uses.contains(&(i, k)) {
@@ -413,7 +487,7 @@ impl AirBuilder {
         for &j in yields {
             let mut types = vec![];
             self.value_type(j)?.fields(&mut types);
-            for (t, field) in types.into_iter().zip(&prior[j]) {
+            for (t, field) in types.into_iter().zip(&prior[j].fields) {
                 if t.required()
                     && (!field.origin.as_ref().is_some_and(|s| required.remove(s))
                         || (outer && t.contains_state() && !field.finished))

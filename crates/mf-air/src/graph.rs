@@ -423,7 +423,9 @@ impl Arena {
     ) -> Result<RootId, EditError> {
         new.0.depth_check()?;
         let source = self.read(root)?;
-        let _work = self.reserve(scratch(source.bytes().saturating_add(new.0.footprint())))?;
+        // Reserve both linear flow tables before cloning either graph.
+        let bytes = source.bytes().saturating_add(new.0.footprint());
+        let _work = self.reserve(scratch(bytes).saturating_add(bytes.saturating_mul(2)))?;
         let mut graph = source.graph();
         let mut at = graph.rows.len() - 1;
         let mut parents = Vec::new();
@@ -435,11 +437,17 @@ impl Arena {
                 .ok_or(Error::Invalid("edit path runs past a port"))?;
         }
         let insert = new.0.project(new.1)?;
-        match (&graph.rows[at].kind, &insert.rows.last().unwrap().kind) {
+        let original = graph.resolved_types()?;
+        let replacement = insert.resolved_types()?;
+        match (
+            &original.rows[at].kind,
+            &replacement.rows.last().unwrap().kind,
+        ) {
             (Kind::Op(a), Kind::Op(b)) if a.ty.compatible(&b.ty) && a.role == b.role => (),
             (Kind::Region(a), Kind::Region(b)) if crate::ports::same(a, b) => {
                 let target = insert.rows.len() - 1;
-                if !crate::ports::same(graph.signature(at)?.1, insert.signature(target)?.1) {
+                if !crate::ports::same(original.signature(at)?.1, replacement.signature(target)?.1)
+                {
                     return Err(Error::Invalid(
                         "match the region yields and information flow",
                     ));
@@ -447,7 +455,9 @@ impl Arena {
             }
             _ => return Err(Error::Invalid("match the replacement port type and role")),
         }
-        let before = graph.trace(true)?;
+        let before = original.trace(true)?;
+        drop(original);
+        drop(replacement);
         let offset = graph.rows.len();
         for mut r in insert.rows {
             for l in &mut r.links {
@@ -465,13 +475,13 @@ impl Arena {
         }
         let edited = graph.project_edit(at, &superseded)?;
         edited.check_graph()?;
-        let after = edited.trace(true)?;
+        let after = edited.resolved_types()?.trace(true)?;
         // Check every enclosing slot as well as the edited value. A region
         // yield edit must preserve the same formal mapping as a whole-region edit.
         let mut old = before.len() - 1;
         let mut next = after.len() - 1;
         for step in 0..=path.len() {
-            if before[old] != after[next] {
+            if before[old].contract != after[next].contract {
                 return Err(Error::Invalid(
                     "preserve positional dependencies and slot contracts",
                 ));

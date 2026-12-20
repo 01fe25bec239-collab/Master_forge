@@ -18,7 +18,20 @@ fn explicit_delay_carry_and_reset() {
         let mut next = Op::builtin("state_out", ty.clone(), 0);
         next.role = Role::State("cache".into());
         next.control = Some(Control::State { delay });
+        let mut b = b.clone();
         let r = b.op(next, &links);
+        if delay == 0 {
+            assert_eq!(
+                b.validate(r),
+                Err(Error::Invalid("feedback requires positive delay"))
+            )
+        }
+        if links.last() == Some(&bad) {
+            assert_eq!(
+                b.validate(r),
+                Err(Error::Invalid("match the reset shape to the state"))
+            )
+        }
         assert_eq!(Arena::default().intern(&b, r).is_ok(), valid);
         assert!(b.encode(r).is_err());
     }
