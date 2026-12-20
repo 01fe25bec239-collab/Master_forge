@@ -51,3 +51,42 @@ fn locked_packages() {
         "17641dd95dbe8ce988716b2d260055b629d4e45e228747461c88a9702be18421"
     );
 }
+
+#[test]
+fn frozen_library_bytes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files = [
+        (
+            "continuous.rs",
+            "ec0f0f55f2f47100136a5215e81944554677eadb5bc945ae6c75eafa23f5bf9f",
+        ),
+        (
+            "gate.rs",
+            "ff1680ae369580da8aeb848f17848375e569db0aad2fc338bf7afd342d81ed0b",
+        ),
+        (
+            "lib.rs",
+            "8bca96357520ac440f8cc31d6aac1c79d2a2b479ae0947abb88bdf6bb66adf29",
+        ),
+        (
+            "policy.rs",
+            "9a646d1ad0f843d5192bbebdf353dac319f103b05a70f3ba0cc8a3f7d1102489",
+        ),
+        (
+            "sampled.rs",
+            "da8f1c4b40260bfa3256d721c6c9789d9aa6c5e0534eb21bce5b96292cdcfdae",
+        ),
+        (
+            "select.rs",
+            "3ce5bbccd6785c0f3034f8f4c0530865ccee169ac2c9c74ec78139e07f802493",
+        ),
+        (
+            "wire.rs",
+            "4f5f04485d6cb65418be63337caa2192057135d559b4c91e1f6e77676d248d85",
+        ),
+    ];
+    for (name, expected) in files {
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(bytes)), expected, "{name}");
+    }
+}
