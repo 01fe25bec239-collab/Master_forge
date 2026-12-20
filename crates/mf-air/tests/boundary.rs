@@ -183,3 +183,31 @@ fn state_schema_floor() {
         spec(Some(DType::BF16)).state_spec_digest().unwrap()
     );
 }
+#[test]
+fn compare_equivalent_extents() {
+    let mut b = AirBuilder::new();
+    let left = b.op(
+        Op::builtin("input", Type::f32([Dim::Lit(3).floor_div(2).unwrap()]), 0),
+        &[],
+    );
+    let right = b.op(Op::builtin("input", t(), 1), &[]);
+    let n = b.op(Op::builtin("lt", Type::boolean(), 0), &[left, right]);
+    b.validate(n).unwrap();
+}
+
+#[test]
+fn raw_rows_reject_depth_before_ownership_transfer() {
+    let mut ty = t();
+    for _ in 0..128 {
+        ty = Type::Set(Box::new(ty));
+    }
+    let mut b = AirBuilder::new();
+    let r = b.push(Row {
+        kind: Kind::Region(vec![ty]),
+        regions: 0,
+        links: vec![],
+        derivative: None,
+    });
+    assert_eq!(b.validate(r), Err(Error::Limit));
+    assert!(b.rows().is_empty());
+}

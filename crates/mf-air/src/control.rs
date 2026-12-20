@@ -150,6 +150,7 @@ impl AirBuilder {
                             .iter()
                             .eq(args[*carry + 1..].iter().copied())
                         && !params[*carry + 1..].iter().any(Type::linear)
+                        && !params[*carry + 1..].iter().any(Type::contains_state)
                         && results[*carry..]
                             .iter()
                             .zip(&yields[*carry..])

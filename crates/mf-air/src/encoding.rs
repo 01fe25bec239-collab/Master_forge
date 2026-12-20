@@ -299,3 +299,6 @@ impl Definition {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod rebuilt;

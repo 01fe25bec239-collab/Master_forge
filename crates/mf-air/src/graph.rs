@@ -84,6 +84,21 @@ pub struct Row {
     pub regions: usize,
     pub derivative: Option<[u8; 32]>,
 }
+impl Row {
+    fn within_depth(&self) -> bool {
+        match &self.kind {
+            Kind::Region(ts) => ts.iter().all(|t| t.depth_check().is_ok()),
+            Kind::Op(op) => {
+                op.ty.depth_check().is_ok()
+                    && op
+                        .opaque
+                        .as_ref()
+                        .is_none_or(|o| o.inputs.iter().all(|t| t.depth_check().is_ok()))
+                    && !matches!(&op.control,Some(crate::Control::Scan{steps,..}) if steps.depth_check(1).is_err())
+            }
+        }
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AirBuilder {
     pub(crate) rows: Vec<Row>,
@@ -94,12 +109,19 @@ impl AirBuilder {
         Self::default()
     }
     pub fn push(&mut self, row: Row) -> usize {
-        if let Kind::Op(op) = &row.kind
-            && op.ty.depth_check().is_err()
-        {
+        if !row.within_depth() {
             self.over_depth = true;
-            if let Kind::Op(op) = row.kind {
-                op.ty.discard()
+            match row.kind {
+                Kind::Region(ts) => ts.into_iter().for_each(Type::discard),
+                Kind::Op(op) => {
+                    op.ty.discard();
+                    if let Some(o) = op.opaque {
+                        o.inputs.into_iter().for_each(Type::discard)
+                    }
+                    if let Some(crate::Control::Scan { steps, .. }) = op.control {
+                        Type::f32([steps]).discard()
+                    }
+                }
             }
             return usize::MAX;
         }
@@ -148,26 +170,6 @@ impl AirBuilder {
     pub(crate) fn depth_check(&self) -> Result<(), Error> {
         if self.over_depth {
             return Err(Error::Limit);
-        }
-        for r in &self.rows {
-            match &r.kind {
-                Kind::Region(ts) => {
-                    for t in ts {
-                        t.depth_check()?
-                    }
-                }
-                Kind::Op(op) => {
-                    op.ty.depth_check()?;
-                    if let Some(o) = &op.opaque {
-                        for t in &o.inputs {
-                            t.depth_check()?
-                        }
-                    }
-                    if let Some(crate::Control::Scan { steps, .. }) = &op.control {
-                        steps.depth_check(1)?
-                    }
-                }
-            }
         }
         Ok(())
     }

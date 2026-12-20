@@ -227,14 +227,21 @@ impl Type {
         Ok(())
     }
     pub(crate) fn compatible(&self, other: &Self) -> bool {
-        match (self,other){
-        (Self::Tensor(a,x),Self::Tensor(b,y)) if a==b && x.len()==y.len()=>x.iter().zip(y).all(|(l,r)|{
-            l==r || matches!((l.extent(&Default::default()),r.extent(&Default::default())),(Ok(Some(a)),Ok(Some(b))) if a==b)
-        }),
-        (Self::Tuple(x),Self::Tuple(y))=>x.len()==y.len() && x.iter().zip(y).all(|(l,r)|l.compatible(r)),
-        (Self::State(x),Self::State(y))=>x.compatible(y),
-        _=>self==other
-    }
+        match (self, other) {
+            (Self::Tensor(a, x), Self::Tensor(b, y)) if a == b && x.len() == y.len() => {
+                let empty = Default::default();
+                x.iter().zip(y).all(|(l, r)| {
+                    l == r
+                        || matches!((l.extent(&empty), r.extent(&empty)),
+                        (Ok(Some(a)), Ok(Some(b))) if a == b)
+                })
+            }
+            (Self::Tuple(x), Self::Tuple(y)) => {
+                x.len() == y.len() && x.iter().zip(y).all(|(l, r)| l.compatible(r))
+            }
+            (Self::State(x), Self::State(y)) => x.compatible(y),
+            _ => self == other,
+        }
     }
 }
 

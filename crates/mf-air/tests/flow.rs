@@ -300,3 +300,55 @@ fn derive_and_return_successor() {
     let root = b.region(&[], &[data, successor]);
     b.validate(root).unwrap();
 }
+#[test]
+fn no_state_from_generic_parameter() {
+    let mut b = AirBuilder::new();
+    let state = Type::State(Box::new(f()));
+    let mut arg = Op::builtin("param", state.clone(), 0);
+    arg.role = Role::State("memory".into());
+    let p = b.op(arg, &[]);
+    let reset = b.op(Op::builtin("const", f(), 0), &[]);
+    let mut next = Op::builtin("state_out", state.clone(), 0);
+    next.role = Role::State("memory".into());
+    next.control = Some(Control::State { delay: 1 });
+    let out = b.op(next, &[p, reset]);
+    let root = b.region(&[state], &[out]);
+    assert!(b.validate(root).is_err());
+}
+#[test]
+fn state_is_not_a_scan_invariant() {
+    let mut b = AirBuilder::new();
+    let state = Type::State(Box::new(f()));
+    let mut initial = Op::builtin("state_in", state.clone(), 0);
+    initial.role = Role::State("memory".into());
+    let s = b.op(initial, &[]);
+    let x = b.op(Op::builtin("input", f(), 0), &[]);
+    let xs = b.op(Op::builtin("input", Type::f32([Dim::Lit(2)]), 1), &[]);
+    let p = b.op(Op::builtin("param", f(), 0), &[]);
+    let body = b.region(&[f(), f(), state], &[p]);
+    let mut op = Op::builtin("scan", f(), 0);
+    op.control = Some(Control::Scan {
+        steps: Dim::Lit(2),
+        axis: 0,
+        carry: 1,
+        reverse: false,
+    });
+    let n = b.apply(op, &[body], &[x, xs, s]);
+    assert!(b.validate(n).is_err());
+}
+#[test]
+fn pure_fault_cannot_hide_unordered_failure() {
+    let mut b = AirBuilder::new();
+    let n = b.op(Op::builtin("fault", f(), 0), &[]);
+    assert!(b.validate(n).is_err());
+}
+#[test]
+fn fake_key_from_legacy_tuple_marker() {
+    let mut b = AirBuilder::new();
+    let mut op = Op::builtin("test.marker", Type::f32([Dim::Lit(u32::MAX)]), 0);
+    op.def.external_outputs = Some(1);
+    op.external = true;
+    let marker = b.op(op, &[]);
+    let n = b.op(Op::builtin("proj", key(), 0), &[marker]);
+    assert!(b.validate(n).is_err());
+}

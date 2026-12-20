@@ -107,6 +107,7 @@ impl AirBuilder {
     pub(crate) fn check_graph(&self) -> Result<(), Error> {
         let mut defs = HashMap::new();
         let mut conditions = HashSet::new();
+        let mut scans = HashSet::new();
         for (i, row) in self.rows.iter().enumerate() {
             let (children, operands) = row.links.split_at(row.regions);
             let mut args = vec![];
@@ -199,13 +200,13 @@ impl AirBuilder {
                     ("square" | "neg", []) => args.len() == 1 && args[0].compatible(&op.ty),
                     ("lt" | "ge", []) => {
                         args.len() == 2
-                            && args[0] == args[1]
-                            && (op.ty == Type::boolean() || &op.ty == args[0])
+                            && args[0].compatible(args[1])
+                            && (op.ty == Type::boolean() || op.ty.compatible(args[0]))
                     }
                     ("where", []) => {
                         args.len() == 3
-                            && args[1..] == [&op.ty, &op.ty]
-                            && (args[0] == &Type::boolean() || args[0] == &op.ty)
+                            && args[1..].iter().all(|t| t.compatible(&op.ty))
+                            && (args[0] == &Type::boolean() || args[0].compatible(&op.ty))
                     }
                     ("call", [r]) => {
                         let (p, y) = self.signature(*r)?;
@@ -219,6 +220,7 @@ impl AirBuilder {
                         p == q
                             && p.iter().eq(args.iter().copied())
                             && y == args
+                            && !args.iter().any(|a| a.linear())
                             && z.len() == 1
                             && op.ty == Type::f32([Dim::Lit(u32::MAX)])
                     }
@@ -226,19 +228,35 @@ impl AirBuilder {
                         let (p, y) = self.signature(*body)?;
                         p.len() == args.len()
                             && !y.is_empty()
+                            && !args.iter().any(|a| a.linear() || a.contains_state())
                             && args.starts_with(&y)
                             && op.ty == Type::f32([Dim::Lit(u32::MAX)])
                     }
                     ("call" | "while" | "scan" | "cond" | "state_out", _) => false,
                     ("tuple", []) => match &op.ty {
                         Type::Tuple(ts) => ts.iter().eq(args.iter().copied()),
-                        t => *t == Type::f32([Dim::Lit(u32::MAX)]),
+                        t => {
+                            *t == Type::f32([Dim::Lit(u32::MAX)])
+                                && !args.iter().any(|a| a.linear() || a.contains_state())
+                        }
                     },
                     ("proj", []) if args.len() == 1 => {
                         let port = op.words[0] as usize;
                         match args[0] {
                             Type::Tuple(ts) => ts.get(port) == Some(&op.ty),
-                            t if *t == Type::f32([Dim::Lit(u32::MAX)]) => {
+                            t if *t == Type::f32([Dim::Lit(u32::MAX)])
+                                && matches!(
+                                    op.ty,
+                                    Type::Tensor(
+                                        Precision {
+                                            requested: DType::F32,
+                                            floor: None,
+                                            unit: None
+                                        },
+                                        _
+                                    )
+                                ) =>
+                            {
                                 let producer = &self.rows[operands[0]];
                                 if producer.regions > 0 {
                                     let body = producer.links[producer.regions - 1];
@@ -263,6 +281,11 @@ impl AirBuilder {
                     ));
                 }
             }
+            if let Some(Control::Scan { .. }) = op.control
+                && let [body] = children
+            {
+                scans.insert(*body);
+            }
             if let Some(Control::While { .. }) = op.control
                 && let Some(&test) = children.first()
             {
@@ -279,6 +302,9 @@ impl AirBuilder {
                 if name != d.name {
                     return Err(Error::Invalid("match the declared control operation"));
                 }
+            }
+            if d.name == "fault" && matches!(d.effect.as_str(), "pure" | "explicit-key") {
+                return Err(Error::Invalid("declare and sequence a failing operation"));
             }
             if d.name == "emit" && !d.effect.starts_with("visible(") {
                 return Err(Error::Invalid("declare the visible effect channel"));
@@ -314,6 +340,9 @@ impl AirBuilder {
         }
         for (i, r) in self.rows.iter().enumerate() {
             if let Kind::Region(params) = &r.kind {
+                if !scans.contains(&i) && params.iter().any(Type::contains_state) {
+                    return Err(Error::Invalid("state parameters require a scan carry"));
+                }
                 self.check_scope(
                     &r.links,
                     params,
@@ -432,7 +461,7 @@ impl Type {
             _ => false,
         }
     }
-    fn contains_state(&self) -> bool {
+    pub(crate) fn contains_state(&self) -> bool {
         match self {
             Type::State(_) => true,
             Type::Tuple(v) => v.iter().any(Type::contains_state),
