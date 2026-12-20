@@ -31,7 +31,7 @@ fn gamma(random: &mut Random, shape: f64) -> f64 {
 fn stream(index: usize) -> (Option<usize>, u64) {
     let case = index / 1000;
     let mut random = Random(20261219 + index as u64);
-    let d = if case % 2 == 0 { -0.02 } else { 0.05 };
+    let d = if case.is_multiple_of(2) { -0.02 } else { 0.05 };
     let mean = (d + 1.) / 2.;
     let sd = if case < 2 { 0.1 } else { 0.6 };
     let concentration = 4. * mean * (1. - mean) / (sd * sd) - 1.;

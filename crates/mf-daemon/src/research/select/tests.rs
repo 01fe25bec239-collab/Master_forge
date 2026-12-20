@@ -201,3 +201,75 @@ fn completed_only_and_directional_ranking() {
     assert_eq!(result.decisions[7].reason, Reason::Promote);
     assert_eq!(result.decisions[6].reason, Reason::Promote);
 }
+
+#[test]
+fn repeated_lease_and_resampling_keep_identical_bytes() {
+    use super::super::stats::{Resampling, paired, rank_intervals};
+    fn replay(index: u64) -> Vec<u8> {
+        let mut request = lease();
+        request.seed = 20261219 + index;
+        let data = candidates();
+        let selected = select(&data, &request).unwrap();
+        let rows: Vec<_> = data
+            .iter()
+            .map(|c| {
+                (
+                    Value {
+                        unit: Unit::Count,
+                        amount: (c.id % 4) as f64,
+                    },
+                    Value {
+                        unit: Unit::Count,
+                        amount: (c.id % 7) as f64,
+                    },
+                )
+            })
+            .collect();
+        let plan = Resampling {
+            seed: request.seed,
+            draws: 64,
+            confidence: 0.95,
+        };
+        let (rho, tau) = rank_intervals(&rows, plan).unwrap();
+        let effect = paired(&rows, plan).unwrap();
+        let graph = Design::new(vec![0, 1, 1, 2], vec![(0, 1), (1, 3), (0, 2), (2, 3)]).unwrap();
+        let Canonical::Decided(mut bytes) = canonical(&graph) else {
+            panic!("undecided")
+        };
+        bytes.extend(format!("{:?}{selected:?}", same(&graph, &graph)).bytes());
+        for interval in [rho, tau, effect] {
+            for x in [interval.estimate, interval.low, interval.high] {
+                bytes.extend(x.to_bits().to_be_bytes());
+            }
+            bytes.extend(interval.valid.to_be_bytes());
+        }
+        bytes
+    }
+    let serial: Vec<_> = (0..32).map(replay).collect();
+    let parallel: Vec<_> = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (0..4)
+            .map(|worker| {
+                scope.spawn(move || {
+                    (8 * worker..8 * (worker + 1))
+                        .map(replay)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        tasks.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(serial, parallel);
+}
+
+#[test]
+fn known_seed() {
+    let mut random = Random(803);
+    assert_eq!(
+        [random.next(), random.next(), random.next()],
+        [
+            17465752242320291575,
+            15916674842832395850,
+            13893813846327530130
+        ]
+    );
+}

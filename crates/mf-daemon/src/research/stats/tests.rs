@@ -315,3 +315,20 @@ fn refused_sequence_stays_stopped() {
         Decision::Stop(_)
     ));
 }
+
+#[test]
+fn fixed_draw_order() {
+    let pairs = [-1., 2., 3., 8.].map(|v| (val(v), val(0.)));
+    let bounds = paired(
+        &pairs,
+        Resampling {
+            seed: 803,
+            draws: 21,
+            confidence: 0.95,
+        },
+    )
+    .unwrap();
+    assert_eq!(bounds.estimate, 3.);
+    assert!((bounds.low - 0.75).abs() < 1e-14);
+    assert!((bounds.high - 5.25).abs() < 1e-14);
+}
