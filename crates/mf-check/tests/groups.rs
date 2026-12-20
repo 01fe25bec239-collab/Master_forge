@@ -665,7 +665,7 @@ fn native_token_ids_and_disputed_snapshots_reach_the_fold() {
     let next = check(&x, &y, &p, &work(), &ctx()).unwrap();
     assert_eq!(consume(&same, same.required()).status(), "Pass");
     assert_eq!(consume(&next, next.required()).status(), "Fail");
-    assert_eq!(next[0].view().witness(), Some("case"));
+    assert_ne!(next[0].view().witness().unwrap(), run().input);
     assert_ne!(
         next[0].view().discrete_snapshot(),
         same[0].view().discrete_snapshot()
@@ -1311,4 +1311,93 @@ fn rational_target_separates_one_tenth_from_binary64() {
         Evidence::new(run(), "a"),
     );
     assert_eq!(g[0].view().status(), "EmpiricallyValidated");
+}
+
+#[test]
+fn replay_witness_names_the_replay_and_only_a_refutation() {
+    let (mut c, mut e) = with_bound(1.);
+    e.witness = None;
+    e.schedule = Some(Replay {
+        id: "schedule".into(),
+        words: tensor(1.),
+    });
+    let g = one(c.clone(), 1., 2., e.clone());
+    assert_eq!(g[0].view().witness(), Some("schedule"));
+    assert_eq!(g[1].view().witness(), None);
+    c.checks.pop();
+    let g = one(c, 1., 1., e);
+    assert_eq!(g[0].view().witness(), None);
+    let g = attention_group(true);
+    assert_eq!(g[0].view().witness(), None);
+    assert_eq!(g[1].view().witness(), Some("observed"));
+    let p = Policy::new("v", 1, vec![target("a")]).unwrap();
+    let structural = check(
+        &[obs("a", 1.)],
+        &[obs("a", f64::INFINITY)],
+        &p,
+        &work(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_ne!(structural[0].view().witness().unwrap(), run().input);
+}
+
+#[test]
+fn dispositions_and_witness_survive_delivery() {
+    let g = attention_group(true);
+    for r in g.iter() {
+        let d = r.view().evidence();
+        assert_eq!(d.replay, Disposition::Pass);
+        assert_eq!(d.bound, Disposition::Missing);
+        assert_eq!(d.screen_w1, Disposition::Fail);
+        assert_eq!(d.screen_w2, Disposition::Fail);
+        assert_eq!(d.target, Disposition::NotRequested);
+    }
+    let decision = consume(&g, g.required());
+    let member = decision.requirements()[1].members().next().unwrap();
+    assert_eq!(member.evidence(), g[1].view().evidence());
+    let record = member.witness_record().unwrap();
+    assert_eq!(record.input, "case");
+    assert_eq!(record.output_index, 0);
+    assert_eq!(record.id, "observed");
+    assert!(matches!(record.observed, Data::Native { .. }));
+    assert!(g[0].view().witness_record().is_none());
+
+    let (mut c, e) = with_bound(0.5);
+    c.checks.push(Check::AccuracyTarget {
+        metric: Metric::AbsoluteL2,
+        threshold: 1.,
+        units: "units".into(),
+    });
+    let g = one(c, 1., 2., e);
+    let d = g[0].view().evidence();
+    assert_eq!(d.replay, Disposition::Missing);
+    assert_eq!(d.bound, Disposition::Fail);
+    assert_eq!(d.target, Disposition::Pass);
+    assert_eq!(d.screen_w1, Disposition::NotRequested);
+    assert_eq!(d.screen_w2, Disposition::NotRequested);
+    assert_eq!(g[0].view().witness(), Some("witness"));
+    assert_eq!(g[2].view().witness(), None);
+}
+
+#[test]
+fn replay_bound_warning_survives_schedule_only_delivery() {
+    let (mut c, mut e) = with_bound(0.5);
+    c.checks.pop();
+    e.schedule = Some(Replay {
+        id: "schedule".into(),
+        words: tensor(2.),
+    });
+    let g = one(c, 1., 2., e);
+    assert_eq!(g[0].view().reason(), "ExactReplay");
+    assert_eq!(g[0].view().status(), "Proven");
+    assert_eq!(g.warnings().len(), 1);
+    assert_eq!(g[0].warning(), Some(g.warnings()[0].as_str()));
+    let d = consume(&g, g.required());
+    assert_eq!(d.status(), "Pass");
+    assert_eq!(
+        d.requirements()[0].members().next().unwrap().warning(),
+        g[0].warning()
+    );
+    assert_eq!(g[0].view().witness(), None);
 }

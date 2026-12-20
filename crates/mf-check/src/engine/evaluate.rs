@@ -186,18 +186,60 @@ pub(super) struct Comparison<'a> {
     pub candidate: &'a Data,
     pub evidence: &'a Evidence,
     pub work: &'a Workload,
-    pub run: &'a Run,
+}
+
+fn oracle(run: Option<policy::Run>) -> Disposition {
+    match run {
+        None => Disposition::Missing,
+        Some(r) if !r.in_scope => Disposition::OutOfScope,
+        Some(r) if r.passes => Disposition::Pass,
+        Some(_) => Disposition::Fail,
+    }
+}
+
+fn disposition(local: &Local) -> Disposition {
+    match local.status {
+        "Proven" | "EmpiricallyValidated" => Disposition::Pass,
+        "Disproven" => Disposition::Fail,
+        _ if local.reason == "MissingRequiredEvidence" => Disposition::Missing,
+        _ => Disposition::Inconclusive,
+    }
+}
+
+impl Dispositions {
+    fn requested(checks: &[Check]) -> Self {
+        let mut d = Self::default();
+        for check in checks {
+            match check {
+                Check::ScheduleConformance { .. } => {
+                    d.replay = Disposition::NotEvaluated;
+                    d.bound = Disposition::NotEvaluated;
+                }
+                Check::WithinCertifiedBound => d.bound = Disposition::NotEvaluated,
+                Check::EmpiricalScreen { joint, .. } => {
+                    d.screen_w1 = Disposition::NotEvaluated;
+                    if *joint {
+                        d.screen_w2 = Disposition::NotEvaluated;
+                    }
+                }
+                Check::AccuracyTarget { .. } | Check::RationalAccuracyTarget { .. } => {
+                    d.target = Disposition::NotEvaluated
+                }
+            }
+        }
+        d
+    }
 }
 
 impl Comparison<'_> {
-    pub fn locals(&self, row: &V) -> (Vec<c::Outcome>, bool) {
+    pub fn locals(&self, row: &V, root: &str) -> (Vec<c::Outcome>, Dispositions, bool) {
         let Self {
             spec,
             evidence: e,
             work,
-            run,
             ..
         } = self;
+        let mut dispositions = Dispositions::requested(&spec.checks);
         // Observation::emit owns the frozen structural override. Do not
         // evaluate a metric or read optional evidence before this point.
         let active = match c::validate(row) {
@@ -217,11 +259,15 @@ impl Comparison<'_> {
                         branch: "1",
                     },
                 };
+                // Observation::emit independently repeats the structural
+                // check on the committed group. Reference that exact replay.
+                let structural = format!("{}:{}", spec.name, root);
                 return (
                     spec.checks
                         .iter()
-                        .map(|q| emit_local(local.clone(), q, Some(&run.input)))
+                        .map(|q| emit_local(local.clone(), q, Some(&structural)))
                         .collect(),
+                    dispositions,
                     false,
                 );
             }
@@ -233,6 +279,9 @@ impl Comparison<'_> {
             .filter(|r| !r.id.is_empty() && active.exact(&binding::raw(&r.words)))
             .map(|r| r.id.as_str());
         let bound = pairs.bound(work, spec.bound_id.as_deref(), e, witness);
+        if dispositions.bound != Disposition::NotRequested {
+            dispositions.bound = disposition(&bound);
+        }
         let mut warning = false;
         let norms = std::cell::OnceCell::new();
         let norms = || norms.get_or_init(|| active.norms());
@@ -247,9 +296,14 @@ impl Comparison<'_> {
                         .filter(|r| r.id == *schedule)
                         .map(|r| active.exact(&binding::raw(&r.words)));
                     warning = replay == Some(true) && bound.status == "Disproven";
-                    if replay == Some(false) {
-                        source = Some(&run.input)
-                    }
+                    dispositions.replay = match replay {
+                        Some(true) => Disposition::Pass,
+                        Some(false) => {
+                            source = Some(schedule.as_str());
+                            Disposition::Fail
+                        }
+                        None => Disposition::Missing,
+                    };
                     policy::schedule(replay, &bound)
                 }
                 Check::WithinCertifiedBound => bound.clone(),
@@ -285,6 +339,10 @@ impl Comparison<'_> {
                         .as_ref()
                         .filter(|_| *joint)
                         .and_then(|m| pairs.magnitude(work, m));
+                    dispositions.screen_w1 = oracle(first);
+                    if *joint {
+                        dispositions.screen_w2 = oracle(second);
+                    }
                     norms().screen(
                         &scope::workload_key(work).w,
                         *joint,
@@ -294,9 +352,15 @@ impl Comparison<'_> {
                     )
                 }
             };
+            if matches!(
+                check,
+                Check::AccuracyTarget { .. } | Check::RationalAccuracyTarget { .. }
+            ) {
+                dispositions.target = disposition(&local);
+            }
             results.push(emit_local(local, check, source));
         }
-        (results, warning)
+        (results, dispositions, warning)
     }
 }
 

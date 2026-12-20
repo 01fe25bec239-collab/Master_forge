@@ -353,3 +353,38 @@ impl std::ops::Deref for Group {
         self.receipts()
     }
 }
+
+/// The disposition of one evidence source, before combining the oracles.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Disposition {
+    #[default]
+    NotRequested,
+    NotEvaluated,
+    Missing,
+    OutOfScope,
+    Inconclusive,
+    Pass,
+    Fail,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Dispositions {
+    pub replay: Disposition,
+    pub bound: Disposition,
+    pub screen_w1: Disposition,
+    pub screen_w2: Disposition,
+    pub target: Disposition,
+}
+
+/// A refutation's replay inputs and the declared criterion, including its
+/// threshold or bound identity. The index is in the ordered output group.
+#[derive(Clone, Debug)]
+pub struct WitnessRecord {
+    pub id: String,
+    pub input: String,
+    pub output_index: usize,
+    pub observed: Data,
+    pub reference: Data,
+    pub criterion: Output,
+    pub evidence: Evidence,
+}

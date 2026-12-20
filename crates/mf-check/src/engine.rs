@@ -8,18 +8,25 @@ fn discrete(
     candidate: &[u8],
     records: &[&[u8]],
     key: &gate::Key,
-    witness: &str,
 ) -> gate::Receipt {
     let check = Checks::parse(&[&spec.check]).expect("frozen discrete kind");
     let plan = Plan::new(check, records, Registry::Production);
     let r = Document::new(reference);
-    let evaluated = plan
-        .bind(&Document::new(&spec.declaration), &r)
-        .evaluate(&Document::new(candidate));
-    evaluated
-        .receipts(key, &spec.name, |_| witness.into())
+    let bound = plan.bind(&Document::new(&spec.declaration), &r);
+    let y = Document::new(candidate);
+    let evaluated = bound.evaluate(&y);
+    let mut receipt = evaluated
+        .receipts(key, &spec.name, |_| Default::default())
         .pop()
-        .expect("one discrete check")
+        .expect("one discrete check");
+    if receipt.status == "Fail" {
+        // Replay the native comparison on its own bound documents. Both
+        // halves of the snapshot identify the evidence behind the failure.
+        assert_eq!(evaluated, bound.evaluate(&y));
+        let (shared, own) = receipt.record.as_ref().expect("discrete snapshot");
+        receipt.witness_ref = format!("{}:{}:{}", receipt.o, shared, own[0].1).into();
+    }
+    receipt
 }
 
 #[cfg(test)]
@@ -44,7 +51,6 @@ mod tests {
             b"bad",
             &[b""],
             &key,
-            "input",
         );
         assert_eq!(r.status, "Inconclusive");
         assert_eq!(r.reason, "InvalidPolicy(declaration)");
@@ -104,19 +110,38 @@ fn exact_accuracy(norms: &c::Norms, metric: &str, exact: Option<V>, replayed: bo
 /// }
 /// ```
 #[derive(Clone, Debug)]
-pub struct NumericReceipt(gate::Receipt);
+pub struct NumericReceipt(gate::Receipt, Details);
+
+#[derive(Clone, Debug, Default)]
+struct Details {
+    evidence: Dispositions,
+    witness: Option<std::sync::Arc<WitnessRecord>>,
+    warning: Option<String>,
+}
 
 impl NumericReceipt {
     pub fn view(&self) -> ReceiptView<'_> {
-        ReceiptView(&self.0)
+        ReceiptView(&self.0, &self.1)
+    }
+    pub fn warning(&self) -> Option<&str> {
+        self.1.warning.as_deref()
     }
 }
 
 /// Read-only access to an original member, including its full snapshot.
 #[derive(Clone, Copy, Debug)]
-pub struct ReceiptView<'a>(&'a gate::Receipt);
+pub struct ReceiptView<'a>(&'a gate::Receipt, &'a Details);
 
 impl<'a> ReceiptView<'a> {
+    pub fn evidence(self) -> Dispositions {
+        self.1.evidence
+    }
+    pub fn warning(self) -> Option<&'a str> {
+        self.1.warning.as_deref()
+    }
+    pub fn witness_record(self) -> Option<&'a WitnessRecord> {
+        self.1.witness.as_deref()
+    }
     pub fn policy(self) -> (&'a str, u64) {
         let pi = &self.0.key.pi;
         (
@@ -210,16 +235,16 @@ impl Requirements {
 
 /// Individual requirement result, in policy order. Members retain duplicates.
 #[derive(Debug)]
-pub struct RequirementDecision<'a>(gate::Decision<'a>);
+pub struct RequirementDecision<'a>(gate::Vote, Vec<ReceiptView<'a>>);
 impl<'a> RequirementDecision<'a> {
     pub fn status(&self) -> &'static str {
-        self.0.vote.0
+        self.0.0
     }
     pub fn reason(&self) -> &str {
-        &self.0.vote.1
+        &self.0.1
     }
     pub fn members(&self) -> impl Iterator<Item = ReceiptView<'a>> + '_ {
-        self.0.members.iter().copied().map(ReceiptView)
+        self.1.iter().copied()
     }
 }
 
@@ -246,9 +271,26 @@ impl<'a> Decision<'a> {
 pub fn consume<'a>(receipts: &'a [NumericReceipt], required: &Requirements) -> Decision<'a> {
     let delivered: Vec<_> = receipts.iter().map(|r| &r.0).collect();
     let (status, items) = gate::consume(&delivered, &required.items, &required.outputs);
+    // The evaluator returns references to the original members. Join by
+    // identity so duplicate or conflicting receipts keep their own records.
+    let views: BTreeMap<_, _> = receipts
+        .iter()
+        .map(|r| (std::ptr::from_ref(&r.0), r.view()))
+        .collect();
+    let requirements = items
+        .into_iter()
+        .map(|d| {
+            let members = d
+                .members
+                .into_iter()
+                .map(|r| views[&std::ptr::from_ref(r)])
+                .collect();
+            RequirementDecision(d.vote, members)
+        })
+        .collect();
     Decision {
         status,
-        requirements: items.into_iter().map(RequirementDecision).collect(),
+        requirements,
     }
 }
 
@@ -338,10 +380,31 @@ pub fn check(
     };
     let mut receipts = vec![];
     let mut warnings = vec![];
-    for ((o, r), y) in grouped() {
+    for (output_index, ((o, r), y)) in grouped().enumerate() {
         let name = o.name();
         let empty = Evidence::new(run.clone(), name);
         let e = evidence.get(name).copied().unwrap_or(&empty);
+        let record = |receipt: gate::Receipt, evidence: Dispositions, warning: Option<String>| {
+            let witness = receipt.witness_ref.as_str().map(|id| {
+                std::sync::Arc::new(WitnessRecord {
+                    id: id.into(),
+                    input: run.input.clone(),
+                    output_index,
+                    observed: y.data.clone(),
+                    reference: r.data.clone(),
+                    criterion: o.clone(),
+                    evidence: e.clone(),
+                })
+            });
+            NumericReceipt(
+                receipt,
+                Details {
+                    evidence,
+                    witness,
+                    warning,
+                },
+            )
+        };
         match o {
             Output::Discrete(d) => {
                 let (Data::Document(reference), Data::Document(candidate)) = (&r.data, &y.data)
@@ -361,9 +424,11 @@ pub fn check(
                     group: vec![],
                     committed: None,
                 });
-                receipts.push(NumericReceipt(discrete(
-                    d, reference, candidate, &records, &key, &run.input,
-                )));
+                receipts.push(record(
+                    discrete(d, reference, candidate, &records, &key),
+                    Dispositions::default(),
+                    None,
+                ));
             }
             Output::Continuous(spec) => {
                 let slots = binding::slots(spec, e);
@@ -391,13 +456,18 @@ pub fn check(
                     candidate: &y.data,
                     evidence: e,
                     work,
-                    run,
                 };
-                let (locals, warning) =
-                    cmp.locals(next.next().expect("one row per continuous output"));
-                if warning {
-                    warnings.push(format!("{name} replay matches but the bound was exceeded. Review the bound, hypotheses and replay identity."));
-                }
+                let (locals, dispositions, warning) = cmp.locals(
+                    next.next().expect("one row per continuous output"),
+                    &committed.0,
+                );
+                let message = warning.then(|| {
+                    format!(
+                        "{name} replay matches but the bound was exceeded. \
+                         Review the bound, hypotheses and replay identity."
+                    )
+                });
+                warnings.extend(message.iter().cloned());
                 let obs = c::Observation {
                     context: &context,
                     rows: &rows,
@@ -405,12 +475,14 @@ pub fn check(
                     evidence: &slots,
                     key: key.clone(),
                 };
-                receipts.extend(
-                    obs.emit(locals)
-                        .map_err(invalid)?
-                        .into_iter()
-                        .map(NumericReceipt),
-                );
+                receipts.extend(obs.emit(locals).map_err(invalid)?.into_iter().map(|r| {
+                    let warning = if r.check == gate::CR[0] {
+                        message.clone()
+                    } else {
+                        None
+                    };
+                    record(r, dispositions, warning)
+                }));
             }
         }
     }

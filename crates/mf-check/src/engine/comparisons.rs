@@ -88,18 +88,21 @@ fn failure_survives_a_missing_requirement_and_members_keep_order() {
             ("y".into(), "discrete".into()),
         ],
     };
-    let r = NumericReceipt(gate::Receipt {
-        key,
-        o: "x".into(),
-        check: "tokens".into(),
-        current: None,
-        status: "Fail".into(),
-        reason: "exact".into(),
-        scope: "exact".into(),
-        witness_ref: "replayed".into(),
-        record: Some(("shared".into(), vec![])),
-        binding: None,
-    });
+    let r = NumericReceipt(
+        gate::Receipt {
+            key,
+            o: "x".into(),
+            check: "tokens".into(),
+            current: None,
+            status: "Fail".into(),
+            reason: "exact".into(),
+            scope: "exact".into(),
+            witness_ref: "replayed".into(),
+            record: Some(("shared".into(), vec![])),
+            binding: None,
+        },
+        Details::default(),
+    );
     let rs = [r.clone(), r];
     let decision = consume(&rs, &required);
     assert_eq!(decision.status(), "Fail");
