@@ -8,7 +8,7 @@ fn discrete(
     candidate: &[u8],
     records: &[&[u8]],
     key: &gate::Key,
-) -> gate::Receipt {
+) -> (gate::Receipt, Option<usize>) {
     let check = Checks::parse(&[&spec.check]).expect("frozen discrete kind");
     let plan = Plan::new(check, records, Registry::Production);
     let r = Document::new(reference);
@@ -19,14 +19,23 @@ fn discrete(
         .receipts(key, &spec.name, |_| Default::default())
         .pop()
         .expect("one discrete check");
+    let mut index = None;
     if receipt.status == "Fail" {
         // Replay the native comparison on its own bound documents. Both
         // halves of the snapshot identify the evidence behind the failure.
         assert_eq!(evaluated, bound.evaluate(&y));
+        index = position::discrete(
+            spec,
+            reference,
+            candidate,
+            records,
+            &bound,
+            &evaluated.outcomes[0].reason,
+        );
         let (shared, own) = receipt.record.as_ref().expect("discrete snapshot");
         receipt.witness_ref = format!("{}:{}:{}", receipt.o, shared, own[0].1).into();
     }
-    receipt
+    (receipt, index)
 }
 
 #[cfg(test)]
@@ -40,7 +49,7 @@ mod tests {
             s: "m".into(),
             w: "w".into(),
         };
-        let r = discrete(
+        let (r, index) = discrete(
             &Discrete {
                 name: "y".into(),
                 check: "tokens".into(),
@@ -52,6 +61,7 @@ mod tests {
             &[b""],
             &key,
         );
+        assert_eq!(index, None);
         assert_eq!(r.status, "Inconclusive");
         assert_eq!(r.reason, "InvalidPolicy(declaration)");
         assert_eq!(r.scope, "none");
@@ -331,6 +341,7 @@ pub fn consume<'a>(receipts: &'a [NumericReceipt], required: &Requirements) -> D
 mod api;
 mod binding;
 mod evaluate;
+mod position;
 mod scope;
 pub use api::*;
 use mf_types::Diagnostic;
@@ -421,7 +432,7 @@ pub fn check(
         let record = |receipt: gate::Receipt,
                       evidence: Dispositions,
                       warning: Option<String>,
-                      output_index: usize| {
+                      output_index: Option<usize>| {
             let witness = receipt.witness_ref.as_str().map(|id| {
                 std::sync::Arc::new(WitnessRecord {
                     id: id.into(),
@@ -462,12 +473,8 @@ pub fn check(
                     group: vec![],
                     committed: None,
                 });
-                receipts.push(record(
-                    discrete(d, reference, candidate, &records, &key),
-                    Dispositions::default(),
-                    None,
-                    0,
-                ));
+                let (receipt, index) = discrete(d, reference, candidate, &records, &key);
+                receipts.push(record(receipt, Dispositions::default(), None, index));
             }
             Output::Continuous(spec) => {
                 let slots = binding::slots(spec, e);

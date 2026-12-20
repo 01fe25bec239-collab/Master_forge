@@ -10,15 +10,41 @@ impl Metric {
     }
 }
 
-// Only reached after frozen structure validation. For per-position bounds
-// decode native words directly, including signed subnormals. The frozen
-// evaluator itself accumulates the aggregate squared norms.
-fn word(t: &Tensor, i: usize) -> Option<V> {
-    let (e, m) = wire::format(&t.dtype)?;
+// Called only after the frozen evaluator has checked the tensor layout.
+fn bits(t: &Tensor, i: usize, e: usize, m: usize) -> u64 {
     let width = (1 + e + m) / 8;
     let mut bytes = [0; 8];
     bytes[..width].copy_from_slice(&t.bytes[i * width..(i + 1) * width]);
-    let bits = u64::from_le_bytes(bytes);
+    u64::from_le_bytes(bytes)
+}
+
+#[derive(PartialEq)]
+enum Class {
+    Finite,
+    Infinity { negative: bool },
+    Nan,
+}
+
+fn class(t: &Tensor, i: usize) -> Class {
+    let (e, m) = wire::format(&t.dtype).expect("validated floating dtype");
+    let word = bits(t, i, e, m);
+    let max = (1 << e) - 1;
+    if (word >> m) & max != max {
+        Class::Finite
+    } else if word & ((1 << m) - 1) != 0 {
+        Class::Nan
+    } else {
+        Class::Infinity {
+            negative: word >> (m + e) != 0,
+        }
+    }
+}
+
+// Decode finite words directly, including signed subnormals. The frozen
+// evaluator itself accumulates the aggregate squared norms.
+fn word(t: &Tensor, i: usize) -> Option<V> {
+    let (e, m) = wire::format(&t.dtype)?;
+    let bits = bits(t, i, e, m);
     let exp = (bits >> m) & ((1 << e) - 1);
     if exp == (1 << e) - 1 {
         return None;
@@ -271,21 +297,63 @@ impl Dispositions {
 
 #[derive(Default)]
 pub(super) struct Positions {
+    structural: Option<usize>,
     bound: Option<usize>,
     replay: Option<usize>,
 }
 
 impl Positions {
-    pub(super) fn index(&self, receipt: &gate::Receipt) -> usize {
+    pub(super) fn index(&self, receipt: &gate::Receipt) -> Option<usize> {
         match receipt.reason.as_str() {
-            Some("BoundExceeded") => self.bound.expect("a bound refutation has a witness"),
-            Some("ReplayDiffers") => self.replay.unwrap_or_default(),
-            _ => 0,
+            Some("BoundExceeded") => self.bound,
+            Some("ReplayDiffers") => self.replay,
+            _ => self.structural,
         }
     }
 }
 
 impl Comparison<'_> {
+    // Locate only the issue chosen by validate, respecting its precedence.
+    // Both tensor layouts have passed validation for these three issues.
+    fn structural_index(&self, issue: c::Issue) -> Option<usize> {
+        use c::Issue::{MaskMismatch, NonFiniteCandidate, NonFiniteMismatch};
+        if !matches!(issue, MaskMismatch | NonFiniteCandidate | NonFiniteMismatch) {
+            return None;
+        }
+        let pairs = Pairs::new(self.reference, self.candidate);
+        if issue == MaskMismatch {
+            let Data::Native {
+                mask: Some(mask), ..
+            } = self.candidate
+            else {
+                return None;
+            };
+            if mask.dtype != "bool"
+                || mask.shape != self.spec.shape
+                || mask.bytes.len() != pairs.count
+            {
+                return None;
+            }
+            return mask
+                .bytes
+                .iter()
+                .enumerate()
+                .position(|(i, &b)| b != pairs.mask.map_or(1, |m| m.bytes[i]));
+        }
+        (0..pairs.count).find(|&i| {
+            if pairs.mask.is_some_and(|m| m.bytes[i] == 0) {
+                return false;
+            }
+            let r = class(pairs.reference, i);
+            let y = class(pairs.candidate, i);
+            if issue == NonFiniteMismatch {
+                r != Class::Finite && r != y
+            } else {
+                r == Class::Finite && y != Class::Finite
+            }
+        })
+    }
+
     pub fn locals(&self, row: &V, root: &str) -> (Vec<c::Outcome>, Dispositions, bool, Positions) {
         let Self {
             spec,
@@ -323,7 +391,10 @@ impl Comparison<'_> {
                         .collect(),
                     dispositions,
                     false,
-                    Positions::default(),
+                    Positions {
+                        structural: self.structural_index(issue),
+                        ..Positions::default()
+                    },
                 );
             }
         };
@@ -336,7 +407,7 @@ impl Comparison<'_> {
         let (bound, index) = pairs.bound(work, spec.bound_id.as_deref(), e, witness);
         let mut positions = Positions {
             bound: index,
-            replay: None,
+            ..Positions::default()
         };
         if dispositions.bound != Disposition::NotRequested {
             dispositions.bound = disposition(&bound);

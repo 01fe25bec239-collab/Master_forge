@@ -1360,7 +1360,7 @@ fn dispositions_and_witness_survive_delivery() {
     assert_eq!(member.evidence(), g[1].view().evidence());
     let record = member.witness_record().unwrap();
     assert_eq!(record.input, "case");
-    assert_eq!(record.output_index, 0);
+    assert_eq!(record.output_index, None);
     assert_eq!(record.id, "observed");
     assert!(matches!(record.observed, Data::Native { .. }));
     assert!(g[0].view().witness_record().is_none());
@@ -1771,9 +1771,12 @@ fn witness_uses_first_violating_flat_element() {
             assert_eq!(g[1].view().reason(), "BoundExceeded");
             assert_eq!(
                 g[0].view().witness_record().unwrap().output_index,
-                replay.unwrap_or(expected)
+                Some(replay.unwrap_or(expected))
             );
-            assert_eq!(g[1].view().witness_record().unwrap().output_index, expected);
+            assert_eq!(
+                g[1].view().witness_record().unwrap().output_index,
+                Some(expected)
+            );
         }
     }
 }
@@ -1958,4 +1961,311 @@ fn mps_checks_workload_and_candidate_dtypes_independently() {
             }
         }
     }
+}
+
+fn cube(values: [f64; 8]) -> Tensor {
+    Tensor::new(
+        "float64",
+        vec![2, 2, 2],
+        values
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn cube_observation(tensor: Tensor, mask: Option<[u8; 8]>) -> Observation {
+    Observation {
+        run: run(),
+        output: "a".into(),
+        data: Data::Native {
+            tensor,
+            mask: mask.map(|m| Tensor::new("bool", vec![2, 2, 2], m.to_vec())),
+        },
+    }
+}
+
+fn cube_group(r: Observation, y: Observation, expect_nonfinite: bool) -> Group {
+    let (mut c, mut e) = all_checks();
+    c.shape = vec![2, 2, 2];
+    c.expect_nonfinite = expect_nonfinite;
+    e.bound.as_mut().unwrap().radii = vec![0.; 8];
+    let Data::Native { tensor, .. } = &y.data else {
+        unreachable!()
+    };
+    e.witness.as_mut().unwrap().words = tensor.clone();
+    let p = Policy::new("cube", 1, vec![Output::Continuous(c)]).unwrap();
+    check(
+        &[r],
+        &[y],
+        &p,
+        &work(),
+        &Context {
+            run: run(),
+            evidence: vec![e],
+        },
+    )
+    .unwrap()
+}
+
+fn assert_position(view: ReceiptView<'_>, expected: Option<usize>) {
+    let witness = view.witness_record().unwrap();
+    assert_eq!(view.witness(), Some(witness.id.as_str()));
+    assert_eq!(
+        witness.output_index,
+        expected,
+        "{} {}",
+        view.check(),
+        view.reason()
+    );
+}
+
+#[test]
+fn every_structural_witness_uses_the_first_active_defect() {
+    for i in 0..8 {
+        for masked in [false, true] {
+            for (why, reference, candidate) in [
+                ("NonFiniteCandidate", 1., f64::NAN),
+                ("NonFiniteCandidate", 1., f64::NEG_INFINITY),
+                ("NonFiniteMismatch", f64::INFINITY, f64::NEG_INFINITY),
+                ("NonFiniteMismatch", f64::NAN, 1.),
+                ("MaskMismatch", 1., 1.),
+            ] {
+                let mut r = [1.; 8];
+                let mut y = [1.; 8];
+                let mut mask = [1; 8];
+                if masked {
+                    mask[..i].fill(0);
+                    y[..i].fill(f64::INFINITY);
+                }
+                r[i..].fill(reference);
+                y[i..].fill(candidate);
+                let mut other = mask;
+                if why == "MaskMismatch" {
+                    other[i..].fill(0);
+                }
+                let g = cube_group(
+                    cube_observation(cube(r), masked.then_some(mask)),
+                    cube_observation(cube(y), Some(other)),
+                    true,
+                );
+                assert_eq!(g.len(), 4);
+                for receipt in g.iter() {
+                    assert_eq!(receipt.view().reason(), format!("Structural({why})"));
+                    assert_position(receipt.view(), Some(i));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn element_bounds_and_whole_output_norms_are_distinct() {
+    for i in 0..8 {
+        for masked in [false, true] {
+            let mut y = [1.; 8];
+            y[i..].fill(2.);
+            let mut m = [1; 8];
+            m[..i].fill(0);
+            let mask = masked.then_some(m);
+            let g = cube_group(
+                cube_observation(cube([1.; 8]), mask),
+                cube_observation(cube(y), mask),
+                false,
+            );
+            for (j, r) in g.iter().enumerate() {
+                assert_eq!(r.view().status(), "Disproven");
+                assert_position(r.view(), (j < 2).then_some(i));
+            }
+        }
+    }
+}
+
+#[test]
+fn structural_shape_and_type_failures_have_no_element() {
+    for y in [
+        tensor(1.),
+        Tensor::new("float32", vec![2, 2, 2], vec![0; 32]),
+    ] {
+        let g = cube_group(
+            cube_observation(cube([1.; 8]), None),
+            cube_observation(y, None),
+            false,
+        );
+        for receipt in g.iter() {
+            assert_eq!(receipt.view().scope(), "structural");
+            assert_position(receipt.view(), None);
+        }
+    }
+}
+
+fn wire_shape(dims: &[u8]) -> Vec<u8> {
+    frame(
+        b'l',
+        &dims
+            .iter()
+            .flat_map(|d| frame(b'i', &[*d]))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn wire_tensor(dtype: &str, dims: &[u8], bytes: &[u8]) -> Vec<u8> {
+    frame(
+        b't',
+        &[
+            frame(b's', dtype.as_bytes()),
+            wire_shape(dims),
+            frame(b'y', bytes),
+        ]
+        .concat(),
+    )
+}
+
+fn ids_group(
+    check_name: &str,
+    dims: &[u8],
+    reference: &[u8],
+    candidate: &[u8],
+    fields: Vec<Vec<u8>>,
+) -> Group {
+    let mut d = discrete(check_name, "exact");
+    d.declaration = frame(
+        b'm',
+        &[
+            field("dtype", frame(b's', b"uint8")),
+            field("shape", wire_shape(dims)),
+        ]
+        .concat(),
+    );
+    let p = Policy::new("ids", 1, vec![Output::Discrete(d)]).unwrap();
+    let observation = |values: &[u8]| Observation {
+        run: run(),
+        output: "a".into(),
+        data: Data::Document(wire_tensor("uint8", dims, values)),
+    };
+    let mut e = Evidence::new(run(), "a");
+    e.records = fields.into_iter().map(|f| frame(b'm', &f)).collect();
+    check(
+        &[observation(reference)],
+        &[observation(candidate)],
+        &p,
+        &work(),
+        &Context {
+            run: run(),
+            evidence: vec![e],
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn discrete_witness_locates_the_first_disallowed_token() {
+    for i in 0..8 {
+        let mut y = [1; 8];
+        y[i..].fill(2);
+        let g = ids_group("tokens", &[2, 2, 2], &[1; 8], &y, vec![]);
+        assert_eq!(g[0].view().reason(), "exact");
+        assert_position(g[0].view(), Some(i));
+        let mut margins = [0; 8];
+        margins[i..].fill(1);
+        let g = ids_group(
+            "tokens",
+            &[2, 2, 2],
+            &[1; 8],
+            &[2; 8],
+            vec![
+                field("input_tol", frame(b'i', &[0])),
+                field("margin", wire_tensor("uint8", &[2, 2, 2], &margins)),
+            ],
+        );
+        assert_eq!(g[0].view().reason(), "Discrete");
+        assert_position(g[0].view(), Some(i));
+    }
+}
+
+#[test]
+fn selection_witness_skips_feasible_rows_and_observes_set_order() {
+    let logits = field(
+        "ref_logits",
+        wire_tensor("uint8", &[2, 3], &[3, 2, 1, 3, 2, 1]),
+    );
+    let allow = field("allow", frame(b'i', &[0]));
+    for (candidate, why, i) in [
+        ([1, 0, 1, 2], "Discrete", 3),
+        ([1, 0, 0, 0], "Structural(DuplicateIndex)", 3),
+        ([1, 0, 9, 0], "Structural(IndexDomain)", 2),
+        ([1, 0, 0, 9], "Structural(IndexDomain)", 3),
+    ] {
+        let g = ids_group(
+            "topk",
+            &[2, 2],
+            &[0, 1, 0, 1],
+            &candidate,
+            vec![allow.clone(), logits.clone(), field("k", frame(b'i', &[2]))],
+        );
+        assert_eq!(g[0].view().reason(), why);
+        assert_position(g[0].view(), Some(i));
+    }
+    let g = ids_group(
+        "argmax",
+        &[2],
+        &[0, 0],
+        &[1, 2],
+        vec![
+            field("allow", wire_tensor("uint8", &[2, 1], &[2, 0])),
+            logits,
+        ],
+    );
+    assert_eq!(g[0].view().reason(), "Discrete");
+    assert_position(g[0].view(), Some(1));
+}
+
+#[test]
+fn witness_tracks_the_reported_defect_when_issues_compete() {
+    let mut r = [1.; 8];
+    let mut y = [1.; 8];
+    // The extra infinity is deferred, equal NaN classes are allowed, and
+    // the mismatched infinity sign is the first nonfinite mismatch.
+    y[1] = f64::INFINITY;
+    r[2] = f64::NAN;
+    y[2] = f64::from_bits(0xfff8_0000_0000_0001);
+    r[4] = f64::INFINITY;
+    y[4] = f64::NEG_INFINITY;
+    let mut mask = [1; 8];
+    mask[7] = 0;
+    for (m, why, index) in [
+        (None, "Structural(NonFiniteMismatch)", 4),
+        (Some(mask), "Structural(MaskMismatch)", 7),
+    ] {
+        let g = cube_group(
+            cube_observation(cube(r), None),
+            cube_observation(cube(y), m),
+            true,
+        );
+        for receipt in g.iter() {
+            assert_eq!(receipt.view().reason(), why);
+            assert_position(receipt.view(), Some(index));
+        }
+    }
+}
+
+#[test]
+fn ordered_topk_identifies_the_first_changed_rank() {
+    let g = ids_group(
+        "topk",
+        &[2, 3],
+        &[0, 1, 2, 0, 1, 2],
+        &[0, 1, 2, 0, 2, 1],
+        vec![
+            field("allow", frame(b'i', &[0])),
+            field(
+                "ref_logits",
+                wire_tensor("uint8", &[2, 3], &[3, 2, 1, 3, 2, 1]),
+            ),
+            field("k", frame(b'i', &[3])),
+            field("ordered", frame(b'b', &[1])),
+        ],
+    );
+    assert_eq!(g[0].view().reason(), "Discrete");
+    assert_position(g[0].view(), Some(4));
 }

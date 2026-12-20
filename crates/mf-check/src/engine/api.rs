@@ -384,9 +384,10 @@ pub struct WitnessRecord {
     pub input: String,
     /// Position of this output in the declared group.
     pub output_ordinal: usize,
-    /// Flat row-major index of the first violating bound or replay word.
-    /// Whole-output witnesses start at zero.
-    pub output_index: usize,
+    /// Some(i) identifies the first violating element in flat row-major order.
+    /// None marks a whole-output witness, including aggregate norms and
+    /// invalid layouts where no individual word can be compared.
+    pub output_index: Option<usize>,
     pub observed: Data,
     pub reference: Data,
     pub criterion: Output,
