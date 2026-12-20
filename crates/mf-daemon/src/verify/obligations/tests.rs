@@ -1,6 +1,6 @@
 use super::*;
 
-fn width5(width: u32) -> Node {
+pub(super) fn width5(width: u32) -> Node {
     let token = |id: &str, w| Node::new(id, Kind::Token, w, w, vec![]);
     let a = Node::new(
         "a",

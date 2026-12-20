@@ -2,7 +2,7 @@
 mod air;
 mod receipt;
 mod state;
-pub use receipt::{Evidence, Receipt};
+pub use receipt::{Binding, Evidence, Receipt, Scope};
 pub use state::{Assessment, Condition, Reason, State, conjunction};
 mod keys;
 pub use air::from_air;
@@ -113,6 +113,8 @@ impl Obligation {
 pub struct ObligationGraph {
     checks: BTreeMap<String, Obligation>,
     keys: BTreeMap<String, ObjectId>,
+    subjects: BTreeMap<String, ObjectId>,
+    scope: Scope,
     contracts: Contracts,
     preset: Preset,
 }
@@ -135,6 +137,7 @@ impl ObligationGraph {
         id: String,
         o: Obligation,
     ) -> Result<String, &'static str> {
+        self.subjects.insert(id.clone(), subject);
         self.keys
             .insert(id.clone(), keys::claim(subject, &id, &o, &self.keys));
         if self.checks.insert(id.clone(), o).is_some() {
@@ -295,6 +298,8 @@ pub fn obligations(
     let mut g = ObligationGraph {
         checks: BTreeMap::new(),
         keys: BTreeMap::new(),
+        subjects: BTreeMap::new(),
+        scope: Scope::default(),
         contracts: contracts.clone(),
         preset,
     };
@@ -354,5 +359,5 @@ pub fn generate(root: &Node) -> Result<ObligationGraph, &'static str> {
 }
 
 pub fn reverify(prev: &ObligationGraph, new_root: &Node) -> Result<ObligationGraph, &'static str> {
-    obligations(new_root, &prev.contracts, prev.preset)
+    prev.rebind(new_root, &prev.contracts, prev.preset, prev.scope)
 }
