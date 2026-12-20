@@ -102,3 +102,6 @@ class Builder:
 
     def diff(self, source, lang="python"):
         return self._send(["diff", lang, source])
+
+    def library(self):
+        return self._send(["library"])

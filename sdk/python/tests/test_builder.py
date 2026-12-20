@@ -141,3 +141,20 @@ class Cases(unittest.TestCase):
                 model(b, 1)
                 with self.assertRaisesRegex(Refused, why):
                     getattr(b, name)(*args)
+
+    def test_library(self):
+        with Builder() as reader:
+            entries = reader.library()
+        self.assertEqual(len(entries), 17)
+        for entry in entries:
+            with self.subTest(name=entry["name"]), Builder() as b:
+                b.mechanism(entry["name"], entry["reference"], entry["licence"])
+                original = b.validate()
+                if entry["name"] == "rms":
+                    self.assertEqual(original["root"], "feffe4420cb73b3b034e4bc6c71037fd7f73227c5001d5f7684f90318a31f5df")
+                for lang in ("rust", "python"):
+                    source = b.regenerate(lang)
+                    self.assertIn(entry["licence"], source)
+                    self.assertIn(entry["reference"], source)
+                    b.reopen(source, lang)
+                    self.assertEqual(b.validate(), original)

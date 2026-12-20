@@ -36,6 +36,10 @@ fn request(b: &mut Builder, line: &str, used: &mut usize) -> Result<Value, Strin
                 Ok(Value::Null)
             }
         }
+        [Value::String(s)] if s=="library"=>Ok(Value::Array(mf_client::builder::library().map(|e|
+            json!({"name":e.name,"version":e.version.to_string(),"reference":hex(&e.reference),
+              "contract":e.contract,"paper":e.paper,"licence":e.licence,"equivalents":e.equivalents})
+        ).collect())),
         [Value::String(s)] if s == "describe" => Ok(json!(CALLS)),
         [Value::String(s)] if s == "withdraw" => {
             b.withdraw();

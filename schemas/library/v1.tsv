@@ -1,0 +1,17 @@
+empty	1	x[4] -> x unchanged	Deep Residual Learning for Image Recognition	MIT OR Apache-2.0
+residual	1	x[4], residual[4] -> x + residual	Deep Residual Learning for Image Recognition	MIT OR Apache-2.0
+affine	1	W[4,4], h[4,1], b[4,1] -> W h with b as the initial sum	Attention Is All You Need	MIT OR Apache-2.0
+two_tap	1	x[T,4] -> final lag, (3x + lag)/4 at each step. Zero reset, next lag x	An Empirical Evaluation of Generic Convolutional and Recurrent Networks for Sequence Modeling	MIT OR Apache-2.0
+cyclic	1	h[4], u[4] -> h/2 + u/4 + (u * roll(h,+1))/8. Zero initial carry, return next h	Independently Recurrent Neural Network (IndRNN)	MIT OR Apache-2.0
+leaky	1	h[4], x[4] -> (h + x)/2. Zero initial carry, return next h	Minimal Gated Unit for Recurrent Neural Networks	MIT OR Apache-2.0
+diagonal	1	h[4], x[4], a[4], b[4] -> a*h + b*x. Zero initial carry	Parameterization and Initialization of Diagonal State Space Models	MIT OR Apache-2.0
+gated	1	h[4], x[4], logits[4] -> h + sigmoid(logits)*(x-h). Zero initial carry	Learning Phrase Representations using RNN Encoder-Decoder for Statistical Machine Translation	MIT OR Apache-2.0
+previous	1	x[T,4] -> final lag, previous x at each step. Zero reset	RWKV: Reinventing RNNs for the Transformer Era	MIT OR Apache-2.0
+delta	1	S[4,4], k[4,1], v[4,1], beta[] -> S + beta*(v - S k) k^T. Zero initial carry	Linear Transformers Are Secretly Fast Weight Programmers	MIT OR Apache-2.0
+linear_attention	1	S[4,4], z[4,1], k[4,1], v[4,1], q[4,1] -> S'=S+k v^T, z'=z+k, q^T S'/(q^T z'). Zero initial sums, positive key and query features	Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention	MIT OR Apache-2.0
+causal_attention	1	q[1,4], K[4,4], V[4,4] -> softmax(q K^T/2) V. One head, current query and its four-token prefix only	Attention Is All You Need	MIT OR Apache-2.0
+rms	1	x[4] -> x/sqrt(sum(x*x)/4). Nonzero vector, no epsilon	Root Mean Square Layer Normalization	MIT OR Apache-2.0
+channel_mix	1	x[4,1], K[4,4], V[4,4] -> V square(max(0,K x)). Finite activations	RWKV: Reinventing RNNs for the Transformer Era	MIT OR Apache-2.0
+threshold	1	x[4], threshold[4] -> float mask x >= threshold. No derivative	Surrogate Gradient Learning in Spiking Neural Networks	MIT OR Apache-2.0
+squared_error	1	x[4], target[4] -> square(x-target) elementwise	Least Mean Squares Adaptive Filters	MIT OR Apache-2.0
+prediction	1	prediction[4], target[4] -> mean(square(prediction-stop_gradient(target))). Target update belongs to the learning rule	Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture	MIT OR Apache-2.0

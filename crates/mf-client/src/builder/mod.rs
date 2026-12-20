@@ -5,6 +5,8 @@ pub use mf_wire::record::{ElementType, PartGroup, RoleKind, Scope, SignalKind};
 use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
 use serde_json::Value;
 mod args;
+mod library;
+pub use library::{Mechanism, library};
 mod reachable;
 mod source;
 use args::Field;
@@ -17,6 +19,7 @@ pub struct Builder {
     calls: Vec<Value>,
     error: Option<&'static str>,
     withdrawn: bool,
+    origins: Vec<Mechanism>,
     annotations: std::collections::BTreeMap<u32, Annotation>,
 }
 
@@ -113,6 +116,18 @@ calls! {
     fn annotate(self, port:Port, name:String, comment:String, layout:String) -> () {
         if self.proposal.nodes.get(port.0 as usize).is_none(){self.error=Some("unknown annotation port");return}
         self.annotations.insert(port.0,Annotation{name:name.into(),comment:comment.into(),layout:layout.into()});
+    }
+    fn mechanism(self,name:String,reference:[u8;32],licence:String) -> Block {
+        let Some(entry)=library().find(|e|e.name==name && e.reference==reference && e.licence==licence) else {
+            self.error=Some("unknown mechanism, reference or licence");
+            return Block(u32::MAX)
+        };
+        self.origins.push(entry);
+        let keep=self.calls.len();
+        let block=self.build_entry(name);
+        // Regeneration replays the pinned library call once.
+        self.calls.truncate(keep);
+        block
     }
     fn variable(self, name: String) -> Dim {
         Dim(push(
