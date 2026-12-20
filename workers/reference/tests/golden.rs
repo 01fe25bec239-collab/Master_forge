@@ -1,0 +1,187 @@
+use mf_reference::{Element::*, Error, Node, Number, Program, Tensor, Type, inventory, reference};
+use std::collections::BTreeMap;
+
+const CASES: &str = include_str!("../../../schemas/inventory/golden-v1.txt");
+
+fn ty(s: &str) -> Type {
+    if s == "tuple" {
+        return Type::Tuple;
+    }
+    let (e, dims) = s.strip_suffix(']').unwrap().split_once('[').unwrap();
+    let e = match e {
+        "bool" => Bool,
+        "f64" => F64,
+        "f32" => F32,
+        "bf16" => Bf16,
+        "f16" => F16,
+        "f8e4m3" => F8e4m3,
+        "f8e5m2" => F8e5m2,
+        "u8" => U8,
+        "u16" => U16,
+        "u32" => U32,
+        "u64" => U64,
+        "i8" => I8,
+        "i16" => I16,
+        "i32" => I32,
+        "i64" => I64,
+        _ => panic!("{e}"),
+    };
+    Type::Array(
+        e,
+        dims.split_terminator(',')
+            .map(|x| x.parse().unwrap())
+            .collect(),
+    )
+}
+fn tensor(parts: &[&str]) -> Tensor {
+    let values = parts[1..]
+        .iter()
+        .map(|s| {
+            if parts[0].starts_with('f') || parts[0].starts_with("bf") {
+                Number::Float(f64::from_bits(u64::from_str_radix(s, 16).unwrap()))
+            } else {
+                Number::Int(s.parse().unwrap())
+            }
+        })
+        .collect::<Vec<_>>();
+    Tensor {
+        ty: ty(parts[0]),
+        data: values.into(),
+    }
+}
+fn names(s: &str) -> Vec<String> {
+    s.split(',').map(String::from).collect()
+}
+
+#[test]
+fn inventory_and_named_refusals() {
+    let expected: BTreeMap<_, _> = CASES
+        .lines()
+        .filter_map(|s| s.strip_prefix("op "))
+        .map(|s| {
+            let (n, v) = s.split_once(' ').unwrap();
+            (n, v == "yes")
+        })
+        .collect();
+    let actual: BTreeMap<_, _> = inventory().iter().map(|(n, v)| (*n, v.supported)).collect();
+    assert_eq!(expected.len(), 40);
+    assert_eq!(actual, expected);
+    for name in expected
+        .keys()
+        .filter(|n| !expected[*n])
+        .copied()
+        .chain(["unknown"])
+    {
+        let mut p = Program::default();
+        let r = p.regions.entry("main".into()).or_default();
+        r.nodes.push(Node::new(name, 0));
+        assert_eq!(
+            reference(&p, &[]).unwrap_err(),
+            Error::Unsupported(name.into())
+        );
+        if expected.contains_key(name) {
+            p.regions.get_mut("main").unwrap().nodes[0].word = 1;
+            assert_eq!(reference(&p, &[]).unwrap_err(), Error::SettingInvalid);
+        }
+    }
+}
+
+fn run(case: &str) {
+    let mut lines = case.lines();
+    let header = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
+    let (mut inputs, mut outputs, mut error) = (vec![], vec![], None);
+    let mut program = Program::default();
+    let mut region = String::new();
+    for line in lines {
+        let p: Vec<_> = line.split_whitespace().collect();
+        match p[0] {
+            "in" => inputs.push(tensor(&p[1..])),
+            "out" => outputs.push(tensor(&p[1..])),
+            "err" => error = Some(p[1]),
+            "region" => region = p[1].into(),
+            "return" => {
+                program.regions.get_mut(&region).unwrap().returns =
+                    p[1..].iter().map(|x| x.to_string()).collect()
+            }
+            "node" => {
+                let mut node = Node::new(p[2], p[3].parse().unwrap());
+                node.results = names(p[1]);
+                let arrow = p.iter().position(|s| *s == "->").unwrap();
+                node.args = p[4..arrow].iter().map(|x| x.to_string()).collect();
+                for &s in &p[arrow + 1..] {
+                    if let Some(name) = s.strip_prefix('@') {
+                        node.regions.push(name.into())
+                    } else if let Some(n) = s.strip_prefix("bound=") {
+                        node.bound = Some(n.parse().unwrap())
+                    } else if let Some(a) = s.strip_prefix("axes=") {
+                        node.axes = Some(a.split(',').map(|x| x.parse().unwrap()).collect())
+                    } else if s == "reverse" {
+                        node.reverse = true
+                    } else {
+                        node.types.push(ty(s))
+                    }
+                }
+                program
+                    .regions
+                    .entry(region.clone())
+                    .or_default()
+                    .nodes
+                    .push(node)
+            }
+            "end" => break,
+            _ => panic!("{line}"),
+        }
+    }
+    if program.regions.is_empty() {
+        let main = program.regions.entry("main".into()).or_default();
+        let mut node = Node::new(header[0], header[3].parse().unwrap());
+        for (i, t) in inputs.iter().enumerate() {
+            let mut input = Node::new("input", i as u32);
+            input.types.push(t.ty.clone());
+            let name = format!("x{i}");
+            input.results.push(name.clone());
+            node.args.push(name);
+            main.nodes.push(input);
+        }
+        for (i, t) in outputs.iter().enumerate() {
+            node.types.push(t.ty.clone());
+            node.results.push(format!("y{i}"));
+        }
+        if outputs.is_empty() && !inputs.is_empty() {
+            node.types.push(inputs[0].ty.clone());
+            node.results.push("y".into());
+        }
+        main.returns = node.results.clone();
+        main.nodes.push(node)
+    }
+    let result = reference(&program, &inputs);
+    if let Some(err) = error {
+        let actual = result.unwrap_err();
+        assert_eq!(actual.kind(), err);
+    } else {
+        let actual = result.unwrap().outputs;
+        assert_eq!(actual.len(), outputs.len());
+        for (a, b) in actual.iter().zip(outputs) {
+            assert_eq!(a.ty, b.ty);
+            assert_eq!(a.data.len(), b.data.len());
+            for (x, y) in a.data.iter().zip(b.data.iter()) {
+                match (x, y) {
+                    (Number::Float(x), Number::Float(y)) if y.is_nan() => assert!(x.is_nan()),
+                    (Number::Float(x), Number::Float(y)) => assert_eq!(x.to_bits(), y.to_bits()),
+                    _ => assert_eq!(x, y),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn frozen_cases() {
+    let mut count = 0;
+    for case in CASES.split("\ncase ").skip(1) {
+        eprintln!("{}", case.lines().next().unwrap());
+        run(case);
+        count += 1;
+    }
+    assert_eq!(count, 430);
+}
