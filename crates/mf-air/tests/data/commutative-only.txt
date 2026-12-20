@@ -1,0 +1,4 @@
+name|version|kind|rule|effect|nan|reference|numerics|commutative_operands
+add|1|builtin|air-core/1 type rule add|pure|respects|derive('w1 air-core/1 builtin reference',u64le(3) + ascii('add'))|elementwise|0,1
+add|1|builtin|air-core/1 type rule add|pure|respects|derive('w1 air-core/1 builtin reference',u64le(3) + ascii('add'))|elementwise|none
+expected: equal ordered digest, refuse registration, load and reuse with Binding, require new operation version

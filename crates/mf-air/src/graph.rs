@@ -1,0 +1,543 @@
+use crate::memory::{Charge, Memory, scratch};
+use crate::{Error, MeaningDigest, RootId, Type};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Numerics {
+    Elementwise,
+    Reduction(u32),
+    Recurrence,
+    Softmax,
+    Opaque,
+}
+
+/// An immutable definition supplied by the caller's profile. The name includes
+/// any dialect qualification. No function pointers or executable code.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Definition {
+    /// None for a built-in. A custom definition fixes its result arity.
+    pub external_outputs: Option<usize>,
+    pub name: String,
+    pub version: u16,
+    pub rule: String,
+    pub effect: String,
+    pub respects_nan: bool,
+    pub reference: [u8; 32],
+    pub numerics: Numerics,
+    pub commutative_operands: Vec<(u8, u8)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    Value,
+    Input,
+    Output,
+    Parameter { slot: u32, instance: u32 },
+    State(String),
+    Decay,
+    RuleState,
+    Mechanism(String),
+    Buffer,
+    Objective,
+    Metric,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Op {
+    pub def: Definition,
+    pub ty: Type,
+    pub words: [u32; 2],
+    pub role: Role,
+    pub interaction: crate::Interaction,
+    pub control: Option<crate::Control>,
+    pub opaque: Option<crate::Opaque>,
+    /// External operations use their meaning in place of a local slot.
+    pub external: bool,
+}
+impl Op {
+    pub fn new(def: Definition, ty: Type, words: [u32; 2]) -> Self {
+        Self {
+            external: def.external_outputs.is_some(),
+            def,
+            ty,
+            words,
+            role: Role::Value,
+            interaction: crate::Interaction::FirstOrder,
+            control: None,
+            opaque: None,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Op(Box<Op>),
+    Region(Vec<Type>),
+}
+
+/// Links name positions in the builder, including separate occurrences of
+/// structurally equal expressions. Child regions precede ordinary operands.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Row {
+    pub kind: Kind,
+    pub links: Vec<usize>,
+    pub regions: usize,
+    pub derivative: Option<[u8; 32]>,
+}
+impl Row {
+    fn within_depth(&self) -> bool {
+        match &self.kind {
+            Kind::Region(ts) => ts.iter().all(|t| t.depth_check().is_ok()),
+            Kind::Op(op) => {
+                op.ty.depth_check().is_ok()
+                    && op
+                        .opaque
+                        .as_ref()
+                        .is_none_or(|o| o.inputs.iter().all(|t| t.depth_check().is_ok()))
+                    && !matches!(&op.control,Some(crate::Control::Scan{steps,..}) if steps.depth_check(1).is_err())
+            }
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AirBuilder {
+    pub(crate) rows: Vec<Row>,
+    over_depth: bool,
+}
+impl AirBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn push(&mut self, row: Row) -> usize {
+        if !row.within_depth() {
+            self.over_depth = true;
+            match row.kind {
+                Kind::Region(ts) => ts.into_iter().for_each(Type::discard),
+                Kind::Op(op) => {
+                    op.ty.discard();
+                    if let Some(o) = op.opaque {
+                        o.inputs.into_iter().for_each(Type::discard)
+                    }
+                    if let Some(crate::Control::Scan { steps, .. }) = op.control {
+                        Type::f32([steps]).discard()
+                    }
+                }
+            }
+            return usize::MAX;
+        }
+        let i = self.rows.len();
+        self.rows.push(row);
+        i
+    }
+    pub fn op(&mut self, op: Op, args: &[usize]) -> usize {
+        self.apply(op, &[], args)
+    }
+    pub fn apply(&mut self, op: Op, regions: &[usize], args: &[usize]) -> usize {
+        self.push(Row {
+            kind: Kind::Op(Box::new(op)),
+            links: [regions, args].concat(),
+            regions: regions.len(),
+            derivative: None,
+        })
+    }
+    pub fn region(&mut self, params: &[Type], yields: &[usize]) -> usize {
+        if params.iter().any(|t| t.depth_check().is_err()) {
+            self.over_depth = true;
+            return usize::MAX;
+        }
+        self.push(Row {
+            kind: Kind::Region(params.to_vec()),
+            links: yields.to_vec(),
+            regions: 0,
+            derivative: None,
+        })
+    }
+    pub fn bind(&mut self, at: usize, rule: [u8; 32]) -> Result<(), Error> {
+        let row = self
+            .rows
+            .get_mut(at)
+            .ok_or(Error::Invalid("select an existing occurrence"))?;
+        if !matches!(row.kind, Kind::Op(_)) || row.derivative.is_some() {
+            return Err(Error::Invalid("bind an unassigned operation occurrence"));
+        }
+        row.derivative = Some(rule);
+        Ok(())
+    }
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub(crate) fn depth_check(&self) -> Result<(), Error> {
+        if self.over_depth {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    // Iterative postorder. Never use allocation order as semantic order.
+    pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
+        self.project_edit(root, 0)
+    }
+    fn project_edit(&self, root: usize, original_rows: usize) -> Result<Self, Error> {
+        self.depth_check()?;
+        if self.rows.iter().any(|row| {
+            matches!(&row.kind, Kind::Op(op) if op.interaction != crate::Interaction::FirstOrder)
+        }) {
+            return Err(Error::UnsupportedInteraction);
+        }
+        let mut state = vec![None; self.rows.len()];
+        let mut stack = vec![(root, 0)];
+        let mut out = Self::new();
+        while let Some((i, next)) = stack.pop() {
+            let row = self
+                .rows
+                .get(i)
+                .ok_or(Error::Invalid("replace a dangling link"))?;
+            if next == 0 {
+                match state[i] {
+                    Some(usize::MAX) => {
+                        return Err(Error::Invalid(
+                            "use explicit carry and delay instead of a cycle",
+                        ));
+                    }
+                    Some(_) => continue,
+                    None => state[i] = Some(usize::MAX),
+                }
+                if row.regions > row.links.len() {
+                    return Err(Error::Invalid("supply all child regions"));
+                }
+            }
+            if let Some(&child) = row.links.get(next) {
+                stack.push((i, next + 1));
+                stack.push((child, 0));
+            } else {
+                let mut copy = row.clone();
+                for v in &mut copy.links {
+                    *v = state[*v].expect("visited child")
+                }
+                state[i] = Some(out.push(copy));
+            }
+        }
+        for (i, (row, visited)) in self.rows.iter().zip(state).enumerate() {
+            if visited.is_some() || i < original_rows {
+                continue;
+            }
+            if let Kind::Op(op) = &row.kind
+                && (matches!(op.def.name.as_str(), "state_in" | "state_out")
+                    || self.must_sequence(row, op))
+            {
+                return Err(Error::Invalid(
+                    "return the terminal dependency of each mandatory effect",
+                ));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct Key {
+    kind: Kind,
+    regions: usize,
+    classes: Vec<u32>,
+    // Non-shareable occurrences have an owner and position.
+    distinct: Option<(RootId, usize)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Site {
+    class: u32,
+    body: Arc<Key>,
+    links: Vec<usize>,
+    derivative: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reader(Arc<[Site]>, Arc<Charge>);
+impl PartialEq for Reader {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Reader {}
+impl Reader {
+    pub fn class(&self, at: usize) -> Option<u32> {
+        self.0.get(at).map(|s| s.class)
+    }
+    pub fn derivative(&self, at: usize) -> Option<[u8; 32]> {
+        self.0.get(at)?.derivative
+    }
+    pub fn unique_site(&self, class: u32) -> Result<usize, Error> {
+        let mut sites = self.0.iter().enumerate().filter(|(_, s)| s.class == class);
+        let (i, _) = sites.next().ok_or(Error::Invalid("unknown local class"))?;
+        if sites.next().is_some() {
+            return Err(Error::Invalid(
+                "select an occurrence, this class has multiple sites",
+            ));
+        }
+        Ok(i)
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.1.bytes
+    }
+    pub(crate) fn graph(&self) -> AirBuilder {
+        AirBuilder {
+            over_depth: false,
+            rows: self
+                .0
+                .iter()
+                .map(|s| Row {
+                    kind: s.body.kind.clone(),
+                    regions: s.body.regions,
+                    links: s.links.clone(),
+                    derivative: s.derivative,
+                })
+                .collect(),
+        }
+    }
+}
+
+pub type EditError = Error;
+#[derive(Default)]
+pub struct Arena {
+    bindings: BTreeMap<(String, u16), (Definition, Charge)>,
+    classes: HashMap<Arc<Key>, (u32, usize)>,
+    pub(crate) roots: BTreeMap<RootId, Reader>,
+    next_root: u32,
+    next_class: u32,
+    pub(crate) memory: Memory,
+}
+impl Arena {
+    pub fn with_limit(bytes: usize) -> Self {
+        Self {
+            memory: Memory::new(bytes),
+            ..Self::default()
+        }
+    }
+    pub fn binding_bytes(&self) -> usize {
+        self.bindings.values().map(|(_, c)| c.bytes).sum()
+    }
+    pub fn node_count(&self) -> usize {
+        self.classes.len()
+    }
+    pub fn read(&self, id: RootId) -> Result<Reader, Error> {
+        self.roots
+            .get(&id)
+            .cloned()
+            .ok_or(Error::Invalid("select an existing root"))
+    }
+    pub fn intern(&mut self, b: &AirBuilder, root: usize) -> Result<RootId, Error> {
+        b.depth_check()?;
+        let _work = self.reserve(scratch(b.footprint()))?;
+        let projected = b.project(root)?;
+        projected.check_graph()?;
+        // The same name and version can arrive in a different root. Check
+        // before interning, even when the ordered digest is already known.
+        let incoming: HashMap<_, _> = projected
+            .rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                Kind::Op(op) => Some(((&op.def.name, op.def.version), &op.def)),
+                Kind::Region(_) => None,
+            })
+            .collect();
+        let mut additions = Vec::new();
+        for ((name, version), candidate) in incoming {
+            let key = (name.clone(), version);
+            if let Some((original, _)) = self.bindings.get(&key) {
+                candidate.check_reuse(Some(original))?;
+            } else {
+                let size = crate::memory::definition(candidate)
+                    .saturating_add(name.len())
+                    .saturating_add(2 * size_of::<((String, u16), Charge)>());
+                additions.push((key, (candidate.clone(), self.reserve(size)?)));
+            }
+        }
+        let id = RootId::from_raw(self.next_root);
+        let next = self.next_root.checked_add(1).ok_or(Error::Limit)?;
+        let charge = self.reserve(projected.footprint())?;
+        if (self.next_class as usize).saturating_add(projected.rows.len()) > u32::MAX as usize {
+            return Err(Error::Limit);
+        }
+        // Publish only after all fallible checks. These locks outlive
+        // every retired segment, even after the last reader releases it.
+        self.bindings.extend(additions);
+        let mut sites: Vec<Site> = Vec::new();
+        let distinct: Vec<_> = projected
+            .rows
+            .iter()
+            .map(|row| match &row.kind {
+                Kind::Op(op) => projected.must_sequence(row, op) || op.def.effect == "explicit-key",
+                Kind::Region(_) => false,
+            })
+            .collect();
+        for (i, row) in projected.rows.into_iter().enumerate() {
+            let key = Key {
+                kind: row.kind,
+                regions: row.regions,
+                classes: row.links.iter().map(|&l| sites[l].class).collect(),
+                distinct: distinct[i].then_some((id, i)),
+            };
+            let (body, class) = match self.classes.get_key_value(&key) {
+                Some((body, &(c, _))) => {
+                    let body = body.clone();
+                    self.classes.get_mut(&body).unwrap().1 += 1;
+                    (body, c)
+                }
+                None => {
+                    let class = self.next_class;
+                    self.next_class += 1;
+                    let body = Arc::new(key);
+                    self.classes.insert(body.clone(), (class, 1));
+                    (body, class)
+                }
+            };
+            sites.push(Site {
+                class,
+                body,
+                links: row.links,
+                derivative: row.derivative,
+            });
+        }
+        self.roots
+            .insert(id, Reader(sites.into(), Arc::new(charge)));
+        self.next_root = next;
+        Ok(id)
+    }
+
+    pub(crate) fn retire(&mut self, id: RootId) {
+        let root = self.roots.remove(&id).expect("root checked before seal");
+        for site in root.0.iter() {
+            let entry = self.classes.get_mut(&site.body).unwrap();
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                self.classes.remove(&site.body);
+            }
+        }
+        self.classes.shrink_to_fit();
+        self.clear_cache();
+    }
+
+    /// Copy the selected path only. A second use of a shared node keeps its
+    /// old links, and the original reader is immutable throughout the edit.
+    pub fn replace(
+        &mut self,
+        root: RootId,
+        path: &[usize],
+        new: (&AirBuilder, usize),
+    ) -> Result<RootId, EditError> {
+        new.0.depth_check()?;
+        let source = self.read(root)?;
+        // Reserve both boundary and validation workspaces before copying.
+        let bytes = source.bytes().saturating_add(new.0.footprint());
+        let _work = self.reserve(scratch(bytes).saturating_add(bytes.saturating_mul(2)))?;
+        let mut graph = source.graph();
+        let mut at = graph.rows.len() - 1;
+        let mut parents = Vec::new();
+        for &edge in path {
+            parents.push((at, edge));
+            at = *graph.rows[at]
+                .links
+                .get(edge)
+                .ok_or(Error::Invalid("edit path runs past a port"))?;
+        }
+        let insert = new.0.project(new.1)?;
+        let offset = graph.rows.len();
+        for mut r in insert.rows {
+            for l in &mut r.links {
+                *l += offset
+            }
+            at = graph.push(r)
+        }
+        for (p, e) in parents.into_iter().rev() {
+            let mut r = graph.rows[p].clone();
+            r.links[e] = at;
+            at = graph.push(r);
+        }
+        // Both inputs were projected independently. Validate all wiring in
+        // the composed scope, then compare its boundary with the old root.
+        let edited = graph.project_edit(at, offset)?;
+        graph.rows.truncate(offset);
+        edited.check_graph()?;
+        graph
+            .resolved_types()?
+            .check_edit(path, edited.resolved_types()?.as_ref())?;
+        self.intern(&edited, edited.rows.len() - 1)
+    }
+}
+
+/// Borrowed occurrence view. Links index the same immutable snapshot.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub kind: &'a Kind,
+    pub children: &'a [usize],
+    pub operands: &'a [usize],
+    pub derivative: Option<MeaningDigest>,
+}
+impl Reader {
+    pub fn views(&self) -> impl ExactSizeIterator<Item = View<'_>> {
+        self.0.iter().map(|s| {
+            let (children, operands) = s.links.split_at(s.body.regions);
+            View {
+                kind: &s.body.kind,
+                children,
+                operands,
+                derivative: s.derivative.map(MeaningDigest::from_bytes),
+            }
+        })
+    }
+
+    /// Deterministic diagnostic text. Numbering follows reachable ordered
+    /// occurrences, independent of local class numbers and insertion order.
+    /// Never hash this human-readable form as a graph identity.
+    pub fn text(&self) -> String {
+        use std::fmt::Write;
+        let mut text = String::from("air text 1\n");
+        for (i, site) in self.views().enumerate() {
+            write!(text, "%{i} = ").unwrap();
+            match site.kind {
+                Kind::Region(params) => write!(text, "region {params:?} yield").unwrap(),
+                Kind::Op(op) => {
+                    let d = &op.def;
+                    write!(
+                        text,
+                        "{:?}@{} meaning={} {:?} {:?} 0x{:08x} 0x{:08x} {:?} {:?}",
+                        d.name,
+                        d.version,
+                        d.meaning(),
+                        op.ty,
+                        op.role,
+                        op.words[0],
+                        op.words[1],
+                        d.numerics,
+                        d.commutative_operands
+                    )
+                    .unwrap();
+                    if op.external {
+                        text.push_str(" external")
+                    }
+                    if let Some(c) = &op.control {
+                        write!(text, " {c:?}").unwrap()
+                    }
+                    if let Some(o) = &op.opaque {
+                        write!(text, " opaque {:?}", o.inputs).unwrap()
+                    }
+                    if !site.children.is_empty() {
+                        write!(text, " regions={:?}", site.children).unwrap()
+                    }
+                }
+            }
+            write!(text, " (").unwrap();
+            for (port, n) in site.operands.iter().enumerate() {
+                if port != 0 {
+                    text.push_str(", ")
+                }
+                write!(text, "%{n}").unwrap();
+            }
+            text.push(')');
+            if let Some(rule) = site.derivative {
+                write!(text, " derivative={rule}").unwrap()
+            }
+            text.push('\n')
+        }
+        text
+    }
+}
