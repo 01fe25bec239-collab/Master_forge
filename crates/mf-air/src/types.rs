@@ -152,31 +152,26 @@ impl Dim {
         bindings: &std::collections::BTreeMap<String, u32>,
     ) -> Result<Option<u64>, Error> {
         self.depth_check(1)?;
-        let mut value = self.value(bindings)?;
-        if value.is_none() {
-            // Equality and allocation must see the same constant, including
-            // values only exposed by cancelling unbound affine terms.
-            let mut form = Affine::default();
-            if form.add(self, 1)? {
-                let mut total = form.constant;
-                for (name, k) in form.coefficients {
-                    let Some(&x) = bindings.get(name) else {
-                        return Ok(None);
-                    };
-                    total = total
-                        .checked_add(k.checked_mul(i128::from(x)).ok_or(Error::Limit)?)
-                        .ok_or(Error::Limit)?;
-                }
-                value = Some(total);
-            }
-        }
-        value
+        self.normalized_value(bindings)?
             .map(|v| {
                 u64::try_from(v)
                     .map_err(|_| Error::Invalid("dimension extent must be nonnegative and fit u64"))
             })
             .transpose()
     }
+    // Preserve signed intermediates even when an unbound variable cancels.
+    // Only the outer extent must be nonnegative.
+    fn normalized_value(
+        &self,
+        bindings: &std::collections::BTreeMap<String, u32>,
+    ) -> Result<Option<i128>, Error> {
+        if let Some(value) = self.value(bindings)? {
+            return Ok(Some(value));
+        }
+        let mut form = Affine::default();
+        Ok((form.add(self, 1, bindings)? && form.coefficients.is_empty()).then_some(form.constant))
+    }
+
     fn value(&self, b: &std::collections::BTreeMap<String, u32>) -> Result<Option<i128>, Error> {
         let bounded = |v: &BoundedDim| -> Result<Option<i128>, Error> {
             match b.get(&v.name) {
@@ -291,23 +286,43 @@ struct Affine<'a> {
     coefficients: std::collections::BTreeMap<&'a str, i128>,
 }
 impl<'a> Affine<'a> {
-    fn add(&mut self, d: &'a Dim, scale: i128) -> Result<bool, Error> {
+    fn add(
+        &mut self,
+        d: &'a Dim,
+        scale: i128,
+        bindings: &std::collections::BTreeMap<String, u32>,
+    ) -> Result<bool, Error> {
         match d {
-            Dim::Var(name) => {
+            Dim::Var(name) if !bindings.contains_key(name) => {
                 let entry = self.coefficients.entry(name).or_default();
                 *entry = entry.checked_add(scale).ok_or(Error::Limit)?;
                 if *entry == 0 {
                     self.coefficients.remove(name.as_str());
                 }
             }
-            Dim::Add(x, y) => return Ok(self.add(x, scale)? && self.add(y, scale)?),
-            Dim::Scale(n, x) => {
-                return self.add(x, scale.checked_mul(i128::from(*n)).ok_or(Error::Limit)?);
+            Dim::Add(x, y) => {
+                return Ok(self.add(x, scale, bindings)? && self.add(y, scale, bindings)?);
             }
-            Dim::FloorDiv(x, k) if k.get() == 1 => return self.add(x, scale),
+            Dim::Scale(n, x) => {
+                return self.add(
+                    x,
+                    scale.checked_mul(i128::from(*n)).ok_or(Error::Limit)?,
+                    bindings,
+                );
+            }
+            Dim::FloorDiv(x, k) if k.get() == 1 => return self.add(x, scale, bindings),
             Dim::Mod(_, k) if k.get() == 1 => (),
             _ => {
-                let Some(value) = d.value(&Default::default())? else {
+                let value = match d {
+                    Dim::FloorDiv(x, k) => x
+                        .normalized_value(bindings)?
+                        .map(|v| v.div_euclid(i128::from(k.get()))),
+                    Dim::Mod(x, k) => x
+                        .normalized_value(bindings)?
+                        .map(|v| v.rem_euclid(i128::from(k.get()))),
+                    _ => d.value(bindings)?,
+                };
+                let Some(value) = value else {
                     return Ok(false);
                 };
                 self.constant = self
@@ -325,7 +340,8 @@ impl Dim {
             return true;
         }
         let (mut a, mut b) = (Affine::default(), Affine::default());
-        if a.add(self, 1) == Ok(true) && b.add(other, 1) == Ok(true) {
+        let empty = Default::default();
+        if a.add(self, 1, &empty) == Ok(true) && b.add(other, 1, &empty) == Ok(true) {
             return a == b;
         }
         // Strip identities even when the remaining expression is nonlinear.

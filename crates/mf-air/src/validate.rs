@@ -197,6 +197,7 @@ impl AirBuilder {
             }
             self.check_ports(row, op, &args, &mut ranges)?;
         }
+        self.check_classes()?;
         self.trace()?;
         Ok(())
     }

@@ -15,17 +15,23 @@ impl InfoFlow {
     }
 }
 
-fn declared(role: &Role) -> InfoFlow {
+const FLOW: Error = Error::Invalid("keep information flow within the site's class");
+const CHANNELS: Error = Error::Invalid("use only effect channels available at the site");
+
+fn declared(role: &Role) -> Option<u8> {
     use InfoFlow::*;
     match role {
-        Role::Mechanism(name) => match name.as_str() {
-            "global" | "opaque" => Global,
-            "scan/state" => ScanState,
-            "causal-mix" => CausalMix,
-            "stochastic" => Stochastic,
-            _ => Tokenwise,
-        },
-        _ => Tokenwise,
+        Role::Mechanism(name) => Some(
+            match name.as_str() {
+                "global" | "opaque" => Global,
+                "scan/state" => ScanState,
+                "causal-mix" => CausalMix,
+                "stochastic" => Stochastic,
+                _ => Tokenwise,
+            }
+            .level(),
+        ),
+        _ => None,
     }
 }
 
@@ -39,7 +45,8 @@ enum Channel<'a> {
 #[derive(Debug, Hash, PartialEq, Eq)]
 enum Port<'a> {
     Instance(&'a Role, u32),
-    Resource(&'a Role, u32),
+    Source(&'a Role, &'a str, u32),
+    Arm(&'a str, usize),
     State(&'a str, bool),
     Named(&'a Role),
 }
@@ -47,10 +54,13 @@ enum Port<'a> {
 impl Op {
     fn port(&self) -> Option<Port<'_>> {
         match (&self.role, self.def.name.as_str()) {
-            (Role::Mechanism(_), _) | (_, "call") => {
-                Some(Port::Instance(&self.role, self.words[1]))
+            (Role::Mechanism(_), _) => Some(Port::Instance(&self.role, self.words[1])),
+            (Role::Input, kind @ ("input" | "param")) => {
+                Some(Port::Source(&self.role, kind, self.words[0]))
             }
-            (_, "input") if self.ty.linear() => Some(Port::Resource(&self.role, self.words[0])),
+            (_, "input") if self.ty.linear() => {
+                Some(Port::Source(&self.role, "input", self.words[0]))
+            }
             (Role::State(name), kind @ ("state_in" | "state_out")) => {
                 Some(Port::State(name, kind == "state_out"))
             }
@@ -63,22 +73,78 @@ impl Op {
 #[derive(Default)]
 struct Site<'a> {
     level: u8,
+    inferred: Option<u8>,
     channels: HashSet<Channel<'a>>,
     ports: HashMap<Port<'a>, Vec<usize>>,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+enum Scope {
+    Replacement,
+    Body,
+    ArmBindings,
+}
+
+struct Facts {
+    level: u8,
+    binds: bool,
+    fault: bool,
+}
+
 impl AirBuilder {
-    // Walk a DAG once per site. A child's operations contribute to its
-    // caller's flow and effects, but its named ports have their own scope.
-    fn site(&self, root: usize, body: bool) -> Site<'_> {
+    // Projection orders every dependency before its user. Arguments are
+    // evaluated by the caller and contribute to its flow, never to a
+    // mechanism's allowance. Its implementation includes the primitive
+    // itself and the regions that implement it.
+    fn facts(&self) -> Result<Vec<Facts>, Error> {
+        let mut facts: Vec<Facts> = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let (children, args) = row.links.split_at(row.regions);
+            let level = |links: &[usize]| links.iter().map(|&j| facts[j].level).max().unwrap_or(0);
+            let mut f = Facts {
+                level: level(args),
+                binds: row.links.iter().any(|&j| facts[j].binds),
+                fault: row.links.iter().any(|&j| facts[j].fault),
+            };
+            if let Kind::Op(op) = &row.kind {
+                let implementation = op.info_flow().level().max(level(children));
+                let class = declared(&op.role).unwrap_or(implementation);
+                if implementation > class {
+                    return Err(FLOW);
+                }
+                f.level = f.level.max(class);
+                f.binds |= op.port().is_some();
+                f.fault |= op.def.effect.split(',').any(|s| s.trim() == "may-fail")
+                    || op.def.name == "while" && self.must_sequence(row, op);
+            }
+            facts.push(f);
+        }
+        Ok(facts)
+    }
+
+    pub(crate) fn check_classes(&self) -> Result<(), Error> {
+        self.facts().map(drop)
+    }
+
+    // Each control arm has a separate binding scope. Their effects and
+    // flow still belong to the containing site as a whole.
+    fn site(&self, root: usize, body: bool, facts: &[Facts]) -> Site<'_> {
         let mut site = Site::default();
         let mut todo = vec![];
         if body {
-            // The actuals are evaluated outside this slot. A conditional's
-            // two arms together implement the slot and share its allowance.
             let r = &self.rows[root];
-            todo.extend(r.links[..r.regions].iter().map(|&j| (j, true)));
+            for (arm, &j) in r.links[..r.regions].iter().enumerate() {
+                site.level = site.level.max(facts[j].level);
+                if r.regions > 1 && facts[j].binds {
+                    site.ports
+                        .entry(Port::Arm("body", arm))
+                        .or_default()
+                        .push(j);
+                }
+                todo.push((j, r.regions == 1));
+            }
         } else {
+            site.level = facts[root].level;
             todo.push((root, true))
         }
         let mut seen = HashSet::new();
@@ -86,32 +152,51 @@ impl AirBuilder {
             if !seen.insert((i, local)) {
                 continue;
             }
+            if facts[i].fault {
+                site.channels.insert(Channel::Fault);
+            }
             let row = &self.rows[i];
             let (children, args) = row.links.split_at(row.regions);
             todo.extend(args.iter().map(|&j| (j, local)));
             let Kind::Op(op) = &row.kind else { continue };
-            site.level = site
-                .level
-                .max(op.info_flow().level())
-                .max(declared(&op.role).level());
             for item in op.def.effect.split(',').map(str::trim) {
                 let chan = match item {
                     "explicit-key" => Channel::Rng,
-                    "may-fail" => Channel::Fault,
                     s if s.starts_with("visible(") => Channel::Visible(s),
                     _ => continue,
                 };
                 site.channels.insert(chan);
             }
-            if op.def.name == "while" && self.must_sequence(row, op) {
-                site.channels.insert(Channel::Fault);
+            todo.extend(children.iter().map(|&j| (j, false)));
+            if !local {
+                continue;
             }
-            let port = op.port();
-            let nested = matches!(port, Some(Port::Instance(..)));
-            if local && let Some(key) = port {
+            if let Some(key) = op.port() {
                 site.ports.entry(key).or_default().push(i);
             }
-            todo.extend(children.iter().map(|&j| (j, local && !nested)));
+            if matches!(op.role, Role::Mechanism(_)) {
+                continue;
+            }
+            for (arm, &j) in children.iter().enumerate() {
+                if op.def.name == "call" {
+                    // An ordinary call scopes its nested bindings. Without
+                    // any, its number and use count are incidental. Infer
+                    // the flow of those bodies independently of actuals.
+                    if facts[j].binds {
+                        site.ports
+                            .entry(Port::Instance(&op.role, op.words[1]))
+                            .or_default()
+                            .push(i);
+                    } else {
+                        site.inferred = site.inferred.max(Some(facts[j].level));
+                    }
+                } else if facts[j].binds {
+                    site.ports
+                        .entry(Port::Arm(&op.def.name, arm))
+                        .or_default()
+                        .push(j);
+                }
+            }
         }
         site
     }
@@ -122,43 +207,50 @@ impl AirBuilder {
         Ok(ports::same(inputs, args) && ports::same(outputs, results))
     }
 
-    pub(crate) fn check_edit(
-        &self,
-        site: usize,
-        owner: Option<(usize, usize)>,
-        other: &Self,
-        target: usize,
-    ) -> Result<(), Error> {
+    pub(crate) fn check_edit(&self, path: &[usize], other: &Self) -> Result<(), Error> {
+        let before = self.facts()?;
+        let after = other.facts()?;
+        let (mut site, mut target) = (self.rows.len() - 1, other.rows.len() - 1);
+        let mut allowance = None;
+        for &edge in path {
+            // Visible names and Rng propagate by union with unchanged
+            // siblings. Only Fault can be introduced by an ancestor itself,
+            // when the edited predicate ceases to be literal false.
+            if after[target].fault && !before[site].fault {
+                return Err(CHANNELS);
+            }
+            let parent = &self.rows[site];
+            allowance = match &parent.kind {
+                Kind::Op(op) if edge < parent.regions => declared(&op.role),
+                _ => None,
+            };
+            site = parent.links[edge];
+            target = other.rows[target].links[edge];
+        }
         match (&self.rows[site].kind, &other.rows[target].kind) {
             (Kind::Op(a), Kind::Op(b)) if a.ty.compatible(&b.ty) && a.role == b.role => (),
             (Kind::Region(_), Kind::Region(_)) if self.same_region(site, other, target)? => (),
             _ => return Err(Error::Invalid("match the replacement port type and role")),
         }
         let mismatch = Error::Invalid("match each instance's typed ports and state specification");
-        let allowance = match owner {
-            Some((p, edge)) if edge < self.rows[p].regions => match &self.rows[p].kind {
-                Kind::Op(op) => declared(&op.role).level(),
-                _ => 0,
-            },
-            _ => 0,
-        };
-        let mut work = vec![(site, target, allowance, false)];
+        let mut work = vec![(site, target, allowance, Scope::Replacement)];
         let mut seen = HashSet::new();
-        while let Some((old, new, allowance, body)) = work.pop() {
-            if !seen.insert((old, new, allowance, body)) {
+        while let Some((old, new, allowance, scope)) = work.pop() {
+            if !seen.insert((old, new, allowance, scope)) {
                 continue;
             }
-            let left = self.site(old, body);
-            let right = other.site(new, body);
-            if right.level > left.level.max(allowance) {
-                return Err(Error::Invalid(
-                    "keep information flow within the site's class",
-                ));
-            }
-            if !right.channels.is_subset(&left.channels) {
-                return Err(Error::Invalid(
-                    "use only effect channels available at the site",
-                ));
+            let body = scope == Scope::Body;
+            let left = self.site(old, body, &before);
+            let right = other.site(new, body, &after);
+            if scope != Scope::ArmBindings {
+                if right.level > allowance.unwrap_or(left.level)
+                    || matches!((left.inferred, right.inferred), (Some(a), Some(b)) if b > a)
+                {
+                    return Err(FLOW);
+                }
+                if !right.channels.is_subset(&left.channels) {
+                    return Err(CHANNELS);
+                }
             }
             if left.ports.len() != right.ports.len() {
                 return Err(mismatch);
@@ -172,6 +264,10 @@ impl AirBuilder {
                     .map(|&i| (i, replacements[0]))
                     .chain(replacements[1..].iter().map(|&j| (instances[0], j)));
                 for (i, j) in pairs {
+                    if matches!(key, Port::Arm(..)) {
+                        work.push((i, j, None, Scope::ArmBindings));
+                        continue;
+                    }
                     let a = &self.rows[i];
                     let b = &other.rows[j];
                     let (Kind::Op(op), Kind::Op(next)) = (&a.kind, &b.kind) else {
@@ -199,7 +295,7 @@ impl AirBuilder {
                             }
                         }
                         if !regions.is_empty() {
-                            work.push((i, j, declared(&op.role).level(), true));
+                            work.push((i, j, declared(&op.role), Scope::Body));
                         }
                     }
                 }

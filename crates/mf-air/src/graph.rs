@@ -440,8 +440,6 @@ impl Arena {
                 .ok_or(Error::Invalid("edit path runs past a port"))?;
         }
         let insert = new.0.project(new.1)?;
-        let site = at;
-        let owner = parents.last().copied();
         let offset = graph.rows.len();
         for mut r in insert.rows {
             for l in &mut r.links {
@@ -459,16 +457,9 @@ impl Arena {
         let edited = graph.project_edit(at, offset)?;
         graph.rows.truncate(offset);
         edited.check_graph()?;
-        let mut target = edited.rows.len() - 1;
-        for &edge in path {
-            target = edited.rows[target].links[edge];
-        }
-        graph.resolved_types()?.check_edit(
-            site,
-            owner,
-            edited.resolved_types()?.as_ref(),
-            target,
-        )?;
+        graph
+            .resolved_types()?
+            .check_edit(path, edited.resolved_types()?.as_ref())?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }

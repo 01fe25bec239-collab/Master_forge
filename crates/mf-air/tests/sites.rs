@@ -195,12 +195,12 @@ fn opaque(b: &mut AirBuilder, t: usize) -> usize {
     );
     b.op(o, &[t])
 }
-fn replace(g: impl Fn(bool) -> (AirBuilder, usize), want: bool) {
+fn check_candidate(g: impl Fn(bool) -> (AirBuilder, usize), want: bool) {
     let mut a = Arena::default();
     let (b, r) = g(false);
     let id = a.intern(&b, r).unwrap();
     let (c, q) = g(true);
-    c.validate(q).unwrap();
+    assert_eq!(c.validate(q).is_ok(), want);
     let before = a.read(id).unwrap();
     let n = a.replace(id, &[], (&c, q));
     assert_eq!(a.read(id).unwrap(), before);
@@ -208,7 +208,7 @@ fn replace(g: impl Fn(bool) -> (AirBuilder, usize), want: bool) {
 }
 #[test]
 fn opaque_into_tokenwise() {
-    replace(
+    check_candidate(
         |inside| {
             let mut b = AirBuilder::new();
             let t = b.op(Op::builtin("param", foreign(), 0), &[]);
@@ -230,7 +230,7 @@ fn opaque_into_tokenwise() {
 }
 #[test]
 fn global_into_tokenwise() {
-    replace(
+    check_candidate(
         |inside| {
             let mut b = AirBuilder::new();
             let x = b.op(Op::builtin("input", f(), 0), &[]);
@@ -252,7 +252,7 @@ fn global_into_tokenwise() {
 }
 #[test]
 fn change_while_ordinary() {
-    replace(
+    check_candidate(
         |alt| {
             let mut b = AirBuilder::new();
             let x = b.op(Op::builtin("input", f(), 0), &[]);
@@ -492,7 +492,7 @@ fn change_branch() {
 }
 #[test]
 fn stochastic_flow() {
-    verify(
+    check_candidate(
         |alt| {
             let mut b = AirBuilder::new();
             let d = ordinary(&mut b, alt);
@@ -555,7 +555,7 @@ fn scan_obeys_site_class() {
         };
         let (b, r, _) = make(false);
         let (c, q, body) = make(true);
-        c.validate(q).unwrap();
+        assert_eq!(c.validate(q).is_ok(), name != "tokenwise");
         let mut a = Arena::default();
         let id = a.intern(&b, r).unwrap();
         for (path, at) in [(&[][..], q), (&[0][..], body)] {
