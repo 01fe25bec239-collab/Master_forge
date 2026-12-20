@@ -1,6 +1,7 @@
 """Untimed contract checks. Never build or launch a measured arm here."""
 
 import ast
+import hashlib
 import sys
 import copy
 import io, json
@@ -443,6 +444,9 @@ class Evidence(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_supervisor_denial(self):
+        self.supervisor_denial()
+
+    def supervisor_denial(self):
         decision = dict(demand=[1, 1, 1, 1], available=10, slots=2, admitted=False)
         with mock.patch.object(n1, "meter", return_value=decision), mock.patch(
             "subprocess.run", side_effect=AssertionError("spawned")
@@ -459,7 +463,7 @@ class Evidence(unittest.TestCase):
                 )
             spawn.assert_not_called()
 
-    def controller(self, change=None, wrong_answer=False):
+    def controller(self, change=None, wrong_answer=False, ready=True, extra=False):
         context = dict(arm="E", run_id="new", seed=211)
         requests = self.root / "requests"
         requests.mkdir(exist_ok=True)
@@ -468,7 +472,7 @@ class Evidence(unittest.TestCase):
             edit=10000, view=1024, batches=16, p=1024, gate=1, pin=2, dispatch=1, invalid_dispatch=0
         )
         intervals = dict(edit=3, view=4, p=5)
-        stream = io.BytesIO(b"ready\n")
+        stream = io.BytesIO(b"ready\n" if ready else b"waiting\n")
         stream.seek(0, 2)
         expected = []
         for i in range(13):
@@ -482,6 +486,8 @@ class Evidence(unittest.TestCase):
                 header.update(change)
             stream.write(json.dumps(header).encode() + b"\n")
             stream.write((b"y\n" if wrong_answer and i == 5 else b"x\n") + b"x\n" * 12049)
+        if extra:
+            stream.write(b"extra")
         stream.seek(0)
         with mock.patch("subprocess.Popen") as popen, mock.patch.object(
             n1, "oracle", return_value=[b"x"] * 12050
@@ -554,24 +560,23 @@ class Evidence(unittest.TestCase):
         pending = ["freeze", "main", "run"]
         visited = set()
         required = set()
+        raises = set()
         while pending:
             name = pending.pop()
             if name in visited:
                 continue
             visited.add(name)
             for call in ast.walk(functions[name]):
+                if isinstance(call, ast.Raise):
+                    raises.add(call.lineno)
                 if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
                     continue
                 callee = call.func.id
-                # Only the seal recheck belongs to this test inside run.
-                if name == "run" and not any(
-                    isinstance(arg, ast.Name) and arg.id == "seal" for arg in ast.walk(call)
-                ):
-                    continue
                 if callee == "require":
                     required.add(call.lineno)
-                elif callee in functions and name != "run":
+                elif callee in functions:
                     pending.append(callee)
+        required.update(raises)
 
         refused = set()
 
@@ -582,12 +587,20 @@ class Evidence(unittest.TestCase):
                 and not frame.f_locals["condition"]
             ):
                 refused.add(frame.f_back.f_lineno)
+            if raises and frame.f_code.co_filename == n1.__file__:
+                if event == "exception" and frame.f_lineno in raises:
+                    refused.add(frame.f_lineno)
+                frame.f_trace_lines = False
+                return trace
             return None
 
         previous = sys.gettrace()
         try:
             sys.settrace(trace)
             self.freeze_refusals()
+            self.run_refusals()
+            self.arm_refusals()
+            self.measurement_refusals()
         finally:
             sys.settrace(previous)
         self.assertFalse(required - refused, f"untested refusal lines: {sorted(required-refused)}")
@@ -781,3 +794,145 @@ class Evidence(unittest.TestCase):
         row = json.loads(first)
         for bad in [[212, *row[1:]], [*row, "extra"], [*row[:5], ""]]:
             invalid_file(answer, json.dumps(bad).encode() + b"\n" + rest, "invalid oracle")
+
+    def run_refusals(self):
+        root = self.root
+        plan = n1.read(root / "plan.json")
+        supervisor = root / "A/code"
+        seal = n1.digest_tree(root)
+        session = dict(
+            guest_enforced=True, deadline_enforced=True, drained=True, within_ceiling=True
+        )
+
+        def exercise(bad):
+            def arm_run(root, seed, arm, spec, out, supervisor):
+                out.mkdir()
+                for i in range(13):
+                    changed = bad == "answers" and (seed, arm, i) == (211, "E", 0)
+                    (out / f"{i}.jsonl").write_bytes(b"changed" if changed else b"answer")
+                return dict.fromkeys(n1.LIMITS, 1)
+
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+                n1, "arm_run", side_effect=arm_run
+            ), mock.patch.object(
+                n1, "meter", return_value=dict(session, **({bad: False} if bad in session else {}))
+            ), mock.patch(
+                "subprocess.check_output",
+                return_value="changed" if bad == "compiler" else plan["compiler"],
+            ):
+                out = root / "results" if bad == "output" else pathlib.Path(directory) / "results"
+                program = root / "plan.json" if bad == "supervisor" else supervisor
+                return n1.run(root, seal, plan, program, out)
+
+        self.assertTrue(exercise(None))
+        for bad, reason in [
+            ("supervisor", "unreviewed supervisor"),
+            ("output", "outside the freeze"),
+            ("compiler", "compiler changed"),
+            ("guest_enforced", "containment"),
+            ("deadline_enforced", "deadline"),
+            ("answers", "arm outputs differ"),
+            ("drained", "missing drain"),
+            ("within_ceiling", "ceiling"),
+        ]:
+            with self.subTest(run=bad), self.assertRaisesRegex(ValueError, reason):
+                exercise(bad)
+
+    def arm_refusals(self):
+        root = self.root
+        plan = n1.read(root / "plan.json")
+        base = root / "inputs/A"
+        graph = b"tree"
+        (base / "graph.json").write_text(json.dumps(dict(sha256=hashlib.sha256(graph).hexdigest())))
+        final = dict(
+            native=n1.read(base / "native.json"),
+            release_peak=1,
+            disk=1,
+            host_units=["unit"],
+            target_units=["unit"],
+            link_map="map",
+            leaked_workers=0,
+            unauthorized=0,
+            bad_dispatches=0,
+            lost_receipts=0,
+            disagreements=0,
+        )
+
+        def build(src, target, phase, *args):
+            target.mkdir(exist_ok=True)
+            if phase == "release":
+                (target / "release").mkdir()
+                (target / "release" / plan["binary"]).write_bytes(b"bin")
+            return {"ns": 1}
+
+        def exercise(bad):
+            started = dict(cache={} if bad == "cache" else n1.read(base / "cache.json"))
+            finish = final.copy()
+            if bad in finish:
+                finish[bad] = 1 if finish[bad] == 0 else None
+            observations = [dict(edit=1, view=1, p=1, tree=1)] * 13
+            with tempfile.TemporaryDirectory() as out, mock.patch.object(
+                n1, "meter", side_effect=[started, finish]
+            ), mock.patch(
+                "subprocess.check_output", return_value=b"wrong" if bad == "graph" else graph
+            ), mock.patch(
+                "subprocess.run"
+            ), mock.patch.object(
+                n1, "build", side_effect=build
+            ), mock.patch.object(
+                n1, "traverse", return_value=(1, observations)
+            ):
+                return n1.arm_run(root, 211, "A", plan, pathlib.Path(out) / "A", "fixture")
+
+        self.assertEqual(exercise(None)["disk"], 1)
+        for bad in [
+            "cache",
+            "graph",
+            "native",
+            "host_units",
+            "target_units",
+            "link_map",
+            "leaked_workers",
+            "unauthorized",
+            "bad_dispatches",
+            "lost_receipts",
+            "disagreements",
+        ]:
+            with self.subTest(arm=bad), self.assertRaisesRegex(
+                ValueError, bad if bad not in final or final[bad] != 0 else "authority"
+            ):
+                exercise(bad)
+
+    def measurement_refusals(self):
+        costs = {pair: dict.fromkeys(n1.LIMITS, 1) for pair in n1.schedule()}
+        for field, kwargs, reason in [
+            ("ready", dict(ready=False), "readiness"),
+            ("extra", dict(extra=True), "extra output"),
+            ("context", dict(change={"arm": "A"}), "stale traversal"),
+            ("calls", dict(change={"calls": {}}), "path counts"),
+            ("ordered", dict(wrong_answer=True), "ordered record"),
+        ]:
+            with self.subTest(controller=field), self.assertRaisesRegex(ValueError, reason):
+                self.controller(**kwargs)
+        with self.assertRaisesRegex(ValueError, "record count"):
+            n1.compare([b"row"], [])
+        with self.assertRaisesRegex(ValueError, "five pairs"):
+            n1.costs(dict(list(costs.items())[1:]))
+        costs[211, "A"]["edit"] = 0
+        with self.assertRaisesRegex(ValueError, "unresolved edit"):
+            n1.costs(costs)
+        with self.assertRaisesRegex(ValueError, "warmups"):
+            n1.warm([dict(edit=1, view=1, p=1, tree=1)] * 12)
+        for demand, slots, reason in [
+            ([1] * 3, 2, "reservations"),
+            ([1] * 4, 1, "slots"),
+            ([-1, 1, 1, 1], 2, "unresolved"),
+            ([3] * 4, 2, "memory"),
+        ]:
+            with self.assertRaisesRegex(ValueError, reason):
+                n1.admit(demand, 10, 2, slots)
+        with mock.patch(
+            "subprocess.run", return_value=mock.Mock(stdout=b"{}")
+        ), self.assertRaisesRegex(ValueError, "unresolved peak"):
+            n1.meter("fixture", "peak")
+        self.supervisor_denial()
