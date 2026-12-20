@@ -154,3 +154,18 @@ fn every_selection_is_bound_to_both_formats() {
         .is_err()
     );
 }
+
+#[test]
+fn project_only_reachable_dependencies() {
+    let mut b = AirBuilder::new();
+    let t = Type::f32([]);
+    let x = b.op(Op::builtin("input", t.clone(), 0), &[]);
+    b.op(Op::builtin("square", t.clone(), 0), &[x]);
+    let y = b.op(Op::builtin("add", t, 0), &[x, x]);
+    let root = b.region(&[], &[y]);
+    let deps = b.dependencies(root).unwrap();
+    assert_eq!(deps.len(), 2);
+    for name in ["input", "add"] {
+        assert_eq!(deps.get(&(name.into(), 1)), lookup(name, 1));
+    }
+}
