@@ -152,6 +152,51 @@ pub struct Receipt {
     test_only: bool,
 }
 impl Receipt {
+    /// An engine report may be too weak even to carry its claimed label.
+    /// Keep it for diagnostics without crediting the label.
+    fn supports_label(&self) -> bool {
+        match (&self.state, self.evidence) {
+            (
+                State::Proven,
+                Evidence::Kernel { g1_to_g4: true, .. } | Evidence::Enumeration | Evidence::Replay,
+            ) => true,
+            (State::ConditionallyProven(a), Evidence::Kernel { g1_to_g4: true, .. }) => {
+                !a.is_empty() && !a.iter().any(|c| matches!(c, Condition::CustomAxiom(_)))
+            }
+            (State::EmpiricallyValidated, Evidence::Eve { workload: true, .. }) => true,
+            (State::Disproven | State::NotApplicable { .. } | State::Inconclusive(_), _) => true,
+            _ => false,
+        }
+    }
+    // Keep each alternative intact. Choose a deterministic representative
+    // for display only. The gate still evaluates every receipt separately.
+    fn prefer(&self, current: &State) -> bool {
+        match (&self.state, current) {
+            (State::Disproven, _) => true,
+            (State::ConditionallyProven(a), State::ConditionallyProven(b)) => {
+                (a.len(), a) < (b.len(), b)
+            }
+            (State::Inconclusive(a), State::Inconclusive(b)) => a < b,
+            (
+                State::NotApplicable {
+                    known: true,
+                    reason,
+                },
+                State::Unverified,
+            ) => !reason.trim().is_empty(),
+            (
+                State::NotApplicable {
+                    known: true,
+                    reason,
+                },
+                State::NotApplicable { reason: old, .. },
+            ) => !reason.trim().is_empty() && reason < old,
+            (State::NotApplicable { .. }, _) => false,
+            (_, State::NotApplicable { .. }) => true,
+            _ => self.state.dominates(current),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test(g: &ObligationGraph, id: &str, state: State, evidence: Evidence) -> Self {
         Self {
@@ -183,8 +228,16 @@ impl ObligationGraph {
         if o.route == Route::Unresolved || o.failed_rule() {
             return Err("Resolve the missing route or use the whole claim");
         }
+        if !o.premises
+            && matches!(
+                r.state,
+                State::Proven | State::ConditionallyProven(_) | State::EmpiricallyValidated
+            )
+        {
+            return Err("Correct the signature or bind a claim on a valid domain");
+        }
         if !o.receipts.contains(&r) {
-            if r.state == State::Disproven || r.state.dominates(&o.state) {
+            if r.supports_label() && r.prefer(&o.state) {
                 o.state = r.state.clone();
             }
             o.receipts.push(r);

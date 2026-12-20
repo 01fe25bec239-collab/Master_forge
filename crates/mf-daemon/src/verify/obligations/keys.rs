@@ -6,17 +6,7 @@ pub(super) fn path(parent: ObjectId, n: &Node, edge: usize) -> ObjectId {
     r.field(parent.as_bytes());
     r.field(&n.id);
     r.field((edge as u64).to_le_bytes());
-    // Boundary conditions of a loop apply inside its body too.
-    if let Kind::Scan {
-        steps,
-        width,
-        start,
-    } = n.kind
-    {
-        for v in [steps, width, start] {
-            r.field(v.to_le_bytes());
-        }
-    }
+    kind(&mut r, n.kind);
     r.finish()
 }
 
@@ -33,26 +23,7 @@ pub(super) fn subject(
     r.field(contract.as_ref().map_or(&[][..], |x| x.as_bytes()));
     r.field(n.input.to_le_bytes());
     r.field(n.output.to_le_bytes());
-    let (tag, args): (&str, Vec<u32>) = match n.kind {
-        Kind::Token => ("token", vec![]),
-        Kind::Reverse => ("reverse", vec![]),
-        Kind::Unknown => ("unknown", vec![]),
-        Kind::Region => ("region", vec![]),
-        Kind::Compose => ("compose", vec![]),
-        Kind::Cond => ("cond", vec![]),
-        Kind::Residual => ("residual", vec![]),
-        Kind::Call { partial } => ("call", vec![u32::from(partial)]),
-        Kind::Width { factor } => ("width", vec![factor]),
-        Kind::Scan {
-            steps,
-            width,
-            start,
-        } => ("scan", vec![steps, width, start]),
-    };
-    r.field(tag);
-    for v in args {
-        r.field(v.to_le_bytes());
-    }
+    kind(&mut r, n.kind);
     r.field((n.rewrites.len() as u64).to_le_bytes());
     for rewrite in &n.rewrites {
         r.field(match rewrite {
@@ -83,4 +54,27 @@ pub(super) fn claim(
         r.field(keys[dep].as_bytes());
     }
     r.finish()
+}
+
+fn kind(r: &mut Record, k: Kind) {
+    let (tag, args): (&str, Vec<u32>) = match k {
+        Kind::Token => ("token", vec![]),
+        Kind::Reverse => ("reverse", vec![]),
+        Kind::Unknown => ("unknown", vec![]),
+        Kind::Region => ("region", vec![]),
+        Kind::Compose => ("compose", vec![]),
+        Kind::Cond => ("cond", vec![]),
+        Kind::Residual => ("residual", vec![]),
+        Kind::Call { partial } => ("call", vec![u32::from(partial)]),
+        Kind::Width { factor } => ("width", vec![factor]),
+        Kind::Scan {
+            steps,
+            width,
+            start,
+        } => ("scan", vec![steps, width, start]),
+    };
+    r.field(tag);
+    for v in args {
+        r.field(v.to_le_bytes());
+    }
 }

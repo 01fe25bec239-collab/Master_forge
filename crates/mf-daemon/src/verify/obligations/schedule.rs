@@ -49,12 +49,15 @@ pub fn verify(
             Schedule::NotStartedBudget
         } else {
             match dispatch(&id, o.route, g.binding(&id).expect("generated binding")) {
-                Attempt::Finished(r) if g.binding(&id) == Some(r.binding()) => {
-                    g.record(&id, *r).expect("checked route and binding");
-                    Schedule::Finished
+                Attempt::Finished(r) => {
+                    if g.record(&id, *r).is_ok() {
+                        Schedule::Finished
+                    } else {
+                        Schedule::EngineError
+                    }
                 }
                 Attempt::Unavailable => Schedule::NoRoute,
-                Attempt::EngineError | Attempt::Finished(_) => Schedule::EngineError,
+                Attempt::EngineError => Schedule::EngineError,
                 Attempt::Exhausted => {
                     stopped = true;
                     Schedule::NotStartedBudget

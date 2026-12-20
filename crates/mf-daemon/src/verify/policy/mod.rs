@@ -63,27 +63,90 @@ impl Preset {
         }
     }
 }
-pub fn required(p: Preset, action: Action, class: Class) -> Requirement {
+/// One named column per preset. A missing action/class has no requirement.
+struct Row {
+    action: Action,
+    class: Class,
+    strict: Requirement,
+    balanced: Requirement,
+    frontier: Requirement,
+}
+const ROWS: &[Row] = {
     use Action::{Compile, Execute, Train};
     use Class::{Causality, Equivalence, Numerical, SignOff, Structural};
-    use Preset::{Balanced, Frontier, Strict};
-    use Requirement::{Absent, Disabled, Optional, Required};
-    match (action, class, p) {
-        (Compile | Execute | Train, Structural, Strict) => Required(Rule::Kernel),
-        (Compile | Execute | Train, Structural, Balanced | Frontier) => Required(Rule::Structural),
-        (Execute | Train, Causality, Strict) | (Train, Causality, Balanced) => {
-            Required(Rule::Kernel)
-        }
-        (Execute, Causality, Balanced) => Optional(Rule::Kernel),
-        (Execute | Train, Causality, Frontier) => Optional(Rule::TrustedKernel),
-        (Train, Equivalence, Strict) => Required(Rule::Kernel),
-        (Train, Equivalence, Balanced) | (Train, Numerical, Strict | Balanced) => {
-            Required(Rule::Workload)
-        }
-        (Train, Equivalence | Numerical, Frontier) => Optional(Rule::Workload),
-        (Train, SignOff, Strict | Balanced) => Disabled,
-        (Train, SignOff, Frontier) => Required(Rule::Signed),
-        _ => Absent,
+    use Requirement::{Disabled, Optional, Required};
+    const K: Requirement = Required(Rule::Kernel);
+    const P: Requirement = Required(Rule::Structural);
+    const E: Requirement = Required(Rule::Workload);
+    const TRUST: Requirement = Optional(Rule::TrustedKernel);
+    &[
+        Row {
+            action: Compile,
+            class: Structural,
+            strict: K,
+            balanced: P,
+            frontier: P,
+        },
+        Row {
+            action: Execute,
+            class: Structural,
+            strict: K,
+            balanced: P,
+            frontier: P,
+        },
+        Row {
+            action: Execute,
+            class: Causality,
+            strict: K,
+            balanced: Optional(Rule::Kernel),
+            frontier: TRUST,
+        },
+        Row {
+            action: Train,
+            class: Structural,
+            strict: K,
+            balanced: P,
+            frontier: P,
+        },
+        Row {
+            action: Train,
+            class: Causality,
+            strict: K,
+            balanced: K,
+            frontier: TRUST,
+        },
+        Row {
+            action: Train,
+            class: Equivalence,
+            strict: K,
+            balanced: E,
+            frontier: Optional(Rule::Workload),
+        },
+        Row {
+            action: Train,
+            class: Numerical,
+            strict: E,
+            balanced: E,
+            frontier: Optional(Rule::Workload),
+        },
+        Row {
+            action: Train,
+            class: SignOff,
+            strict: Disabled,
+            balanced: Disabled,
+            frontier: Required(Rule::Signed),
+        },
+    ]
+};
+
+pub fn required(p: Preset, action: Action, class: Class) -> Requirement {
+    let Some(row) = ROWS.iter().find(|r| r.action == action && r.class == class) else {
+        return Requirement::Absent;
+    };
+    match p {
+        Preset::Strict => row.strict,
+        Preset::Balanced => row.balanced,
+        Preset::Frontier => row.frontier,
     }
 }
 

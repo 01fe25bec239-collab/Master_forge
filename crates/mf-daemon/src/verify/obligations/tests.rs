@@ -242,17 +242,19 @@ fn only_dependent_keys_change() {
         .filter(|id| before.key(id) != after.key(id))
         .map(String::as_str)
         .collect();
-    assert_eq!(
-        stale,
-        BTreeSet::from([
-            "y/shape",
-            "y.out/causality",
-            "a/edge_width",
-            "a.out/flow_class_compose",
-            "r/edge_width",
-            "r.out/flow_class_compose"
-        ])
-    );
+    let mut expected = BTreeSet::from(["y/shape"]);
+    loop {
+        let old = expected.len();
+        for (name, o) in before.checks() {
+            if o.deps.iter().any(|d| expected.contains(d.as_str())) {
+                expected.insert(name.as_str());
+            }
+        }
+        if expected.len() == old {
+            break;
+        }
+    }
+    assert_eq!(stale, expected);
     let mut swapped = width5(4);
     swapped.children[0].children.swap(0, 1);
     let other = reverify(&after, &swapped).unwrap();
@@ -366,4 +368,80 @@ fn no_engine_is_not_an_attempt() {
             .keys()
             .all(|id| g.status(id) == Some(&State::Unverified))
     );
+}
+
+#[test]
+fn a_positive_receipt_needs_true_local_premises() {
+    let mut g = generate(&width5(5)).unwrap();
+    for id in [
+        "a/edge_width",
+        "r/edge_width",
+        "a.out/flow_class_compose",
+        "r.out/flow_class_compose",
+    ] {
+        let r = Receipt::test(&g, id, State::Proven, Evidence::Enumeration);
+        assert!(g.record(id, r).is_err(), "{id}");
+    }
+    let n = Node::new("n", Kind::Token, 5, 5, vec![]);
+    let mut db = Contracts::default();
+    let mut c = Contract::standard(false);
+    c.domain = (1, 4);
+    let id = db.put_contract(c).unwrap();
+    db.attach(n.subject(), id).unwrap();
+    let mut g = obligations(&n, &db, Preset::Balanced).unwrap();
+    let r = Receipt::test(&g, "n/shape", State::Proven, Evidence::Replay);
+    assert!(g.record("n/shape", r).is_err());
+}
+
+#[test]
+fn changed_parent_control_rebinds_its_child() {
+    let mut n = width5(4);
+    let before = generate(&n).unwrap();
+    n.kind = Kind::Cond;
+    let after = generate(&n).unwrap();
+    assert_ne!(before.key("z/shape"), after.key("z/shape"));
+}
+
+#[test]
+fn receipts_do_not_turn_solver_answers_or_validation_into_proof() {
+    for evidence in [
+        Evidence::Solver,
+        Evidence::Review,
+        Evidence::External,
+        Evidence::Eve {
+            workload: true,
+            numerical: true,
+        },
+    ] {
+        let mut g = generate(&width5(4)).unwrap();
+        let r = Receipt::test(&g, "x/shape", State::Proven, evidence);
+        g.record("x/shape", r).unwrap();
+        assert_ne!(g.status("x/shape"), Some(&State::Proven));
+    }
+}
+#[test]
+fn incomparable_support_is_independent_of_delivery_order() {
+    let mut states = vec![];
+    for order in [
+        [Condition::NativeEval, Condition::Solver],
+        [Condition::Solver, Condition::NativeEval],
+    ] {
+        let mut g = generate(&width5(4)).unwrap();
+        for cond in order {
+            let r = Receipt::test(
+                &g,
+                "x.out/causality",
+                State::ConditionallyProven([cond].into()),
+                Evidence::Kernel {
+                    g1_to_g4: true,
+                    six_kernels: false,
+                    workload: false,
+                    numerical: false,
+                },
+            );
+            g.record("x.out/causality", r).unwrap();
+        }
+        states.push(g.status("x.out/causality").unwrap().clone());
+    }
+    assert_eq!(states[0], states[1]);
 }

@@ -15,6 +15,8 @@ mod tests {
         c.guarantee = (4, 4);
         c.preserve = true;
         assert_eq!(store.put_contract(c.clone()), Err(Error::Unrealizable));
+        c.guarantee = (8, 9);
+        assert_eq!(store.put_contract(c.clone()), Err(Error::Contradiction));
         c.domain = (0, 0);
         assert_eq!(store.put_contract(c), Err(Error::EmptyDomain));
     }
@@ -139,7 +141,11 @@ impl Contract {
         if self.domain.0 == 0 || self.domain.0 > self.domain.1 {
             return Err(Error::EmptyDomain);
         }
-        if self.guarantee.0 == 0 || self.guarantee.0 > self.guarantee.1 {
+        if self.guarantee.0 == 0
+            || self.guarantee.0 > self.guarantee.1
+            || (self.preserve
+                && (self.domain.1 < self.guarantee.0 || self.domain.0 > self.guarantee.1))
+        {
             return Err(Error::Contradiction);
         }
         if self.preserve && (self.domain.0 < self.guarantee.0 || self.domain.1 > self.guarantee.1) {

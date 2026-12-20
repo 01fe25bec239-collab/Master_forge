@@ -57,6 +57,29 @@ impl Node {
             air: None,
         }
     }
+    // Concrete premises of the fixed templates. A false premise can
+    // exclude positive use, but cannot itself create a checker result.
+    fn signature_holds(&self, c: &Contract) -> bool {
+        let (x, y) = (self.input, self.output);
+        if !(c.domain.0..=c.domain.1).contains(&x)
+            || !(c.guarantee.0..=c.guarantee.1).contains(&y)
+            || (c.preserve && x != y)
+        {
+            return false;
+        }
+        match (self.kind, self.children.as_slice()) {
+            (Kind::Token | Kind::Reverse, []) => x == y,
+            (Kind::Width { factor }, []) => factor > 0,
+            (Kind::Compose, [a, b]) => x == a.input && a.output == b.input && y == b.output,
+            (Kind::Cond, [a, b]) => [a, b].iter().all(|n| n.input == x && n.output == y),
+            (Kind::Region | Kind::Call { .. }, [body]) => x == body.input && y == body.output,
+            (Kind::Residual, [body]) => x == y && x == body.input && y == body.output,
+            (Kind::Scan { width, start, .. }, [body]) => {
+                x == y && x == width && x == body.input && y == body.output && start == 0
+            }
+            _ => false,
+        }
+    }
     pub fn subject(&self) -> Subject {
         self.air
             .map_or_else(|| Subject::Local(self.id.clone()), Subject::Air)
@@ -91,6 +114,7 @@ pub struct Obligation {
     /// None denotes the local template.
     pub baseline: Option<&'static str>,
     pub diagnostic: Option<&'static str>,
+    premises: bool,
     state: State,
     receipts: Vec<Receipt>,
 }
@@ -106,6 +130,7 @@ impl Obligation {
             edge: None,
             baseline: None,
             diagnostic: None,
+            premises: true,
             state: State::Unverified,
             receipts: vec![],
         }
@@ -138,8 +163,12 @@ impl ObligationGraph {
         &mut self,
         subject: ObjectId,
         id: String,
-        o: Obligation,
+        mut o: Obligation,
     ) -> Result<String, &'static str> {
+        o.premises &= o
+            .deps
+            .iter()
+            .all(|d| self.checks[d].premises && self.checks[d].route != Route::Unresolved);
         self.order.push(id.clone());
         self.subjects.insert(id.clone(), subject);
         self.keys
@@ -182,6 +211,7 @@ impl ObligationGraph {
         };
         let mut signature = Obligation::new(Class::Structural, route, &[]);
         signature.edge = edge;
+        signature.premises = contract.is_some_and(|c| n.signature_holds(c));
         signature.deps = children.iter().map(|c| c.shape.clone()).collect();
         let shape = self.add(
             subject,
@@ -201,11 +231,11 @@ impl ObligationGraph {
             _ => None,
         };
         if let Some((name, route)) = extra {
-            local.push(self.add(
-                subject,
-                format!("{}/{name}", n.id),
-                Obligation::new(Class::Structural, route, &local),
-            )?);
+            let mut extra = Obligation::new(Class::Structural, route, &local);
+            if let Kind::Width { factor } = n.kind {
+                extra.premises = n.output.is_multiple_of(factor);
+            }
+            local.push(self.add(subject, format!("{}/{name}", n.id), extra)?);
         }
         let sufficient = !missing
             && n.kind != Kind::Reverse
