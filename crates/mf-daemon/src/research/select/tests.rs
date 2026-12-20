@@ -273,3 +273,28 @@ fn known_seed() {
         ]
     );
 }
+
+#[test]
+fn reserved_candidates_still_define_the_frontier() {
+    let mut plan = lease();
+    plan.objectives.push((Unit::Count, Preference::Maximize));
+    for winner in [0, 1, 9, 5] {
+        // confirmation, user choice, random control, pilot
+        let mut rows = candidates();
+        for c in &mut rows {
+            c.scores.push(Some(Value {
+                unit: Unit::Count,
+                amount: if c.id == winner { 2. } else { 1. },
+            }));
+        }
+        let result = select(&rows, &plan).unwrap();
+        assert!(result.decisions[winner as usize].reason.funded());
+        assert_eq!(result.decisions[8].reason, Reason::Dominated);
+        assert!(!result.decisions.iter().any(|d| d.reason == Reason::Promote));
+        rows[winner as usize].scores[1] = None;
+        assert_eq!(
+            select(&rows, &plan).unwrap().decisions[8].reason,
+            Reason::Promote
+        );
+    }
+}

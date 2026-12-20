@@ -208,6 +208,24 @@ fn initial<'a>(
 pub fn select(candidates: &[Candidate], lease: &Lease) -> Result<Selection, &'static str> {
     validate(candidates, lease)?;
     let (mut pool, mut reasons) = initial(candidates, lease)?;
+    // Reservations consume slots, but their measured vectors still determine
+    // the frontier. Freeze it before drawing controls or assigning pilots.
+    let mut dominated = BTreeSet::new();
+    if lease.objectives.len() > 1 {
+        let measured: Vec<_> = candidates
+            .iter()
+            .filter(|c| {
+                c.eligibility == Eligibility::Eligible
+                    && !matches!(reasons.get(&c.id), Some(Reason::Duplicate(_)))
+                    && c.scores.iter().all(Option::is_some)
+            })
+            .collect();
+        for c in &measured {
+            if measured.iter().any(|other| dominates(other, c, lease)) {
+                dominated.insert(c.id);
+            }
+        }
+    }
     let reserved = reasons.values().filter(|r| r.funded()).count();
     let n = pool.len();
     if n > 0 && lease.controls == 0 {
@@ -276,7 +294,7 @@ pub fn select(candidates: &[Candidate], lease: &Lease) -> Result<Selection, &'st
     let quota = completed.len() / lease.factor;
     let mut ranked = vec![];
     for &c in &completed {
-        if lease.objectives.len() > 1 && completed.iter().any(|other| dominates(other, c, lease)) {
+        if dominated.contains(&c.id) {
             reasons.insert(c.id, Reason::Dominated);
         } else {
             ranked.push(c);
