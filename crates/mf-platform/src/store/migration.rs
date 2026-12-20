@@ -8,9 +8,10 @@ pub(super) const STEPS: &[&str] = &[
     include_str!("schema.sql"),
     "CREATE UNIQUE INDEX receipt_event ON receipt(project,seq);",
     include_str!("indexes.sql"),
+    include_str!("constraints.sql"),
 ];
 
-fn definitions(script: &str) -> impl Iterator<Item = String> {
+pub(super) fn definitions(script: &str) -> impl Iterator<Item = String> {
     script
         .split(';')
         .map(|statement| {
@@ -32,13 +33,47 @@ fn incompatible() -> Diagnostic {
     )
 }
 
+fn name(statement: &str) -> Result<&str> {
+    statement
+        .split_whitespace()
+        .nth(if statement.starts_with("CREATE UNIQUE") {
+            3
+        } else {
+            2
+        })
+        .and_then(|s| s.split('(').next())
+        .ok_or_else(incompatible)
+}
+
+// SQLite changes these constraints by replacing the table. The definition
+// and identifier are private constants. The old WAL image stays pinned.
+pub(super) fn rebuild(db: &Connection, statement: &str) -> Result<()> {
+    let table = name(statement)?;
+    cut(&format!("before rebuild {table}"));
+    db.execute_batch(&format!(
+        "CREATE TEMP TABLE original AS SELECT * FROM {table};
+        DROP TABLE {table};"
+    ))
+    .map_err(sql)?;
+    cut(&format!("after drop {table}"));
+    db.execute_batch(statement).map_err(sql)?;
+    cut(&format!("before copy {table}"));
+    db.execute_batch(&format!("INSERT INTO {table} SELECT * FROM original; DROP TABLE temp.original;")).map_err(|_|
+        error(42,"Legacy metadata does not meet the new constraints. Retain the old reader and supply missing source metadata."))?;
+    cut(&format!("after rebuild {table}"));
+    Ok(())
+}
+
 fn validate(db: &Connection, version: usize) -> Result<()> {
-    let mut expected = 0;
+    let mut schema = std::collections::BTreeMap::new();
     for definition in STEPS[..version]
         .iter()
         .flat_map(|script| definitions(script))
     {
-        expected += 1;
+        schema.insert(name(&definition)?.to_owned(), definition);
+    }
+    let expected = schema.len() as i64;
+    for definition in schema.into_values() {
         let found: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql=?)",
@@ -80,7 +115,7 @@ fn check_data(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn upgrade(db: &mut Connection, path: &Path) -> Result<()> {
+pub(super) fn upgrade(db: &mut Connection, path: &Path, domain: i64, quota: i64) -> Result<()> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql)?;
@@ -97,24 +132,35 @@ pub(super) fn upgrade(db: &mut Connection, path: &Path) -> Result<()> {
     let old = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
     old.execute_batch("BEGIN; SELECT name FROM sqlite_schema LIMIT 1;")
         .map_err(sql)?;
+    // Private migration connection, before Store::open exposes a writer. Disable
+    // automatic FK actions only for table replacement, then check every FK
+    // before commit. Any error closes this connection and rolls back the DDL.
+    db.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA temp_store=MEMORY;")
+        .map_err(sql)?;
     let tx = db.transaction().map_err(sql)?;
     cut("migration begin");
     for (i, script) in STEPS.iter().enumerate().skip(version) {
-        for statement in definitions(script) {
-            let name = statement
-                .split_whitespace()
-                .nth(if statement.starts_with("CREATE UNIQUE") {
-                    3
-                } else {
-                    2
-                })
-                .ok_or_else(incompatible)?
-                .split('(')
-                .next()
-                .unwrap();
-            cut(&format!("before create {name}"));
-            tx.execute_batch(&statement).map_err(sql)?;
-            cut(&format!("after create {name}"));
+        if i == 3 {
+            commit::write(
+                &tx,
+                "legacy quota",
+                "UPDATE domain SET quota_bytes=? WHERE id=? AND quota_bytes IS NULL",
+                [quota, domain],
+            )?;
+            for statement in definitions(script) {
+                rebuild(&tx, &statement)?;
+            }
+            let index = definitions(STEPS[2])
+                .find(|s| s.starts_with("CREATE INDEX by_digest "))
+                .ok_or_else(incompatible)?;
+            tx.execute_batch(&index).map_err(sql)?;
+        } else {
+            for statement in definitions(script) {
+                let name = name(&statement)?;
+                cut(&format!("before create {name}"));
+                tx.execute_batch(&statement).map_err(sql)?;
+                cut(&format!("after create {name}"));
+            }
         }
         cut(&format!("before version {}", i + 1));
         tx.pragma_update(None, "user_version", i as i64 + 1)
@@ -127,6 +173,8 @@ pub(super) fn upgrade(db: &mut Connection, path: &Path) -> Result<()> {
     cut("after validation");
     tx.commit().map_err(sql)?;
     cut("migration published");
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=DEFAULT;")
+        .map_err(sql)?;
     drop(old);
     Ok(())
 }

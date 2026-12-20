@@ -29,9 +29,49 @@ pub struct AirIdentity {
     pub ordered_root: SemDigest,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevisionType {
+    Architecture,
+    Mechanism,
+    Dataset,
+    Config,
+    Proof,
+    Model,
+    Knowledge,
+    Finding,
+    Evaluation,
+    Extension,
+    Report,
+    MetricPartition,
+    Environment,
+}
+
+impl RevisionType {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Architecture => "architecture",
+            Self::Mechanism => "mechanism",
+            Self::Dataset => "dataset",
+            Self::Config => "config",
+            Self::Proof => "proof",
+            Self::Model => "model",
+            Self::Knowledge => "knowledge",
+            Self::Finding => "finding",
+            Self::Evaluation => "evaluation",
+            Self::Extension => "extension",
+            Self::Report => "report",
+            Self::MetricPartition => "metric_partition",
+            Self::Environment => "environment",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Change<'a> {
     pub request: RequestId,
+    pub revision_type: RevisionType,
+    /// Applies to all artifacts in this change.
+    pub license_id: &'a str,
     pub body: VerifiedObject,
     pub dependencies: &'a [VerifiedObject],
     pub air: Option<AirIdentity>,
@@ -123,6 +163,9 @@ impl Store {
                 "Expected head missing. Supply the observed head or an explicit empty head.",
             )
         })?;
+        if change.license_id.trim().is_empty() {
+            return Err(error(27, "Artifact license missing. Supply a license ID."));
+        }
         let domain = self.domain();
         let request = change.request.raw().to_le_bytes();
         let body = change.body.id();
@@ -146,7 +189,12 @@ impl Store {
             payload.extend(keys.subject);
             payload.extend(keys.workload);
         }
-        let envelope = blake3::hash(&payload);
+        let mut hash = blake3::Hasher::new();
+        hash.update(&payload);
+        hash.update(change.revision_type.name().as_bytes());
+        hash.update(&[0]);
+        hash.update(change.license_id.as_bytes());
+        let envelope = hash.finalize();
         self.reap();
         cut("before begin");
         let tx = self.db.transaction().map_err(sql)?;
@@ -154,15 +202,28 @@ impl Store {
         let key = project(&tx, domain, id)?;
         let replay = tx
             .query_row(
-                "SELECT r.revision,e.payload FROM receipt r JOIN event e USING(project,seq)
+                "SELECT r.revision,e.payload,v.type,a.license_id
+            FROM receipt r JOIN event e USING(project,seq)
+            JOIN revision v ON v.project=r.project AND v.id=r.revision
+            JOIN artifact a ON a.project=v.project AND a.id=v.body
             WHERE r.project=? AND r.request=?",
                 params![key, request],
-                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
             )
             .optional()
             .map_err(sql)?;
-        if let Some((n, bytes)) = replay {
-            return if bytes == payload {
+        if let Some((n, bytes, kind, license)) = replay {
+            return if bytes == payload
+                && kind == change.revision_type.name()
+                && license == change.license_id
+            {
                 Ok(Head::at(n))
             } else {
                 Err(error(
@@ -185,13 +246,20 @@ impl Store {
             .ok_or_else(|| error(24, "No generation remains. Keep the prior revision."))?;
         for o in objects() {
             register(&tx, o)?;
-            write(
+            let written = write(
                 &tx,
                 "artifact",
-                "INSERT INTO artifact(project,domain,id,digest,media_type,classification)
-                VALUES(?1,?2,?3,?3,?4,'local') ON CONFLICT(project,id) DO NOTHING",
-                params![key, domain, o.id().as_bytes(), o.spec.kind.name()],
+                "INSERT INTO artifact(project,domain,id,digest,media_type,classification,license_id)
+                VALUES(?1,?2,?3,?3,?4,'local',?5) ON CONFLICT(project,id)
+                DO UPDATE SET license_id=excluded.license_id WHERE license_id=excluded.license_id",
+                params![key, domain, o.id().as_bytes(), o.spec.kind.name(),change.license_id],
             )?;
+            if written != 1 {
+                return Err(error(
+                    28,
+                    "Artifact license differs. Check the original license ID.",
+                ));
+            }
         }
         if let Some(air) = change.air {
             let n = write(&tx, "air_identity","INSERT INTO air_identity VALUES(?,?,'ordered','air-se/2',?)
@@ -208,16 +276,7 @@ impl Store {
             &tx,
             "revision",
             "INSERT INTO revision VALUES(?,?,?,?,'local',unixepoch())",
-            params![
-                key,
-                next,
-                if change.air.is_some() {
-                    "architecture"
-                } else {
-                    "artifact"
-                },
-                body.as_bytes()
-            ],
+            params![key, next, change.revision_type.name(), body.as_bytes()],
         )?;
         if let Some(keys) = change.discovery {
             write(

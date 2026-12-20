@@ -8,11 +8,16 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     reader_age: Duration,
+    quota: i64,
     pub(super) segment_limit: Bytes,
 }
 
 impl Config {
-    pub fn new(max_age_seconds: Option<f64>, segment_limit: Bytes) -> Result<Self> {
+    pub fn new(
+        max_age_seconds: Option<f64>,
+        segment_limit: Bytes,
+        domain_quota: Bytes,
+    ) -> Result<Self> {
         let reader_age = max_age_seconds
             .and_then(|v| Duration::try_from_secs_f64(v).ok())
             .filter(|d| !d.is_zero())
@@ -24,6 +29,12 @@ impl Config {
             })?;
         Ok(Self {
             reader_age,
+            quota: i64::try_from(domain_quota.get()).map_err(|_| {
+                error(
+                    16,
+                    "Domain quota exceeds the catalog range. Choose a smaller quota.",
+                )
+            })?,
             segment_limit,
         })
     }
@@ -127,12 +138,12 @@ impl Store {
             ));
         }
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA trusted_schema=OFF;").map_err(sql)?;
-        migration::upgrade(&mut db, &path)?;
+        migration::upgrade(&mut db, &path, files.domain.raw() as i64, config.quota)?;
         commit::write(
             &db,
             "domain",
-            "INSERT INTO domain(id,scope,owner) VALUES(?,'private','local') ON CONFLICT(id) DO NOTHING",
-            [files.domain.raw() as i64],
+            "INSERT INTO domain(id,scope,owner,quota_bytes) VALUES(?,'private','local',?) ON CONFLICT(id) DO UPDATE SET quota_bytes=excluded.quota_bytes WHERE quota_bytes<>excluded.quota_bytes",
+            [files.domain.raw() as i64, config.quota],
         )?;
         Ok(Self {
             db,

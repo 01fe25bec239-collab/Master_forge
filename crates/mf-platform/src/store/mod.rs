@@ -8,7 +8,7 @@ mod handles;
 mod migration;
 mod segment;
 pub use catalog::{Config, Snapshot, Store};
-pub use commit::{AirIdentity, Change, Head};
+pub use commit::{AirIdentity, Change, Head, RevisionType};
 use files::Files;
 pub use handles::Pin;
 use mf_types::ProjectId;

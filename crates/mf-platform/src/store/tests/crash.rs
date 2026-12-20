@@ -203,6 +203,17 @@ fn schema_cut_inventory() {
     for version in 1..=migration::STEPS.len() {
         points.extend(sides(&[&format!("version {version}")]));
     }
+    points.extend(sides(&["legacy quota"]));
+    for table in ["domain", "artifact", "revision", "grant_record"] {
+        for step in [
+            "before rebuild",
+            "after drop",
+            "before copy",
+            "after rebuild",
+        ] {
+            points.push(format!("{step} {table}"));
+        }
+    }
     for point in &points {
         let root = Fixture::new();
         kill_at(&root.0, "open", point);
@@ -251,6 +262,10 @@ fn migration_publication() {
         "migration begin",
         "after version 2",
         "after version 3",
+        "after drop domain",
+        "before copy artifact",
+        "after rebuild revision",
+        "after version 4",
         "before validation",
         "after validation",
         "migration published",
@@ -264,7 +279,7 @@ fn migration_publication() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            if published { 3 } else { 1 }
+            if published { 4 } else { 1 }
         );
         assert_eq!(tables(&db).contains("execution_index"), published);
         drop(db);
@@ -303,6 +318,8 @@ fn advance(store: &mut Store) -> Head {
             Some(expected),
             Change {
                 request: RequestId::from_raw(2),
+                revision_type: RevisionType::Architecture,
+                license_id: "fixture",
                 body,
                 dependencies: &[dep],
                 air: Some(AirIdentity {

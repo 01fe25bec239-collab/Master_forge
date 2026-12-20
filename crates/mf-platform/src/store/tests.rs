@@ -213,7 +213,7 @@ fn publication_boundaries() {
 }
 
 fn config() -> Config {
-    Config::new(Some(2.0), Bytes::new(64)).unwrap()
+    Config::new(Some(2.0), Bytes::new(64), Bytes::new(4096)).unwrap()
 }
 
 fn open(root: &Fixture) -> Store {
@@ -264,7 +264,7 @@ fn reader_age_is_required_and_enforced() {
         Some(f64::INFINITY),
         Some(f64::NAN),
     ] {
-        assert!(Config::new(age, Bytes::new(64)).is_err());
+        assert!(Config::new(age, Bytes::new(64), Bytes::new(4096)).is_err());
     }
     let root = Fixture::new();
     let mut store = open(&root);
@@ -285,6 +285,8 @@ fn put(store: &mut Store) -> VerifiedObject {
 fn change(object: VerifiedObject, n: u128) -> Change<'static> {
     Change {
         request: RequestId::from_raw(n),
+        revision_type: RevisionType::Report,
+        license_id: "fixture",
         body: object,
         dependencies: &[],
         air: None,
@@ -567,11 +569,18 @@ fn reject_domain_on_read() {
 fn downgrade_fixture(root: &Fixture) {
     let db = rusqlite::Connection::open(root.0.join("catalog.sqlite")).unwrap();
     db.execute_batch(
-        "DROP TABLE execution_index;
+        "PRAGMA foreign_keys=OFF; BEGIN; DROP TABLE execution_index;
         DROP INDEX by_digest; DROP INDEX descend; DROP INDEX runs_by_arch;
         DROP INDEX tagged; DROP INDEX ranges; DROP INDEX receipt_event; PRAGMA user_version=1;",
     )
     .unwrap();
+    for table in ["domain", "artifact", "revision", "grant_record"] {
+        let ddl = migration::definitions(migration::STEPS[0])
+            .find(|s| s.starts_with(&format!("CREATE TABLE {table} (")))
+            .unwrap();
+        migration::rebuild(&db, &ddl).unwrap();
+    }
+    db.execute_batch("COMMIT").unwrap();
 }
 
 #[test]
@@ -697,6 +706,7 @@ fn bounded_discovery_and_lineage() {
     let mut head = Head::EMPTY;
     for i in 1..=3 {
         let mut request = change(body, i);
+        request.revision_type = RevisionType::Architecture;
         request.air = Some(identity);
         request.discovery = Some(keys);
         head = store.commit(PROJECT, Some(head), request).unwrap();
@@ -729,6 +739,7 @@ fn bounded_discovery_and_lineage() {
             .is_empty()
     );
     let mut req = change(body, 4);
+    req.revision_type = RevisionType::Architecture;
     req.air = Some(AirIdentity {
         ordered_root: SemDigest::from_bytes([1; 32]),
     });
@@ -754,5 +765,6 @@ fn bounded_discovery_and_lineage() {
 }
 
 mod guards;
+mod metadata;
 pub(super) mod publication;
 mod segments;
