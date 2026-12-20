@@ -157,3 +157,8 @@ CREATE TABLE air_identity (
  domain INTEGER, digest BLOB, profile TEXT, schema_version TEXT, semantic_root BLOB NOT NULL CHECK(length(semantic_root)=32),
  PRIMARY KEY(domain,digest,profile,schema_version), FOREIGN KEY(domain,digest) REFERENCES object
 ) STRICT;
+CREATE TABLE revision_object (
+ project INTEGER, revision INTEGER, ordinal INTEGER CHECK(ordinal>=0), artifact BLOB NOT NULL,
+ PRIMARY KEY(project,revision,ordinal), FOREIGN KEY(project,revision) REFERENCES revision,
+ FOREIGN KEY(project,artifact) REFERENCES artifact
+) STRICT;

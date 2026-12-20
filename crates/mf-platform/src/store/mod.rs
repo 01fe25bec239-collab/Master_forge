@@ -1,10 +1,16 @@
 //! Local immutable objects and their transactional catalog.
 mod catalog;
+mod commit;
 mod files;
+mod handles;
+mod segment;
 pub use catalog::{Config, Snapshot, Store};
+pub use commit::{AirIdentity, Change, Head};
 use files::Files;
+pub use handles::Pin;
 use mf_types::ProjectId;
 use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};
+use mf_types::{BackingId, RequestId, RevisionId, SemDigest};
 use std::io;
 
 #[cfg(test)]
@@ -27,11 +33,15 @@ fn io_error(e: io::Error) -> Diagnostic {
 #[derive(Clone, Copy, Debug)]
 pub struct Grant {
     domain: DomainId,
+    scope: Option<(ObjectId, u64, u64)>,
 }
 
 impl Grant {
     pub fn fixed(domain: DomainId) -> Self {
-        Self { domain }
+        Self {
+            domain,
+            scope: None,
+        }
     }
 }
 

@@ -1,0 +1,265 @@
+use super::*;
+use catalog::{project_key, sql};
+use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub revision: Option<RevisionId>,
+    pub generation: u64,
+}
+
+impl Head {
+    /// An explicit expectation for the first write.
+    pub const EMPTY: Self = Self {
+        revision: None,
+        generation: 0,
+    };
+
+    fn at(n: u64) -> Self {
+        Self {
+            revision: Some(RevisionId::from_raw(n)),
+            generation: n,
+        }
+    }
+}
+
+/// Validated by the AIR caller. Object identity and semantic identity are distinct.
+#[derive(Clone, Copy, Debug)]
+pub struct AirIdentity {
+    pub ordered_root: SemDigest,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Change<'a> {
+    pub request: RequestId,
+    pub body: VerifiedObject,
+    pub dependencies: &'a [VerifiedObject],
+    pub air: Option<AirIdentity>,
+}
+
+fn project(db: &Connection, domain: i64, id: ProjectId) -> Result<i64> {
+    project_key(db, domain, id)?
+        .ok_or_else(|| error(20, "Project unavailable. Open a project in this domain."))
+}
+
+fn head(db: &Connection, key: i64) -> Result<Head> {
+    db.query_row(
+        "SELECT revision,generation FROM head WHERE project=? AND name='main'",
+        [key],
+        |r| {
+            Ok(Head {
+                revision: Some(RevisionId::from_raw(r.get::<_, i64>(0)? as u64)),
+                generation: r.get::<_, i64>(1)? as u64,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql)
+    .map(|h| h.unwrap_or(Head::EMPTY))
+}
+
+impl Snapshot {
+    pub fn head(&self, id: ProjectId) -> Result<Head> {
+        self.query(|db, domain| head(db, project(db, domain, id)?))
+    }
+}
+
+pub(super) fn write(
+    db: &Connection,
+    name: &str,
+    statement: &str,
+    args: impl Params,
+) -> Result<usize> {
+    cut(&format!("before {name}"));
+    let n = db.execute(statement, args).map_err(sql)?;
+    cut(&format!("after {name}"));
+    Ok(n)
+}
+
+pub(super) fn register(db: &Connection, object: VerifiedObject) -> Result<BackingId> {
+    let spec = object.spec;
+    let length = i64::try_from(spec.length.get()).map_err(|_| {
+        error(
+            26,
+            "Object too large for this catalog. Use a smaller object.",
+        )
+    })?;
+    let domain = object.domain.raw() as i64;
+    write(
+        db,
+        "object",
+        "INSERT INTO object(domain,digest,kind,bytes,born) VALUES(?,?,?,?,unixepoch())
+        ON CONFLICT(domain,digest) DO NOTHING",
+        params![domain, spec.expected.as_bytes(), spec.kind.name(), length],
+    )?;
+    db.query_row(
+        "SELECT backing FROM object WHERE domain=? AND digest=? AND kind=? AND bytes=?",
+        params![domain, spec.expected.as_bytes(), spec.kind.name(), length],
+        |r| r.get::<_, i64>(0).map(|id| BackingId::from_raw(id as u64)),
+    )
+    .map_err(sql)
+}
+
+pub(super) fn finish(tx: Transaction<'_>) -> Result<()> {
+    cut("before commit");
+    tx.commit().map_err(sql)?;
+    cut("after commit");
+    Ok(())
+}
+
+impl Store {
+    /// Publish the closure only after each object is installed and independently verified.
+    /// One local branch per project. Its revision number advances with its generation.
+    pub fn commit(
+        &mut self,
+        id: ProjectId,
+        expected: Option<Head>,
+        change: Change<'_>,
+    ) -> Result<Head> {
+        let prior = expected.ok_or_else(|| {
+            error(
+                21,
+                "Expected head missing. Supply the observed head or an explicit empty head.",
+            )
+        })?;
+        let domain = self.domain();
+        let request = change.request.raw().to_le_bytes();
+        let body = change.body.id();
+        let objects = || std::iter::once(change.body).chain(change.dependencies.iter().copied());
+        let mut payload = Vec::new();
+        payload.extend(prior.generation.to_le_bytes());
+        payload.push(prior.revision.is_some() as u8);
+        payload.extend(prior.revision.map_or(0, RevisionId::raw).to_le_bytes());
+        payload.push(change.air.is_some() as u8);
+        if let Some(air) = change.air {
+            payload.extend(air.ordered_root.as_bytes());
+        }
+        for object in objects() {
+            self.files.verified(object)?;
+            payload.extend(object.id().as_bytes());
+        }
+        let envelope = blake3::hash(&payload);
+        self.reap();
+        cut("before begin");
+        let tx = self.db.transaction().map_err(sql)?;
+        cut("after begin");
+        let key = project(&tx, domain, id)?;
+        let replay = tx
+            .query_row(
+                "SELECT r.revision,e.payload FROM receipt r JOIN event e USING(project,seq)
+            WHERE r.project=? AND r.request=?",
+                params![key, request],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(sql)?;
+        if let Some((n, bytes)) = replay {
+            return if bytes == payload {
+                Ok(Head::at(n))
+            } else {
+                Err(error(
+                    22,
+                    "Request already used for a different change. Use a fresh request ID.",
+                ))
+            };
+        }
+        if head(&tx, key)? != prior {
+            return Err(error(
+                23,
+                "The project head changed. Read a new snapshot before committing.",
+            ));
+        }
+        cut("after guard");
+        let next = prior
+            .generation
+            .checked_add(1)
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or_else(|| error(24, "No generation remains. Keep the prior revision."))?;
+        for o in objects() {
+            register(&tx, o)?;
+            write(
+                &tx,
+                "artifact",
+                "INSERT INTO artifact(project,domain,id,digest,media_type,classification)
+                VALUES(?1,?2,?3,?3,?4,'local') ON CONFLICT(project,id) DO NOTHING",
+                params![key, domain, o.id().as_bytes(), o.spec.kind.name()],
+            )?;
+        }
+        if let Some(air) = change.air {
+            let n = write(&tx, "air_identity","INSERT INTO air_identity VALUES(?,?,'ordered','air-se/2',?)
+                ON CONFLICT DO UPDATE SET semantic_root=excluded.semantic_root WHERE semantic_root=excluded.semantic_root",
+                params![domain,body.as_bytes(),air.ordered_root.as_bytes()])?;
+            if n != 1 {
+                return Err(error(
+                    25,
+                    "The semantic root disagrees. Check the AIR identity.",
+                ));
+            }
+        }
+        write(
+            &tx,
+            "revision",
+            "INSERT INTO revision VALUES(?,?,?,?,'local',unixepoch())",
+            params![
+                key,
+                next,
+                if change.air.is_some() {
+                    "architecture"
+                } else {
+                    "artifact"
+                },
+                body.as_bytes()
+            ],
+        )?;
+        for (i, dep) in change.dependencies.iter().enumerate() {
+            write(
+                &tx,
+                "revision_object",
+                "INSERT INTO revision_object VALUES(?,?,?,?)",
+                params![key, next, i as i64, dep.id().as_bytes()],
+            )?;
+        }
+        if let Some(parent) = prior.revision {
+            write(
+                &tx,
+                "edge",
+                "INSERT INTO edge VALUES(?,?,?,'parent')",
+                params![key, next, parent.raw() as i64],
+            )?;
+        }
+        let updated = write(
+            &tx,
+            "head",
+            "INSERT INTO head VALUES(?1,'main',?2,?2)
+            ON CONFLICT(project,name) DO UPDATE SET revision=?2,generation=?2 WHERE generation=?3",
+            params![key, next, prior.generation as i64],
+        )?;
+        if updated != 1 {
+            return Err(error(
+                23,
+                "Stale generation. Read a new snapshot before committing.",
+            ));
+        }
+        write(
+            &tx,
+            "event",
+            "INSERT INTO event VALUES(?1,?2,'local',?2,?3,'local','revision',?4,?5)",
+            params![key, next, request, payload, envelope.as_bytes()],
+        )?;
+        write(
+            &tx,
+            "outbox",
+            "INSERT INTO outbox VALUES(?,?)",
+            params![key, next],
+        )?;
+        write(
+            &tx,
+            "receipt",
+            "INSERT INTO receipt VALUES(?1,?2,?3,?3)",
+            params![key, request, next],
+        )?;
+        finish(tx)?;
+        cut("before reply");
+        Ok(Head::at(next as u64))
+    }
+}

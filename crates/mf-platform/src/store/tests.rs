@@ -92,6 +92,14 @@ fn killed_file() {
                 .unwrap()
                 .starts_with("store-")
         );
+        if action == "commit" {
+            let mut store = Store::open(&root, Grant::fixed(DOMAIN), config()).unwrap();
+            let body = put(&mut store);
+            store
+                .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+                .unwrap();
+            panic!("commit missed cut");
+        }
         assert_eq!(action, "file");
         let mut files = Files::open(&root, Grant::fixed(DOMAIN)).unwrap();
         files.put(blob(), &b"abc"[..], Bytes::new(3)).unwrap();
@@ -238,4 +246,279 @@ fn reader_age_is_required_and_enforced() {
     now.set(now.get() + std::time::Duration::from_nanos(1));
     assert!(old.has_project(PROJECT).is_err());
     assert!(store.snapshot().unwrap().has_project(PROJECT).is_ok());
+}
+
+fn put(store: &mut Store) -> VerifiedObject {
+    store.put(blob(), &b"abc"[..], blob().length).unwrap()
+}
+fn change(object: VerifiedObject, n: u128) -> Change<'static> {
+    Change {
+        request: RequestId::from_raw(n),
+        body: object,
+        dependencies: &[],
+        air: None,
+    }
+}
+fn seeded(root: &Fixture) -> Store {
+    let mut store = open(root);
+    store.create_project(PROJECT).unwrap();
+    store
+}
+
+#[test]
+fn expected_head_and_replay() {
+    let root = Fixture::new();
+    let mut store = seeded(&root);
+    let body = put(&mut store);
+    let old = store.snapshot().unwrap();
+    assert!(store.commit(PROJECT, None, change(body, 1)).is_err());
+    let head = store
+        .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+        .unwrap();
+    assert_eq!(old.head(PROJECT).unwrap(), Head::EMPTY);
+    assert!(
+        store
+            .commit(PROJECT, Some(Head::EMPTY), change(body, 2))
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+            .unwrap(),
+        head
+    );
+    assert!(store.commit(PROJECT, Some(head), change(body, 1)).is_err());
+    assert_eq!(store.snapshot().unwrap().head(PROJECT).unwrap(), head);
+    assert_eq!(head.generation, 1);
+}
+
+#[test]
+fn reject_non_durable() {
+    let root = Fixture::new();
+    let mut store = seeded(&root);
+    let body = put(&mut store);
+    fs::remove_file(store.files.path(body.id())).unwrap();
+    assert!(
+        store
+            .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+            .is_err()
+    );
+    assert!(store.pin(body).is_err());
+    assert_eq!(
+        store.snapshot().unwrap().head(PROJECT).unwrap(),
+        Head::EMPTY
+    );
+}
+
+#[test]
+fn reject_foreign_and_mistyped() {
+    let root = Fixture::new();
+    let mut store = seeded(&root);
+    let body = put(&mut store);
+    let mut bad = body;
+    bad.spec.kind = ObjectType::MANIFEST;
+    assert!(
+        store
+            .commit(PROJECT, Some(Head::EMPTY), change(bad, 1))
+            .is_err()
+    );
+    drop(store);
+    let mut other = Store::open(&root.0, Grant::fixed(DomainId::from_raw(2)), config()).unwrap();
+    other.create_project(PROJECT).unwrap();
+    put(&mut other);
+    assert!(
+        other
+            .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+            .is_err()
+    );
+}
+
+#[test]
+fn killed_before_commit_leaves_orphan() {
+    let root = Fixture::new();
+    drop(seeded(&root));
+    kill_at(&root.0, "commit", "before commit");
+    let mut store = open(&root);
+    assert_eq!(fs::read(store.files.path(blob().expected)).unwrap(), b"abc");
+    assert_eq!(
+        store.snapshot().unwrap().head(PROJECT).unwrap(),
+        Head::EMPTY
+    );
+    for table in [
+        "object", "artifact", "revision", "head", "event", "outbox", "receipt",
+    ] {
+        assert_eq!(
+            store
+                .db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(store.gc(1).unwrap(), 1);
+    assert!(!store.files.path(blob().expected).exists());
+}
+
+#[test]
+fn segment_contract() {
+    use mf_types::segment::{SealRequest, SegmentError::*, SegmentStore, examples::*};
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let mut handles = std::collections::HashMap::new();
+    for (i, &(call, answer)) in SCRIPT.iter().enumerate() {
+        match call {
+            Call::Seal(request, bytes) | Call::SealWrongId(request, bytes) => {
+                let expected = match call {
+                    Call::SealWrongId(..) => segment_id(),
+                    _ => ObjectType::AIR_SEGMENT.id_of(bytes),
+                };
+                let result = store.seal(SealRequest {
+                    request,
+                    bytes,
+                    expected,
+                });
+                match answer {
+                    Answer::Handle(n) => {
+                        let handle = result.unwrap();
+                        assert_eq!(handle.id().to_hex(), SEGMENT_ID_HEX);
+                        if i == n {
+                            assert!(!handles.values().any(|v| *v == handle));
+                            handles.insert(n, handle);
+                        } else {
+                            assert_eq!(handles[&n], handle);
+                        }
+                    }
+                    Answer::Conflict => assert_eq!(result, Err(Conflict { request })),
+                    Answer::TooLarge => assert_eq!(
+                        result,
+                        Err(TooLarge {
+                            limit: LIMIT,
+                            size: Bytes::new(65)
+                        })
+                    ),
+                    Answer::DigestMismatch => assert_eq!(
+                        result,
+                        Err(DigestMismatch {
+                            expected,
+                            actual: ObjectType::AIR_SEGMENT.id_of(DAMAGED)
+                        })
+                    ),
+                    _ => panic!(),
+                }
+            }
+            Call::Read(n) => match answer {
+                Answer::Bytes(b) => {
+                    assert_eq!(SegmentStore::read(&store, &handles[&n]).unwrap(), b)
+                }
+                Answer::Released => {
+                    assert_eq!(SegmentStore::read(&store, &handles[&n]), Err(Released))
+                }
+                _ => panic!(),
+            },
+            Call::Release(n) => assert_eq!(
+                SegmentStore::release(&mut store, handles[&n]),
+                if answer == Answer::Done {
+                    Ok(())
+                } else {
+                    assert_eq!(answer, Answer::Released);
+                    Err(Released)
+                }
+            ),
+        }
+        drop(store);
+        store = open(&root);
+    }
+    assert_eq!(store.gc(1).unwrap(), 1);
+}
+
+#[test]
+fn read_ranges_grants_and_corruption() {
+    use std::io::Read;
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let body = put(&mut store);
+    let pin = store.pin(body).unwrap();
+    let grant = Grant::fixed(DOMAIN);
+    let narrow = grant.restrict(body.id(), 1..2).unwrap();
+    let mut data = Vec::new();
+    store
+        .read(body, 1..2, narrow)
+        .unwrap()
+        .read_to_end(&mut data)
+        .unwrap();
+    assert_eq!(data, b"b");
+    assert!(store.read(body, 0..2, narrow).is_err());
+    assert!(store.read(body, 0..4, grant).is_err());
+    assert!(store.map_whole(pin.backing(), narrow).is_err());
+    let mut file = store.map_whole(pin.backing(), grant).unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"abc");
+    assert_eq!(store.gc(1).unwrap(), 0);
+    for bad in [&b"ab"[..], b"abX"] {
+        fs::write(store.files.path(body.id()), bad).unwrap();
+        assert!(store.read(body, 0..1, grant).is_err());
+        assert!(store.map_whole(pin.backing(), grant).is_err());
+    }
+    store.release(pin).unwrap();
+    assert!(store.release(pin).is_err());
+}
+
+#[test]
+fn segment_damage_and_foreign_handle() {
+    use mf_types::segment::{
+        SealRequest, SegmentError::*, SegmentHandle, SegmentStore, examples::*,
+    };
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let request = SealRequest {
+        request: R1,
+        bytes: SEGMENT,
+        expected: segment_id(),
+    };
+    let first = store.seal(request).unwrap();
+    let unknown = SegmentHandle::new(first.id(), first.pin() ^ 1);
+    assert_eq!(SegmentStore::read(&store, &unknown), Err(UnknownHandle));
+    assert_eq!(
+        SegmentStore::release(&mut store, unknown),
+        Err(UnknownHandle)
+    );
+    let path = store.files.path(first.id());
+    for bad in [DAMAGED, &SEGMENT[..SEGMENT.len() - 1]] {
+        fs::write(&path, bad).unwrap();
+        assert_eq!(
+            SegmentStore::read(&store, &first),
+            Err(Damaged { id: first.id() })
+        );
+        assert_eq!(store.seal(request), Err(Damaged { id: first.id() }));
+    }
+    drop(store);
+    let mut other = Store::open(&root.0, Grant::fixed(DomainId::from_raw(2)), config()).unwrap();
+    let second = other.seal(request).unwrap();
+    assert_eq!(SegmentStore::read(&other, &first), Err(UnknownHandle));
+    assert_eq!(SegmentStore::release(&mut other, first), Err(UnknownHandle));
+    assert_eq!(SegmentStore::read(&other, &second).unwrap(), SEGMENT);
+}
+
+#[test]
+fn reject_type_on_read() {
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let mut body = put(&mut store);
+    body.spec.kind = ObjectType::MANIFEST;
+    assert!(store.read(body, 0..3, Grant::fixed(DOMAIN)).is_err());
+}
+
+#[test]
+fn reject_domain_on_read() {
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let object = put(&mut store);
+    drop(store);
+    let other = Grant::fixed(DomainId::from_raw(2));
+    let mut store = Store::open(&root.0, other, config()).unwrap();
+    let local = put(&mut store);
+    assert!(store.read(object, 0..3, other).is_err());
+    assert!(store.read(local, 0..3, Grant::fixed(DOMAIN)).is_err());
 }

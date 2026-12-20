@@ -10,7 +10,7 @@ use std::process::Command;
 pub(super) struct Files {
     _lock: File,
     pub(super) domain: DomainId,
-    objects: PathBuf,
+    pub(super) objects: PathBuf,
     stage: PathBuf,
 }
 
@@ -54,11 +54,11 @@ fn local(root: &Path) -> Result<()> {
     }
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir).and_then(|f| f.sync_all()).map_err(io_error)
 }
 
-fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
     let path = parent.join(name);
     match fs::create_dir(&path) {
         Ok(()) => (),
@@ -114,6 +114,12 @@ fn stream(mut input: impl Read, mut output: impl Write, spec: ObjectSpec) -> Res
 
 impl Files {
     pub(super) fn open(root: &Path, grant: Grant) -> Result<Self> {
+        if grant.scope.is_some() {
+            return Err(error(
+                14,
+                "A partial grant cannot open a store. Use a bounded read.",
+            ));
+        }
         let root = root.canonicalize().map_err(io_error)?;
         local(&root)?;
         let lock = File::options()
