@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 /// One row of the edge table.
 #[derive(Debug, Default)]
@@ -237,6 +236,18 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         };
         for dep in node["deps"].as_array().unwrap_or(&empty) {
             let to = name_of(dep["pkg"].as_str().unwrap_or_default());
+            if from == "mf-daemon"
+                && let Some(package) = dep["pkg"].as_str().and_then(|id| by_id.get(id))
+                && package["targets"].as_array().is_some_and(|targets| {
+                    targets.iter().any(|target| {
+                        target["kind"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "proc-macro"))
+                    })
+                })
+            {
+                reasons.push(format!("mf-daemon depends on proc-macro {to}"));
+            }
             let kinds: Vec<String> = dep["dep_kinds"]
                 .as_array()
                 .unwrap_or(&empty)
@@ -296,30 +307,6 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         }
     }
     reasons
-}
-
-/// Reads every `.rs` file below a folder, as (relative path, text).
-pub fn read_rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let entries =
-            std::fs::read_dir(&d).map_err(|e| format!("cannot read {}: {e}", d.display()))?;
-        for e in entries {
-            let p = e
-                .map_err(|e| format!("cannot read {}: {e}", d.display()))?
-                .path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                let text = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-                out.push((p.display().to_string(), text));
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
 }
 
 type RustFiles = Result<Vec<(String, String)>, String>;
@@ -435,6 +422,27 @@ refused_words = ["GPL"]
 
     fn table() -> Table {
         Table::parse(TABLE).unwrap()
+    }
+
+    #[test]
+    fn daemon_proc_macro_dependency() {
+        let mut graph = meta(vec![], vec![dep("ok-crate", None)], vec![]);
+        graph["packages"][0]["name"] = json!("mf-daemon");
+        graph["packages"][2]["targets"] = json!([{"kind":["proc-macro"]}]);
+        let mut rules = table();
+        rules
+            .rows
+            .iter_mut()
+            .find(|r| r.name == "a")
+            .unwrap()
+            .members = vec!["mf-daemon".into()];
+        let reasons = check_graph(&graph, &rules);
+        assert!(
+            reasons
+                .iter()
+                .any(|e| e.contains("mf-daemon") && e.contains("proc-macro")),
+            "{reasons:?}"
+        );
     }
 
     #[test]

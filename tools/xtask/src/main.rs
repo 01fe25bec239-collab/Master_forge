@@ -148,14 +148,7 @@ fn check_edges(root: &Path, target: &str, meta: &serde_json::Value) -> Result<()
     let text = std::fs::read_to_string(&table_path)
         .map_err(|e| vec![format!("cannot read {}: {e}", table_path.display())])?;
     let table = edges::Table::parse(&text).map_err(|e| vec![e])?;
-    let mut reasons = edges::check_graph(meta, &table);
-    reasons.extend(edges::check_modules(&table, &|rel| {
-        let path = root.join(rel);
-        if rel == "crates/mf-daemon/src/compiler" && !path.exists() {
-            return Ok(vec![]);
-        }
-        edges::read_rust_files(&path)
-    }));
+    let reasons = edges::check_graph(meta, &table);
     if reasons.is_empty() {
         compile::check(root, &table, meta, target).map_err(|e| vec![e])
     } else {

@@ -127,8 +127,9 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
         let paths = inputs(root, &deps)?;
         sources(&paths, name, table, meta)?;
         if name == "mf-daemon" {
-            bind_roots(root, &msg["target"], &paths, table)?;
-            built.daemon_inputs.extend(paths);
+            built
+                .daemon_inputs
+                .extend(bind_roots(root, &msg["target"], &paths, table)?);
         }
         for file in files
             .iter()
@@ -236,6 +237,22 @@ pub fn check(root: &Path, table: &Table, meta: &Value, target: &str) -> Result<(
             libs,
             daemon_inputs,
         } = artifacts(root, table, meta, profile)?;
+        // Apply the row check to actual source, including non-.rs fragments.
+        // Data embedded with include_bytes! or include_str! is never Rust.
+        let reasons = crate::edges::check_modules(table, &|rel| {
+            let base = root.join(rel);
+            daemon_inputs
+                .iter()
+                .filter(|file| file.starts_with(&base))
+                .map(|file| {
+                    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+                    Ok((file.display().to_string(), text))
+                })
+                .collect()
+        });
+        if !reasons.is_empty() {
+            return Err(reasons.join("\n"));
+        }
         for row in &table.rows {
             let Some((module, path)) = &row.module else {
                 continue;
@@ -374,10 +391,14 @@ fn module_entry(root: &Path, path: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-// The library declares each isolated root once, at crate scope. A Cargo .d
-// for a binary can also contain the library's inputs. Validate those bindings
-// in lib.rs only, and inspect *all* other inputs, including include! fragments.
-fn bind_roots(root: &Path, target: &Value, paths: &[PathBuf], table: &Table) -> Result<(), String> {
+// Cargo's dep-info also includes transitive inputs and data assets. Start at
+// this target's actual source and follow only Rust module and include! edges.
+fn bind_roots(
+    root: &Path,
+    target: &Value,
+    paths: &[PathBuf],
+    table: &Table,
+) -> Result<BTreeSet<PathBuf>, String> {
     let daemon = root.join("crates/mf-daemon");
     let lib = daemon.join("src/lib.rs");
     let src = Path::new(
@@ -387,96 +408,232 @@ fn bind_roots(root: &Path, target: &Value, paths: &[PathBuf], table: &Table) -> 
     )
     .canonicalize()
     .map_err(|e| e.to_string())?;
-    if !src.starts_with(&daemon)
-        || !paths.contains(&src)
-        || (target["kind"][0] == "lib" && src != lib)
-    {
+    let library = target["kind"][0] == "lib";
+    if !src.starts_with(&daemon) || !paths.contains(&src) || library != (src == lib) {
         return Err(format!("unexpected daemon target root {}", src.display()));
     }
-    let mut files = Vec::new();
-    for file in paths {
-        let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        // Dep-info also lists include_bytes! assets. Rust source is UTF-8.
-        if let Ok(text) = String::from_utf8(bytes) {
-            files.push((file, text));
-        }
-    }
-    let files: Vec<_> = files
-        .iter()
-        .map(|(file, text)| module_tokens(text).map(|tokens| (*file, tokens)))
-        .collect::<Result<_, _>>()?;
-    for row in &table.rows {
-        let Some((module, path)) = &row.module else {
-            continue;
-        };
+    let mut restricted = BTreeMap::new();
+    for (module, path) in table.rows.iter().filter_map(|row| row.module.as_ref()) {
         let name = module.rsplit("::").next().unwrap();
-        let base = root.join(path);
-        let entry = module_entry(root, path);
-        let mut bound = false;
-        for (file, tokens) in &files {
-            let file = *file;
-            let fail = || {
+        restricted.insert(name, module_entry(root, path));
+    }
+    let mut bound = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(src.clone(), src.parent().unwrap().to_owned())];
+    while let Some((file, dir)) = pending.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        for (name, entry) in &restricted {
+            if (file.file_stem() == Some((*name).as_ref())
+                || file.ends_with(format!("{name}/mod.rs")))
+                && Some(&file) != entry.as_ref()
+            {
+                return Err(format!("unbound {name} source {}", file.display()));
+            }
+        }
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let tokens = module_tokens(&text)?;
+        let mut dirs = vec![dir];
+        let mut attribute = None;
+        let mut depth = 0;
+        for (i, &token) in tokens.iter().enumerate() {
+            let rest = &tokens[i..];
+            let fail = |why: &str| {
+                let owner = restricted
+                    .iter()
+                    .find(|(_, entry)| entry.as_ref() == Some(&file))
+                    .map_or("mf-daemon", |(name, _)| name);
                 format!(
-                    "{module}: unbound module input {} in target {}",
+                    "{owner} in {}: {why}: {}",
                     file.display(),
-                    src.display()
+                    rest[..rest.len().min(8)].join(" ")
                 )
             };
-            // Module files remain restricted even if another module renames
-            // them with #[path], or includes them without a mod declaration.
-            if (file.file_stem() == Some(name.as_ref())
-                || file.parent().is_some_and(|p| p.ends_with(name)) && file.ends_with("mod.rs"))
-                && Some(file) != entry.as_ref()
-            {
-                return Err(fail());
-            }
-            if (file.starts_with(&base) || Some(file) == entry.as_ref()) && !paths.contains(&lib) {
-                return Err(fail());
-            }
-            let mut depth = 0;
-            for (i, token) in tokens.iter().enumerate() {
-                match *token {
-                    "{" | "[" | "(" => depth += 1,
-                    "}" | "]" | ")" => depth -= 1,
-                    "mod" if tokens.get(i + 1) == Some(&name) => {
-                        if file != &lib || depth != 0 || bound || tokens.get(i + 2) != Some(&";") {
-                            return Err(fail());
-                        }
-                        let entry = entry.as_ref().ok_or_else(fail)?;
-                        let relative = entry
-                            .strip_prefix(lib.parent().unwrap())
-                            .map_err(|e| e.to_string())?;
-                        let before = tokens[..i].strip_suffix(&["pub"]).unwrap_or(&tokens[..i]);
-                        let explicit = before.ends_with(&[
-                            "#",
-                            "[",
-                            "path",
-                            "=",
-                            &format!("{relative:?}"),
-                            "]",
-                        ]);
-                        let implicit =
-                            name == "compiler" && !matches!(before.last(), Some(&"]" | &")"));
-                        if !paths.contains(entry) || !(explicit || implicit) {
-                            return Err(fail());
-                        }
-                        bound = true;
+            match token {
+                "[" | "(" | "{" => {
+                    if token == "[" && i > 0 && matches!(tokens[i - 1], "#" | "!") {
+                        attribute = Some(depth);
                     }
-                    _ => {}
+                    if token == "{" {
+                        let mut next = dirs.last().unwrap().clone();
+                        if i >= 2 && tokens[i - 2] == "mod" {
+                            next.push(tokens[i - 1]);
+                        }
+                        dirs.push(next);
+                    }
+                    depth += 1;
                 }
+                "]" | ")" | "}" => {
+                    depth -= 1;
+                    if attribute == Some(depth) {
+                        attribute = None;
+                    }
+                    if token == "}" {
+                        dirs.pop();
+                    }
+                }
+                "macro_rules" if rest.get(1) == Some(&"!") => {
+                    if macro_declares_module(&rest[3..]) {
+                        return Err(fail("macro_rules! may not declare modules"));
+                    }
+                }
+                "path" if attribute.is_some() && rest.get(1) == Some(&"=") => {
+                    if file != lib
+                        || depth != 1
+                        || i < 2
+                        || approved_binding(&tokens[i - 2..]).is_none()
+                    {
+                        return Err(fail("unapproved #[path]"));
+                    }
+                }
+                "include" if rest.get(1) == Some(&"!") => {
+                    let arg = match rest {
+                        [_, _, _, arg, ")" | "]" | "}", ..]
+                        | [_, _, _, arg, ",", ")" | "]" | "}", ..] => *arg,
+                        _ => return Err(fail("include! requires a literal path")),
+                    };
+                    let literal = literal_path(arg)
+                        .ok_or_else(|| fail("include! requires a literal path"))?;
+                    if let Ok(child) = file.parent().unwrap().join(literal).canonicalize()
+                        && paths.contains(&child)
+                    {
+                        if restricted.values().flatten().any(|entry| entry == &child)
+                            || child == lib
+                        {
+                            return Err(fail("include! cannot rebind a restricted module root"));
+                        }
+                        pending.push((child.clone(), child.parent().unwrap().to_owned()));
+                    }
+                }
+                "mod" => {
+                    let Some(&name) = rest.get(1) else {
+                        return Err(fail("unresolved module"));
+                    };
+                    if let Some(entry) = restricted.get(name) {
+                        if file != lib
+                            || !library
+                            || depth != 0
+                            || rest.get(2) != Some(&";")
+                            || !bound.insert(name.to_owned())
+                        {
+                            return Err(fail("unbound restricted module"));
+                        }
+                        let entry = entry
+                            .as_ref()
+                            .ok_or_else(|| fail("expected an isolated module root"))?;
+                        let expected = match name {
+                            "mf_verify" | "mf_research" => {
+                                let relative = i
+                                    .checked_sub(7)
+                                    .and_then(|start| approved_binding(&tokens[start..]))
+                                    .ok_or_else(|| fail("missing approved path binding"))?;
+                                lib.parent().unwrap().join(relative)
+                            }
+                            "compiler" => module_entry(root, "crates/mf-daemon/src/compiler")
+                                .ok_or_else(|| fail("missing compiler root"))?,
+                            _ => return Err(fail("unknown restricted module")),
+                        };
+                        if entry != &expected || !paths.contains(entry) {
+                            return Err(fail("compiled module path differs from edge table"));
+                        }
+                        let dir = if entry.ends_with("mod.rs") {
+                            entry.parent().unwrap().to_owned()
+                        } else {
+                            entry.with_extension("")
+                        };
+                        pending.push((entry.clone(), dir));
+                    } else if rest.get(2) == Some(&";") {
+                        let base = dirs.last().unwrap().join(name);
+                        for child in [base.with_extension("rs"), base.join("mod.rs")] {
+                            if paths.contains(&child) {
+                                pending.push((child, base.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
-        }
-        if src == lib
-            && !bound
-            && (name != "compiler" || entry.is_some() || paths.iter().any(|p| p.starts_with(&base)))
-        {
-            return Err(format!(
-                "{module}: expected an isolated module root in {}",
-                lib.display()
-            ));
         }
     }
-    Ok(())
+    if library {
+        for (name, entry) in restricted {
+            if !bound.contains(name)
+                && (name != "compiler"
+                    || entry.is_some()
+                    || paths
+                        .iter()
+                        .any(|p| p.starts_with(daemon.join("src/compiler"))))
+            {
+                return Err(format!(
+                    "mf-daemon::{name}: expected an isolated module root in {}",
+                    lib.display()
+                ));
+            }
+        }
+    }
+    Ok(seen)
+}
+
+fn approved_binding(tokens: &[&str]) -> Option<&'static str> {
+    let [
+        "#",
+        "[",
+        "path",
+        "=",
+        literal,
+        "]",
+        "pub",
+        "mod",
+        name,
+        ";",
+        ..,
+    ] = tokens
+    else {
+        return None;
+    };
+    match (*literal, *name) {
+        ("\"research/mod.rs\"", "mf_research") => Some("research/mod.rs"),
+        ("\"verify/mod.rs\"", "mf_verify") => Some("verify/mod.rs"),
+        _ => None,
+    }
+}
+
+fn macro_declares_module(body: &[&str]) -> bool {
+    let mut depth = 0;
+    for &token in body {
+        match token {
+            "{" | "[" | "(" => depth += 1,
+            "}" | "]" | ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            "mod" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn literal_path(token: &str) -> Option<String> {
+    if token.starts_with('"') {
+        return serde_json::from_str(token).ok();
+    }
+    let raw = token.strip_prefix('r')?;
+    let hashes = &raw[..raw.find('"')?];
+    if !hashes.chars().all(|c| c == '#') {
+        return None;
+    }
+    Some(
+        raw[hashes.len()..]
+            .strip_prefix('"')?
+            .strip_suffix(hashes)?
+            .strip_suffix('"')?
+            .to_owned(),
+    )
 }
 
 // Keep Rust identifiers and delimiters separate. Whitespace, nested comments,
@@ -541,7 +698,11 @@ fn module_tokens(mut text: &str) -> Result<Vec<&str>, String> {
             c.len_utf8()
         };
         let (token, rest) = text.split_at(end);
-        tokens.push(token.strip_prefix("r#").unwrap_or(token));
+        tokens.push(if token.contains('"') {
+            token
+        } else {
+            token.strip_prefix("r#").unwrap_or(token)
+        });
         text = rest;
     }
     Ok(tokens)

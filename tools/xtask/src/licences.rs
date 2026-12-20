@@ -4,14 +4,20 @@ use serde_json::Value;
 use std::{fs, path::Path};
 
 fn policy(role: &str, licence: &str, notice: bool) -> Result<(), &'static str> {
-    if licence.trim().is_empty() || matches!(licence, "NONE" | "NOASSERTION") {
+    let normalized = licence
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let licence = normalized.as_str();
+    if licence.is_empty() || matches!(licence, "NONE" | "NOASSERTION") {
         return Err("declare the licence");
     }
     match role {
-        "source" | "sdk" | "plugin" if licence == "MIT OR Apache-2.0" => Ok(()),
+        "source" | "sdk" | "plugin" if licence == "MIT OR APACHE-2.0" => Ok(()),
         "template" | "output" if matches!(licence, "0BSD" | "MIT-0") => Ok(()),
         "process" | "user-engine" => Ok(()),
-        _ if licence.to_ascii_uppercase().contains("GPL") => {
+        _ if licence.contains("GPL") => {
             Err("share-alike code is forbidden in the product and copied outputs")
         }
         "library" if !notice => Err("supply the third-party licence notice"),
@@ -19,20 +25,20 @@ fn policy(role: &str, licence: &str, notice: bool) -> Result<(), &'static str> {
             if matches!(
                 licence,
                 "MIT"
-                    | "Apache-2.0"
-                    | "Zlib"
+                    | "APACHE-2.0"
+                    | "ZLIB"
                     | "0BSD"
                     | "MIT-0"
                     | "BSD-2-Clause"
                     | "BSD-3-Clause"
-                    | "MIT OR Apache-2.0"
-                    | "MIT/Apache-2.0"
-                    | "Apache-2.0 OR MIT"
-                    | "Unlicense OR MIT"
-                    | "(MIT OR Apache-2.0) AND Unicode-3.0"
-                    | "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
-                    | "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception"
-                    | "CC0-1.0 OR MIT-0 OR Apache-2.0"
+                    | "MIT OR APACHE-2.0"
+                    | "MIT/APACHE-2.0"
+                    | "APACHE-2.0 OR MIT"
+                    | "UNLICENSE OR MIT"
+                    | "(MIT OR APACHE-2.0) AND UNICODE-3.0"
+                    | "APACHE-2.0 WITH LLVM-EXCEPTION OR APACHE-2.0 OR MIT"
+                    | "CC0-1.0 OR APACHE-2.0 OR APACHE-2.0 WITH LLVM-EXCEPTION"
+                    | "CC0-1.0 OR MIT-0 OR APACHE-2.0"
             ) =>
         {
             Ok(())
@@ -105,12 +111,41 @@ fn notice_document(path: &Path) -> bool {
         })
 }
 
+fn notice_name(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_uppercase();
+    ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+// Use the same strict decoding for discovery and for checking the contents.
+fn decode(bytes: &[u8]) -> Option<String> {
+    let (input, decode_unit) = match bytes {
+        [0xff, 0xfe, data @ ..] => (data, u16::from_le_bytes as fn([u8; 2]) -> u16),
+        [0xfe, 0xff, data @ ..] => (data, u16::from_be_bytes as fn([u8; 2]) -> u16),
+        _ => return std::str::from_utf8(bytes).ok().map(str::to_owned),
+    };
+    let (pairs, tail) = input.as_chunks::<2>();
+    if !tail.is_empty() {
+        return None;
+    }
+    char::decode_utf16(pairs.iter().copied().map(decode_unit))
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
 fn notices(dir: &Path) -> bool {
     fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             notice_document(&entry.path())
-                && fs::read_to_string(entry.path())
-                    .is_ok_and(|s| !s.trim_matches(preamble).is_empty())
+                && fs::read(entry.path())
+                    .ok()
+                    .and_then(|bytes| decode(&bytes))
+                    .is_some_and(|s| !s.trim_matches(preamble).is_empty())
         })
     })
 }
@@ -127,6 +162,24 @@ fn scan(
     members: &[&Path],
     reasons: &mut Vec<String>,
 ) -> std::io::Result<()> {
+    scan_component(dir, inherited, None, members, reasons)
+}
+
+fn scan_component(
+    dir: &Path,
+    inherited: &str,
+    component: Option<&Path>,
+    members: &[&Path],
+    reasons: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let component = if ["Cargo.toml", "package.json", "pyproject.toml"]
+        .iter()
+        .any(|m| dir.join(m).is_file())
+    {
+        Some(dir)
+    } else {
+        component
+    };
     let role = match dir.file_name().and_then(|n| n.to_str()) {
         _ if matches!(inherited, "template" | "output") => inherited,
         Some("template" | "templates") => "template",
@@ -147,26 +200,30 @@ fn scan(
         }
         if item.file_type()?.is_dir() {
             if name != "target" && name != "node_modules" && name != "__pycache__" {
-                scan(&path, role, members, reasons)?;
+                scan_component(&path, role, component, members, reasons)?;
             }
             continue;
         }
         let mut licences = Vec::new();
         let bytes = fs::read(&path)?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            if role != "source" {
-                reasons.push(format!("{}: template licence unavailable", path.display()));
+        let Some(text) = decode(&bytes) else {
+            if role != "source" || notice_name(&path) {
+                reasons.push(format!("{}: unreadable licence text", path.display()));
             }
             continue;
         };
         let text = text.trim_start_matches(preamble);
-        if name == "Cargo.toml" {
+        if name == "Cargo.toml" || name == "pyproject.toml" {
             if !members.contains(&path.as_path()) {
                 let licence = toml::from_str::<toml::Table>(text).ok().and_then(|doc| {
-                    doc.get("package")?
-                        .get("license")?
-                        .as_str()
-                        .map(str::to_owned)
+                    doc.get(if name == "Cargo.toml" {
+                        "package"
+                    } else {
+                        "project"
+                    })?
+                    .get("license")?
+                    .as_str()
+                    .map(str::to_owned)
                 });
                 licences.push(licence.unwrap_or_default());
             }
@@ -176,20 +233,44 @@ fn scan(
                 .and_then(|v| v["license"].as_str().map(str::to_owned));
             licences.push(licence.unwrap_or_default());
         }
-        for line in text.lines() {
-            let line = line.trim_start_matches(|c| {
-                preamble(c) || matches!(c, '/' | '#' | '*' | ';' | '<' | '!' | '-')
-            });
-            let upper = line.to_ascii_uppercase();
-            if upper.starts_with("SPDX-LICENSE-IDENTIFIER:") {
-                let l = &line["SPDX-LICENSE-IDENTIFIER:".len()..];
+        let mut lines = text
+            .lines()
+            .map(|line| {
+                line.trim_start_matches(|c| {
+                    preamble(c) || matches!(c, '/' | '#' | '*' | ';' | '<' | '!' | '-')
+                })
+            })
+            .filter(|line| !line.is_empty());
+        while let Some(line) = lines.next() {
+            if let Some((label, expression)) = line.split_once(':')
+                && label
+                    .trim_end()
+                    .eq_ignore_ascii_case("SPDX-License-Identifier")
+            {
+                let expression = if expression.trim().is_empty() {
+                    lines.clone().next().unwrap_or_default()
+                } else {
+                    expression
+                };
                 licences.push(
-                    l.trim_end_matches("*/")
+                    expression
+                        .trim_end_matches("*/")
                         .trim_end_matches("-->")
                         .trim()
                         .to_owned(),
                 );
             }
+            if !line.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("GNU")) {
+                continue;
+            }
+            // The longest heading spans five words and may wrap across lines.
+            let upper = std::iter::once(line)
+                .chain(lines.clone())
+                .flat_map(str::split_whitespace)
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_uppercase();
             if [
                 "GNU GENERAL PUBLIC LICENSE",
                 "GNU AFFERO GENERAL PUBLIC LICENSE",
@@ -206,7 +287,11 @@ fn scan(
             licences.push(String::new());
         }
         for l in licences {
-            if let Err(e) = policy(role, &l, role == "library" && notices(dir)) {
+            if let Err(e) = policy(
+                role,
+                &l,
+                role == "library" && notices(component.unwrap_or(dir)),
+            ) {
                 reasons.push(format!("{} ({l}): {e}", path.display()));
             }
         }
@@ -289,6 +374,7 @@ mod tests {
             ("template", "MIT-0", false, true),
             ("template", "MIT", true, false),
             ("library", "MIT", true, true),
+            ("library", "mit  or\tapache-2.0", true, true),
             ("library", "MIT", false, false),
             ("library", "Apache-2.0 OR MIT", true, true),
             ("library", "LGPL-3.0", true, false),
@@ -466,4 +552,121 @@ fn notice_names_do_not_exempt_source() {
             .iter()
             .any(|e| e.contains("NOTICE.rs") && e.contains("declare"))
     );
+}
+
+#[test]
+fn encoded_notices_and_sources() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("encoding-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let mut missed = Vec::new();
+    for name in ["NOTICE", "source.rs"] {
+        for label in [
+            "GNU GENERAL PUBLIC LICENSE",
+            "GNU AFFERO GENERAL PUBLIC LICENSE",
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "GNU LIBRARY GENERAL PUBLIC LICENSE",
+            "// SPDX-License-Identifier: GPL-3.0-only",
+        ] {
+            for sep in [" ", "  \t  ", "\u{2002}", "\n"] {
+                let text = format!("\u{feff}   {}", label.to_lowercase().replace(' ', sep));
+                for (encoding, bytes) in [
+                    ("utf8", text.as_bytes().to_vec()),
+                    (
+                        "le",
+                        text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                    ),
+                    (
+                        "be",
+                        text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                    ),
+                ] {
+                    fs::write(root.join(name), bytes).unwrap();
+                    let mut errors = Vec::new();
+                    scan(&root, "source", &[], &mut errors).unwrap();
+                    if !errors.iter().any(|e| e.contains("share-alike")) {
+                        missed.push((name, label, sep, encoding));
+                    }
+                }
+            }
+        }
+        fs::remove_file(root.join(name)).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn unreadable_notices() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("unreadable-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    for (name, bytes) in [
+        ("LICENSE-x", vec![0xff]),
+        ("COPYING.txt", vec![0xff, 0xfe, 1]),
+        ("NOTICE.old", vec![0xfe, 0xff, 0xd8, 0]),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut errors = Vec::new();
+    scan(&root, "source", &[], &mut errors).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        errors.iter().filter(|e| e.contains("unreadable")).count(),
+        3
+    );
+}
+
+#[test]
+fn component_root_notices() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("components-{}", std::process::id()));
+    let mut failed = Vec::new();
+    for (manifest, body) in [
+        ("Cargo.toml", "[package]\nlicense='MIT'"),
+        ("package.json", r#"{"license":"MIT"}"#),
+        ("pyproject.toml", "[project]\nlicense='MIT'"),
+    ] {
+        let dir = root.join("sdk/vendor/p");
+        let src = dir.join("src/nested");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(dir.join(manifest), body).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../LICENSE-MIT"),
+            dir.join("LICENSE"),
+        )
+        .unwrap();
+        let check = || {
+            let mut errors = Vec::new();
+            scan(&root, "source", &[], &mut errors).unwrap();
+            errors
+        };
+        fs::write(src.join("lib.rs"), "// SPDX-License-Identifier: MIT").unwrap();
+        let errors = check();
+        if !errors.is_empty() {
+            failed.push((manifest, errors));
+        }
+        fs::write(
+            src.join("lib.rs"),
+            "// SPDX-License-Identifier: GPL-3.0-only",
+        )
+        .unwrap();
+        assert!(
+            check()
+                .iter()
+                .any(|e| e.contains("lib.rs") && e.contains("share-alike"))
+        );
+        fs::write(src.join("lib.rs"), "// SPDX-License-Identifier: MIT").unwrap();
+        fs::write(src.join(manifest), body).unwrap();
+        assert!(
+            check()
+                .iter()
+                .any(|e| e.contains("third-party licence notice"))
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(failed.is_empty(), "{failed:?}");
 }

@@ -214,6 +214,103 @@ class CompiledInputs(unittest.TestCase):
                     "mf_" + directory,
                 )
 
+    def test_daemon_unresolved_forms(self):
+        base = "crates/mf-daemon/"
+        lib = (self.root / base / "src/lib.rs").read_text()
+        cargo = base + "Cargo.toml"
+        lock = (self.root / "Cargo.lock").read_text()
+        start = lock.index('name = "mf-daemon"')
+        pos = lock.index("]", start)
+        macro_dep = {
+            cargo: (self.root / cargo).read_text() + "\nprost-derive.workspace = true\n",
+            "Cargo.lock": lock[:pos] + ' "prost-derive",\n' + lock[pos:],
+        }
+        for target in ["src/lib.rs", "src/bin/probe.rs", "tests/probe.rs"]:
+            prefix = lib if target == "src/lib.rs" else "fn main() {}\n"
+            data = str(Path(base + target).parent / "fixture.inc")
+            for case, text, extra, reason in [
+                (
+                    "macro",
+                    "macro_rules! declare { ($n:ident) => {pub mod $n {pub use mf_platform::store;}} } declare!(compiler);",
+                    {},
+                    "macro_rules",
+                ),
+                (
+                    "path",
+                    '#[path="fixture.inc"] pub mod extra;',
+                    {data: "pub fn allowed() {}"},
+                    "path",
+                ),
+                (
+                    "cfg_attr",
+                    '#[cfg_attr(all(), path="fixture.inc")] pub mod extra;',
+                    {data: "pub fn allowed() {}"},
+                    "path",
+                ),
+                (
+                    "dynamic",
+                    'include!(concat!("fixture", ".inc"));',
+                    {data: "pub fn allowed() {}"},
+                    "literal",
+                ),
+                ("proc", "pub use prost_derive::Message;", macro_dep, "proc-macro"),
+            ]:
+                with self.subTest(case=case, target=target):
+                    self.plant({base + target: prefix + text, **extra}, reason)
+
+    def test_approved_root_bindings(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        self.plant({base + "lib.rs": lib}, None)
+        for folder in ["research", "verify"]:
+            pair = f'#[path = "{folder}/mod.rs"]\npub mod mf_{folder};'
+            for name, files in [
+                (
+                    "redirect",
+                    {"lib.rs": lib.replace(folder + "/mod.rs", "other.rs"), "other.rs": ""},
+                ),
+                ("duplicate", {"lib.rs": lib + "pub mod extra;", "extra.rs": pair}),
+                ("other target", {"main.rs": pair + "fn main(){}"}),
+                ("renamed", {"lib.rs": lib.replace("mod mf_" + folder, "mod other")}),
+            ]:
+                with self.subTest(folder=folder, name=name):
+                    self.plant({base + k: v for k, v in files.items()}, "path")
+
+    def test_daemon_data_inputs(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        for macro, ty, data in [
+            ("include_bytes", "&[u8]", "/*"),
+            ("include_str", "&str", "mod compiler {}"),
+        ]:
+            for file in ["data.txt", "tutorial.rs"]:
+                with self.subTest(macro=macro, file=file):
+                    self.plant(
+                        {
+                            base + "lib.rs": lib + f'pub const DATA: {ty} = {macro}!("{file}");',
+                            base + file: data,
+                        },
+                        None,
+                    )
+        self.plant(
+            {
+                base + "lib.rs": lib + 'include!("first.inc");',
+                base + "first.inc": 'include!(r"second.inc");',
+                base + "second.inc": "pub mod compiler {}",
+            },
+            "compiler",
+        )
+
+    def test_restricted_data(self):
+        base = "crates/mf-daemon/src/verify/"
+        self.plant(
+            {
+                base + "mod.rs": 'pub const TEXT: &str = include_str!("tutorial.rs");',
+                base + "tutorial.rs": "mod compiler { pub use mf_platform::store; }",
+            },
+            None,
+        )
+
     def test_release_lint(self):
         self.plant(
             {
