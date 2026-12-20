@@ -256,6 +256,17 @@ impl Comparison<'_> {
                 Check::AccuracyTarget {
                     metric, threshold, ..
                 } => accuracy(norms(), metric.name(), *threshold, witness.is_some()),
+                Check::RationalAccuracyTarget {
+                    metric,
+                    numerator,
+                    denominator,
+                    ..
+                } => exact_accuracy(
+                    norms(),
+                    metric.name(),
+                    rational(numerator, denominator),
+                    witness.is_some(),
+                ),
                 Check::EmpiricalScreen { calibration, joint } => {
                     let first = e.tier_p_attested.map(|attested| {
                         let Ok(t) = tier_p_threshold(calibration, work) else {

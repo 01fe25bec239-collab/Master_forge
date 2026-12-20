@@ -144,14 +144,36 @@ pub enum Check {
         threshold: f64,
         units: String,
     },
+    /// Decimal integer components of an exact target. Invalid components
+    /// retain their own policy identity and yield a local InvalidPolicy.
+    RationalAccuracyTarget {
+        metric: Metric,
+        numerator: String,
+        denominator: String,
+        units: String,
+    },
 }
 impl Check {
+    /// Supply integer components directly, including arbitrarily long decimal strings.
+    pub fn rational_accuracy_target(
+        metric: Metric,
+        numerator: impl ToString,
+        denominator: impl ToString,
+        units: impl Into<String>,
+    ) -> Self {
+        Self::RationalAccuracyTarget {
+            metric,
+            numerator: numerator.to_string(),
+            denominator: denominator.to_string(),
+            units: units.into(),
+        }
+    }
     pub(super) fn index(&self) -> usize {
         match self {
             Self::ScheduleConformance { .. } => 0,
             Self::WithinCertifiedBound => 1,
             Self::EmpiricalScreen { .. } => 2,
-            Self::AccuracyTarget { .. } => 3,
+            Self::AccuracyTarget { .. } | Self::RationalAccuracyTarget { .. } => 3,
         }
     }
     pub(super) fn scopes(&self) -> Vec<String> {
@@ -163,7 +185,9 @@ impl Check {
             Self::EmpiricalScreen { joint, .. } => {
                 vec![if *joint { "joint" } else { "screen-only" }.into()]
             }
-            Self::AccuracyTarget { .. } => vec!["tested-inputs".into()],
+            Self::AccuracyTarget { .. } | Self::RationalAccuracyTarget { .. } => {
+                vec!["tested-inputs".into()]
+            }
         }
     }
 }
@@ -281,7 +305,8 @@ impl Policy {
                     for check in &c.checks {
                         if match check {
                             Check::ScheduleConformance { schedule } => schedule.is_empty(),
-                            Check::AccuracyTarget { units, .. } => units.is_empty(),
+                            Check::AccuracyTarget { units, .. }
+                            | Check::RationalAccuracyTarget { units, .. } => units.is_empty(),
                             Check::EmpiricalScreen { calibration, .. } => calibration.id.is_empty(),
                             _ => false,
                         } {

@@ -63,6 +63,17 @@ fn descriptor(check: &Check) -> V {
             number(c.threshold),
             V::Bool(*joint),
         ]),
+        Check::RationalAccuracyTarget {
+            metric,
+            numerator,
+            denominator,
+            units,
+        } => V::List(vec![
+            text(metric.name()),
+            text(numerator),
+            text(denominator),
+            text(units),
+        ]),
         Check::AccuracyTarget {
             metric,
             threshold,
@@ -206,7 +217,9 @@ pub(super) fn slots(c: &Continuous, e: &Evidence) -> V {
                     witness.clone(),
                 ])
             }
-            Check::AccuracyTarget { .. } => V::List(vec![descriptor(check), witness.clone()]),
+            Check::AccuracyTarget { .. } | Check::RationalAccuracyTarget { .. } => {
+                V::List(vec![descriptor(check), witness.clone()])
+            }
         }
     }
     V::List(entries)

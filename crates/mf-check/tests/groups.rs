@@ -1257,3 +1257,58 @@ fn required_checks_are_independent_of_emitted_checks() {
     let partial = g.required().select(&[("a", "AccuracyTarget")]).unwrap();
     assert_eq!(consume(&g, &partial).status(), "Unknown");
 }
+
+#[test]
+fn rational_target_separates_one_tenth_from_binary64() {
+    let compare = |target| {
+        let mut e = Evidence::new(run(), "a");
+        e.witness = Some(Replay {
+            id: "seen".into(),
+            words: tensor(0.1),
+        });
+        one(continuous(vec![target]), 0., 0.1, e)
+    };
+    let rational =
+        |p: &str, q: &str| Check::rational_accuracy_target(Metric::AbsoluteL2, p, q, "units");
+    let binary = compare(Check::AccuracyTarget {
+        metric: Metric::AbsoluteL2,
+        threshold: 0.1,
+        units: "units".into(),
+    });
+    let tenth = compare(rational("1", "10"));
+    assert_eq!(consume(&binary, binary.required()).status(), "Pass");
+    assert_eq!(consume(&tenth, tenth.required()).status(), "Fail");
+    assert_eq!(consume(&binary, tenth.required()).status(), "Unknown");
+    let huge = compare(rational(
+        &format!("1{}", "0".repeat(70)),
+        &format!("1{}", "0".repeat(71)),
+    ));
+    assert_eq!(huge[0].view().status(), "Disproven");
+    for target in [
+        rational("1", "0"),
+        rational("-1", "10"),
+        rational("1", "-10"),
+        rational("NaN", "1"),
+        Check::AccuracyTarget {
+            metric: Metric::AbsoluteL2,
+            threshold: f64::INFINITY,
+            units: "units".into(),
+        },
+    ] {
+        let g = compare(target);
+        assert_eq!(g[0].view().reason(), "InvalidPolicy");
+        assert_eq!(g[0].view().status(), "Inconclusive");
+    }
+    let g = one(
+        continuous(vec![Check::rational_accuracy_target(
+            Metric::RelativeL2,
+            1,
+            10,
+            "ratio",
+        )]),
+        10.,
+        11.,
+        Evidence::new(run(), "a"),
+    );
+    assert_eq!(g[0].view().status(), "EmpiricallyValidated");
+}

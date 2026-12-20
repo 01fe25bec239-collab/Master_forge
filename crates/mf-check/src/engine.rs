@@ -75,7 +75,20 @@ fn exact_dyadic(mantissa: i128, e: i32) -> V {
 }
 
 fn accuracy(norms: &c::Norms, metric: &str, target: f64, replayed: bool) -> Local {
-    let exact = ratio(target);
+    exact_accuracy(norms, metric, ratio(target), replayed)
+}
+
+fn rational(p: &str, q: &str) -> Option<V> {
+    let (V::Int(p), V::Int(q)) = (V::Int(p.parse().ok()?), V::Int(q.parse().ok()?)) else {
+        unreachable!()
+    };
+    if q <= 0.into() || p < 0.into() {
+        return None;
+    }
+    Some(V::Ratio((p, q).into()))
+}
+
+fn exact_accuracy(norms: &c::Norms, metric: &str, exact: Option<V>, replayed: bool) -> Local {
     let tau = match &exact {
         Some(V::Ratio(q)) => Some(q),
         _ => None,
