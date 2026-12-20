@@ -252,3 +252,22 @@ fn missing_and_damaged_control() {
     assert!(d.connect(true).is_err());
     assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
 }
+
+#[test]
+fn invalidation_preserves_running_pin() {
+    let (d, mut b) = setup();
+    let c = call();
+    let p = b.review(c, &proposal(1, Cell::default(), 4)).unwrap();
+    let head = b
+        .decide(c, RequestId::from_raw(1), &p, Action::Accept)
+        .unwrap();
+    let pin = b.pin_campaign(c, 11, 1, head).unwrap();
+    assert_eq!(b.start_under(c, 11, 21), Ok(pin.clone()));
+    b.invalidate(c, 11).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.running_pin(c, 21), Ok(pin));
+    assert_eq!(b.start_under(c, 11, 22), Err(Error::Conflict));
+    assert!(!b.campaign(c, 11).unwrap().valid());
+    assert_eq!(b.pin_campaign(c, 11, 1, head), Err(Error::Conflict));
+}

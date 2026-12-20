@@ -324,3 +324,26 @@ impl Broker {
         Ok(receipt)
     }
 }
+
+mod campaign;
+impl Broker {
+    fn write<T>(
+        &mut self,
+        c: Call,
+        right: Right,
+        command: &[u8],
+        effect: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.ready()?;
+        check(&self.store.db, c, right)?;
+        let tx = self.store.db.transaction()?;
+        check(&tx, c, right)?;
+        let value = effect(&tx)?;
+        self.store
+            .control
+            .as_ref()
+            .ok_or(Error::RecoveryOnly)?
+            .commit(tx, command)?;
+        Ok(value)
+    }
+}

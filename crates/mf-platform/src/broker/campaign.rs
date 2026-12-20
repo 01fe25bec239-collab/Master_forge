@@ -1,0 +1,90 @@
+use super::*;
+use mf_wire::record::Pin;
+fn lookup(db: &Connection, id: u128) -> Result<Pin> {
+    let campaign = id.to_le_bytes();
+    db.query_row(
+        "SELECT content,generation,valid FROM campaign WHERE id=?",
+        [campaign],
+        |r| {
+            Ok(Pin {
+                campaign: Some(campaign.to_vec()),
+                content: Some(r.get(0)?),
+                generation: Some(r.get::<_, i64>(1)? as u64),
+                valid: Some(r.get(2)?),
+            })
+        },
+    )
+    .optional()?
+    .ok_or(Error::NotFound)
+}
+impl Broker {
+    pub fn pin_campaign(&mut self, c: Call, id: u128, cell: u64, expected: Cell) -> Result<Pin> {
+        self.write(c, Right::Promote, &id.to_le_bytes(), |db| {
+            check(db, c, Right::Read)?;
+            let object = expected.object.ok_or(Error::Conflict)?;
+            if current(db, cell)? != expected
+                || db.execute(
+                    "INSERT OR IGNORE INTO campaign VALUES(?,?,?,1)",
+                    params![
+                        id.to_le_bytes(),
+                        object.as_bytes(),
+                        expected.generation as i64
+                    ],
+                )? != 1
+            {
+                return Err(Error::Conflict);
+            }
+            lookup(db, id)
+        })
+    }
+    pub fn campaign(&self, c: Call, id: u128) -> Result<Pin> {
+        self.ready()?;
+        self.logged(
+            c,
+            "campaign",
+            check(&self.store.db, c, Right::Read).and_then(|_| lookup(&self.store.db, id)),
+        )
+    }
+    pub fn invalidate(&mut self, c: Call, id: u128) -> Result<()> {
+        self.write(c, Right::Cancel, &id.to_le_bytes(), |db| {
+            if db.execute("UPDATE campaign SET valid=0 WHERE id=?", [id.to_le_bytes()])? != 1 {
+                return Err(Error::NotFound);
+            }
+            Ok(())
+        })
+    }
+    pub fn start_under(&mut self, c: Call, id: u128, work: u64) -> Result<Pin> {
+        self.write(c, Right::Execute, &work.to_le_bytes(), |db| {
+            check(db, c, Right::Read)?;
+            let pin = lookup(db, id)?;
+            if !pin.valid()
+                || db.execute(
+                    "INSERT OR IGNORE INTO campaign_work VALUES(?,?)",
+                    params![work as i64, id.to_le_bytes()],
+                )? != 1
+            {
+                return Err(Error::Conflict);
+            }
+            Ok(pin)
+        })
+    }
+    pub fn running_pin(&self, c: Call, work: u64) -> Result<Pin> {
+        self.ready()?;
+        let db = &self.store.db;
+        self.logged(
+            c,
+            "running pin",
+            check(db, c, Right::Read).and_then(|_| {
+                let id = db.query_row(
+                    "SELECT campaign FROM campaign_work WHERE work=?",
+                    [work as i64],
+                    |r| r.get(0),
+                )?;
+                let mut pin = lookup(db, u128::from_le_bytes(id))?;
+                // Report validity at the time of admission. New work always reads campaign.
+                pin.valid = Some(true);
+                Ok(pin)
+            }),
+        )
+    }
+}

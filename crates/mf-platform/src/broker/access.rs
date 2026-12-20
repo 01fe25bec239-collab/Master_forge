@@ -27,7 +27,7 @@ impl Broker {
             .ok_or(Error::RecoveryOnly)?
             .commit(tx, operation.as_bytes())
     }
-    fn logged<T>(&self, c: Call, op: &str, value: Result<T>) -> Result<T> {
+    pub(super) fn logged<T>(&self, c: Call, op: &str, value: Result<T>) -> Result<T> {
         self.log(c, op, value.is_ok())?;
         value.map_err(|_| Error::NotFound)
     }
