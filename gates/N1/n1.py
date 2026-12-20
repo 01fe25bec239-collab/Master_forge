@@ -184,22 +184,22 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def check_locks(root):
-    def external(arm):
-        with member(root / arm, "Cargo.lock").open("rb") as f:
-            packages = tomllib.load(f)["package"]
-        for package in packages:
-            if "source" in package:
-                require(
-                    package["source"].startswith("registry+")
-                    and valid_digest(package.get("checksum")),
-                    "only registry sources with checksums are supported",
-                )
-        return sorted(
-            (p["name"], p["version"], p["source"], p["checksum"]) for p in packages if "source" in p
-        )
+def external_packages(root, arm):
+    with member(root / arm, "Cargo.lock").open("rb") as f:
+        packages = tomllib.load(f)["package"]
+    for package in packages:
+        if "source" in package:
+            require(
+                package["source"].startswith("registry+") and valid_digest(package.get("checksum")),
+                "only registry sources with checksums are supported",
+            )
+    return sorted(
+        (p["name"], p["version"], p["source"], p["checksum"]) for p in packages if "source" in p
+    )
 
-    require(external("A") == external("E"), "external locks differ")
+
+def check_locks(root):
+    require(external_packages(root, "A") == external_packages(root, "E"), "external locks differ")
 
 
 def evidence(directory, spec, arm, seen):

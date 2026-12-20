@@ -1,7 +1,6 @@
 """Untimed contract checks. Never build or launch a measured arm here."""
 
 import ast
-import builtins
 import inspect
 import hashlib
 import sys
@@ -14,6 +13,134 @@ import tempfile
 import unittest
 
 import n1
+
+
+# External receivers are reviewed in the function that uses them. Compare
+# full expressions, so a similarly named method on a validator cannot pass.
+REVIEWED_METHODS = {
+    "warm": ["statistics.median"],
+    "costs": ["LIMITS.items", "ratios.append"],
+    "valid_digest": ["re.fullmatch"],
+    "digest_file": ["h.hexdigest", "h.update", "hashlib.sha256", "path.open", "stream.read"],
+    "digest_tree": [
+        "h.hexdigest",
+        "h.update",
+        "hashlib.sha256",
+        "json.dumps",
+        "json.dumps(entry).encode",
+        "path.is_dir",
+        "path.is_file",
+        "path.is_symlink",
+        "path.relative_to",
+        "path.relative_to(root).as_posix",
+        "path.stat",
+        "root.rglob",
+    ],
+    "member": [
+        "(root / relative).resolve",
+        "Path(relative).is_absolute",
+        "path.is_file",
+        "path.is_relative_to",
+        "path.stat",
+        "relative.strip",
+        "root.resolve",
+    ],
+    "read": ["json.loads", "path.read_bytes"],
+    "external_packages": [
+        "member(root / arm, 'Cargo.lock').open",
+        "package.get",
+        "package['source'].startswith",
+        "tomllib.load",
+    ],
+    "evidence": ["data.get", "entries.get", "item.get", "seen.add", "spec.get", "traces.append"],
+    "inventory": ["data.get", "data.items", "data['state'].strip", "i.strip", "k.strip"],
+    "oracle": ["bytes.fromhex", "json.loads", "path.read_bytes", "path.read_bytes().splitlines"],
+    "freeze": [
+        "(source / 'target').exists",
+        "controls.get",
+        "member(root / 'A', a).read_bytes",
+        "member(root / 'E', e).read_bytes",
+        "o.strip",
+        "re.fullmatch",
+        "spec.get",
+        "spec['compiler'].strip",
+    ],
+    "save": ["json.dump", "out.write", "path.open"],
+    "echoes": ["request.items"],
+    "meter": [
+        "json.dumps",
+        "json.dumps(request).encode",
+        "json.loads",
+        "record.get",
+        "subprocess.run",
+        "uuid.uuid4",
+    ],
+    "environment": ["env.update", "k.startswith", "os.environ.items"],
+    "build": [
+        "','.join",
+        "command.append",
+        "command.extend",
+        "json.loads",
+        "log.open",
+        "log.read_bytes",
+        "log.read_bytes().splitlines",
+        "shutil.copyfile",
+        "subprocess.run",
+        "time.monotonic_ns",
+        "u['package_id'].startswith",
+    ],
+    "check_calls": ["calls.values"],
+    "traverse": [
+        "(out / f'{i}.jsonl').write_bytes",
+        "(root / f'requests/{seed}-{i}.bin').read_bytes",
+        "b'\\n'.join",
+        "child.kill",
+        "child.poll",
+        "child.stdin.close",
+        "child.stdin.flush",
+        "child.stdin.write",
+        "child.stdout.read",
+        "child.stdout.readline",
+        "child.stdout.readline().removesuffix",
+        "child.wait",
+        "json.dumps",
+        "json.dumps(envelope).encode",
+        "json.loads",
+        "len(payload).to_bytes",
+        "observations.append",
+        "subprocess.Popen",
+        "time.monotonic_ns",
+        "uuid.uuid4",
+    ],
+    "arm_run": [
+        "','.join",
+        "(out / 'tree.txt').write_bytes",
+        "binary.stat",
+        "graph.replace",
+        "measures.update",
+        "os.fsencode",
+        "out.mkdir",
+        "shutil.copytree",
+        "shutil.rmtree",
+        "subprocess.check_output",
+        "subprocess.run",
+        "tempfile.TemporaryDirectory",
+        "tree.extend",
+        "uuid.uuid4",
+    ],
+    "run": ["out.is_relative_to", "out.mkdir", "report.values", "subprocess.check_output"],
+    "main": [
+        "argparse.ArgumentParser",
+        "args.out.resolve",
+        "args.root.resolve",
+        "args.supervisor.resolve",
+        "parser.add_argument",
+        "parser.parse_args",
+    ],
+}
+REVIEWED_FUNCTIONS = set(
+    "Fraction Path all dict enumerate isinstance iter len list map max min print range set sorted str sum type zip".split()
+)
 
 
 class Harness(unittest.TestCase):
@@ -569,8 +696,10 @@ class Evidence(unittest.TestCase):
                 continue
             visited.add(name)
             nodes = list(ast.walk(functions[name]))
-            nested = {n.name for n in nodes if isinstance(n, ast.FunctionDef)}
-            helpers = functions.keys() | nested
+            methods = REVIEWED_METHODS.get(name, ())
+            for definition in nodes:
+                if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    self.assertIs(definition, functions[name], f"nested definition in {name}")
             direct = {n.func for n in nodes if isinstance(n, ast.Call)}
             for node in nodes:
                 site = (node.lineno, node.col_offset) if hasattr(node, "lineno") else None
@@ -578,24 +707,28 @@ class Evidence(unittest.TestCase):
                     raises.add(site)
                 # A local helper may appear only as a direct callee. Passing it
                 # to a callback or storing it would hide edges from this walk.
-                if isinstance(node, ast.Name) and node.id in helpers:
+                if isinstance(node, ast.Name) and node.id in functions:
                     self.assertIn(node, direct, f"indirect helper reference at {site}")
                 if not isinstance(node, ast.Call):
                     continue
                 if isinstance(node.func, ast.Attribute):
-                    self.assertNotEqual(node.func.attr, "getattr", f"dynamic call at {site}")
+                    method = ast.unparse(node.func)
+                    self.assertIn(
+                        method, methods, f"unreviewed external call {method} in {name} at {site}"
+                    )
                     continue
                 self.assertIsInstance(node.func, ast.Name, f"indirect call at {site}")
                 callee = node.func.id
-                self.assertNotIn(callee, {"getattr", "eval", "exec"}, f"dynamic call at {site}")
                 if callee == "map":
                     self.assertEqual(ast.unparse(node.args[0]), "str", f"indirect map at {site}")
                 if callee == "require":
                     required.add(site)
                 elif callee in functions:
                     pending.append(callee)
-                elif callee not in nested and callee not in ("Path", "Fraction"):
-                    self.assertTrue(hasattr(builtins, callee), f"indirect call at {site}")
+                else:
+                    self.assertIn(
+                        callee, REVIEWED_FUNCTIONS, f"unreviewed call {callee} in {name} at {site}"
+                    )
         required.update(raises)
 
         refused = set()
