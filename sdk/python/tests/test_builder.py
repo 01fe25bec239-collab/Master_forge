@@ -63,12 +63,23 @@ class Cases(unittest.TestCase):
                     cwd=ROOT, capture_output=True, check=True,
                 )
                 self.assertEqual(b.submit(), rust.stdout)
+                base = b.regenerate()
+                b.annotate(0, 'x")\nraise Exception() #', "comment\nnext", "5,1")
+                self.assertEqual(b.diff(base), {"semantic": False, "editorial": True, "floors": []})
+                for lang in ("rust", "python"):
+                    source = b.regenerate(lang)
+                    b.reopen(source, lang)
+                    self.assertEqual(source, b.regenerate(lang))
+                    self.assertEqual(original, b.validate())
+                with self.assertRaisesRegex(Refused, "Unsupported"):
+                    b.regenerate("torch")
                 b.floor(v[0], "f32")
                 if case == 2:
                     with self.assertRaisesRegex(Refused, "match operand types"):
                         b.validate()
                     b.floor(v[1], "f32")
                 self.assertNotEqual(original["form"], b.validate()["form"])
+                self.assertTrue(b.diff(base)["floors"])
                 b.withdraw()
                 with self.assertRaisesRegex(Refused, "cancel"):
                     b.submit()

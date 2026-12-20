@@ -90,3 +90,15 @@ class Builder:
 
     def withdraw(self):
         self._send(["withdraw"])
+
+    def apply_json(self, call):
+        return self._send(json.loads(call))
+
+    def regenerate(self, lang="python"):
+        return self._send(["source", lang])
+
+    def reopen(self, source, lang="python"):
+        self._send(["reopen", lang, source])
+
+    def diff(self, source, lang="python"):
+        return self._send(["diff", lang, source])

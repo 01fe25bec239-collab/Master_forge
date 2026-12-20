@@ -74,3 +74,26 @@ fn only_reachable_entries_are_submitted() {
     assert_eq!(p.types.len(), 1);
     proposal_harness::check(&p).unwrap();
 }
+
+#[test]
+fn source_round_trip_keeps_editorial_data() {
+    let mut b = Builder::default();
+    let ty = b.tensor(ElementType::F32, None, &[]);
+    let p = b.input(ty, 0);
+    b.region(&[], &[p]);
+    let original = proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
+    assert!(original.test_root.is_some());
+    b.annotate(p, "a\"#\nこんにちは", "line\n\\\u{0}", "(5,1)");
+    for lang in [Lang::Rust, Lang::Python] {
+        let src = regenerate(&b, lang).unwrap();
+        let again = src.reopen().unwrap();
+        assert_eq!(again.annotations(), b.annotations());
+        assert_eq!(
+            proposal_harness::check(&again.finish().unwrap()).unwrap(),
+            original
+        );
+    }
+    for lang in [Lang::Torch, Lang::Jax] {
+        assert_eq!(regenerate(&b, lang), Err("Unsupported"))
+    }
+}

@@ -1,13 +1,41 @@
 #![forbid(unsafe_code)]
 //! Bounded line adapter for a single draft. Never launches a service.
 use mf_client::builder::{Builder, CALLS, hex, unhex};
+use mf_client::builder::{Lang, SourceArtifact, regenerate};
 use mf_wire::MAX_BYTES;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
 fn request(b: &mut Builder, line: &str, used: &mut usize) -> Result<Value, String> {
     let fields: Vec<Value> = serde_json::from_str(line).map_err(|_| "expected one JSON array")?;
+    let language = |s: &str| match s {
+        "rust" => Ok(Lang::Rust),
+        "python" => Ok(Lang::Python),
+        _ => Err("Unsupported"),
+    };
     match fields.as_slice() {
+        [Value::String(s), Value::String(lang)] if s == "source" => {
+            Ok(Value::String(regenerate(b, language(lang)?)?.text))
+        }
+        [Value::String(s), Value::String(lang), Value::String(text)]
+            if s == "reopen" || s == "diff" =>
+        {
+            let other = SourceArtifact {
+                language: language(lang)?,
+                text: text.clone(),
+            }
+            .reopen()?;
+            if s == "diff" {
+                let delta = other.diff(b);
+                Ok(
+                    json!({"semantic":delta.semantic,"editorial":delta.editorial,"floors":delta.floors.into_iter().map(|(ty,a,c)|(ty.0.to_string(),a.map(|n|n.to_string()),c.map(|n|n.to_string()))).collect::<Vec<_>>()}),
+                )
+            } else {
+                *b = other;
+                *used = text.len();
+                Ok(Value::Null)
+            }
+        }
         [Value::String(s)] if s == "describe" => Ok(json!(CALLS)),
         [Value::String(s)] if s == "withdraw" => {
             b.withdraw();

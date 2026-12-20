@@ -6,8 +6,10 @@ use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
 use serde_json::Value;
 mod args;
 mod reachable;
+mod source;
 use args::Field;
 pub use args::{Block, Dim, Param, Port, State, Ty, hex, unhex};
+pub use source::*;
 
 #[derive(Default, Clone, Debug)]
 pub struct Builder {
@@ -15,6 +17,7 @@ pub struct Builder {
     calls: Vec<Value>,
     error: Option<&'static str>,
     withdrawn: bool,
+    annotations: std::collections::BTreeMap<u32, Annotation>,
 }
 
 fn push<T>(rows: &mut Vec<T>, row: T) -> u32 {
@@ -107,6 +110,10 @@ impl Builder {
 }
 
 calls! {
+    fn annotate(self, port:Port, name:String, comment:String, layout:String) -> () {
+        if self.proposal.nodes.get(port.0 as usize).is_none(){self.error=Some("unknown annotation port");return}
+        self.annotations.insert(port.0,Annotation{name:name.into(),comment:comment.into(),layout:layout.into()});
+    }
     fn variable(self, name: String) -> Dim {
         Dim(push(
             &mut self.proposal.dimensions,
