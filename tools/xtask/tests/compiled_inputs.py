@@ -73,7 +73,7 @@ class CompiledInputs(unittest.TestCase):
             {
                 manifest: (self.root / manifest).read_text() + '\n[lib]\ncrate-type=["cdylib"]\n',
                 "crates/mf-platform/src/tool.rs": "pub fn tool(){}",
-                "crates/mf-client/src/lib.rs": '#[path="../../mf-platform/src/tool.rs"] pub mod tool;',
+                "crates/mf-client/src/lib.rs": 'include!("../../mf-platform/src/tool.rs");',
             },
             "forbidden mf-platform",
         )
@@ -107,8 +107,7 @@ class CompiledInputs(unittest.TestCase):
         )
         self.plant(
             {
-                base
-                + "research/mod.rs": '#[path="../../../mf-platform/src/tool.rs"] pub mod tool;',
+                base + "research/mod.rs": 'include!("../../../mf-platform/src/tool.rs");',
                 "crates/mf-platform/src/tool.rs": "pub fn tool(){}",
             },
             "mf_research",
@@ -426,7 +425,8 @@ class CompiledInputs(unittest.TestCase):
         lib = (self.root / base / "lib.rs").read_text()
         air = "crates/mf-air/src/lib.rs"
         orig = (self.root / air).read_text()
-        paste = "pub use std::include as paste;"
+        # A direct export exercises daemon bindings without a forbidden include alias.
+        paste = "#[macro_export] macro_rules! paste { ($path:literal) => {pub mod compiler {pub use mf_platform::store;}} }"
         draw = "#[macro_export] macro_rules! draw { () => {pub mod compiler {pub use mf_platform::store;}} }"
         for dep, code, reason in [
             (paste, 'use mf_air::paste; paste!("piece.rs");', "macro"),
@@ -539,7 +539,8 @@ class CompiledInputs(unittest.TestCase):
         lib = (self.root / base / "lib.rs").read_text()
         air = "crates/mf-air/src/lib.rs"
         original = (self.root / air).read_text()
-        paste = "pub use std::include as paste;"
+        # A direct export exercises daemon bindings without a forbidden include alias.
+        paste = "#[macro_export] macro_rules! paste { ($path:literal) => {pub mod compiler {pub use mf_platform::store;}} }"
         draw = "#[macro_export] macro_rules! join { () => { pub mod compiler {pub use mf_platform::store;} } }"
         for cfg in ["", "#[cfg(any())]"]:
             with self.subTest(cfg=cfg):
@@ -619,7 +620,7 @@ class CompiledInputs(unittest.TestCase):
                 )
         self.plant(
             {
-                air + "lib.rs": '#[cfg(any())] #[path="source.inc"] mod foo;',
+                air + "lib.rs": '#[cfg(any())] include!("source.inc");',
                 air + "source.inc": 'include!("both.inc");',
                 air + "both.inc": "pub fn f(){}",
                 base
@@ -646,6 +647,102 @@ class CompiledInputs(unittest.TestCase):
             },
             "Cargo.lock",
         )
+
+    def test_workspace_path_attributes(self):
+        base = "crates/mf-air/src/"
+        for name, code in [
+            (
+                "platform_inline",
+                '#[cfg_attr(windows, path="win")] pub mod backend {pub mod codec;} pub const EXAMPLE:&str=include_str!("backend/codec.rs");',
+            ),
+            (
+                "condinline",
+                '#[cfg_attr(any(), path="alt")] pub mod outer {pub mod inner;} pub const TEXT:&str=include_str!("outer/inner.rs");',
+            ),
+            ("condlock", '#[cfg_attr(any(), path="alt")] pub mod outer {pub mod inner;}'),
+            ("condcalc", '#[cfg_attr(any(), path="alt")] pub mod outer {pub mod inner;}'),
+            (
+                "doubleinline",
+                '#[cfg_attr(any(), path="alt")] #[cfg_attr(all(),path="active")] pub mod outer {pub mod inner;} pub const TEXT:&str=include_str!("active/inner.rs");',
+            ),
+            (
+                "raw_cfgattr",
+                '#[r#cfg_attr(all(), path="abc.inc")] pub mod foo; pub const DATA:&str=include_str!("abc.inc");',
+            ),
+            (
+                "nested",
+                '#[cfg_attr(any(),cfg_attr(all(),r#path="alt"))] pub mod outer {pub mod inner;}',
+            ),
+            ("plain", '#[path="abc.inc"] pub mod foo;'),
+        ]:
+            with self.subTest(name=name):
+                inner = {
+                    "condlock": '#[cfg(any())] include!("../../../../Cargo.lock");',
+                    "condcalc": 'pub const A:&str=include_str!(concat!("a",".txt"));',
+                }.get(name, "pub fn f(){}")
+                self.plant(
+                    {
+                        base + "lib.rs": code,
+                        base + "outer/inner.rs": inner,
+                        base + "outer/a.txt": "hi",
+                        base + "backend/codec.rs": "pub fn parse(){}",
+                        base + "win/codec.rs": "pub fn parse(){}",
+                        base + "active/inner.rs": "pub fn f(){}",
+                        base + "abc.inc": "pub fn f(){}",
+                    },
+                    "unapproved #[path]",
+                )
+
+    def test_workspace_include_bindings(self):
+        base = "crates/mf-air/src/"
+        for name, code in [
+            (
+                "aliasdual",
+                'use std::include as load; load!("x.inc"); pub const X:&str=include_str!("x.inc");',
+            ),
+            (
+                "aliasdata",
+                'use std::include_bytes as bytes; pub mod both; pub const DATA:&[u8]=bytes!("both.rs");',
+            ),
+            ("aliascalc", 'use std::include as load; load!(concat!("x", ".inc"));'),
+            (
+                "aliaslock_clean",
+                'pub use std::include as load; #[cfg(any())] load!("../../../Cargo.lock");',
+            ),
+            (
+                "macro_shadow",
+                'use std::include_str as include; pub const LOCK:&str=include!("../../../Cargo.lock");',
+            ),
+            ("group", "use std::{fs::read, r#include_bytes as data};"),
+            ("bind", "use std::fs::read as include;"),
+            ("qualified", '#[cfg(any())] crate::stuff::include!("x.inc");'),
+        ]:
+            with self.subTest(name=name):
+                self.plant(
+                    {
+                        base + "lib.rs": code,
+                        base + "x.inc": "pub fn f(){}",
+                        base + "both.rs": "pub fn f(){}",
+                    },
+                    "include macro",
+                )
+        self.plant(
+            {base + "lib.rs": 'pub const LOCK:&str=std::include_str!("../../../Cargo.lock");'}, None
+        )
+
+    def test_conflict_precedes_nested_lock(self):
+        base = "crates/mf-air/src/"
+        for order in ["mod one; mod two;", "mod two; mod one;"]:
+            with self.subTest(order=order):
+                self.plant(
+                    {
+                        base + "lib.rs": order,
+                        base + "one.rs": 'pub const X:&str=include_str!("both.inc");',
+                        base + "two.rs": '#[cfg(any())] include!("both.inc");',
+                        base + "both.inc": 'include!("../../../Cargo.lock");',
+                    },
+                    "file used as both Rust and data",
+                )
 
     def test_release_lint(self):
         self.plant(

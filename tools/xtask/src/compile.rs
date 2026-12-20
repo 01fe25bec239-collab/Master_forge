@@ -549,7 +549,7 @@ fn bind_roots(
                     if let Some((at, first)) = attribute
                         && at == depth
                     {
-                        check_attribute(&tokens[first..i]).map_err(fail)?;
+                        check_attribute(&tokens[first..i], true).map_err(fail)?;
                         attribute = None;
                     }
                     if token == "}" {
@@ -563,7 +563,7 @@ fn bind_roots(
                     return Err(fail("#[macro_use] is forbidden in daemon targets"));
                 }
                 "use" if rest.get(1) != Some(&"<") => {
-                    check_use(&rest[1..]).map_err(|e| fail(&e))?;
+                    check_use(&rest[1..], true).map_err(|e| fail(&e))?;
                 }
                 _ if name == "path" && attribute.is_some() && rest.get(1) == Some(&"=") => {
                     if file != lib
@@ -738,11 +738,18 @@ fn listed(list: &str, name: &str) -> bool {
 
 // Split only at top-level commas. A cfg_attr condition can contain nested
 // predicates and each following attribute is subject to the same rules.
-fn check_attribute(tokens: &[&str]) -> Result<(), &'static str> {
+fn check_attribute(tokens: &[&str], daemon: bool) -> Result<(), &'static str> {
     let Some((name, args)) = tokens.split_first() else {
         return Err("missing attribute");
     };
     let name = ident(name);
+    if !daemon {
+        match name {
+            "path" => return Err("unapproved #[path] or cfg_attr path"),
+            "cfg_attr" => {}
+            _ => return Ok(()),
+        }
+    }
     if !listed(ATTRIBUTES, name) || args.first() == Some(&":") {
         return Err("unsupported macro or attribute");
     }
@@ -773,7 +780,7 @@ fn check_attribute(tokens: &[&str]) -> Result<(), &'static str> {
                 return Err("expected a bare built-in derive");
             }
         } else {
-            check_attribute(part)?;
+            check_attribute(part, daemon)?;
         }
     }
     Ok(())
@@ -786,7 +793,7 @@ fn check_attribute(tokens: &[&str]) -> Result<(), &'static str> {
 struct InputRoles {
     rust: BTreeSet<PathBuf>,
     data: BTreeSet<PathBuf>,
-    pending: Vec<(PathBuf, PathBuf)>,
+    pending: BTreeSet<(PathBuf, PathBuf)>,
     errors: BTreeSet<String>,
 }
 
@@ -794,7 +801,8 @@ impl InputRoles {
     fn source(&mut self, file: PathBuf, dir: PathBuf) {
         if let Ok(file) = file.canonicalize() {
             self.rust.insert(file.clone());
-            self.pending.push((file, dir.canonicalize().unwrap_or(dir)));
+            self.pending
+                .insert((file, dir.canonicalize().unwrap_or(dir)));
         }
     }
 
@@ -817,7 +825,7 @@ impl InputRoles {
         }
         let lock = root.join("Cargo.lock");
         let mut seen = BTreeSet::new();
-        while let Some((file, dir)) = roles.pending.pop() {
+        while let Some((file, dir)) = roles.pending.pop_first() {
             if file == lock
                 || roles.data.contains(&file)
                 || !seen.insert((file.clone(), dir.clone()))
@@ -830,32 +838,34 @@ impl InputRoles {
                     .insert(format!("unreviewed source {}", file.display()));
                 continue;
             }
-            if let Err(error) = roles.scan(&file, dir) {
+            if let Err(error) =
+                roles.scan(&file, dir, file == root.join("crates/mf-daemon/src/lib.rs"))
+            {
                 roles.errors.insert(format!("{}: {error}", file.display()));
             }
         }
         // A later sibling can establish the data role of an earlier source,
         // including bytes that aren't UTF-8 or well-formed Rust.
-        if roles.rust.contains(&lock) {
-            return Err("Cargo.lock is data only, never a Rust source".into());
-        }
         if let Some(path) = roles.rust.intersection(&roles.data).next() {
             return Err(format!(
                 "file used as both Rust and data: {}",
                 path.display()
             ));
         }
+        if roles.rust.contains(&lock) {
+            return Err("Cargo.lock is data only, never a Rust source".into());
+        }
         roles.errors.into_iter().next().map_or(Ok(()), Err)
     }
 
-    fn scan(&mut self, file: &Path, dir: PathBuf) -> Result<(), String> {
+    fn scan(&mut self, file: &Path, dir: PathBuf, daemon_lib: bool) -> Result<(), String> {
         let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
         let tokens = module_tokens(&text)?;
         let parent = file.parent().unwrap();
         let mut dirs = vec![dir];
-        let mut paths = Vec::new();
-        let mut conditional = false;
-        let mut cfg_attr = false;
+        // Reject redirects and aliases before interpreting any edge from
+        // this source. An import can affect a call that precedes it.
+        check_input_syntax(&tokens, daemon_lib)?;
         for (i, &token) in tokens.iter().enumerate() {
             let rest = &tokens[i..];
             let dir = dirs.last().unwrap();
@@ -863,39 +873,21 @@ impl InputRoles {
                 "{" => {
                     let mut next = dir.clone();
                     if let [.., "mod", name] = &tokens[..i] {
-                        next.push(paths.first().copied().unwrap_or_else(|| ident(name)));
+                        next.push(ident(name));
                     }
                     dirs.push(next);
                 }
                 "}" if dirs.len() > 1 => {
                     dirs.pop();
                 }
-                "[" if tokens[..i].ends_with(&["#"]) => cfg_attr = rest.get(1) == Some(&"cfg_attr"),
-                "]" => cfg_attr = false,
-                _ if ident(token) == "path"
-                    && matches!(rest, [_, "=", _, ..])
-                    && (tokens[..i].ends_with(&["#", "["])
-                        || cfg_attr && tokens[..i].ends_with(&[","])) =>
-                {
-                    if let Some(path) = literal_path(rest[2]) {
-                        paths.push(path);
-                        conditional |= cfg_attr;
-                    } else {
-                        self.errors.insert(format!(
-                            "{}: use a plain string literal for #[path]",
-                            file.display()
-                        ));
-                    }
-                }
                 "mod" if rest.get(2) == Some(&";") => {
-                    let path_base = if dirs.len() == 1 { parent } else { dir };
-                    for path in &paths {
-                        let child = path_base.join(path);
-                        if let Some(parent) = child.parent() {
-                            self.source(child.clone(), parent.to_owned());
-                        }
-                    }
-                    if paths.is_empty() || conditional {
+                    if let Some(path) = i
+                        .checked_sub(7)
+                        .and_then(|start| approved_binding(&tokens[start..]))
+                    {
+                        let child = parent.join(path);
+                        self.source(child.clone(), child.parent().unwrap().to_owned());
+                    } else {
                         let base = dir.join(ident(rest[1]));
                         self.source(base.with_extension("rs"), base.clone());
                         self.source(base.join("mod.rs"), base);
@@ -923,13 +915,59 @@ impl InputRoles {
                 }
                 _ => {}
             }
-            if matches!(token, ";" | "{" | "}") {
-                paths.clear();
-                conditional = false;
-            }
         }
         Ok(())
     }
+}
+
+// These restrictions apply to every workspace owner. Only the two
+// reviewed top-level daemon bindings may override the module directory.
+fn check_input_syntax(tokens: &[&str], daemon_lib: bool) -> Result<(), String> {
+    let mut depth = 0usize;
+    let mut attribute = None;
+    for (i, &token) in tokens.iter().enumerate() {
+        let rest = &tokens[i..];
+        match token {
+            "[" | "(" | "{" => {
+                if token == "["
+                    && (tokens[..i].ends_with(&["#"]) || tokens[..i].ends_with(&["#", "!"]))
+                {
+                    attribute = Some((depth, i));
+                }
+                depth += 1;
+            }
+            "]" | ")" | "}" => {
+                depth = depth.saturating_sub(1);
+                if let Some((level, bracket)) = attribute
+                    && depth == level
+                {
+                    attribute = None;
+                    let binding = daemon_lib
+                        && level == 0
+                        && approved_binding(&tokens[bracket - 1..]).is_some();
+                    if !binding {
+                        check_attribute(&tokens[bracket + 1..i], false).map_err(|error| {
+                            format!(
+                                "{error}: {}",
+                                tokens[bracket..(i + 5).min(tokens.len())].join(" ")
+                            )
+                        })?;
+                    }
+                }
+            }
+            "use" if rest.get(1) != Some(&"<") => check_use(&rest[1..], false)?,
+            _ if matches!(ident(token), "include" | "include_str" | "include_bytes")
+                && rest.get(1) == Some(&"!")
+                && !toolchain_path(&tokens[..i]) =>
+            {
+                return Err(format!(
+                    "include macro {token}! requires its own name or a std/core path"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn literal_path(token: &str) -> Option<&str> {
@@ -943,14 +981,14 @@ fn literal_path(token: &str) -> Option<&str> {
         .filter(|s| !s.contains('\\'))
 }
 
-fn check_binding(path: &[&str], alias: Option<&str>) -> Result<(), String> {
+fn check_binding(path: &[&str], alias: Option<&str>, daemon: bool) -> Result<(), String> {
     let path = match path {
         [prefix @ .., "self"] if !prefix.is_empty() => prefix,
         _ => path,
     };
     let leaf = *path.last().ok_or("empty macro import")?;
     let bound = alias.unwrap_or(leaf);
-    if matches!(bound, "std" | "core") {
+    if daemon && matches!(bound, "std" | "core") {
         return Err(format!("import shadows a toolchain macro path: {bound}"));
     }
     if listed("include include_str include_bytes", leaf)
@@ -961,7 +999,8 @@ fn check_binding(path: &[&str], alias: Option<&str>) -> Result<(), String> {
             path.join("::")
         ));
     }
-    if !matches!(path, ["std" | "core", ..] | ["", "std" | "core", ..])
+    if daemon
+        && !matches!(path, ["std" | "core", ..] | ["", "std" | "core", ..])
         && [TOOLCHAIN_MACROS, DERIVES, ATTRIBUTES]
             .iter()
             .any(|list| listed(list, bound))
@@ -976,7 +1015,7 @@ fn check_binding(path: &[&str], alias: Option<&str>) -> Result<(), String> {
 
 // Keep the prefix at each brace so aliases and nested use groups are checked
 // against the imported item, even when it is renamed to an unrelated name.
-fn check_use(tokens: &[&str]) -> Result<(), String> {
+fn check_use(tokens: &[&str], daemon: bool) -> Result<(), String> {
     if tokens.starts_with(&["super", ":", ":", "*", ";"]) {
         return Ok(());
     }
@@ -987,7 +1026,9 @@ fn check_use(tokens: &[&str]) -> Result<(), String> {
     let mut alias = None;
     while let Some(token) = items.next() {
         match token {
-            "*" => return Err("macro glob import refused: only use super::* is allowed".into()),
+            "*" if daemon => {
+                return Err("macro glob import refused: only use super::* is allowed".into());
+            }
             ":" if path.is_empty() => path.push(""),
             ":" => {}
             "as" => {
@@ -997,7 +1038,7 @@ fn check_use(tokens: &[&str]) -> Result<(), String> {
             "," | "}" | ";" => {
                 let depth = groups.last().copied().unwrap_or(0);
                 if !closed_group && path.len() > depth {
-                    check_binding(&path, alias.take())?;
+                    check_binding(&path, alias.take(), daemon)?;
                 }
                 path.truncate(depth);
                 if token == "}" {
@@ -1196,4 +1237,32 @@ fn daemon_toolchain_paths() {
     }
     std::fs::remove_dir_all(root).unwrap();
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn workspace_input_syntax() {
+    let binding = r#"#[path = "verify/mod.rs"] pub mod mf_verify;"#;
+    let tokens = module_tokens(binding).unwrap();
+    assert!(check_input_syntax(&tokens, true).is_ok());
+    assert!(check_input_syntax(&tokens, false).is_err());
+    for (text, ok) in [
+        ("use crate::helpers::*;", true),
+        ("use std::{fs::read, io::Write};", true),
+        ("use std::{include as load};", false),
+        ("use std::r#include_str;", false),
+        ("use crate::read as include_bytes;", false),
+        ("#[cfg_attr(any(), allow(dead_code))] mod a;", true),
+        (
+            r#"#[cfg_attr(any(), cfg_attr(all(), path="dir"))] mod a {}"#,
+            false,
+        ),
+        (r#"#[r#cfg_attr(all(), r#path="dir")] mod a {}"#, false),
+        (r#"std::include_str!("Cargo.lock")"#, true),
+        (r#"::core::include_bytes!("Cargo.lock")"#, true),
+        (r#"crate::std::include!("file.rs")"#, false),
+        (r#"other::include_str!("Cargo.lock")"#, false),
+    ] {
+        let tokens = module_tokens(text).unwrap();
+        assert_eq!(check_input_syntax(&tokens, false).is_ok(), ok, "{text}");
+    }
 }

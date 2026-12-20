@@ -320,19 +320,34 @@ fn declarations(text: &str) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_uppercase();
-        if [
-            "GNU GENERAL PUBLIC LICENSE",
-            "GNU AFFERO GENERAL PUBLIC LICENSE",
-            "GNU LESSER GENERAL PUBLIC LICENSE",
-            "GNU LIBRARY GENERAL PUBLIC LICENSE",
-        ]
-        .iter()
-        .any(|title| upper.starts_with(title))
-        {
-            licences.push("GPL".into());
+        for (title, family) in [
+            ("GNU GENERAL PUBLIC LICENSE", "GPL"),
+            ("GNU AFFERO GENERAL PUBLIC LICENSE", "AGPL"),
+            ("GNU LESSER GENERAL PUBLIC LICENSE", "LGPL"),
+            ("GNU LIBRARY GENERAL PUBLIC LICENSE", "LGPL"),
+        ] {
+            if upper.starts_with(title) {
+                licences.push(family.into());
+            }
         }
     }
     licences
+}
+
+// A title can identify a GNU family without specifying a version. An
+// explicit versioned identifier must match the declared alternative exactly.
+fn notice_is_alternative(expression: &str, licence: &str) -> bool {
+    let expression = normalize(expression).replace('/', " OR ");
+    let licence = normalize(licence);
+    expression.contains(" OR ")
+        && expression.split(" OR ").any(|option| {
+            option == licence
+                || matches!(licence.as_str(), "GPL" | "AGPL" | "LGPL")
+                    && option
+                        .strip_prefix(&licence)
+                        .and_then(|s| s.strip_prefix('-'))
+                        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        })
 }
 
 // Scan only the product tree. An external component declaration can never
@@ -417,13 +432,17 @@ fn scan_component(
                 notice_document(&path) || matching_notice(dir, root, id)
             }) {
                 let mut reason = format!("{} ({l}): {e}", path.display());
-                if notice_document(&path)
-                    && let Some((_, expression)) = component
-                    && (expression.contains('/') || normalize(expression).contains(" OR "))
-                {
-                    reason.push_str(&format!(
-                        " (component {expression}): remove the unused alternative's licence text"
-                    ));
+                if notice_document(&path) {
+                    if let Some((_, expression)) = component
+                        && notice_is_alternative(expression, &l)
+                    {
+                        reason.push_str(&format!(
+                            " (component {expression}): remove the unused alternative's licence text"
+                        ));
+                    } else {
+                        reason
+                            .push_str(": licence notice not allowed in this component: review it");
+                    }
                 }
                 reasons.push(reason);
             }
@@ -1061,6 +1080,44 @@ fn unused_alternative_notice() {
             errors.iter().any(|error| error.contains("LICENSE-GPL")
                 && error.contains(expression)
                 && error.contains("remove the unused alternative's licence text")),
+            "{errors:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unrelated_notice() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("unrelated-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("LICENSE-MIT"), "MIT License").unwrap();
+    fs::write(root.join("lib.rs"), "pub fn item(){}").unwrap();
+    for (expression, notice) in [
+        ("MIT OR Apache-2.0", "GNU GENERAL PUBLIC LICENSE"),
+        ("MIT OR Apache-2.0", "SPDX-License-Identifier: GPL-3.0-only"),
+        ("MIT OR GPL-3.0-only", "GNU AFFERO GENERAL PUBLIC LICENSE"),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier: GPL-2.0-only",
+        ),
+    ] {
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nlicense='{expression}'"),
+        )
+        .unwrap();
+        fs::write(root.join("LICENSE-GPL"), notice).unwrap();
+        let mut errors = Vec::new();
+        scan(&root, "library", &[], &mut errors).unwrap();
+        assert!(
+            errors.iter().any(|e| e.contains("LICENSE-GPL")
+                && e.contains("licence notice not allowed in this component: review it")),
+            "{errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("remove the unused")),
             "{errors:?}"
         );
     }
