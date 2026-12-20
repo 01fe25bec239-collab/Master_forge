@@ -208,17 +208,44 @@ impl Requirements {
     /// Preserve policy order, accepted scopes, commitments and all declared
     /// outputs. The fold still returns Unknown for missing output coverage.
     pub fn select(&self, required: &[(&str, &str)]) -> Result<Self, Diagnostic> {
-        let mut pending = std::collections::BTreeSet::new();
-        for &pair in required {
-            if !pending.insert(pair) {
+        self.selection(required.iter().map(|&pair| (pair, None)))
+    }
+
+    /// Select (output, check, accepted scopes) for each consumer requirement.
+    /// Scope names match the receipt exactly. An empty set accepts no scope.
+    /// The producer's policy, group and evidence commitments stay unchanged.
+    pub fn select_with_scopes(
+        &self,
+        required: &[(&str, &str, &[&str])],
+    ) -> Result<Self, Diagnostic> {
+        self.selection(
+            required
+                .iter()
+                .map(|&(o, check, scopes)| ((o, check), Some(scopes))),
+        )
+    }
+
+    fn selection<'a>(
+        &self,
+        required: impl Iterator<Item = ((&'a str, &'a str), Option<&'a [&'a str]>)>,
+    ) -> Result<Self, Diagnostic> {
+        let mut pending = BTreeMap::new();
+        for (pair, scopes) in required {
+            if pending.insert(pair, scopes).is_some() {
                 return Err(refusal(16, "Request each output and check pair only once."));
             }
         }
         let items = self
             .items
             .iter()
-            .filter(|q| pending.remove(&(q.o.as_str(), q.check.as_str())))
-            .cloned()
+            .filter_map(|q| {
+                let scopes = pending.remove(&(q.o.as_str(), q.check.as_str()))?;
+                let mut item = q.clone();
+                if let Some(accepted) = scopes {
+                    item.scopes = accepted.iter().map(|s| (*s).to_owned()).collect();
+                }
+                Some(item)
+            })
             .collect();
         if !pending.is_empty() {
             return Err(refusal(

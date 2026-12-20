@@ -1578,3 +1578,99 @@ fn tier_w_checks_device_type_before_deciding_either_check() {
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
+
+fn screen_group(reference: f64, candidate: f64, joint: bool, attested: Option<bool>) -> Group {
+    let c = continuous(vec![Check::EmpiricalScreen {
+        calibration: calibrated(&work(), 0.),
+        joint,
+    }]);
+    let mut e = Evidence::new(run(), "a");
+    e.tier_p_attested = attested;
+    e.witness = Some(Replay {
+        id: "seen".into(),
+        words: tensor(candidate),
+    });
+    one(c, reference, candidate, e)
+}
+
+#[test]
+fn screen_only_requires_consumer_acceptance_for_pass_and_fail() {
+    for (candidate, local, vote) in [
+        (2., "Disproven", "Fail"),
+        (1., "EmpiricallyValidated", "Pass"),
+    ] {
+        let g = screen_group(1., candidate, false, Some(true));
+        assert_eq!(g[0].view().scope(), "screen-only");
+        let select = |scopes: &[&str]| {
+            g.required()
+                .select_with_scopes(&[("a", "EmpiricalScreen", scopes)])
+                .unwrap()
+        };
+        for scopes in [&["joint"][..], &["joint-empirical"][..], &[]] {
+            let decision = consume(&g, &select(scopes));
+            assert_eq!(decision.status(), "Unknown");
+            let result = &decision.requirements()[0];
+            assert!(result.reason().starts_with("ScopeInsufficient("));
+            let retained = result.members().next().unwrap();
+            assert_eq!(retained.status(), local);
+            assert_eq!(retained.reason(), g[0].view().reason());
+        }
+        for scopes in [&["screen-only"][..], &["joint", "screen-only"][..]] {
+            assert_eq!(consume(&g, &select(scopes)).status(), vote);
+        }
+        assert_eq!(consume(&g, g.required()).status(), vote);
+    }
+}
+
+#[test]
+fn consumer_scopes_are_per_check_and_preserve_identity_and_coverage() {
+    let g = attention_group(true);
+    let schedule = ("a", "ScheduleConformance", &["exact-replay"][..]);
+    let screen = ("a", "EmpiricalScreen", &["screen-only"][..]);
+    let req = g
+        .required()
+        .select_with_scopes(&[screen, schedule])
+        .unwrap();
+    let results = consume(&g, &req);
+    assert_eq!(results.status(), "Unknown");
+    assert_eq!(results.requirements()[0].status(), "Pass");
+    assert_eq!(results.requirements()[1].status(), "Unknown");
+    assert_eq!(consume(&attention_group(false), &req).status(), "Unknown");
+    assert!(g.required().select_with_scopes(&[screen, screen]).is_err());
+    assert!(
+        g.required()
+            .select_with_scopes(&[("b", "EmpiricalScreen", &["joint"])])
+            .is_err()
+    );
+    assert!(
+        g.required()
+            .select_with_scopes(&[("a", "coupled-replay", &["exact"])])
+            .is_err()
+    );
+    let p = Policy::new(
+        "mixed",
+        1,
+        vec![target("b"), Output::Discrete(discrete("tokens", "exact"))],
+    )
+    .unwrap();
+    let x = [obs("b", 1.), token(1)];
+    let mixed = check(&x, &x, &p, &work(), &ctx()).unwrap();
+    let accuracy = ("b", "AccuracyTarget", &["tested-inputs"][..]);
+    let only = mixed.required().select_with_scopes(&[accuracy]).unwrap();
+    assert_eq!(consume(&mixed, &only).status(), "Unknown");
+    let both = mixed
+        .required()
+        .select_with_scopes(&[accuracy, ("a", "tokens", &["certified-uncertainty"])])
+        .unwrap();
+    assert_eq!(consume(&mixed, &both).status(), "Unknown");
+    let (c, e) = with_bound(0.);
+    let mismatch = one(c, 1., 2., e);
+    let replay = mismatch.required().select_with_scopes(&[schedule]).unwrap();
+    assert_eq!(consume(&mismatch, &replay).status(), "Unknown");
+    let (c, e) = with_bound(1.);
+    let changed = one(c, 1., 2., e);
+    assert_eq!(
+        consume(&changed, &replay).requirements()[0].reason(),
+        "ConflictingReceipts"
+    );
+}
