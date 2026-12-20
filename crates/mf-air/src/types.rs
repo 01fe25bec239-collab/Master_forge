@@ -367,3 +367,41 @@ impl Dim {
         }
     }
 }
+
+/// A lowering must implement the chosen format, including its rounding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub request: DType,
+    pub floor: Option<DType>,
+    pub selected: DType,
+}
+impl Precision {
+    pub fn selection(&self) -> Result<Selection, Error> {
+        Ok(Selection {
+            request: self.requested,
+            floor: self.floor,
+            selected: self.selected()?,
+        })
+    }
+}
+impl Selection {
+    pub fn promoted(self) -> bool {
+        self.selected != self.request
+    }
+    pub fn check_lowering(self, actual: DType) -> Result<(), Error> {
+        if actual != self.selected
+            || (Precision {
+                requested: self.request,
+                floor: self.floor,
+                unit: None,
+            })
+            .selected()?
+                != actual
+        {
+            return Err(Error::Unsupported(
+                "choose a lowering with the selected precision",
+            ));
+        }
+        Ok(())
+    }
+}

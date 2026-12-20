@@ -110,3 +110,47 @@ fn no_unbound_setting_or_wide_literal() {
     );
     assert_eq!(g.validate(y), Err(Error::Invalid("SettingInvalid")));
 }
+
+#[test]
+fn every_selection_is_bound_to_both_formats() {
+    use DType::*;
+    let formats = [F8E4M3, F8E5M2, F16, BF16, F32, F64];
+    for (request, row) in formats.into_iter().zip([
+        [F8E4M3, F32, F16, BF16, F32, F64],
+        [F32, F8E5M2, F16, BF16, F32, F64],
+        [F16, F16, F16, F32, F32, F64],
+        [BF16, BF16, F32, BF16, F32, F64],
+        [F32, F32, F32, F32, F32, F64],
+        [F64; 6],
+    ]) {
+        for (floor, expected) in formats.into_iter().zip(row) {
+            let selection = Precision {
+                requested: request,
+                floor: Some(floor),
+                unit: None,
+            }
+            .selection()
+            .unwrap();
+            assert_eq!(
+                (selection.request, selection.floor, selection.selected),
+                (request, Some(floor), expected)
+            );
+            assert_eq!(selection.promoted(), request != expected);
+            for lowered in formats {
+                assert_eq!(
+                    selection.check_lowering(lowered).is_ok(),
+                    lowered == expected
+                );
+            }
+        }
+    }
+    assert!(
+        Precision {
+            requested: U64,
+            floor: Some(F32),
+            unit: None
+        }
+        .selection()
+        .is_err()
+    );
+}
