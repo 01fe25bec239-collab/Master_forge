@@ -108,3 +108,17 @@ for each workload and tree, 1.25 for release and leaf, 1.50 for public and
 disk. No-op must rebuild zero first-party units. Missing evidence or a
 nonpositive denominator withholds the claim. A failed authority check blocks
 the target regardless of cost.
+
+### Observation binding
+
+Each control trace is a distinct JSON object with arm, name, outcome and a
+nonempty observation. A trace digest may occur only once across both arms.
+The owner map assigns module names to entries in the plan's owner list.
+The cache inventory needs a nonempty state string and the native inventory
+needs an imports array of library names. External locks require checksummed
+registry sources.
+
+Each supervisor response echoes all request fields including observation_id.
+The harness supplies a distinct run_id per arm and seed. Reservations also
+echo phase, profile and command. Peak observations echo the release profile,
+traverse phase and traversal index. A missing or stale echo invalidates the run.

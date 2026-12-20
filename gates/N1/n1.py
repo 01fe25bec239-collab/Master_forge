@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 import tomllib
+import re
+import uuid
 
 SEEDS = (211, 223, 227, 229, 233)
 LIMITS = dict(
@@ -181,6 +183,12 @@ def check_locks(root):
     def external(arm):
         with member(root / arm, "Cargo.lock").open("rb") as f:
             packages = tomllib.load(f)["package"]
+        for package in packages:
+            if "source" in package:
+                require(
+                    package["source"].startswith("registry+") and package.get("checksum"),
+                    "only registry sources with checksums are supported",
+                )
         return sorted(
             (p["name"], p["version"], p["source"], p["checksum"]) for p in packages if "source" in p
         )
@@ -188,8 +196,8 @@ def check_locks(root):
     require(external("A") == external("E"), "external locks differ")
 
 
-def evidence(directory, spec):
-    seen = set()
+def evidence(directory, spec, arm, seen):
+    traces = []
     for role, names, outcome in [
         ("negative", CONTROLS, "refused"),
         ("positive", POSITIVE, "observed"),
@@ -202,6 +210,42 @@ def evidence(directory, spec):
             require(
                 item["sha256"] == digest_file(trace) and item["outcome"] == outcome,
                 f"missing independent evidence for {name}",
+            )
+
+            traces.append((trace, name, outcome))
+    for trace, name, outcome in traces:
+        data = read(trace)
+        require(
+            data.get("arm") == arm
+            and data.get("name") == name
+            and data.get("outcome") == outcome
+            and data.get("observation"),
+            f"wrong arm or control observation for {name}",
+        )
+
+
+def inventory(base, owners):
+    for name in ("graph", "cache", "native", "owners"):
+        data = read(base / (name + ".json"))
+        require(isinstance(data, dict) and data, f"invalid {name} inventory")
+        if name == "graph":
+            require(
+                re.fullmatch("[0-9a-f]{64}", str(data.get("sha256", ""))), "invalid graph digest"
+            )
+        elif name == "owners":
+            require(
+                all(k.strip() and v in owners for k, v in data.items()), "unreviewed module owner"
+            )
+        elif name == "native":
+            imports = data.get("imports")
+            require(
+                isinstance(imports, list)
+                and all(isinstance(i, str) and i.strip() for i in imports),
+                "invalid native imports",
+            )
+        else:
+            require(
+                isinstance(data.get("state"), str) and data["state"].strip(), "missing cache state"
             )
 
 
@@ -241,6 +285,7 @@ def freeze(root):
             f"different pure source bodies {a}, {e}",
         )
     check_locks(root)
+    seen = set()
     for arm in "AE":
         source = root / arm
         require(not (source / "target").exists(), "arm has a populated target")
@@ -263,7 +308,8 @@ def freeze(root):
                 f"invalid closure for {arm} {phase}",
             )
             invalidations(phase, closure, closure)
-        evidence(root, spec["controls"][arm])
+        inventory(root / "inputs" / arm, spec["owners"])
+        evidence(root, spec["controls"][arm], arm, seen)
     for seed in SEEDS:
         for traversal in range(13):
             member(root, f"requests/{seed}-{traversal}.bin")
@@ -281,12 +327,15 @@ def save(path, data):
 # JOIN: independent guest supervisor supplies admission, simultaneous tree peak,
 # disk high-water, native inspection and containment. Missing observations fail.
 def meter(program, operation, **request):
+    request["observation_id"] = uuid.uuid4().hex
     result = subprocess.run(
         [program, operation], input=json.dumps(request).encode(), stdout=subprocess.PIPE, check=True
     )
     record = json.loads(result.stdout)
     require(
-        record["operation"] == operation and record["resolved"] is True,
+        record.get("operation") == operation
+        and record.get("resolved") is True
+        and all(type(record.get(k)) is type(v) and record[k] == v for k, v in request.items()),
         f"unresolved {operation} evidence",
     )
     return record
@@ -323,7 +372,7 @@ def environment(target):
     return env
 
 
-def build(src, target, phase, plan, out, supervisor, run_id):
+def build(src, target, phase, plan, out, supervisor, context):
     release = phase == "release"
     env = environment(target)
     command = [
@@ -343,7 +392,14 @@ def build(src, target, phase, plan, out, supervisor, run_id):
         command.extend(["--features", ",".join(plan["features"])])
     if release:
         command.append("--release")
-    decision = meter(supervisor, "reserve", run_id=run_id, phase=phase, command=command)
+    decision = meter(
+        supervisor,
+        "reserve",
+        **context,
+        phase=phase,
+        profile="release" if release else "dev",
+        command=command,
+    )
     save(out / f"{phase}-reservation.json", decision)
     admit(decision["demand"], decision["available"], 2, decision["slots"])
     require(decision["admitted"] is True, "supervisor denied build before spawn")
@@ -379,7 +435,7 @@ def check_calls(calls):
     )
 
 
-def traverse(binary, root, seed, out, supervisor, run_id):
+def traverse(binary, root, seed, out, supervisor, context):
     # JOIN: the measured controller executes the requests and reports internal
     # intervals. Only requests travel to it. Expected records stay in the harness.
     observations = []
@@ -404,7 +460,9 @@ def traverse(binary, root, seed, out, supervisor, run_id):
                     integer(header[key])
                     integer(header["copies"][key], 0)
                     integer(header["ipc"][key], 0)
-                peak = meter(supervisor, "peak", run_id=run_id, traversal=i)
+                peak = meter(
+                    supervisor, "peak", **context, phase="traverse", profile="release", traversal=i
+                )
                 header["tree"] = integer(peak["tree"])
                 observations.append(header)
                 save(out / f"{i}.json", header)
@@ -425,9 +483,9 @@ def arm_run(root, seed, arm, plan, out, supervisor):
     with tempfile.TemporaryDirectory(dir=out) as work:
         work = Path(work)
         src, target = work / "src", work / "target"
-        started = meter(supervisor, "begin", seed=seed, arm=arm, work=str(work))
+        context = dict(seed=seed, arm=arm, run_id=uuid.uuid4().hex)
+        started = meter(supervisor, "begin", **context, work=str(work))
         save(out / "begin.json", started)
-        run_id = started["run_id"]
         try:
             require(started["cache"] == read(inputs / "cache.json"), "cache baseline changed")
             shutil.copytree(root / arm, src)
@@ -454,7 +512,7 @@ def arm_run(root, seed, arm, plan, out, supervisor):
                 digest_file(out / "tree.txt") == read(inputs / "graph.json")["sha256"],
                 "graph differs",
             )
-            builds = {"dev": build(src, target, "dev", spec, out, supervisor, run_id)}
+            builds = {"dev": build(src, target, "dev", spec, out, supervisor, context)}
             shutil.copytree(target, work / "baseline")
             for phase in ("leaf", "public", "noop"):
                 shutil.rmtree(src)
@@ -467,16 +525,16 @@ def arm_run(root, seed, arm, plan, out, supervisor):
                         cwd=src,
                         check=True,
                     )
-                builds[phase] = build(src, target, phase, spec, out, supervisor, run_id)
+                builds[phase] = build(src, target, phase, spec, out, supervisor, context)
             shutil.rmtree(target)
             shutil.rmtree(work / "baseline")
-            builds["release"] = build(src, target, "release", spec, out, supervisor, run_id)
+            builds["release"] = build(src, target, "release", spec, out, supervisor, context)
             save(out / "builds.json", builds)
             binary = member(target / "release", plan["binary"])
-            launch, observations = traverse(binary, root, seed, out, supervisor, run_id)
+            launch, observations = traverse(binary, root, seed, out, supervisor, context)
             save(out / "launch.json", dict(ns=launch, bytes=binary.stat().st_size))
         finally:
-            final = meter(supervisor, "finish", run_id=run_id)
+            final = meter(supervisor, "finish", **context)
             save(out / "finish.json", final)
         require(final["native"] == read(inputs / "native.json"), "native inventory changed")
         integer(final["release_peak"])

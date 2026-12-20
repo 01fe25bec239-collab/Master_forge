@@ -1,6 +1,8 @@
 """Untimed contract checks. Never build or launch a measured arm here."""
 
 import copy
+import io, json
+from unittest import mock
 from fractions import Fraction
 import pathlib
 import tempfile
@@ -184,7 +186,7 @@ class Harness(unittest.TestCase):
                 "positive": {k: dict(trace, outcome="observed") for k in n1.POSITIVE},
             }
             with self.assertRaisesRegex(ValueError, "reused"):
-                n1.evidence(root, spec)
+                n1.evidence(root, spec, "A", set())
 
     def test_external_locks_must_match(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -196,3 +198,149 @@ class Harness(unittest.TestCase):
                 )
             with self.assertRaisesRegex(ValueError, "locks differ"):
                 n1.check_locks(root)
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+
+    def test_limits(self):
+        self.assertEqual(
+            n1.LIMITS,
+            dict(
+                edit=Fraction(11, 10),
+                view=Fraction(11, 10),
+                p=Fraction(11, 10),
+                tree=Fraction(11, 10),
+                release=Fraction(5, 4),
+                leaf=Fraction(5, 4),
+                public=Fraction(3, 2),
+                disk=Fraction(3, 2),
+            ),
+        )
+
+    def test_freeze_validates_both_arms(self):
+        r = self.root
+        plan = dict(owners=["group"], scope="original", bodies=[["code", "code"]], controls={})
+        for arm in "AE":
+            (r / arm).mkdir()
+            for name in ["Cargo.toml", "code"]:
+                (r / arm / name).write_text("body")
+            (r / arm / "Cargo.lock").write_text("package=[]")
+            base = r / "inputs" / arm
+            base.mkdir(parents=True)
+            for name in ["leaf.diff", "public.diff"]:
+                (base / name).write_text("diff")
+            for name, data in dict(
+                graph={"sha256": "a" * 64},
+                native={"imports": ["lib"]},
+                cache={"state": "cold"},
+                owners={"code": "group"},
+                closures={"leaf": ["a"], "public": ["b"], "noop": []},
+            ).items():
+                n1.save(base / (name + ".json"), data)
+            plan["controls"][arm] = {}
+            for role, names, outcome in [
+                ("negative", n1.CONTROLS, "refused"),
+                ("positive", n1.POSITIVE, "observed"),
+            ]:
+                entries = plan["controls"][arm][role] = {}
+                for name in names:
+                    path = base / name
+                    n1.save(path, dict(arm=arm, name=name, outcome=outcome, observation="trace"))
+                    entries[name] = dict(
+                        file=str(path.relative_to(r)), sha256=n1.digest_file(path), outcome=outcome
+                    )
+        n1.save(r / "plan.json", plan)
+        with mock.patch.object(n1, "SEEDS", ()):
+            n1.freeze(r)
+            for name in ["graph", "cache", "native", "owners"]:
+                path = r / "inputs" / "E" / (name + ".json")
+                valid = path.read_bytes()
+                for bad in ["{", "null", "{}"]:
+                    path.write_text(bad)
+                    with self.subTest(name=name, bad=bad), self.assertRaises(ValueError):
+                        n1.freeze(r)
+                path.write_bytes(valid)
+            plan["controls"]["E"] = plan["controls"]["A"]
+            (r / "plan.json").write_text(json.dumps(plan))
+            with self.assertRaisesRegex(ValueError, "reused|wrong arm"):
+                n1.freeze(r)
+
+    def test_git_lock(self):
+        (self.root / "A").mkdir()
+        (self.root / "A" / "Cargo.lock").write_text(
+            '[[package]]\nname="lib"\nversion="1"\nsource="git+fixture"'
+        )
+        with self.assertRaisesRegex(ValueError, "registry"):
+            n1.check_locks(self.root)
+
+    def test_meter_context(self):
+        for op, req in [
+            ("peak", dict(run_id=6, arm="E", seed=227, traversal=8, profile="release")),
+            ("reserve", dict(run_id=6, arm="E", phase="release", profile="release")),
+        ]:
+            for key in [*req, "resolved"]:
+
+                def reply(*args, input, **kwargs):
+                    record = dict(json.loads(input), operation=op, resolved=True)
+                    record[key] = False if key == "resolved" else "wrong"
+                    return mock.Mock(stdout=json.dumps(record))
+
+                with self.subTest(op=op, key=key), mock.patch(
+                    "subprocess.run", side_effect=reply
+                ), self.assertRaises(ValueError):
+                    n1.meter("fixture", op, **req)
+
+    def test_admission_call(self):
+        bad = dict(demand=[4, 3, 2, 2], available=10, slots=2, admitted=True)
+        with mock.patch.object(n1, "meter", return_value=bad), mock.patch(
+            "subprocess.run"
+        ) as spawn:
+            with self.assertRaisesRegex(ValueError, "memory"):
+                n1.build(
+                    self.root,
+                    self.root,
+                    "dev",
+                    dict(binary="bin", features=[]),
+                    self.root,
+                    "fixture",
+                    dict(run_id=1, seed=211, arm="A"),
+                )
+            spawn.assert_not_called()
+
+    def test_invocations_in_traverse(self):
+        (self.root / "requests").mkdir()
+        (self.root / "requests/211-0.bin").write_bytes(b"request")
+        header = dict(seed=211, traversal=0, calls={})
+        with mock.patch("subprocess.Popen") as popen, mock.patch.object(
+            n1, "oracle", return_value=[b"x"] * 12050
+        ), mock.patch("time.monotonic_ns", side_effect=[1, 2]):
+            child = popen.return_value.__enter__.return_value
+            child.stdout = io.BytesIO(
+                b"ready\n" + json.dumps(header).encode() + b"\n" + b"x\n" * 12050
+            )
+            with self.assertRaisesRegex(ValueError, "wrong path counts"):
+                n1.traverse(
+                    self.root / "bin",
+                    self.root,
+                    211,
+                    self.root,
+                    "fixture",
+                    dict(run_id=1, seed=211, arm="A"),
+                )
+
+    def test_meter_rejects_replay_of_identical_request(self):
+        replies = []
+
+        def reply(*args, input, **kwargs):
+            if not replies:
+                replies.append(dict(json.loads(input), operation="peak", resolved=True, tree=4))
+            return mock.Mock(stdout=json.dumps(replies[0]))
+
+        with mock.patch("subprocess.run", side_effect=reply):
+            self.assertEqual(n1.meter("fixture", "peak", traversal=3)["tree"], 4)
+            with self.assertRaises(ValueError):
+                n1.meter("fixture", "peak", traversal=3)
