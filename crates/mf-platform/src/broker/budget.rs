@@ -18,7 +18,7 @@ pub struct Holds {
     pub stopped: bool,
     pub billed: bool,
 }
-fn assignment(
+pub(super) fn assignment(
     db: &Connection,
     attempt: u32,
     epoch: u64,

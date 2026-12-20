@@ -63,3 +63,12 @@ CREATE TABLE supervisor_fact (
  attempt INTEGER, epoch INTEGER, kind INTEGER, seq INTEGER, body BLOB NOT NULL,
  PRIMARY KEY(attempt,epoch,kind,seq)
 ) STRICT;
+CREATE TABLE issued (
+ run INTEGER, epoch BLOB, attempt INTEGER NOT NULL, generation INTEGER NOT NULL, succeeded INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(run,epoch), UNIQUE(attempt,generation), FOREIGN KEY(attempt,generation) REFERENCES assignment
+) STRICT;
+CREATE UNIQUE INDEX sole_winner ON issued(run) WHERE succeeded=1;
+CREATE TABLE publication (
+ seq INTEGER PRIMARY KEY, request BLOB UNIQUE NOT NULL, run INTEGER UNIQUE NOT NULL, epoch BLOB NOT NULL, digest BLOB NOT NULL,
+ FOREIGN KEY(run,epoch) REFERENCES issued
+) STRICT;

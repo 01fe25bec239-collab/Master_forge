@@ -296,9 +296,11 @@ fn budget(n: u64) -> Amounts {
 fn running() -> (Dir, Broker) {
     let (d, mut b) = setup();
     b.fund(call(), budget(10)).unwrap();
+    let mut upper = budget(8);
+    upper.insert(Meter::Fuel, 1);
     let req = Request {
         key: key(),
-        upper: budget(8),
+        upper,
         deadline: 80,
         covered_by: None,
     };
@@ -388,4 +390,64 @@ fn uncertain_and_changed_bills() {
         .amount = Some(3);
     assert!(b.ack_quiesced(call(), bill).unwrap().quarantined);
     assert!(b.budget_state(call(), 0).unwrap().frozen);
+}
+
+fn capture(data: &[u8]) -> Fact {
+    let mut f = fact(include_bytes!(
+        "../../../schemas/recorded/capture-ready.bin"
+    ));
+    f.object = Some(ObjectType::BLOB.id_of(data).as_bytes().to_vec());
+    f
+}
+#[test]
+fn publication() {
+    let (d, mut b) = running();
+    let c = call();
+    let k = key();
+    let data = b"validated result";
+    let request = RequestId::from_raw(42);
+    b.submit(c, 5, k).unwrap();
+    assert_eq!(b.publish(c, 5, k, request, data), Err(Error::Conflict));
+    b.ack_quiesced(c, capture(data)).unwrap();
+    assert_eq!(b.publish(c, 5, k, request, data), Err(Error::Conflict));
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    assert_eq!(b.publish(c, 5, k, request, b"wrong"), Err(Error::Conflict));
+    let result = b.publish(c, 5, k, request, data).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.publish(c, 5, k, request, data), Ok(result));
+    assert_eq!(
+        b.publish(c, 5, k, RequestId::from_raw(43), data),
+        Err(Error::Conflict)
+    );
+    assert_eq!(b.read(c, result, 0..data.len() as u64), Ok(data.to_vec()));
+}
+#[test]
+fn latest_only() {
+    let (_d, mut b) = running();
+    let c = call();
+    let k = key();
+    b.submit(c, 5, k).unwrap();
+    b.ack_quiesced(c, capture(b"x")).unwrap();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let next = Key {
+        generation: 4,
+        attempt: 42,
+        ..k
+    };
+    let r = Request {
+        key: next,
+        upper: [(Meter::Money, 3), (Meter::Fuel, 1)].into(),
+        covered_by: None,
+        deadline: 80,
+    };
+    assert_eq!(
+        b.reserve(c, 0, r, Occupancy::default()),
+        Ok(Answer::Admitted)
+    );
+    b.submit(c, 5, next).unwrap();
+    assert_eq!(
+        b.publish(c, 5, k, RequestId::from_raw(42), b"x"),
+        Err(Error::Conflict)
+    );
 }
