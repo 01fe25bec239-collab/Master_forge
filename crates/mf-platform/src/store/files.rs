@@ -6,10 +6,21 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
 
+// A concurrent process launch can briefly duplicate the descriptor until
+// exec. Release the lock explicitly when this writer closes, including on
+// open errors. Closing the file remains the fallback if unlock fails.
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Only the broker chooses the root. Hold its writer lock through publication
 /// and catalog commit, including orphan collection.
 pub(super) struct Files {
-    _lock: File,
+    _lock: WriterLock,
     pub(super) domain: DomainId,
     pub(super) objects: PathBuf,
     incoming: PathBuf,
@@ -126,6 +137,11 @@ fn stream(mut input: impl Read, mut output: impl Write, spec: ObjectSpec) -> Res
 }
 
 impl Files {
+    #[cfg(test)]
+    pub(super) fn duplicate_writer_file(&self) -> File {
+        self._lock.0.try_clone().unwrap()
+    }
+
     pub(super) fn open(root: &Path, grant: Grant) -> Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(error(
@@ -154,6 +170,7 @@ impl Files {
                 "Cannot lock the catalog. Close the other writer and retry.",
             )
         })?;
+        let lock = WriterLock(lock);
         let domains = directory(&root, "domains")?;
         let domain = directory(&domains, &grant.domain.raw().to_string())?;
         let incoming = directory(&domain, "incoming")?;

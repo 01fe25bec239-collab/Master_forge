@@ -208,3 +208,32 @@ fn idle_reader_releases_for_other_process() {
     assert!(status.success());
     drop(untouched);
 }
+
+#[test]
+fn duplicate_descriptor_cannot_extend_writer_lifetime() {
+    require_local_store!();
+    let root = Fixture::new();
+    let writer = open(&root);
+    // Model a descriptor copied by a concurrent process launch before exec.
+    let duplicate = writer.files.duplicate_writer_file();
+    assert_eq!(
+        Store::open(&root.0, Grant::fixed(DOMAIN), config())
+            .err()
+            .unwrap()
+            .code
+            .get(),
+        6006
+    );
+    drop(writer);
+    let replacement = open(&root);
+    drop(duplicate);
+    assert_eq!(
+        Store::open(&root.0, Grant::fixed(DOMAIN), config())
+            .err()
+            .unwrap()
+            .code
+            .get(),
+        6006
+    );
+    drop(replacement);
+}
