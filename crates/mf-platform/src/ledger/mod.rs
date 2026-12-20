@@ -134,6 +134,23 @@ impl Node {
             },
         }
     }
+    fn protected(&self, m: Meter, until: Option<Key>) -> u64 {
+        self.state
+            .waiting
+            .iter()
+            .take_while(|&&k| Some(k) != until)
+            .map(|k| {
+                self.records[k]
+                    .request
+                    .upper
+                    .get(&m)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(u64::from(m == Meter::Fuel))
+            })
+            .max()
+            .unwrap_or(0)
+    }
     fn status(&mut self, k: Key, answer: Answer) {
         self.state.ops.insert(k, answer);
         if answer != Waits {
@@ -239,7 +256,15 @@ impl Ledger {
             return Invalid;
         }
         for (&m, &amount) in &limit {
-            if assess(p.state.meters[&m], p.limit[&m], amount, 0, false, false) != Admitted {
+            if assess(
+                p.state.meters[&m],
+                p.limit[&m],
+                amount,
+                p.protected(m, None),
+                false,
+                false,
+            ) != Admitted
+            {
                 return Refused;
             }
         }
@@ -291,7 +316,18 @@ impl Ledger {
                     .copied()
                     .unwrap_or(0)
                     .max(u64::from(m == Meter::Fuel));
-                match assess(node.state.meters[&m], limit, upper, 0, false, false) {
+                let covered = req
+                    .covered_by
+                    .and_then(|id| self.nodes.get(&id))
+                    .is_some_and(|ch| ch.parent == Some(n) && ch.state.phase == Phase::Open);
+                match assess(
+                    node.state.meters[&m],
+                    limit,
+                    upper,
+                    node.protected(m, Some(k)),
+                    covered,
+                    false,
+                ) {
                     Overflow => {
                         answer = Overflow;
                         break;
@@ -334,6 +370,45 @@ impl Ledger {
         }
         Stopped
     }
+    pub fn admit(&mut self, n: u64, k: Key) -> Answer {
+        match self.state(n).and_then(|s| s.ops.get(&k)).copied() {
+            Some(Waits) => self.evaluate(n, k, true),
+            other => other.unwrap_or(Refused),
+        }
+    }
+    pub fn advance(&mut self, now: u64) {
+        self.now = self.now.max(now);
+        self.recheck()
+    }
+    pub fn expire(&mut self, n: u64, k: Key) -> Answer {
+        let Some(node) = self.nodes.get_mut(&n) else {
+            return Refused;
+        };
+        if node.state.ops.get(&k) != Some(&Waits) {
+            return Refused;
+        }
+        node.status(k, DeadlinePassed);
+        self.recheck();
+        DeadlinePassed
+    }
+    fn recheck(&mut self) {
+        self.refresh();
+        let mut order = self.nodes.keys().copied().collect::<Vec<_>>();
+        order.sort_by_key(|n| self.nodes[n].parent.is_some());
+        for id in &order {
+            let node = self.nodes.get_mut(id).unwrap();
+            for k in node.state.waiting.clone() {
+                if node.records[&k].request.deadline <= self.now {
+                    node.status(k, DeadlinePassed);
+                }
+            }
+        }
+        for id in order {
+            for k in self.nodes[&id].state.waiting.clone() {
+                self.admit(id, k);
+            }
+        }
+    }
     pub fn settle(&mut self, n: u64, k: Key, p: Posting) -> Answer {
         let Some(node) = self.nodes.get_mut(&n) else {
             return Refused;
@@ -370,7 +445,7 @@ impl Ledger {
         } else {
             op.posts.insert(p.measurement, p);
         }
-        self.refresh();
+        self.recheck();
         if conflict { SettlementConflict } else { Posted }
     }
     /// Watermark from a trusted verifier, separate from the packet's final flag.
@@ -393,7 +468,7 @@ impl Ledger {
                 return Replay;
             }
             op.dispute = true;
-            self.refresh();
+            self.recheck();
             return SettlementConflict;
         }
         if op.posts.len() as u64 != watermark
@@ -406,7 +481,7 @@ impl Ledger {
         }
         op.close = Some(watermark);
         node.status(k, Released);
-        self.refresh();
+        self.recheck();
         Released
     }
     pub fn mark_uncertain(&mut self, n: u64) -> Answer {
@@ -417,7 +492,7 @@ impl Ledger {
             return Refused;
         }
         node.state.phase = Phase::Uncertain;
-        self.refresh();
+        self.recheck();
         Held
     }
     pub fn close(&mut self, n: u64) -> Answer {
@@ -438,7 +513,7 @@ impl Ledger {
             return Refused;
         }
         self.nodes.get_mut(&n).unwrap().state.phase = Phase::Closed;
-        self.refresh();
+        self.recheck();
         Closed
     }
 }

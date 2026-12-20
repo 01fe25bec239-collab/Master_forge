@@ -103,3 +103,28 @@ fn nested_late() {
         }
     }
 }
+fn blocked() -> Ledger {
+    let mut l = Ledger::new(0, money(10)).unwrap();
+    assert_eq!(l.open(0, 1, money(8)), Opened);
+    assert_eq!(l.admit_op(1, req(3, 2)), Admitted);
+    assert_eq!(l.settle(1, key(3), post(1, 2)), Posted);
+    assert_eq!(l.release(1, key(3), 1), Released);
+    l
+}
+#[test]
+fn two_waiters() {
+    let base = blocked();
+    let mut seed = 13u64;
+    for _ in 0..10_000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let a = 1 + (seed >> 63);
+        let b = 3 - a;
+        let mut l = base.clone();
+        assert_eq!(l.admit_op(0, req(a, 6)), Waits);
+        assert_eq!(l.admit_op(0, req(b, 6)), Waits);
+        assert_eq!(l.close(1), Closed);
+        let s = l.state(0).unwrap();
+        assert_eq!((s.ops[&key(a)], s.ops[&key(b)]), (Admitted, Waits));
+        assert_eq!(l.balance(0, Money).exposure(), 8);
+    }
+}
