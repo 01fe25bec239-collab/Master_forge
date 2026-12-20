@@ -46,7 +46,7 @@ enum Channel<'a> {
 enum Port<'a> {
     Instance(&'a Role, u32),
     Source(&'a Role, &'a str, u32),
-    Arm(&'a str, usize),
+    Arm(&'a str, usize, usize),
     State(&'a str, bool),
     Named(&'a Role),
 }
@@ -70,10 +70,19 @@ impl Op {
     }
 }
 
+// For owners with no persistent bindings, match only the occurrences
+// present on both sides. A vector position identifies a particular owner
+// in the local operand walk, independently of the builder's row order.
+#[derive(Debug, Hash, PartialEq, Eq)]
+enum Local<'a> {
+    Call(u32),
+    Control(&'a str),
+}
+
 #[derive(Default)]
 struct Site<'a> {
     level: u8,
-    inferred: Option<u8>,
+    locals: HashMap<Local<'a>, Vec<usize>>,
     channels: HashSet<Channel<'a>>,
     ports: HashMap<Port<'a>, Vec<usize>>,
 }
@@ -87,7 +96,7 @@ enum Scope {
 
 struct Facts {
     level: u8,
-    binds: bool,
+    persistent: bool,
     fault: bool,
 }
 
@@ -103,7 +112,7 @@ impl AirBuilder {
             let level = |links: &[usize]| links.iter().map(|&j| facts[j].level).max().unwrap_or(0);
             let mut f = Facts {
                 level: level(args),
-                binds: row.links.iter().any(|&j| facts[j].binds),
+                persistent: row.links.iter().any(|&j| facts[j].persistent),
                 fault: row.links.iter().any(|&j| facts[j].fault),
             };
             if let Kind::Op(op) = &row.kind {
@@ -113,7 +122,9 @@ impl AirBuilder {
                     return Err(FLOW);
                 }
                 f.level = f.level.max(class);
-                f.binds |= op.port().is_some();
+                // Formals bind only inside their own invocation. A named
+                // slot, state or external source also binds its parent.
+                f.persistent |= !matches!(op.port(), None | Some(Port::Source(_, "param", _)));
                 f.fault |= op.def.effect.split(',').any(|s| s.trim() == "may-fail")
                     || op.def.name == "while" && self.must_sequence(row, op);
             }
@@ -131,13 +142,14 @@ impl AirBuilder {
     fn site(&self, root: usize, body: bool, facts: &[Facts]) -> Site<'_> {
         let mut site = Site::default();
         let mut todo = vec![];
+        let mut owners = HashMap::new();
         if body {
             let r = &self.rows[root];
             for (arm, &j) in r.links[..r.regions].iter().enumerate() {
                 site.level = site.level.max(facts[j].level);
-                if r.regions > 1 && facts[j].binds {
+                if r.regions > 1 {
                     site.ports
-                        .entry(Port::Arm("body", arm))
+                        .entry(Port::Arm("body", 0, arm))
                         .or_default()
                         .push(j);
                 }
@@ -177,25 +189,37 @@ impl AirBuilder {
             if matches!(op.role, Role::Mechanism(_)) {
                 continue;
             }
-            for (arm, &j) in children.iter().enumerate() {
-                if op.def.name == "call" {
-                    // An ordinary call scopes its nested bindings. Without
-                    // any, its number and use count are incidental. Infer
-                    // the flow of those bodies independently of actuals.
-                    if facts[j].binds {
-                        site.ports
-                            .entry(Port::Instance(&op.role, op.words[1]))
-                            .or_default()
-                            .push(i);
-                    } else {
-                        site.inferred = site.inferred.max(Some(facts[j].level));
-                    }
-                } else if facts[j].binds {
+            if op.def.name == "call" {
+                if facts[children[0]].persistent {
                     site.ports
-                        .entry(Port::Arm(&op.def.name, arm))
+                        .entry(Port::Instance(&op.role, op.words[1]))
+                        .or_default()
+                        .push(i);
+                } else {
+                    site.locals
+                        .entry(Local::Call(op.words[1]))
+                        .or_default()
+                        .push(i);
+                }
+            } else if children.iter().any(|&j| facts[j].persistent) {
+                // Number binding owners in the site's operand walk, not by
+                // row index. All arms of one control share that owner.
+                let kind = op.def.name.as_str();
+                let owner = owners.entry(kind).or_insert(0);
+                for (arm, &j) in children.iter().enumerate() {
+                    site.ports
+                        .entry(Port::Arm(kind, *owner, arm))
                         .or_default()
                         .push(j);
                 }
+                *owner += 1;
+            } else if !children.is_empty() {
+                // Even arms without persistent bindings can contain calls
+                // whose inferred flow must be compared when retained.
+                site.locals
+                    .entry(Local::Control(&op.def.name))
+                    .or_default()
+                    .push(i);
             }
         }
         site
@@ -243,13 +267,38 @@ impl AirBuilder {
             let left = self.site(old, body, &before);
             let right = other.site(new, body, &after);
             if scope != Scope::ArmBindings {
-                if right.level > allowance.unwrap_or(left.level)
-                    || matches!((left.inferred, right.inferred), (Some(a), Some(b)) if b > a)
-                {
+                if right.level > allowance.unwrap_or(left.level) {
                     return Err(FLOW);
                 }
                 if !right.channels.is_subset(&left.channels) {
                     return Err(CHANNELS);
+                }
+            }
+            // A retained ordinary invocation keeps its own inferred body
+            // contract. New invocations have already passed signature and
+            // enclosing-class validation, and inherit no sibling's limit.
+            for (key, owners) in left.locals {
+                let Some(next) = right.locals.get(&key) else {
+                    continue;
+                };
+                // The walk visits a caller before its operands. Pair from
+                // the inputs so an appended use does not displace one.
+                for (i, &j) in owners.into_iter().rev().zip(next.iter().rev()) {
+                    let a = &self.rows[i];
+                    let b = &other.rows[j];
+                    match key {
+                        Local::Call(_) => {
+                            if !self.same_region(a.links[0], other, b.links[0])? {
+                                return Err(mismatch);
+                            }
+                            work.push((i, j, None, Scope::Body));
+                        }
+                        Local::Control(_) => {
+                            for (&r, &s) in a.links[..a.regions].iter().zip(&b.links[..b.regions]) {
+                                work.push((r, s, None, Scope::ArmBindings));
+                            }
+                        }
+                    }
                 }
             }
             if left.ports.len() != right.ports.len() {
@@ -257,12 +306,22 @@ impl AirBuilder {
             }
             for (key, instances) in left.ports {
                 let replacements = right.ports.get(&key).ok_or_else(|| mismatch.clone())?;
-                // Check each use against the binding. A copied or shared
-                // body must not create a Cartesian product of invocations.
-                let pairs = instances
+                // Match corresponding occurrences before checking any
+                // extra copies against the original binding. Two owners
+                // with the same tag can have different arm-local ports.
+                // A source or state, however, is one binding shared by
+                // all uses. Check every use against the same reference.
+                let paired = if matches!(key, Port::Instance(..)) {
+                    instances.len().min(replacements.len())
+                } else {
+                    1
+                };
+                let pairs = instances[..paired]
                     .iter()
-                    .map(|&i| (i, replacements[0]))
-                    .chain(replacements[1..].iter().map(|&j| (instances[0], j)));
+                    .copied()
+                    .zip(replacements.iter().copied())
+                    .chain(instances[paired..].iter().map(|&i| (i, replacements[0])))
+                    .chain(replacements[paired..].iter().map(|&j| (instances[0], j)));
                 for (i, j) in pairs {
                     if matches!(key, Port::Arm(..)) {
                         work.push((i, j, None, Scope::ArmBindings));
