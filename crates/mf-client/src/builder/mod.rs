@@ -14,6 +14,7 @@ pub struct Builder {
     proposal: Proposal,
     calls: Vec<Value>,
     error: Option<&'static str>,
+    withdrawn: bool,
 }
 
 fn push<T>(rows: &mut Vec<T>, row: T) -> u32 {
@@ -475,5 +476,56 @@ fn state_role(name: &str) -> Role {
         kind: Some(RoleKind::State as i32),
         name: Some(name.into()),
         ..Default::default()
+    }
+}
+
+pub fn scan(
+    builder: &mut Builder,
+    ty: Ty,
+    body: Block,
+    steps: Dim,
+    carry: u32,
+    args: &[Port],
+) -> Port {
+    builder.scan(ty, body, steps, 0, false, carry, args)
+}
+
+impl Builder {
+    pub fn withdraw(&mut self) {
+        self.withdrawn = true
+    }
+    pub fn submit(&self, output: &mut impl std::io::Write) -> Result<(), String> {
+        if self.withdrawn {
+            return Err("draft canceled".into());
+        }
+        let proposal = self.clone().finish().map_err(|e| e.to_string())?;
+        Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])
+            .map_err(|e| e.to_string())?
+            .send(
+                output,
+                Frame {
+                    request: RequestId::from_raw(7),
+                    body: Message::Proposal(proposal),
+                },
+            )
+            .map_err(|e| e.to_string())
+    }
+    pub fn answer(&self, mut bytes: &[u8]) -> Result<mf_wire::record::ProposalAnswer, String> {
+        if self.withdrawn {
+            return Err("draft canceled".into());
+        }
+        let frame = Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])
+            .map_err(|e| e.to_string())?
+            .receive(&mut bytes)
+            .map_err(|e| e.to_string())?
+            .ok_or("missing answer")?;
+        if frame.request != RequestId::from_raw(7) || !bytes.is_empty() {
+            return Err("wrong request or trailing answer".into());
+        }
+        match frame.body {
+            Message::Failure { code, detail } => Err(format!("{}: {detail}", code.get())),
+            Message::ProposalAnswer(a) => Ok(a),
+            _ => Err("expected proposal answer".into()),
+        }
     }
 }
