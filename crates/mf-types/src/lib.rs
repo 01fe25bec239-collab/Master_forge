@@ -12,9 +12,12 @@ pub mod object;
 pub mod segment;
 pub mod units;
 
-pub use digest::{Digest, MeaningDigest, SemDigest};
+pub use digest::{Digest, MeaningDigest, NanViewDigest, SemDigest};
 pub use dyadic::{Dyadic, DyadicError};
 pub use error::{Area, Diagnostic, ErrorCode};
 pub use id::{BackingId, DomainId, ProjectId, RequestId, RevisionId, RootId};
 pub use object::{ObjectId, ObjectIdHasher, ObjectType};
 pub use units::{Bytes, Joules, Seconds, Tokens, UnitError};
+
+mod contract;
+pub use contract::{Amount, Intent, OrderedRoot, Reason, Receipt, VERSION};

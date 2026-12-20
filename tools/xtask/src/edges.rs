@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 /// One row of the edge table.
 #[derive(Debug, Default)]
@@ -19,6 +18,7 @@ pub struct Row {
 pub struct Table {
     pub rows: Vec<Row>,
     pub refused_words: Vec<String>,
+    pub build: toml::Table,
 }
 
 fn strings(v: Option<&toml::Value>, what: &str) -> Result<Vec<String>, String> {
@@ -37,10 +37,23 @@ fn strings(v: Option<&toml::Value>, what: &str) -> Result<Vec<String>, String> {
 }
 
 impl Table {
+    pub fn permits(&self, key: &str, value: &str) -> bool {
+        self.build
+            .get(key)
+            .and_then(|a| a.as_array())
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(value)))
+    }
     pub fn parse(text: &str) -> Result<Self, String> {
         let doc: toml::Table =
             toml::from_str(text).map_err(|e| format!("edges.toml is not valid: {e}"))?;
-        let mut table = Table::default();
+        let mut table = Table {
+            build: doc
+                .get("build")
+                .and_then(toml::Value::as_table)
+                .cloned()
+                .unwrap_or_default(),
+            ..Table::default()
+        };
         let rows = doc
             .get("row")
             .and_then(toml::Value::as_table)
@@ -99,13 +112,13 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
             .unwrap_or(id)
             .to_string()
     };
-    let members: BTreeSet<String> = meta["workspace_members"]
+    let member_ids: BTreeSet<&str> = meta["workspace_members"]
         .as_array()
         .unwrap_or(&empty)
         .iter()
         .filter_map(Value::as_str)
-        .map(name_of)
         .collect();
+    let members: BTreeSet<_> = member_ids.iter().map(|id| name_of(id)).collect();
 
     // Every member belongs to exactly one row, and every named member exists.
     let mut row_of: BTreeMap<&str, &Row> = BTreeMap::new();
@@ -130,6 +143,46 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         }
     }
 
+    let member_row = |id: &str| {
+        if !member_ids.contains(id) {
+            return None;
+        }
+        row_of.get(name_of(id).as_str()).copied()
+    };
+
+    // Cargo filters resolved nodes by platform, but preserves declarations for
+    // inactive targets. Check both, using package identity even for aliases.
+    for p in packages {
+        let name = p["name"].as_str().unwrap_or_default();
+        let member = member_row(p["id"].as_str().unwrap_or_default());
+        for target in p["targets"].as_array().unwrap_or(&empty) {
+            for kind in target["kind"].as_array().unwrap_or(&empty) {
+                let group = match kind.as_str() {
+                    Some("custom-build") => "scripts",
+                    Some("proc-macro") => "macros",
+                    _ => continue,
+                };
+                if member.is_some() || !table.permits(group, name) {
+                    reasons.push(format!("{name} has an unreviewed {kind} target"));
+                }
+            }
+        }
+        let Some(row) = member else {
+            continue;
+        };
+        for dep in p["dependencies"].as_array().unwrap_or(&empty) {
+            let to = dep["name"].as_str().unwrap_or_default();
+            let kind = dep["kind"].as_str().unwrap_or("normal");
+            let alias = dep["rename"].as_str().unwrap_or(to);
+            let target = dep["target"].as_str().unwrap_or("all");
+            if !(row.allowed.contains(to) || row.external.contains(to)) || kind == "build" {
+                reasons.push(format!(
+                    "{name} declares forbidden {kind} dependency {to} as {alias} for {target}"
+                ));
+            }
+        }
+    }
+
     let nodes = meta["resolve"]["nodes"].as_array().unwrap_or(&empty);
     if nodes.is_empty() {
         reasons.push("cargo metadata gave no resolved graph".into());
@@ -138,6 +191,29 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         let id = node["id"].as_str().unwrap_or_default();
         let from = name_of(id);
 
+        if let Some(p) = by_id.get(id) {
+            let version = p["version"].as_str().unwrap_or_default();
+            let key = format!("{from}@{version}");
+            let allowed = table
+                .build
+                .get("features")
+                .and_then(|v| v.get(&key))
+                .and_then(|a| a.as_array());
+            if !member_ids.contains(id)
+                && !table.build.is_empty()
+                && (allowed.is_none()
+                    || p["source"] != "registry+https://github.com/rust-lang/crates.io-index")
+            {
+                reasons.push(format!("unreviewed package or source: {key}"));
+            }
+            for f in node["features"].as_array().unwrap_or(&empty) {
+                if !allowed.is_some_and(|a| a.iter().any(|x| x.as_str() == f.as_str())) {
+                    reasons.push(format!("{from} resolved unreviewed feature {f}"));
+                }
+            }
+        } else {
+            reasons.push(format!("missing package for {id}"));
+        }
         // Licence ban over the whole locked graph.
         match by_id.get(id).and_then(|p| p["license"].as_str()) {
             None => reasons.push(format!(
@@ -155,11 +231,23 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
             }
         }
 
-        let Some(row) = row_of.get(from.as_str()) else {
+        let Some(row) = member_row(id) else {
             continue;
         };
         for dep in node["deps"].as_array().unwrap_or(&empty) {
             let to = name_of(dep["pkg"].as_str().unwrap_or_default());
+            if from == "mf-daemon"
+                && let Some(package) = dep["pkg"].as_str().and_then(|id| by_id.get(id))
+                && package["targets"].as_array().is_some_and(|targets| {
+                    targets.iter().any(|target| {
+                        target["kind"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "proc-macro"))
+                    })
+                })
+            {
+                reasons.push(format!("mf-daemon depends on proc-macro {to}"));
+            }
             let kinds: Vec<String> = dep["dep_kinds"]
                 .as_array()
                 .unwrap_or(&empty)
@@ -167,7 +255,7 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
                 .map(|k| k["kind"].as_str().unwrap_or("normal").to_string())
                 .collect();
             let kinds = kinds.join("+");
-            if members.contains(&to) {
+            if member_ids.contains(dep["pkg"].as_str().unwrap_or_default()) {
                 if !row.allowed.contains(&to) {
                     reasons.push(format!(
                         "{from} depends on {to} ({kinds}); row {} of the table does not allow it",
@@ -182,39 +270,50 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
             }
         }
     }
-    reasons
-}
-
-/// Reads every `.rs` file below a folder, as (relative path, text).
-pub fn read_rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let entries =
-            std::fs::read_dir(&d).map_err(|e| format!("cannot read {}: {e}", d.display()))?;
-        for e in entries {
-            let p = e
-                .map_err(|e| format!("cannot read {}: {e}", d.display()))?
-                .path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                let text = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-                out.push((p.display().to_string(), text));
+    // Enforce transitive exclusions even through otherwise legal bridges.
+    let by_node: BTreeMap<_, _> = nodes
+        .iter()
+        .filter_map(|n| Some((n["id"].as_str()?, n)))
+        .collect();
+    for (start, node) in &by_node {
+        let owner = name_of(start);
+        let Some(row) = member_row(start) else {
+            continue;
+        };
+        let mut stack = vec![*node];
+        let mut seen = BTreeSet::new();
+        while let Some(next) = stack.pop() {
+            for dep in next["deps"].as_array().unwrap_or(&empty) {
+                let id = dep["pkg"].as_str().unwrap_or_default();
+                if !seen.insert(id) {
+                    continue;
+                }
+                let name = name_of(id);
+                if *start != next["id"].as_str().unwrap_or_default()
+                    && member_ids.contains(id)
+                    && name != owner
+                    && !row.allowed.contains(&name)
+                    && !(name == "forge-decision" && row.allowed.contains("mf-check"))
+                {
+                    reasons.push(format!(
+                        "{owner} reaches forbidden {name} through {}",
+                        name_of(next["id"].as_str().unwrap_or_default())
+                    ));
+                }
+                if let Some(next) = by_node.get(id) {
+                    stack.push(next);
+                }
             }
         }
     }
-    out.sort();
-    Ok(out)
+    reasons
 }
+
+type RustFiles = Result<Vec<(String, String)>, String>;
 
 /// Checks that the source of each module row names no first-party crate or sibling
 /// module outside its allowed list. Line comments are ignored.
-pub fn check_modules(
-    table: &Table,
-    read: &dyn Fn(&str) -> Result<Vec<(String, String)>, String>,
-) -> Vec<String> {
+pub fn check_modules(table: &Table, read: &dyn Fn(&str) -> RustFiles) -> Vec<String> {
     let mut reasons = Vec::new();
     let mut idents: BTreeSet<String> = table
         .rows
@@ -326,6 +425,57 @@ refused_words = ["GPL"]
     }
 
     #[test]
+    fn daemon_proc_macro_dependency() {
+        let mut graph = meta(vec![], vec![dep("ok-crate", None)], vec![]);
+        graph["packages"][0]["name"] = json!("mf-daemon");
+        graph["packages"][2]["targets"] = json!([{"kind":["proc-macro"]}]);
+        let mut rules = table();
+        rules
+            .rows
+            .iter_mut()
+            .find(|r| r.name == "a")
+            .unwrap()
+            .members = vec!["mf-daemon".into()];
+        let reasons = check_graph(&graph, &rules);
+        assert!(
+            reasons
+                .iter()
+                .any(|e| e.contains("mf-daemon") && e.contains("proc-macro")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn otherwise_allowed_build_is_rejected() {
+        let mut m = meta(vec![], vec![dep("ok-crate", Some("build"))], vec![]);
+        m["packages"][0]["dependencies"] = json!([{"name":"ok-crate","kind":"build"}]);
+        let reasons = check_graph(&m, &table());
+        assert_eq!(
+            reasons,
+            ["a declares forbidden build dependency ok-crate as ok-crate for all"]
+        );
+    }
+
+    #[test]
+    fn outside_namesake_is_not_a_workspace_member() {
+        let mut m = meta(vec![], vec![], vec![dep("a", None)]);
+        m["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"a","id":"external-id","license":"MIT"}));
+        m["resolve"]["nodes"][1]["deps"][0]["pkg"] = json!("external-id");
+        m["resolve"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"external-id","deps":[]}));
+        assert!(
+            check_graph(&m, &table())
+                .iter()
+                .any(|r| r.contains("outside crate a"))
+        );
+    }
+
+    #[test]
     fn clean_graph_passes() {
         let m = meta(vec![], vec![dep("ok-crate", None)], vec![dep("a", None)]);
         assert_eq!(check_graph(&m, &table()), Vec::<String>::new());
@@ -404,5 +554,35 @@ refused_words = ["GPL"]
             r[0].contains("research/x.rs:3: module b::mf_research uses mf_verify"),
             "{r:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod resolved {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_aliases_hidden_targets_scripts_and_features() {
+        let table = Table::parse(include_str!("../edges.toml")).unwrap();
+        let meta = json!({"workspace_members":["c","p"],
+           "packages":[{"name":"mf-client","id":"c","license":"MIT",
+             "dependencies":[{"name":"mf-platform","rename":"helper","target":"cfg(windows)","kind":"build"}],
+             "targets":[{"kind":["custom-build"]}]},
+             {"name":"mf-platform","id":"p","license":"MIT"}],
+           "resolve":{"nodes":[{"id":"c","features":["sneaky"],"deps":[{"name":"alias","pkg":"p","dep_kinds":[{"kind":"build"}]}]},{"id":"p","deps":[]}]}});
+        let errors = check_graph(&meta, &table).join("\n");
+        for evidence in [
+            "mf-client depends on mf-platform (build)",
+            "helper",
+            "cfg(windows)",
+            "custom-build",
+            "sneaky",
+        ] {
+            assert!(
+                errors.contains(evidence),
+                "{evidence} missing from {errors}"
+            );
+        }
     }
 }

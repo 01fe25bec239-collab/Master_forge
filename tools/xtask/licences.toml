@@ -1,0 +1,6 @@
+# Non-Cargo components. Product files and resolved Cargo inputs are checked
+# independently and cannot be exempted here. Each entry needs name, role,
+# use, license and, for copied libraries, nonempty notice text.
+# role = template | library | process | user-engine
+# use = output | linked | separate-process | user-engine respectively.
+component = []

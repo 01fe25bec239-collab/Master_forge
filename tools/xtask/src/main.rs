@@ -1,29 +1,42 @@
 #![forbid(unsafe_code)]
 //! Build checks of this repository.
 //!
-//! `cargo xtask ci`     everything below, offline
-//! `cargo xtask rules`  format and the edge table (one system is enough)
-//! `cargo xtask test`   build and tests (run on every system)
-//! `cargo xtask edges`  the edge table and the licence ban only
+//! `cargo xtask ci`     everything below except `wire`, offline
+//! `cargo xtask rules`  format, licences and the edge table (one system is enough)
+//! `cargo xtask test`   compiled parts, lints, build and tests (run on every system)
+//! `cargo xtask edges`  the edge table and the compiled parts only
+//! `cargo xtask licences`  source and third-party use checks only
+//! `cargo xtask wire`   check regeneration separately using protoc
 //!
 //! Exit code 0 means yes. Otherwise every reason is printed and the exit code is 1.
 //! This never starts a gate, a training run or a timed test.
 
+mod compile;
 mod edges;
+mod licences;
+mod wire;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
+    if std::env::var_os("MF_CHECK_UNIT").is_some() {
+        return compile::wrapper();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = workspace_root();
-    let result = match args.first().map(String::as_str) {
-        Some("ci") => ci(&root),
-        Some("rules") => rules(&root),
-        Some("test") => test(&root),
-        Some("edges") => edges_step(&root),
+    let names: Vec<_> = args.iter().map(String::as_str).collect();
+    let result = match names.as_slice() {
+        ["ci"] => ci(&root),
+        ["rules"] => rules(&root),
+        ["test"] => test(&root),
+        ["edges"] => graph_step(&root).and_then(|()| compiled_step(&root)),
+        ["licences"] => licences_step(&root),
+        ["wire"] | ["wire", "--write"] => {
+            wire::run(&root, names.len() == 2).map_err(|e| vec![e.to_string()])
+        }
         _ => Err(vec![
-            "usage: cargo xtask ci | rules | test | edges".to_string(),
+            "usage: cargo xtask ci | rules | test | edges | licences | wire [--write]".to_string(),
         ]),
     };
     match result {
@@ -68,26 +81,35 @@ fn run(root: &Path, name: &str, args: &[&str]) -> Result<(), Vec<String>> {
 }
 
 fn ci(root: &Path) -> Result<(), Vec<String>> {
-    run(root, "format", &["fmt", "--all", "--", "--check"])?;
-    test(root)?;
-    edges_step(root)
+    rules(root)?;
+    test(root)
 }
 
 fn rules(root: &Path) -> Result<(), Vec<String>> {
     run(root, "format", &["fmt", "--all", "--", "--check"])?;
-    edges_step(root)
+    licences_step(root)?;
+    graph_step(root)
+}
+
+fn licences_step(root: &Path) -> Result<(), Vec<String>> {
+    println!("xtask: licences: verify source, notices and use");
+    licences::check(root, &metadata(root, &host_target()?)?)
 }
 
 fn test(root: &Path) -> Result<(), Vec<String>> {
+    compiled_step(root)?;
     run(
         root,
-        "build",
+        "lints",
         &[
-            "build",
+            "clippy",
             "--workspace",
             "--all-targets",
             "--offline",
             "--locked",
+            "--",
+            "-D",
+            "warnings",
         ],
     )?;
     run(
@@ -109,12 +131,10 @@ fn host_target() -> Result<String, Vec<String>> {
         .ok_or_else(|| vec!["rustc -vV named no host target".to_string()])
 }
 
-fn edges_step(root: &Path) -> Result<(), Vec<String>> {
-    // The graph is checked for the target that is built here. Each further release
-    // target is added as its own run when it exists.
-    let target = host_target()?;
+/// The resolved graph of the locked workspace as one system sees it.
+fn metadata(root: &Path, target: &str) -> Result<serde_json::Value, Vec<String>> {
     println!(
-        "xtask: edges: cargo metadata --format-version 1 --all-features --offline --locked --filter-platform {target}"
+        "xtask: graph: cargo metadata --format-version 1 --all-features --offline --locked --filter-platform {target}"
     );
     let out = cargo(root)
         .args([
@@ -125,7 +145,7 @@ fn edges_step(root: &Path) -> Result<(), Vec<String>> {
             "--offline",
             "--locked",
             "--filter-platform",
-            &target,
+            target,
         ])
         .output()
         .map_err(|e| vec![format!("edges could not start cargo metadata: {e}")])?;
@@ -135,19 +155,48 @@ fn edges_step(root: &Path) -> Result<(), Vec<String>> {
             String::from_utf8_lossy(&out.stderr).trim()
         )]);
     }
-    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| vec![format!("cargo metadata gave unreadable output: {e}")])?;
-    let table_path = root.join("tools/xtask/edges.toml");
-    let text = std::fs::read_to_string(&table_path)
-        .map_err(|e| vec![format!("cannot read {}: {e}", table_path.display())])?;
-    let table = edges::Table::parse(&text).map_err(|e| vec![e])?;
-    let mut reasons = edges::check_graph(&meta, &table);
-    reasons.extend(edges::check_modules(&table, &|rel| {
-        edges::read_rust_files(&root.join(rel))
-    }));
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| vec![format!("cargo metadata gave unreadable output: {e}")])
+}
+
+fn edge_table(root: &Path) -> Result<edges::Table, Vec<String>> {
+    let path = root.join("tools/xtask/edges.toml");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| vec![format!("cannot read {}: {e}", path.display())])?;
+    edges::Table::parse(&text).map_err(|e| vec![e])
+}
+
+fn reviewed_target(table: &edges::Table) -> Result<&str, Vec<String>> {
+    table
+        .build
+        .get("target")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| vec!["edges.toml names no reviewed build target".to_string()])
+}
+
+/// The reviewed graph describes one system. Cargo can resolve it on any other.
+fn graph_step(root: &Path) -> Result<(), Vec<String>> {
+    let table = edge_table(root)?;
+    let reasons = edges::check_graph(&metadata(root, reviewed_target(&table)?)?, &table);
     if reasons.is_empty() {
         Ok(())
     } else {
         Err(reasons)
     }
+}
+
+/// Linked files, runtime imports and compiler probes need the reviewed system.
+/// Elsewhere this says so and checks nothing. It is not a pass.
+fn compiled_step(root: &Path) -> Result<(), Vec<String>> {
+    let table = edge_table(root)?;
+    let target = host_target()?;
+    let reviewed = reviewed_target(&table)?;
+    if reviewed != target {
+        println!(
+            "xtask: compiled parts: not checked on this system ({target}), only on {reviewed}"
+        );
+        return Ok(());
+    }
+    println!("xtask: compiled parts: build all targets and run compiler probes");
+    compile::check(root, &table, &metadata(root, &target)?, &target).map_err(|e| vec![e])
 }
