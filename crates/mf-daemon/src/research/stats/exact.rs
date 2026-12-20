@@ -1,0 +1,242 @@
+//! Nonnegative integers in base 2^32. Only the operations needed for exact
+//! binomial sums and cross-multiplication of rational probabilities.
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Nat(Vec<u32>);
+
+impl Nat {
+    fn new(x: u64) -> Self {
+        let mut n = Self(vec![x as u32, (x >> 32) as u32]);
+        n.trim();
+        n
+    }
+    fn trim(&mut self) {
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+    }
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .len()
+            .cmp(&other.0.len())
+            .then_with(|| self.0.iter().rev().cmp(other.0.iter().rev()))
+    }
+
+    // Add (other * factor) shifted by whole limbs. The carry and one
+    // accumulated limb together fit beside the product in 64 bits.
+    fn add_scaled(&mut self, other: &Self, factor: u32, offset: usize) {
+        let end = offset + other.0.len();
+        self.0.resize(self.0.len().max(end + 1), 0);
+        let mut carry = 0;
+        for (i, &word) in other.0.iter().enumerate() {
+            let slot = &mut self.0[offset + i];
+            let value = word as u64 * factor as u64 + carry + *slot as u64;
+            *slot = value as u32;
+            carry = value >> 32;
+        }
+        // Each new shifted row extends one limb beyond preceding rows.
+        self.0[end] = carry as u32;
+        self.trim();
+    }
+
+    fn product(&self, other: &Self) -> Self {
+        let mut out = Self::new(0);
+        for (i, &word) in other.0.iter().enumerate() {
+            out.add_scaled(self, word, i);
+        }
+        out
+    }
+
+    fn add(&mut self, other: &Self) {
+        let mut carry = 0u64;
+        self.0.resize(self.0.len().max(other.0.len()), 0);
+        for (i, x) in self.0.iter_mut().enumerate() {
+            let sum = *x as u64 + other.0.get(i).copied().unwrap_or(0) as u64 + carry;
+            *x = sum as u32;
+            carry = sum >> 32;
+        }
+        if carry != 0 {
+            self.0.push(carry as u32);
+        }
+    }
+
+    fn scale(&mut self, x: u64) {
+        let mut carry = 0u128;
+        for digit in &mut self.0 {
+            let t = *digit as u128 * x as u128 + carry;
+            *digit = t as u32;
+            carry = t >> 32;
+        }
+        while carry != 0 {
+            self.0.push(carry as u32);
+            carry >>= 32;
+        }
+        self.trim();
+    }
+
+    fn div_rem(&mut self, d: u64) -> u64 {
+        let mut rem = 0u128;
+        for digit in self.0.iter_mut().rev() {
+            let x = (rem << 32) + *digit as u128;
+            *digit = (x / d as u128) as u32;
+            rem = x % d as u128;
+        }
+        self.trim();
+        rem as u64
+    }
+
+    fn decimal(&self) -> String {
+        if self.0.is_empty() {
+            return "0".into();
+        }
+        let mut number = self.clone();
+        let mut digits = vec![];
+        while !number.0.is_empty() {
+            digits.push((b'0' + number.div_rem(10) as u8) as char);
+        }
+        digits.into_iter().rev().collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Probability {
+    num: Nat,
+    den: Nat,
+}
+
+impl Probability {
+    pub fn new(num: u64, den: u64) -> Result<Self, &'static str> {
+        if den == 0 || num > den {
+            return Err(
+                "Invalid probability. Use a numerator from zero to the positive denominator.",
+            );
+        }
+        Ok(Self {
+            num: Nat::new(num),
+            den: Nat::new(den),
+        })
+    }
+    /// Exact numerator and denominator as decimal integers, without reduction.
+    pub fn fraction(&self) -> (String, String) {
+        (self.num.decimal(), self.den.decimal())
+    }
+}
+impl Ord for Probability {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.den == other.den {
+            return self.num.cmp(&other.num);
+        }
+        self.num
+            .product(&other.den)
+            .cmp(&other.num.product(&self.den))
+    }
+}
+impl PartialOrd for Probability {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Probability {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Probability {}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Tail {
+    Lower,
+    Upper,
+}
+
+/// Inclusive tail at k successes in n independent trials under probability p/q.
+/// Reflecting successes into failures makes both directions a lower tail.
+pub fn binomial(n: u32, k: u32, p: u64, q: u64, tail: Tail) -> Result<Probability, &'static str> {
+    if n == 0 || k > n || q == 0 || p > q {
+        return Err(
+            "Invalid binomial inputs. Supply positive trials, a feasible count and a probability.",
+        );
+    }
+    let (k, p) = match tail {
+        Tail::Lower => (k, p),
+        Tail::Upper => (n - k, q - p),
+    };
+    if p == 0 || k == n {
+        return Probability::new(1, 1);
+    }
+    if p == q {
+        return Probability::new(0, 1);
+    }
+    let mut den = Nat::new(1);
+    let mut term = Nat::new(1);
+    for _ in 0..n {
+        den.scale(q);
+        term.scale(q - p);
+    }
+    let mut num = term.clone();
+    for i in 0..k {
+        // term_i = C(n,i) p^i (q-p)^(n-i). Both divisions are exact.
+        assert_eq!(term.div_rem(q - p), 0);
+        term.scale((n - i) as u64);
+        assert_eq!(term.div_rem((i + 1) as u64), 0);
+        term.scale(p);
+        num.add(&term);
+    }
+    Ok(Probability { num, den })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolmRow {
+    pub id: u64,
+    /// Absence is untestable and occupies a slot with bookkeeping value one.
+    pub raw: Option<Probability>,
+    pub adjusted: Probability,
+    pub rejected: bool,
+}
+
+/// Registered numeric IDs break ties. The full family remains in the result.
+pub fn holm(
+    family: &[u64],
+    observed: &[(u64, Probability)],
+    alpha: Probability,
+) -> Result<Vec<HolmRow>, &'static str> {
+    let one = Probability::new(1, 1)?;
+    let mut maximum = Probability::new(0, 1)?;
+    if family.is_empty() || alpha == maximum || alpha == one {
+        return Err("Use a nonempty family and a level strictly between zero and one.");
+    }
+    let mut slots: BTreeMap<_, _> = family.iter().map(|&id| (id, None)).collect();
+    if slots.len() != family.len() {
+        return Err("Repeated family ID. Register each hypothesis once.");
+    }
+    for (id, p) in observed {
+        let slot = slots
+            .get_mut(id)
+            .ok_or("Unregistered result. Supply a planned ID.")?;
+        if slot.replace(p.clone()).is_some() {
+            return Err("Repeated result. Supply one result per ID.");
+        }
+    }
+    let mut sorted: Vec<_> = slots.into_iter().collect();
+    sorted.sort_by(|a, b| {
+        a.1.as_ref()
+            .unwrap_or(&one)
+            .cmp(b.1.as_ref().unwrap_or(&one))
+            .then(a.0.cmp(&b.0))
+    });
+    let mut rows = Vec::new();
+    for (i, (id, raw)) in sorted.into_iter().enumerate() {
+        let mut scaled = raw.clone().unwrap_or_else(|| one.clone());
+        scaled.num.scale((family.len() - i) as u64);
+        maximum = maximum.max(scaled.min(one.clone()));
+        rows.push(HolmRow {
+            id,
+            rejected: raw.is_some() && maximum <= alpha,
+            raw,
+            adjusted: maximum.clone(),
+        });
+    }
+    Ok(rows)
+}
