@@ -12,10 +12,14 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  ci:
-    runs-on: macos-latest
-    timeout-minutes: 30
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,5 +36,44 @@ jobs:
         run: rustup toolchain install
       - name: Fetch the locked dependencies
         run: cargo fetch --locked --config net.offline=false
-      - name: Run the checks offline
-        run: cargo xtask ci
+      - name: Format and dependency table, offline
+        run: cargo xtask rules
+
+  rust:
+    name: rust-${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: mac
+            runner: macos-latest
+          - system: linux
+            runner: ubuntu-latest
+          - system: windows
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Fetch the locked dependencies
+        run: cargo fetch --locked --config net.offline=false
+      - name: Build and tests, offline
+        run: cargo xtask test
+
+  ci:
+    needs: [rules, rust]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RULES: ${{ needs.rules.result }}
+          RUST: ${{ needs.rust.result }}
+        run: |
+          echo "rules: $RULES, rust on every system: $RUST"
+          [ "$RULES" = success ] && [ "$RUST" = success ]

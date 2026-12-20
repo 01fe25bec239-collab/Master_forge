@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! Build checks of this repository.
 //!
-//! `cargo xtask ci`     format, build, tests and the edge table, offline
+//! `cargo xtask ci`     everything below, offline
+//! `cargo xtask rules`  format and the edge table (one system is enough)
+//! `cargo xtask test`   build and tests (run on every system)
 //! `cargo xtask edges`  the edge table and the licence ban only
 //!
 //! Exit code 0 means yes. Otherwise every reason is printed and the exit code is 1.
@@ -17,9 +19,11 @@ fn main() -> ExitCode {
     let root = workspace_root();
     let result = match args.first().map(String::as_str) {
         Some("ci") => ci(&root),
+        Some("rules") => rules(&root),
+        Some("test") => test(&root),
         Some("edges") => edges_step(&root),
         _ => Err(vec![
-            "usage: cargo xtask ci | cargo xtask edges".to_string(),
+            "usage: cargo xtask ci | rules | test | edges".to_string(),
         ]),
     };
     match result {
@@ -47,7 +51,10 @@ fn workspace_root() -> PathBuf {
 
 fn cargo(root: &Path) -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    c.current_dir(root).env("CARGO_NET_OFFLINE", "true");
+    // A separate target folder: Windows cannot replace the running xtask program.
+    c.current_dir(root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", root.join("target").join("xtask-checks"));
     c
 }
 
@@ -62,6 +69,16 @@ fn run(root: &Path, name: &str, args: &[&str]) -> Result<(), Vec<String>> {
 
 fn ci(root: &Path) -> Result<(), Vec<String>> {
     run(root, "format", &["fmt", "--all", "--", "--check"])?;
+    test(root)?;
+    edges_step(root)
+}
+
+fn rules(root: &Path) -> Result<(), Vec<String>> {
+    run(root, "format", &["fmt", "--all", "--", "--check"])?;
+    edges_step(root)
+}
+
+fn test(root: &Path) -> Result<(), Vec<String>> {
     run(
         root,
         "build",
@@ -77,8 +94,7 @@ fn ci(root: &Path) -> Result<(), Vec<String>> {
         root,
         "tests",
         &["test", "--workspace", "--offline", "--locked"],
-    )?;
-    edges_step(root)
+    )
 }
 
 fn host_target() -> Result<String, Vec<String>> {
