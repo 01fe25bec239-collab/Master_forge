@@ -43,6 +43,9 @@ fn locked_packages() {
             .map(str::trim)
             .find(|entry| entry.starts_with(&prefix))
             .unwrap_or_else(|| panic!("missing {name} {version}"));
+        // Since the workspace also locks another syn, the lock file writes this
+        // same dependency with its version. Any other version still fails here.
+        let entry = entry.replace("\"syn 3.0.10\"", "\"syn\"");
         hash.update(entry.as_bytes());
         hash.update(b"\n");
     }
