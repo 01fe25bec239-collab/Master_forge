@@ -82,3 +82,25 @@ fn scan_shape_and_branch_ports() {
     let r = b.apply(op, &[branch, branch], &[flag, x]);
     assert!(Arena::default().intern(&b, r).is_ok());
 }
+
+#[test]
+fn same_role_requires_invariant_state_carry() {
+    let mut b = AirBuilder::new();
+    let mut initial = Op::builtin(
+        "state_in",
+        Type::State(Box::new(Type::f32([Dim::Lit(3)]))),
+        0,
+    );
+    initial.role = Role::State("cache".into());
+    let x = b.op(initial, &[]);
+    let value = Type::f32([Dim::Lit(4)]);
+    let reset = b.op(Op::builtin("input", value.clone(), 0), &[]);
+    let mut next = Op::builtin("state_out", Type::State(Box::new(value)), 0);
+    next.role = Role::State("cache".into());
+    next.control = Some(Control::State { delay: 1 });
+    let n = b.op(next, &[x, reset]);
+    assert_eq!(
+        b.validate(n),
+        Err(Error::Invalid("supply the prior state carry"))
+    );
+}
