@@ -1,4 +1,6 @@
-mod helpers;
+mod helpers {
+    include!("../../../tests/topk/helpers.rs");
+}
 
 use super::topk_index;
 use helpers::{field, first_infeasible, frame, wire_tensor};

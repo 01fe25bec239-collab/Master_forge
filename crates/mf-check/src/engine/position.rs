@@ -218,5 +218,4 @@ fn topk_index(records: &[&[u8]], row: usize, ids: &[usize]) -> Option<usize> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/topk/mod.rs"]
 mod topk_tests;

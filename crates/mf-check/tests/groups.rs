@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-#[path = "topk/helpers.rs"]
-mod helpers;
+mod helpers {
+    include!("topk/helpers.rs");
+}
 
 use helpers::{field, first_infeasible, frame, wire_shape, wire_tensor};
 use mf_check::*;
