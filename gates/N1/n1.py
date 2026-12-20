@@ -135,7 +135,7 @@ def costs(data):
             ratios.append(Fraction(e, a))
         third = sorted(ratios)[2]
         report[key] = dict(
-            pairs=list(map(str, ratios)),
+            pairs=[str(ratio) for ratio in ratios],
             third=str(third),
             limit=str(limit),
             low=str(min(ratios)),
@@ -152,7 +152,7 @@ def valid_digest(value):
 def digest_file(path):
     h = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        while chunk := stream.read(1024 * 1024):
             h.update(chunk)
     return h.hexdigest()
 
@@ -558,8 +558,8 @@ def arm_run(root, seed, arm, plan, out, supervisor):
             ]
             if plan["features"]:
                 tree.extend(["--features", ",".join(plan["features"])])
-            graph = subprocess.check_output(tree, cwd=src, env=env)
-            graph = graph.replace(os.fsencode(src), b"<root>")
+            raw_graph = subprocess.check_output(tree, cwd=src, env=env)
+            graph = raw_graph.replace(os.fsencode(src), b"<root>")
             (out / "tree.txt").write_bytes(graph)
             require(
                 digest_file(out / "tree.txt") == read(inputs / "graph.json")["sha256"],
@@ -653,12 +653,12 @@ def run(root, seal, spec, supervisor, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("freeze", "run"))
-    parser.add_argument("root", type=Path)
+    parser.add_argument("root")
     parser.add_argument("--seal")
-    parser.add_argument("--supervisor", type=Path)
-    parser.add_argument("--out", type=Path)
+    parser.add_argument("--supervisor")
+    parser.add_argument("--out")
     args = parser.parse_args()
-    root = args.root.resolve()
+    root = Path(args.root).resolve()
     seal, spec = freeze(root)
     if args.operation == "freeze":
         print(seal)
@@ -667,7 +667,9 @@ def main():
         args.seal == seal and args.supervisor and args.out,
         "run needs the reviewed seal, supervisor and fresh output",
     )
-    return 0 if run(root, seal, spec, args.supervisor.resolve(), args.out.resolve()) else 1
+    return (
+        0 if run(root, seal, spec, Path(args.supervisor).resolve(), Path(args.out).resolve()) else 1
+    )
 
 
 if __name__ == "__main__":

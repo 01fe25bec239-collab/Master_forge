@@ -1,6 +1,7 @@
 """Untimed contract checks. Never build or launch a measured arm here."""
 
 import ast
+import builtins
 import inspect
 import hashlib
 import sys
@@ -116,7 +117,7 @@ REVIEWED_METHODS = {
         "','.join",
         "(out / 'tree.txt').write_bytes",
         "binary.stat",
-        "graph.replace",
+        "raw_graph.replace",
         "measures.update",
         "os.fsencode",
         "out.mkdir",
@@ -131,19 +132,143 @@ REVIEWED_METHODS = {
     "run": ["out.is_relative_to", "out.mkdir", "report.values", "subprocess.check_output"],
     "main": [
         "argparse.ArgumentParser",
-        "args.out.resolve",
-        "args.root.resolve",
-        "args.supervisor.resolve",
+        "Path(args.out).resolve",
+        "Path(args.root).resolve",
+        "Path(args.supervisor).resolve",
         "parser.add_argument",
         "parser.parse_args",
     ],
 }
 REVIEWED_FUNCTIONS = set(
-    "Fraction Path all dict enumerate isinstance iter len list map max min print range set sorted str sum type zip".split()
+    "Fraction Path all dict enumerate isinstance len list max min print range set sorted str sum type zip".split()
 )
 
 
+# Values read as fields rather than called. All other attribute references
+# must be reviewed direct calls, including arguments to higher-order functions.
+REVIEWED_FIELDS = {
+    "args.operation",
+    "args.out",
+    "args.root",
+    "args.seal",
+    "args.supervisor",
+    "binary.parent",
+    "binary.stat().st_size",
+    "child.stdin",
+    "child.stdout",
+    "os.environ",
+    "path.stat().st_mode",
+    "path.stat().st_size",
+    "result.stdout",
+    "subprocess.PIPE",
+    "uuid.uuid4().hex",
+}
+REVIEWED_MODULES = set(
+    "argparse hashlib json os re shutil statistics subprocess tempfile time tomllib uuid".split()
+)
+REVIEWED_CONSTANTS = {"LIMITS", "SEEDS", "CONTROLS", "POSITIVE", "__doc__"}
+
+
+def check_references(function, helpers):
+    nodes = list(ast.walk(function))
+    protected = (
+        helpers | REVIEWED_FUNCTIONS | REVIEWED_MODULES | REVIEWED_CONSTANTS | {"int", "bytes"}
+    )
+    direct = {n.func for n in nodes if isinstance(n, ast.Call)}
+    # isinstance and type comparisons inspect types as values, never callbacks.
+    type_values = set()
+    for node in nodes:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "isinstance"
+        ):
+            type_values.update(node.args[1:2])
+        if (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Call)
+            and ast.unparse(node.left.func) == "type"
+        ):
+            for value in node.comparators:
+                type_values.update(value.elts if isinstance(value, ast.Tuple) else [value])
+    # Protect local method receivers as well as imported and helper names.
+    receivers = set()
+    for call in direct:
+        if isinstance(call, ast.Attribute):
+            owner = call.value
+            while isinstance(owner, (ast.Subscript, ast.Attribute)):
+                owner = owner.value
+            if isinstance(owner, ast.Name):
+                receivers.add(owner.id)
+    bound = set()
+    for node in nodes:
+        if node is function:
+            continue
+        if isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Lambda,
+                ast.Import,
+                ast.ImportFrom,
+                ast.Global,
+                ast.Nonlocal,
+                ast.Match,
+            ),
+        ):
+            raise AssertionError(f"unreviewed binding in {function.name} at {node.lineno}")
+        if isinstance(node, ast.arg):
+            target = node.arg
+        elif isinstance(node, ast.ExceptHandler):
+            target = node.name
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            target = node.id
+        else:
+            continue
+        if target in protected or (target in receivers and target in bound):
+            raise AssertionError(f"shadowed or rebound name {target} at {node.lineno}")
+        bound.add(target)
+    for node in nodes:
+        if node in direct:
+            continue
+        if isinstance(node, ast.Attribute):
+            if not isinstance(node.ctx, ast.Load) or ast.unparse(node) not in REVIEWED_FIELDS:
+                raise AssertionError(
+                    f"indirect attribute reference {ast.unparse(node)} at {node.lineno}"
+                )
+        if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
+            continue
+        if node in type_values and node.id in {"int", "Fraction", "dict", "list", "str"}:
+            continue
+        if node.id == "bytes" and any(
+            isinstance(f, ast.Attribute) and f.value is node for f in direct
+        ):
+            continue
+        if node.id not in bound | REVIEWED_CONSTANTS | REVIEWED_MODULES:
+            raise AssertionError(f"indirect or unreviewed reference {node.id} at {node.lineno}")
+
+
 class Harness(unittest.TestCase):
+    def test_refuse_indirect_references(self):
+        for body in [
+            "sorted(owners, key=Owner.key)",
+            "max(owners, key=Owner.key)",
+            "sorted(owners, key=str)",
+            "return require",
+            "saved = report.values",
+            "for print in owners: print(owners)",
+            "report = owners",
+        ]:
+            with self.subTest(body=body), self.assertRaisesRegex(
+                AssertionError, "indirect|shadowed"
+            ):
+                definition = ast.parse(
+                    f"def run(owners, report):\n    {body}\n    report.values()"
+                ).body[0]
+                check_references(definition, {"require", "run"})
+
     def test_schedule(self):
         self.assertEqual(
             list(n1.schedule()),
@@ -686,6 +811,16 @@ class Evidence(unittest.TestCase):
         # Discover guard sites from the source so adding one requires a fixture.
         tree = ast.parse(pathlib.Path(n1.__file__).read_text())
         functions = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
+        self.assertEqual(len(functions), sum(isinstance(n, ast.FunctionDef) for n in tree.body))
+        for symbol in REVIEWED_FUNCTIONS | {"int", "bytes"}:
+            expected = {"Path": pathlib.Path, "Fraction": Fraction}.get(
+                symbol, getattr(builtins, symbol, None)
+            )
+            self.assertIs(
+                getattr(n1, symbol, getattr(builtins, symbol, None)), expected, f"shadowed {symbol}"
+            )
+        for symbol in REVIEWED_MODULES:
+            self.assertIs(getattr(n1, symbol), sys.modules[symbol], f"shadowed {symbol}")
         pending = ["freeze", "main", "run"]
         visited = set()
         required = set()
@@ -695,20 +830,16 @@ class Evidence(unittest.TestCase):
             if name in visited:
                 continue
             visited.add(name)
+            self.assertEqual(
+                getattr(n1, name).__code__.co_firstlineno, functions[name].lineno, f"rebound {name}"
+            )
             nodes = list(ast.walk(functions[name]))
             methods = REVIEWED_METHODS.get(name, ())
-            for definition in nodes:
-                if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    self.assertIs(definition, functions[name], f"nested definition in {name}")
-            direct = {n.func for n in nodes if isinstance(n, ast.Call)}
+            check_references(functions[name], functions.keys())
             for node in nodes:
                 site = (node.lineno, node.col_offset) if hasattr(node, "lineno") else None
                 if isinstance(node, ast.Raise):
                     raises.add(site)
-                # A local helper may appear only as a direct callee. Passing it
-                # to a callback or storing it would hide edges from this walk.
-                if isinstance(node, ast.Name) and node.id in functions:
-                    self.assertIn(node, direct, f"indirect helper reference at {site}")
                 if not isinstance(node, ast.Call):
                     continue
                 if isinstance(node.func, ast.Attribute):
@@ -719,8 +850,8 @@ class Evidence(unittest.TestCase):
                     continue
                 self.assertIsInstance(node.func, ast.Name, f"indirect call at {site}")
                 callee = node.func.id
-                if callee == "map":
-                    self.assertEqual(ast.unparse(node.args[0]), "str", f"indirect map at {site}")
+                if callee in {"sorted", "max", "min"}:
+                    self.assertFalse(node.keywords, f"unreviewed callback at {site}")
                 if callee == "require":
                     required.add(site)
                 elif callee in functions:
