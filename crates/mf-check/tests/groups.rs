@@ -2667,27 +2667,15 @@ fn check_topk_native_endpoints(ordered: bool) {
     // reach base + 8, but ID 3 can only reach base + 3. Swapping the two
     // moves the witness while keeping the same infeasible selection.
     let (ids, expected) = if ordered { ([3, 2], 0) } else { ([2, 3], 1) };
-    for (dtype, width, base) in [
-        // Small positive bit patterns count subnormal units in each format.
-        ("float16", 2, 0_u64),
-        ("bfloat16", 2, 0),
-        ("float32", 4, 0),
-        ("float64", 8, 0),
-        // Cross each sign bit within the row, and the 32-bit limit in u64.
-        ("uint8", 1, (1 << 7) - 6),
-        ("uint16", 2, (1 << 15) - 6),
-        ("uint32", 4, (1 << 31) - 6),
-        ("uint64", 8, (1 << 32) - 6),
-        ("uint64", 8, (1 << 63) - 6),
-    ] {
+    let check = |dtype: &str, width: usize, base: i128| {
         let mut scores = Vec::new();
         for offset in [9, 7, 6, 1] {
             scores.extend_from_slice(&(base + offset).to_le_bytes()[..width]);
         }
-        let allow = if dtype.starts_with("uint") {
-            frame(b'i', &[2])
-        } else {
+        let allow = if dtype.contains("float") {
             wire_tensor(dtype, &[], &2_u64.to_le_bytes()[..width])
+        } else {
+            frame(b'i', &[2])
         };
         let g = topk_group(
             &[0, 1],
@@ -2704,6 +2692,43 @@ fn check_topk_native_endpoints(ordered: bool) {
             Some(expected),
             "{dtype} base {base}"
         );
+    };
+    // Small positive bit patterns count subnormal units in each format.
+    for (dtype, width) in [
+        ("float16", 2),
+        ("bfloat16", 2),
+        ("float32", 4),
+        ("float64", 8),
+    ] {
+        check(dtype, width, 0);
+    }
+
+    // Put ID 2 on each representable sign or wrap boundary. A narrower
+    // decode then reverses the ordering between IDs 2 and 3.
+    for (dtype, width) in [
+        ("int8", 1),
+        ("uint8", 1),
+        ("int16", 2),
+        ("uint16", 2),
+        ("int32", 4),
+        ("uint32", 4),
+        ("int64", 8),
+        ("uint64", 8),
+    ] {
+        let signed = dtype.starts_with("int");
+        let value_bits = width * 8 - usize::from(signed);
+        if signed {
+            check(dtype, width, -6); // Cross zero to detect unsigned decoding.
+        }
+        for bit in [7, 8, 15, 16, 31, 32, 63] {
+            if bit < value_bits {
+                let boundary = 1_i128 << bit;
+                check(dtype, width, boundary - 6);
+                if signed {
+                    check(dtype, width, -boundary - 6);
+                }
+            }
+        }
     }
 }
 
@@ -2721,14 +2746,69 @@ fn ordered_topk_preserves_native_interval_endpoints() {
 fn ordered_topk_tie_updates_the_floor_id() {
     // ID 0 wins a tie with excluded ID 2 and takes its place as the
     // lower bound. ID 1 would beat ID 2 on a tie, but loses to ID 0.
-    let g = topk_group(
-        &[0, 1],
-        &[1, 0],
-        2,
-        true,
-        wire_tensor("uint8", &[1, 5], &[0; 5]),
+    for allow in [
         frame(b'i', &[0]),
-    );
-    assert_eq!(g[0].view().reason(), "Discrete");
-    assert_position(g[0].view(), Some(0));
+        wire_tensor("uint8", &[5], &[1, 0, 0, 0, 0]),
+    ] {
+        let g = topk_group(
+            &[0, 1],
+            &[1, 0],
+            2,
+            true,
+            wire_tensor("uint8", &[1, 5], &[0; 5]),
+            allow,
+        );
+        assert_eq!(g[0].view().reason(), "Discrete");
+        assert_position(g[0].view(), Some(0));
+    }
+}
+
+#[test]
+fn ordered_topk_floor_ownership_across_ties() {
+    // The outsider sets the floor at 1. Vary the last selection's lower
+    // endpoint below, at and above it. The next upper endpoint ties the
+    // resulting floor. Permute all three IDs to test both tie directions.
+    for [next, last, outside] in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        for lower in 0..=2 {
+            for last_radius in [0, 1] {
+                for next_radius in [0, 1] {
+                    let mut scores = [0_u8; 4];
+                    let mut radii = [0_u8; 4];
+                    scores[outside] = 1;
+                    scores[last] = lower + last_radius;
+                    radii[last] = last_radius;
+                    scores[next] = lower.max(1) - next_radius;
+                    radii[next] = next_radius;
+                    let mut reference = [0_u8, 1, 2, 3];
+                    reference.sort_by_key(|&id| std::cmp::Reverse(scores[id as usize]));
+                    // ID 3 loses to the outsider, so even a valid tied
+                    // suffix produces a witness we can check.
+                    let ids = [3, next as u8, last as u8];
+                    let expected = first_infeasible(&ids, true, &scores, &radii).unwrap();
+                    let g = topk_group(
+                        &reference[..3],
+                        &ids,
+                        3,
+                        true,
+                        wire_tensor("uint8", &[1, 4], &scores),
+                        wire_tensor("uint8", &[4], &radii),
+                    );
+                    let view = g[0].view();
+                    assert_eq!(view.reason(), "Discrete");
+                    assert_eq!(
+                        view.witness_record().unwrap().output_index,
+                        Some(expected),
+                        "ids {ids:?}, scores {scores:?}, radii {radii:?}"
+                    );
+                }
+            }
+        }
+    }
 }
