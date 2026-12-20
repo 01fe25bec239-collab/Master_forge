@@ -1403,3 +1403,100 @@ fn replay_bound_warning_survives_schedule_only_delivery() {
     );
     assert_eq!(g[0].view().witness(), None);
 }
+
+#[test]
+fn scan_scalar_population_requires_finite_values() {
+    let mut w = scan();
+    w.population.insert("decay".into(), Population::Number(0.8));
+    assert!(scope_check(&w, Oracle::Magnitude).is_ok());
+    for dist in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        w.population.insert("dist".into(), Population::Number(dist));
+        assert!(scope_check(&w, Oracle::Magnitude).is_err());
+    }
+}
+
+#[test]
+fn selection_preserves_discrete_coverage() {
+    let p = Policy::new(
+        "mixed",
+        1,
+        vec![target("b"), Output::Discrete(discrete("tokens", "exact"))],
+    )
+    .unwrap();
+    let x = [obs("b", 1.), token(1)];
+    let g = check(&x, &x, &p, &work(), &ctx()).unwrap();
+    assert_eq!(consume(&g, g.required()).status(), "Pass");
+    let partial = g.required().select(&[("b", "AccuracyTarget")]).unwrap();
+    assert_eq!(consume(&g[..1], &partial).status(), "Unknown");
+}
+
+#[test]
+fn zero_numerator_still_requires_a_positive_denominator() {
+    for q in [-3, -1, 0, 1] {
+        let c = continuous(vec![Check::rational_accuracy_target(
+            Metric::AbsoluteL2,
+            0,
+            q,
+            "units",
+        )]);
+        let g = one(c, 1., 1., Evidence::new(run(), "a"));
+        if q <= 0 {
+            assert_eq!(g[0].view().reason(), "InvalidPolicy");
+        } else {
+            assert_eq!(consume(&g, g.required()).status(), "Pass");
+        }
+    }
+}
+
+#[test]
+fn discrete_witness_identifies_the_replayed_snapshot() {
+    let p = Policy::new(
+        "mixed",
+        1,
+        vec![target("b"), Output::Discrete(discrete("tokens", "exact"))],
+    )
+    .unwrap();
+    for value in [0, 2, 1 << 53] {
+        let g = check(
+            &[obs("b", 1.), token(1)],
+            &[obs("b", 1.), token(value)],
+            &p,
+            &work(),
+            &ctx(),
+        )
+        .unwrap();
+        let view = g[1].view();
+        let (shared, own) = view.discrete_snapshot().unwrap();
+        let id = format!("a:{shared}:{}", own[0].1);
+        assert_eq!(view.witness(), Some(id.as_str()));
+        assert_eq!(view.witness_record().unwrap().id, id);
+    }
+}
+
+#[test]
+fn witness_keeps_declared_output_ordinal() {
+    let p = Policy::new("mixed", 1, vec![target("b"), target("a")]).unwrap();
+    let g = check(
+        &[obs("b", 1.), obs("a", 1.)],
+        &[obs("b", 1.), obs("a", f64::INFINITY)],
+        &p,
+        &work(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(g[1].view().witness_record().unwrap().output_index, 1);
+}
+
+#[test]
+fn invalid_reference_has_no_witness() {
+    for reference in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let (c, e) = with_bound(0.);
+        let g = one(c, reference, 2., e);
+        for receipt in g.iter() {
+            let view = receipt.view();
+            assert_eq!(view.reason(), "ReferenceInvalid");
+            assert!(view.witness().is_none());
+            assert!(view.witness_record().is_none());
+        }
+    }
+}
