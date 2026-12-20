@@ -226,3 +226,5 @@ pub fn inventory() -> &'static BTreeMap<&'static str, Entry> {
 
 mod design;
 pub use design::Design;
+mod cell;
+pub use cell::{Carry, Frame, Readout, trace};
