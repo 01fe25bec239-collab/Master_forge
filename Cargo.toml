@@ -23,6 +23,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+prost = "=0.14.6"
+prost-build = "=0.14.6"
+prost-types = "=0.14.6"
+prost-derive = "=0.14.6"
 mf-types = { path = "crates/mf-types" }
 mf-wire = { path = "crates/mf-wire" }
 mf-air = { path = "crates/mf-air" }

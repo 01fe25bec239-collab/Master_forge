@@ -8,3 +8,6 @@ publish.workspace = true
 
 [dependencies]
 mf-types.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+prost-derive.workspace = true

@@ -46,7 +46,7 @@ allowed = ["mf-types", "mf-air", "mf-check", "mf_verify"]
 text = "mf-types"
 members = ["mf-wire"]
 allowed = ["mf-types"]
-external = []
+external = ["prost", "prost-types", "prost-derive"]
 
 [row.mf-platform]
 text = "mf-types, mf-wire, mf-os only if required"
@@ -99,7 +99,7 @@ allowed = []
 text = "build tool, no product dependency"
 members = ["xtask"]
 allowed = []
-external = ["serde_json", "toml"]
+external = ["serde_json", "toml", "prost-build"]
 
 [licences]
 # Share-alike licences are refused anywhere in the locked graph (licence rule, point 1).

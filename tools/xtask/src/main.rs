@@ -8,6 +8,7 @@
 //! This never starts a gate, a training run or a timed test.
 
 mod edges;
+mod wire;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -16,10 +17,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = workspace_root();
     let result = match args.first().map(String::as_str) {
+        Some("wire") => wire::run(&root, args.get(1).map(String::as_str) == Some("--write"))
+            .map_err(|e| vec![e.to_string()]),
         Some("ci") => ci(&root),
         Some("edges") => edges_step(&root),
         _ => Err(vec![
-            "usage: cargo xtask ci | cargo xtask edges".to_string(),
+            "usage: cargo xtask ci | cargo xtask edges | cargo xtask wire [--write]".to_string(),
         ]),
     };
     match result {
