@@ -12,7 +12,14 @@ use std::{
     time::Instant,
 };
 
-fn load(call: &Call, a: &Assignment) -> Result<(ObjectId, Design), &'static str> {
+fn reason(e: Error) -> String {
+    match e {
+        Error::Unsupported(name) => format!("Unsupported({name})"),
+        other => other.kind().into(),
+    }
+}
+
+fn load(call: &Call, a: &Assignment) -> Result<(ObjectId, Design), String> {
     let id = ObjectId::from_bytes(call.artifact().try_into().map_err(|_| "InvalidArtifact")?);
     let entry = a
         .inputs
@@ -22,13 +29,13 @@ fn load(call: &Call, a: &Assignment) -> Result<(ObjectId, Design), &'static str>
     let path = id.to_hex();
     let info = fs::symlink_metadata(&path).map_err(|_| "MissingArtifact")?;
     if !info.is_file() || info.len() != entry.length() || info.len() > MAX_BYTES as u64 {
-        return Err("InvalidArtifact");
+        return Err("InvalidArtifact".into());
     }
     let mut bytes = vec![];
     fs::File::open(path)
         .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
         .map_err(|_| "InvalidArtifact")?;
-    Ok((id, Design::decode(&bytes, id).map_err(|e| e.kind())?))
+    Ok((id, Design::decode(&bytes, id).map_err(reason)?))
 }
 
 fn inputs(call: &Call) -> Result<BTreeMap<String, Tensor>, &'static str> {
@@ -138,7 +145,7 @@ impl<W: Write> Sender<W> {
                     }
                     match load(&c, a) {
                         Ok(pair) => loaded = Some(pair),
-                        Err(reason) => return self.finish(Outcome::Refused, reason),
+                        Err(reason) => return self.finish(Outcome::Refused, &reason),
                     }
                 }
                 CallKind::Run => {
@@ -157,7 +164,7 @@ impl<W: Write> Sender<W> {
                     };
                     let (p, slots) = match design.program(&args) {
                         Ok(v) => v,
-                        Err(e) => return self.finish(Outcome::Refused, e.kind()),
+                        Err(e) => return self.finish(Outcome::Refused, &reason(e)),
                     };
                     for repeat in 0..c.repeats() {
                         let mut result = Capture {
@@ -175,7 +182,7 @@ impl<W: Write> Sender<W> {
                             Err(Error::WrongArithmetic) => {
                                 return self.finish(Outcome::Failed, "WrongArithmetic");
                             }
-                            Err(e) => Some(format!("{e:?}")),
+                            Err(e) => Some(reason(e)),
                         };
                         match self.send(Message::Capture(result.clone())) {
                             Err(StreamError::Refused(_)) => {
@@ -223,4 +230,17 @@ fn main() -> Result<(), StreamError> {
         sequence: 1,
     }
     .serve(&mut input, &a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refusal_names_operation() {
+        assert_eq!(
+            reason(Error::Unsupported("sample".into())),
+            "Unsupported(sample)"
+        );
+        assert_eq!(reason(Error::ShapeMismatch), "ShapeMismatch");
+    }
 }

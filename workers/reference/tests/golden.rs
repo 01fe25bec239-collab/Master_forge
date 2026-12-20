@@ -185,3 +185,37 @@ fn frozen_cases() {
     }
     assert_eq!(count, 430);
 }
+
+#[test]
+fn narrow_sources_and_wide_intermediates() {
+    for kind in [F16, Bf16, F32] {
+        let t = Type::Array(kind, vec![]);
+        let mut p = Program::default();
+        let main = p.regions.entry("main".into()).or_default();
+        for (i, name) in ["x", "y"].into_iter().enumerate() {
+            let mut read = Node::new("input", i as u32);
+            read.results.push(name.into());
+            read.types.push(t.clone());
+            main.nodes.push(read);
+        }
+        let mut plus = Node::new("add", 0);
+        plus.args = names("x,y");
+        plus.results = names("z");
+        plus.types.push(t.clone());
+        main.nodes.push(plus);
+        main.returns = names("z");
+        let scalar = |x| Tensor {
+            ty: t.clone(),
+            data: [Number::Float(x)].into(),
+        };
+        assert_eq!(
+            reference(&p, &[scalar(1. + f64::EPSILON), scalar(0.)]).unwrap_err(),
+            Error::NotExact
+        );
+        let large = if kind == F16 { 2048. } else { 16777216. };
+        assert_eq!(
+            reference(&p, &[scalar(large), scalar(1.)]).unwrap().outputs[0].data[0],
+            Number::Float(large + 1.)
+        );
+    }
+}
