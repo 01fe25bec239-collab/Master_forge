@@ -114,7 +114,22 @@ impl Permit {
         let mut quota = self.quota;
         let id = c.grant.to_le_bytes();
         if let Some(parent) = self.parent {
-            let (mask,end,left,restricted)=db.query_row("SELECT rights,expiry,quota,restricted FROM permission WHERE id=? AND revoked=0 AND revision=(SELECT policy FROM writer_scope)",[parent.to_le_bytes()],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,[u8;8]>(1)?,r.get::<_,[u8;8]>(2)?,r.get::<_,bool>(3)?))).optional()?.ok_or(Error::NotFound)?;
+            let (mask, end, left, restricted) = db
+                .query_row(
+                    "SELECT rights, expiry, quota, restricted FROM permission WHERE id=? AND
+            revoked=0 AND revision=(SELECT policy FROM writer_scope)",
+                    [parent.to_le_bytes()],
+                    |r| {
+                        Ok((
+                            r.get::<_, u32>(0)?,
+                            r.get::<_, [u8; 8]>(1)?,
+                            r.get::<_, [u8; 8]>(2)?,
+                            r.get::<_, bool>(3)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or(Error::NotFound)?;
             rights &= mask & !bit(Right::PolicyAdmin);
             expiry = expiry.min(u64::from_be_bytes(end));
             quota = quota.min(u64::from_be_bytes(left));
@@ -125,7 +140,24 @@ impl Permit {
         if c.now >= expiry || rights == 0 {
             return Err(Error::NotFound);
         }
-        if db.execute("INSERT OR IGNORE INTO permission(id,actor,rights,expiry,parent,quota,restricted,revision) SELECT ?,?,?,?,?,?,?,policy FROM writer_scope WHERE policy=?",params![id,c.actor.bytes(),rights,expiry.to_be_bytes(),self.parent.map(u128::to_le_bytes),quota.to_be_bytes(),self.objects.is_some(),self.policy.revision as i64])?!=1{return Err(Error::NotFound)}
+        if db.execute(
+            "INSERT OR IGNORE INTO permission(id, actor, rights, expiry, parent, quota,
+            restricted, revision) SELECT ?, ?, ?, ?, ?, ?, ?, policy FROM writer_scope
+            WHERE policy=?",
+            params![
+                id,
+                c.actor.bytes(),
+                rights,
+                expiry.to_be_bytes(),
+                self.parent.map(u128::to_le_bytes),
+                quota.to_be_bytes(),
+                self.objects.is_some(),
+                self.policy.revision as i64
+            ],
+        )? != 1
+        {
+            return Err(Error::NotFound);
+        }
         for (object, range) in self.objects.into_iter().flatten() {
             if range.start > range.end {
                 return Err(Error::NotFound);
@@ -147,7 +179,18 @@ impl Permit {
     }
 }
 fn covers(db: &Connection, id: u128, object: ObjectId, range: &Range<u64>) -> Result<()> {
-    let ok:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM permission WHERE id=?1 AND (restricted=0 OR EXISTS(SELECT 1 FROM grant_range WHERE grant_id=?1 AND digest=?2 AND start<=?3 AND end>=?4)))",params![id.to_le_bytes(),object.as_bytes(),range.start.to_be_bytes(),range.end.to_be_bytes()],|r|r.get(0))?;
+    let ok: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM permission WHERE id=?1 AND (restricted=0 OR
+            EXISTS(SELECT 1 FROM grant_range WHERE grant_id=?1 AND digest=?2 AND start<=?3
+            AND end>=?4)))",
+        params![
+            id.to_le_bytes(),
+            object.as_bytes(),
+            range.start.to_be_bytes(),
+            range.end.to_be_bytes()
+        ],
+        |r| r.get(0),
+    )?;
     if ok { Ok(()) } else { Err(Error::NotFound) }
 }
 pub(crate) fn access(
@@ -159,7 +202,28 @@ pub(crate) fn access(
 ) -> Result<()> {
     let mut grant = Some(c.grant);
     while let Some(id) = grant {
-        let (parent,restricted,left)=db.query_row("SELECT parent,restricted,quota FROM permission WHERE id=? AND (actor=? OR ?) AND rights & ? AND expiry>? AND revoked=0 AND revision=(SELECT policy FROM writer_scope)",params![id.to_le_bytes(),c.actor.bytes(),id!=c.grant,bit(right),c.now.to_be_bytes()],|r|Ok((r.get::<_,Option<[u8;16]>>(0)?,r.get::<_,bool>(1)?,r.get::<_,[u8;8]>(2)?))).optional()?.ok_or(Error::NotFound)?;
+        let (parent, restricted, left) = db
+            .query_row(
+                "SELECT parent, restricted, quota FROM permission WHERE id=? AND (actor=? OR ?)
+            AND rights & ? AND expiry>? AND revoked=0 AND revision=(SELECT policy FROM
+            writer_scope)",
+                params![
+                    id.to_le_bytes(),
+                    c.actor.bytes(),
+                    id != c.grant,
+                    bit(right),
+                    c.now.to_be_bytes()
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<[u8; 16]>>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, [u8; 8]>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
         if let Some((object, ref bytes)) = range {
             covers(db, id, object, bytes)?;
             let remaining = u64::from_be_bytes(left)

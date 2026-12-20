@@ -18,7 +18,11 @@ CREATE TABLE dependency (
 ) STRICT;
 CREATE TABLE decision (
  seq INTEGER PRIMARY KEY, request BLOB UNIQUE NOT NULL, binding BLOB NOT NULL, action TEXT NOT NULL,
- generation INTEGER NOT NULL, digest BLOB, proposal INTEGER NOT NULL REFERENCES proposal
+ proposal INTEGER NOT NULL REFERENCES proposal
+) STRICT;
+CREATE TABLE selection (
+ request BLOB REFERENCES decision(request), cell INTEGER, generation INTEGER NOT NULL, digest BLOB NOT NULL,
+ PRIMARY KEY(request,cell)
 ) STRICT;
 CREATE TABLE delivery (
  seq INTEGER PRIMARY KEY REFERENCES decision

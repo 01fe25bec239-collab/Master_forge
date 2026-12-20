@@ -62,6 +62,12 @@ pub enum Action {
     Modify,
     Cancel,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionReceipt {
+    pub request: RequestId,
+    pub action: Action,
+    pub cells: BTreeMap<u64, Cell>,
+}
 fn current(db: &Connection, id: u64) -> Result<Cell> {
     Ok(db
         .query_row(
@@ -118,11 +124,26 @@ impl Broker {
             scope.project.raw() as i64,
             scope.incarnation as i64,
         ];
-        if create{
- let tx=store.db.transaction()?;
- if tx.execute("INSERT OR IGNORE INTO writer_scope VALUES(1,?,?,?,1,1)",ids)?!=1{return Err(Error::Conflict)}
- control.initialize(tx)?;
- }else if control.verify(&store.db).is_ok() && !store.db.query_row("SELECT EXISTS(SELECT 1 FROM writer_scope WHERE domain=? AND project=? AND incarnation=?)",ids,|r|r.get::<_,bool>(0))?{return Err(Error::NotFound)}
+        if create {
+            let tx = store.db.transaction()?;
+            if tx.execute(
+                "INSERT OR IGNORE INTO writer_scope VALUES(1,?,?,?,1,1)",
+                ids,
+            )? != 1
+            {
+                return Err(Error::Conflict);
+            }
+            control.initialize(tx)?;
+        } else if control.verify(&store.db).is_ok()
+            && !store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM writer_scope WHERE domain=? AND project=? AND
+            incarnation=?)",
+                ids,
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::NotFound);
+        }
         store.control = Some(control);
         Ok(Self {
             store,
@@ -135,7 +156,8 @@ impl Broker {
             .control
             .as_ref()
             .ok_or(Error::RecoveryOnly)?
-            .verify(&self.store.db)
+            .verify(&self.store.db)?;
+        self.store.verify_pins().map_err(|_| Error::RecoveryOnly)
     }
     pub fn position(&self) -> Option<Position> {
         self.store.control.as_ref()?.position()
@@ -154,8 +176,17 @@ impl Broker {
     pub fn revoke(&mut self, id: u128) -> Result<()> {
         self.ready()?;
         let tx = self.store.db.transaction()?;
-        tx.execute("WITH RECURSIVE withdrawn(id) AS (SELECT ? UNION SELECT p.id FROM permission p JOIN withdrawn w ON p.parent=w.id) UPDATE permission SET revoked=1 WHERE id IN withdrawn",[id.to_le_bytes()])?;
-        tx.execute("UPDATE proposal SET status='Cancelled' WHERE status='Pending' AND grant_id IN (SELECT id FROM permission WHERE revoked=1)",[])?;
+        tx.execute(
+            "WITH RECURSIVE withdrawn(id) AS (SELECT ? UNION SELECT p.id FROM permission p
+            JOIN withdrawn w ON p.parent=w.id) UPDATE permission SET revoked=1 WHERE id IN
+            withdrawn",
+            [id.to_le_bytes()],
+        )?;
+        tx.execute(
+            "UPDATE proposal SET status='Cancelled' WHERE status='Pending' AND grant_id IN
+            (SELECT id FROM permission WHERE revoked=1)",
+            [],
+        )?;
         self.store
             .control
             .as_ref()
@@ -168,7 +199,6 @@ impl Broker {
         let db = &self.store.db;
         check(db, c, Right::WriteNew)?;
         check(db, c, Right::Read)?;
-        validate(db, p, c)?;
         let mut hash = blake3::Hasher::new();
         for n in [
             self.scope.domain.raw(),
@@ -182,22 +212,43 @@ impl Broker {
             hash.update(&n.to_le_bytes());
         }
         hash.update(&c.actor.bytes()).update(&c.grant.to_le_bytes());
-        let mut objects = vec![self.store.stage(&p.evidence)?];
-        hash.update(objects[0].id().as_bytes());
+        hash.update(mf_types::ObjectType::BLOB.id_of(&p.evidence).as_bytes());
         for (&id, (expected, data)) in &p.cells {
-            let object = self.store.stage(data)?;
+            let object = mf_types::ObjectType::BLOB.id_of(data);
             hash.update(&id.to_le_bytes())
                 .update(&expected.generation.to_le_bytes())
+                .update(&[u8::from(expected.object.is_some())])
                 .update(
                     expected
                         .object
                         .unwrap_or(ObjectId::from_bytes([0; 32]))
                         .as_bytes(),
                 )
-                .update(object.id().as_bytes());
-            objects.push(object);
+                .update(object.as_bytes());
         }
         let binding = *hash.finalize().as_bytes();
+        if let Some(stored) = db
+            .query_row(
+                "SELECT binding FROM proposal WHERE id=?",
+                [p.id as i64],
+                |r| r.get::<_, [u8; 32]>(0),
+            )
+            .optional()?
+        {
+            if stored != binding {
+                return Err(Error::Conflict);
+            }
+            return Ok(Review {
+                proposal: p.clone(),
+                binding,
+            });
+        }
+        validate(db, p, c)?;
+        let mut objects = vec![self.store.stage(&p.evidence)?];
+        for (_, data) in p.cells.values() {
+            objects.push(self.store.stage(data)?);
+        }
+
         let tx = self.store.db.transaction()?;
         check(&tx, c, Right::WriteNew)?;
         validate(&tx, p, c)?;
@@ -238,7 +289,7 @@ impl Broker {
         request: RequestId,
         review: &Review,
         action: Action,
-    ) -> Result<Cell> {
+    ) -> Result<DecisionReceipt> {
         self.ready()?;
         let p = &review.proposal;
         let right = if action == Action::Cancel {
@@ -265,21 +316,25 @@ impl Broker {
             )
             .optional()?
             .ok_or(Error::NotFound)?;
-        if let Some((binding, prior, receipt)) = tx
+        let mut receipt = DecisionReceipt {
+            request,
+            action,
+            cells: BTreeMap::new(),
+        };
+        if let Some((binding, prior)) = tx
             .query_row(
-                "SELECT generation,digest,binding,action FROM decision WHERE request=?",
+                "SELECT binding, action FROM decision WHERE request=?",
                 [req],
-                |r| {
-                    Ok((
-                        r.get::<_, [u8; 32]>(2)?,
-                        r.get::<_, String>(3)?,
-                        read_cell(r)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
         {
             return if prior == action_name && binding == review.binding {
+                let mut stmt =
+                    tx.prepare("SELECT generation,digest,cell FROM selection WHERE request=?")?;
+                receipt.cells = stmt
+                    .query_map([req], |r| Ok((r.get::<_, i64>(2)? as u64, read_cell(r)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
                 Ok(receipt)
             } else {
                 Err(Error::Conflict)
@@ -293,7 +348,11 @@ impl Broker {
             "UPDATE proposal SET status=? WHERE id=?",
             params![action_name, p.id as i64],
         )?;
-        let mut receipt = Cell::default();
+        tx.execute(
+            "INSERT INTO decision(request,binding,action,proposal) VALUES(?,?,?,?)",
+            params![req, review.binding, action_name, p.id as i64],
+        )?;
+        tx.execute("INSERT INTO delivery VALUES(last_insert_rowid())", [])?;
         if action == Action::Accept {
             for (&id, (prior, data)) in &p.cells {
                 let object = mf_types::ObjectType::BLOB.id_of(data);
@@ -306,16 +365,32 @@ impl Broker {
                     "INSERT OR REPLACE INTO cell VALUES(?,?,?)",
                     params![id as i64, generation as i64, object.as_bytes()],
                 )?;
-                if tx.execute("INSERT INTO pin(domain,digest) SELECT domain,digest FROM object WHERE domain=? AND digest=?",params![self.scope.domain.raw() as i64,object.as_bytes()])?!=1{return Err(Error::Conflict)}
-                tx.execute("UPDATE proposal SET status='Cancelled' WHERE status='Pending' AND id IN (SELECT proposal FROM dependency WHERE cell=?)",[id as i64])?;
-                receipt = Cell {
-                    generation,
-                    object: Some(object),
-                };
+                if tx.execute(
+                    "INSERT INTO pin(domain, digest) SELECT domain, digest FROM object WHERE
+            domain=? AND digest=?",
+                    params![self.scope.domain.raw() as i64, object.as_bytes()],
+                )? != 1
+                {
+                    return Err(Error::Conflict);
+                }
+                tx.execute(
+                    "UPDATE proposal SET status='Cancelled' WHERE status='Pending' AND id IN
+            (SELECT proposal FROM dependency WHERE cell=?)",
+                    [id as i64],
+                )?;
+                tx.execute(
+                    "INSERT INTO selection VALUES(?,?,?,?)",
+                    params![req, id as i64, generation as i64, object.as_bytes()],
+                )?;
+                receipt.cells.insert(
+                    id,
+                    Cell {
+                        generation,
+                        object: Some(object),
+                    },
+                );
             }
         }
-        tx.execute("INSERT INTO decision(request,binding,action,generation,digest,proposal) VALUES(?,?,?,?,?,?)",params![req,review.binding,action_name,receipt.generation as i64,receipt.object.map(|o|*o.as_bytes()),p.id as i64])?;
-        tx.execute("INSERT INTO delivery VALUES(last_insert_rowid())", [])?;
         self.store
             .control
             .as_ref()
@@ -350,3 +425,55 @@ impl Broker {
 mod budget;
 pub use budget::{Holds, Occupancy};
 mod publication;
+impl Broker {
+    /// A dispatch decision is not transferable. Every effect checks again.
+    pub fn authorize(&self, c: Call, intent: Right) -> Result<()> {
+        self.ready()?;
+        self.logged(c, intent.as_str_name(), check(&self.store.db, c, intent))
+    }
+    pub fn expire_reviews(&mut self, now: u64) -> Result<()> {
+        self.ready()?;
+        let tx = self.store.db.transaction()?;
+        tx.execute(
+            "UPDATE proposal SET status='Expired' WHERE status='Pending' AND deadline<=?",
+            [now.to_be_bytes()],
+        )?;
+        self.store
+            .control
+            .as_ref()
+            .ok_or(Error::RecoveryOnly)?
+            .commit(tx, &now.to_le_bytes())
+    }
+    pub fn advance_evidence(&mut self, c: Call, next: u64) -> Result<()> {
+        self.write(c, Right::Promote, b"evidence", |db| {
+            if db.execute(
+                "UPDATE writer_scope SET evidence=?1 WHERE evidence<?1",
+                [next as i64],
+            )? != 1
+            {
+                return Err(Error::Conflict);
+            }
+            db.execute(
+                "UPDATE proposal SET status='Cancelled' WHERE status='Pending'",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+    pub fn advance_policy(&mut self, c: Call, next: u64) -> Result<()> {
+        self.write(c, Right::PolicyAdmin, b"policy", |db| {
+            if db.execute(
+                "UPDATE writer_scope SET policy=?1 WHERE policy<?1",
+                [next as i64],
+            )? != 1
+            {
+                return Err(Error::Conflict);
+            }
+            db.execute(
+                "UPDATE proposal SET status='Cancelled' WHERE status='Pending'",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+}

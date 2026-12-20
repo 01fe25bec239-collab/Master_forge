@@ -23,7 +23,10 @@ fn save(db: &Connection, kind: &str, owner: i64, values: &Amounts) -> Result<()>
 }
 impl Ledger {
     pub(crate) fn save(&self, db: &Connection) -> Result<()> {
-        db.execute_batch("DELETE FROM ledger_node;DELETE FROM ledger_op;DELETE FROM ledger_post;DELETE FROM ledger_amount;")?;
+        db.execute_batch(
+            "DELETE FROM ledger_node;DELETE FROM ledger_op;DELETE FROM ledger_post;DELETE
+            FROM ledger_amount;",
+        )?;
         for (ordinal, &n) in self.order.iter().enumerate() {
             let node = &self.nodes[&n];
             let s = &node.state;
@@ -81,8 +84,9 @@ impl Ledger {
             order: vec![],
             now: 0,
         };
-        let mut stmt =
-            db.prepare("SELECT node,parent,phase,stopped,clock FROM ledger_node ORDER BY ordinal")?;
+        let mut stmt = db.prepare(
+            "SELECT node, parent, phase, stopped, clock FROM ledger_node ORDER BY ordinal",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let id = r.get::<_, i64>(0)?;
@@ -98,7 +102,10 @@ impl Ledger {
             };
             node.state.stopped = r.get(3)?;
             ledger.now = r.get::<_, i64>(4)? as u64;
-            let mut stmt=db.prepare("SELECT rowid,lease,generation,operation,attempt,deadline,covered,status,disputed,watermark FROM ledger_op WHERE node=? ORDER BY waiting")?;
+            let mut stmt = db.prepare(
+                "SELECT rowid, lease, generation, operation, attempt, deadline, covered,
+            status, disputed, watermark FROM ledger_op WHERE node=? ORDER BY waiting",
+            )?;
             let mut ops = stmt.query([id])?;
             while let Some(o) = ops.next()? {
                 let owner = o.get::<_, i64>(0)?;
@@ -138,7 +145,10 @@ impl Ledger {
                     dispute: o.get(8)?,
                     close: o.get::<_, Option<i64>>(9)?.map(|v| v as u64),
                 };
-                let mut stmt=db.prepare("SELECT rowid,measurement,sequence,final,reconciled FROM ledger_post WHERE op=?")?;
+                let mut stmt = db.prepare(
+                    "SELECT rowid, measurement, sequence, final, reconciled FROM ledger_post WHERE
+            op=?",
+                )?;
                 let mut posts = stmt.query([owner])?;
                 while let Some(p) = posts.next()? {
                     let measurement = p.get::<_, i64>(1)? as u64;

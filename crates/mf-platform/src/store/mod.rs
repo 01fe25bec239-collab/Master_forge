@@ -175,3 +175,19 @@ impl Store {
         Ok(bytes)
     }
 }
+impl Store {
+    pub(crate) fn verify_pins(&self) -> Result<()> {
+        let mut stmt=self.db.prepare("SELECT DISTINCT digest,kind,bytes FROM pin JOIN object USING(domain,digest) WHERE domain=?").map_err(catalog::sql)?;
+        let mut rows = stmt.query([self.domain()]).map_err(catalog::sql)?;
+        while let Some(row) = rows.next().map_err(catalog::sql)? {
+            let id = ObjectId::from_bytes(row.get(0).map_err(catalog::sql)?);
+            let kind: String = row.get(1).map_err(catalog::sql)?;
+            let length = Bytes::new(row.get::<_, i64>(2).map_err(catalog::sql)? as u64);
+            self.files.verified(VerifiedObject {
+                domain: self.files.domain,
+                spec: ObjectSpec::new(&kind, length, id)?,
+            })?;
+        }
+        Ok(())
+    }
+}

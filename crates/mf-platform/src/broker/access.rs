@@ -12,7 +12,8 @@ impl Broker {
         self.ready()?;
         let tx = self.store.db.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO access_log(actor,grant_id,at_ms,operation,allowed) VALUES(?,?,?,?,?)",
+            "INSERT INTO access_log(actor, grant_id, at_ms, operation, allowed) VALUES(?,
+            ?, ?, ?, ?)",
             params![
                 c.actor.bytes(),
                 c.grant.to_le_bytes(),

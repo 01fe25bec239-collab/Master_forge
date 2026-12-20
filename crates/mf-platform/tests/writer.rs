@@ -95,11 +95,14 @@ fn one_effect() {
     let review = b.review(call(), &p).unwrap();
     let id = RequestId::from_raw(1);
     let result = b.decide(call(), id, &review, Action::Accept).unwrap();
-    assert_eq!(result.generation, 1);
-    assert_eq!(result.object, Some(ObjectType::BLOB.id_of(&[42])));
+    assert_eq!(result.cells[&1].generation, 1);
+    assert_eq!(result.cells[&1].object, Some(ObjectType::BLOB.id_of(&[42])));
     drop(b);
     let mut b = d.open();
-    assert_eq!(b.decide(call(), id, &review, Action::Accept), Ok(result));
+    assert_eq!(
+        b.decide(call(), id, &review, Action::Accept),
+        Ok(result.clone())
+    );
     assert_eq!(
         b.decide(call(), id, &review, Action::Reject),
         Err(Error::Conflict)
@@ -108,7 +111,7 @@ fn one_effect() {
         b.decide(call(), RequestId::from_raw(2), &review, Action::Accept),
         Err(Error::Conflict)
     );
-    assert_eq!(b.cell(call(), 1), Ok(result));
+    assert_eq!(b.cell(call(), 1), Ok(result.cells[&1]));
 }
 
 #[test]
@@ -117,7 +120,7 @@ fn withdraw_before_effect_and_replay() {
     let c = call();
     let a = b.review(c, &proposal(1, Cell::default(), 1)).unwrap();
     let first = RequestId::from_raw(1);
-    let prior = b.decide(c, first, &a, Action::Accept).unwrap();
+    let prior = b.decide(c, first, &a, Action::Accept).unwrap().cells[&1];
     let p = b.review(c, &proposal(2, prior, 2)).unwrap();
     let id = RequestId::from_raw(2);
     assert_eq!(
@@ -199,6 +202,7 @@ fn filtered_access() {
     let id = b
         .decide(c, RequestId::from_raw(1), &r, Action::Accept)
         .unwrap()
+        .cells[&1]
         .object
         .unwrap();
     let full = b.list(c).unwrap();
@@ -260,7 +264,8 @@ fn invalidation_preserves_running_pin() {
     let p = b.review(c, &proposal(1, Cell::default(), 4)).unwrap();
     let head = b
         .decide(c, RequestId::from_raw(1), &p, Action::Accept)
-        .unwrap();
+        .unwrap()
+        .cells[&1];
     let pin = b.pin_campaign(c, 11, 1, head).unwrap();
     assert_eq!(b.start_under(c, 11, 21), Ok(pin.clone()));
     b.invalidate(c, 11).unwrap();
@@ -449,5 +454,386 @@ fn latest_only() {
     assert_eq!(
         b.publish(c, 5, k, RequestId::from_raw(42), b"x"),
         Err(Error::Conflict)
+    );
+}
+#[test]
+fn stale_approval_and_old_generation() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let mut head = Cell::default();
+    let mut old = Cell::default();
+    for (id, value) in [(1, 1), (2, 2), (3, 1)] {
+        let p = b.review(c, &proposal(id, head, value)).unwrap();
+        head = b
+            .decide(c, RequestId::from_raw(id.into()), &p, Action::Accept)
+            .unwrap()
+            .cells[&1];
+        if id == 1 {
+            old = head;
+        }
+    }
+    assert_eq!(old.object, head.object);
+    assert!(matches!(
+        b.review(c, &proposal(4, old, 3)),
+        Err(Error::Conflict)
+    ));
+    let p = proposal(4, head, 3);
+    let review = b.review(c, &p).unwrap();
+    b.advance_evidence(c, 2).unwrap();
+    assert_eq!(
+        b.decide(c, RequestId::from_raw(4), &review, Action::Accept),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn no_control_inside_backups() {
+    use std::os::unix::fs::symlink;
+    for name in ["catalog", "backup", "project"] {
+        let d = Dir::new();
+        fs::remove_dir(d.0.join("control")).unwrap();
+        symlink(d.0.join(name), d.0.join("control")).unwrap();
+        assert!(matches!(d.connect(true), Err(Error::RecoveryOnly)));
+    }
+}
+#[test]
+fn changed_identity_and_each_right() {
+    let (d, mut b) = setup();
+    let c = call();
+    let mut wrong = c;
+    wrong.actor.recipient += 1;
+    assert_eq!(b.list(wrong), Err(Error::NotFound));
+    let rights = [
+        Right::Read,
+        Right::Execute,
+        Right::WriteNew,
+        Right::Transfer,
+        Right::Share,
+        Right::Provision,
+        Right::Promote,
+        Right::Cancel,
+        Right::PolicyAdmin,
+    ];
+    for (i, &right) in rights.iter().enumerate() {
+        let child = Call {
+            grant: 100 + i as u128,
+            ..c
+        };
+        b.grant(child, permit(&[right])).unwrap();
+        for &required in &rights {
+            assert_eq!(b.authorize(child, required).is_ok(), required == right)
+        }
+    }
+    drop(b);
+    drop(d);
+}
+#[test]
+fn orders_and_retransmission() {
+    let mut schedules = 0;
+    for seed in [13, 29, 43] {
+        for opponent in ["reject", "modify", "cancel", "revoke", "expire", "edit"] {
+            for first in [true, false] {
+                for cut in 0..4 {
+                    let (d, mut b) = setup();
+                    let c = call();
+                    let observer = Call { grant: 8, ..c };
+                    b.grant(observer, permit(&[Right::Read])).unwrap();
+                    let a = b.review(c, &proposal(1, Cell::default(), seed)).unwrap();
+                    let other = b
+                        .review(c, &proposal(2, Cell::default(), seed + 1))
+                        .unwrap();
+                    let db = d.0.join("catalog/catalog.sqlite");
+                    drop(b);
+                    let before = fs::read(&db).unwrap();
+                    let mut b = d.open();
+                    for (i, accept) in [first, !first].into_iter().enumerate() {
+                        if cut == i * 2 {
+                            drop(b);
+                            b = d.open();
+                        }
+                        let id = RequestId::from_raw(1 + i as u128);
+                        if accept {
+                            let result = b.decide(c, id, &a, Action::Accept);
+                            assert_eq!(result.is_ok(), first, "{seed} {opponent} {first} {cut}");
+                            if cut == i * 2 + 1 {
+                                drop(b);
+                                b = d.open();
+                            }
+                            assert_eq!(b.decide(c, id, &a, Action::Accept), result);
+                        } else {
+                            match opponent {
+                                "revoke" => b.revoke(c.grant).unwrap(),
+                                "expire" => b.expire_reviews(90).unwrap(),
+                                _ => {
+                                    let (review, action) = match opponent {
+                                        "reject" => (&a, Action::Reject),
+                                        "modify" => (&a, Action::Modify),
+                                        "cancel" => (&a, Action::Cancel),
+                                        "edit" => (&other, Action::Accept),
+                                        _ => unreachable!(),
+                                    };
+                                    let result = b.decide(c, id, review, action);
+                                    assert_eq!(result.is_ok(), !first);
+                                    if cut == i * 2 + 1 {
+                                        drop(b);
+                                        b = d.open();
+                                    }
+                                    assert_eq!(b.decide(c, id, review, action), result);
+                                }
+                            }
+                            if matches!(opponent, "revoke" | "expire") && cut == i * 2 + 1 {
+                                drop(b);
+                                b = d.open();
+                            }
+                        }
+                    }
+                    let final_head = b.cell(observer, 1).unwrap();
+                    let expected = if first {
+                        Some(seed)
+                    } else if opponent == "edit" {
+                        Some(seed + 1)
+                    } else {
+                        None
+                    };
+                    assert_eq!(final_head.generation, u64::from(expected.is_some()));
+                    assert_eq!(
+                        final_head.object,
+                        expected.map(|value| ObjectType::BLOB.id_of(&[value]))
+                    );
+                    drop(b);
+                    let after = fs::read(&db).unwrap();
+                    fs::write(&db, before).unwrap();
+                    assert_eq!(d.open().cell(observer, 1), Err(Error::RecoveryOnly));
+                    fs::write(&db, after).unwrap();
+                    let mut b = d.open();
+                    assert_eq!(b.cell(observer, 1), Ok(final_head));
+                    let replay = b.decide(
+                        c,
+                        RequestId::from_raw(if first { 1 } else { 2 }),
+                        &a,
+                        Action::Accept,
+                    );
+                    assert_eq!(replay.is_ok(), first && opponent != "revoke");
+                    schedules += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(schedules, 144);
+}
+
+#[test]
+fn reinitialize_same_scope() {
+    let (d, b) = setup();
+    let pos = b.position();
+    drop(b);
+    assert!(matches!(d.connect(true), Err(Error::Conflict)));
+    assert_eq!(d.open().position(), pos);
+}
+#[test]
+fn direct_and_cached_after_withdrawal() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let p = b.review(c, &proposal(1, Cell::default(), 9)).unwrap();
+    let id = b
+        .decide(c, RequestId::from_raw(1), &p, Action::Accept)
+        .unwrap()
+        .cells[&1]
+        .object
+        .unwrap();
+    let other = Call { grant: 10, ..c };
+    let mut grant = permit(&[Right::Read]);
+    grant.objects = Some([(id, 0..1)].into());
+    b.grant(other, grant).unwrap();
+    assert_eq!(b.read(other, id, 0..1), Ok(vec![9]));
+    b.revoke(other.grant).unwrap();
+    assert_eq!(b.read(other, id, 0..1), Err(Error::NotFound));
+    assert_eq!(b.read(other, id, 0..0), Err(Error::NotFound));
+}
+#[test]
+fn pending_grant_fence() {
+    let (d, mut b) = running();
+    let c = call();
+    let child = Call { grant: 14, ..c };
+    let mut grant = permit(&[Right::Execute]);
+    grant.parent = Some(c.grant);
+    b.grant(child, grant).unwrap();
+    let k = Key {
+        attempt: 42,
+        ..key()
+    };
+    let request = Request {
+        key: k,
+        deadline: 60,
+        covered_by: None,
+        upper: [(Meter::Money, 5)].into(),
+    };
+    assert_eq!(
+        b.reserve(child, 0, request.clone(), Occupancy::default()),
+        Ok(Answer::Waits)
+    );
+    assert_eq!(
+        b.reserve(child, 0, request, Occupancy::default()),
+        Ok(Answer::Waits)
+    );
+    b.revoke(child.grant).unwrap();
+    drop(b);
+    let mut b = d.open();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let state = b.budget_state(c, 0).unwrap();
+    assert_eq!(state.ops[&k], Answer::Refused);
+    assert_eq!(state.meters[&Meter::Fuel].spent, 1);
+}
+#[test]
+fn new_bill_does_not_mask_a_dispute() {
+    let (_d, mut b) = running();
+    let c = call();
+    let k = key();
+    b.submit(c, 5, k).unwrap();
+    b.ack_quiesced(c, capture(b"x")).unwrap();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let post = mf_platform::ledger::Posting {
+        measurement: 9,
+        sequence: 2,
+        delta: [(Meter::Money, 2)].into(),
+        final_packet: false,
+        reconciled: false,
+        unit_version: 1,
+        scale: 1,
+    };
+    assert_eq!(b.settle(c, k, post), Ok(Answer::SettlementConflict));
+    assert_eq!(
+        b.publish(c, 5, k, RequestId::from_raw(1), b"x"),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn deadline_fences_dispatch() {
+    let (_d, mut b) = running();
+    assert_eq!(
+        b.submit(Call { now: 80, ..call() }, 3, key()),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn approval_needs_pinned_bytes() {
+    let (d, mut b) = setup();
+    let p = proposal(3, Cell::default(), 5);
+    let c = call();
+    let review = b.review(c, &p).unwrap();
+    let digest = ObjectType::BLOB.id_of(&p.evidence).to_hex();
+    let path =
+        d.0.join("catalog/domains/1/b3-v1/objects")
+            .join(&digest[..2])
+            .join(&digest);
+    fs::remove_file(path).unwrap();
+    assert!(
+        b.decide(c, RequestId::from_raw(3), &review, Action::Accept)
+            .is_err()
+    );
+}
+
+#[test]
+fn all_cells_recovered_by_request() {
+    let (d, mut b) = setup();
+    let mut p = proposal(1, Cell::default(), 42);
+    p.cells.insert(91, (Cell::default(), vec![3]));
+    let original = b.review(call(), &p).unwrap();
+    let id = RequestId::from_raw(12);
+    let receipt = b.decide(call(), id, &original, Action::Accept).unwrap();
+    drop(original);
+    drop(b);
+    let mut b = d.open();
+    let again = b.review(call(), &p).unwrap();
+    assert_eq!(receipt.cells[&91], b.cell(call(), 91).unwrap());
+    assert_eq!(receipt.cells[&1], b.cell(call(), 1).unwrap());
+    assert_eq!(
+        receipt,
+        b.decide(call(), id, &again, Action::Accept).unwrap()
+    );
+    p.evidence.push(42);
+    assert!(matches!(b.review(call(), &p), Err(Error::Conflict)));
+}
+
+#[test]
+fn stale_and_forked_files() {
+    let (d, mut b) = setup();
+    let file = fs::read_dir(d.0.join("control"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old = fs::read(&file).unwrap();
+    let tip = b.position();
+    b.revoke(7).unwrap();
+    drop(b);
+    fs::write(&file, old).unwrap();
+    let b = d.open();
+    assert_eq!(b.position(), tip);
+    assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+    drop(b);
+    let (other, mut second) = setup();
+    second
+        .grant(
+            Call {
+                grant: 10,
+                ..call()
+            },
+            permit(&[Right::Read]),
+        )
+        .unwrap();
+    drop(second);
+    let fork = fs::read_dir(other.0.join("control"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::copy(fork, file).unwrap();
+    assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+}
+#[test]
+fn pre_effect_policy_and_epoch() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let admin = Call { grant: 18, ..c };
+    b.grant(admin, permit(&[Right::PolicyAdmin])).unwrap();
+    let r = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+    b.advance_policy(admin, 2).unwrap();
+    assert_eq!(
+        b.decide(c, RequestId::from_raw(1), &r, Action::Accept),
+        Err(Error::NotFound)
+    );
+    assert_eq!(b.list(c), Err(Error::NotFound));
+}
+#[test]
+fn stopped_lease_stays_fenced() {
+    let (d, mut b) = running();
+    let c = call();
+    let k = key();
+    b.stop(c, 0).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.submit(c, 1, k), Err(Error::Conflict));
+    assert_eq!(b.resolve(c, k).unwrap().money, 8);
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    assert!(b.resolve(c, k).unwrap().stopped);
+    assert_eq!(b.resolve(c, k).unwrap().occupancy.plain, 200);
+}
+#[test]
+fn changed_epoch_is_a_request_conflict() {
+    let (_d, mut b) = running();
+    let r = Request {
+        key: Key {
+            generation: 4,
+            ..key()
+        },
+        upper: budget(8),
+        deadline: 80,
+        covered_by: None,
+    };
+    assert_eq!(
+        b.reserve(call(), 0, r, Occupancy::default()),
+        Ok(Answer::OpConflict)
     );
 }

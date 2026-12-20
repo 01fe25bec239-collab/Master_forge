@@ -649,3 +649,16 @@ impl Ledger {
         self.release(n, k, seq)
     }
 }
+impl Ledger {
+    pub(crate) fn disputed(&self, n: u64, k: Key) -> bool {
+        self.nodes[&n].records[&k].dispute
+    }
+    pub(crate) fn can_issue(&self, n: u64, k: Key) -> bool {
+        self.live(n) && self.nodes[&n].records[&k].request.deadline > self.now
+    }
+}
+impl Ledger {
+    pub(crate) fn stopped(&self, node: u64) -> bool {
+        self.path(node).any(|id| self.nodes[&id].state.stopped)
+    }
+}

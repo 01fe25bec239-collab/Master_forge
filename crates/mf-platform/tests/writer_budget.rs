@@ -128,3 +128,43 @@ fn two_waiters() {
         assert_eq!(l.balance(0, Money).exposure(), 8);
     }
 }
+#[test]
+fn pending_deadline_and_nonrefundable_fuel() {
+    let mut l = blocked();
+    assert_eq!(l.admit_op(0, req(1, 4)), Waits);
+    assert_eq!(l.admit_op(0, req(1, 1)), OpConflict);
+    l.advance(100);
+    assert_eq!(l.close(1), Closed);
+    assert_eq!(l.admit(0, key(1)), DeadlinePassed);
+    let mut l = ledger();
+    let mut r = req(1, 0);
+    r.upper.insert(Fuel, 8);
+    assert_eq!(l.admit_op(0, r), Admitted);
+    let mut r = req(2, 0);
+    r.upper.insert(Fuel, 3);
+    assert_eq!(l.admit_op(0, r), Stopped);
+    assert_eq!(l.admit_op(0, req(2, 0)), OpConflict);
+    assert_eq!(l.balance(0, Fuel).spent, 8);
+}
+#[test]
+fn posting_units_and_large_totals() {
+    let mut l = ledger();
+    assert_eq!(l.admit_op(0, req(1, 6)), Admitted);
+    assert_eq!(
+        l.settle(
+            0,
+            key(1),
+            Posting {
+                scale: 0,
+                ..post(1, 2)
+            }
+        ),
+        Invalid
+    );
+    assert_eq!(l.balance(0, Money).reserved, 6);
+    for n in 1..=2 {
+        assert_eq!(l.settle(0, key(1), post(n, u64::MAX)), Posted);
+    }
+    assert_eq!(l.balance(0, Money).spent, 2 * u128::from(u64::MAX));
+    assert!(l.state(0).unwrap().frozen);
+}

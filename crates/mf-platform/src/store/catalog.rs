@@ -238,12 +238,20 @@ impl Store {
             .insert(files.domain, local)
             .is_some_and(|q| q != local);
         migration::upgrade(&mut db, &path, &quotas, conflict, managed)?;
-        commit::write(
-            &db,
-            "domain",
-            "INSERT INTO domain(id,scope,owner,quota_bytes) VALUES(?,'private','local',?) ON CONFLICT(id) DO UPDATE SET quota_bytes=excluded.quota_bytes WHERE quota_bytes<>excluded.quota_bytes",
-            [files.domain.raw() as i64, config.quota],
-        )?;
+        if !managed
+            || !db
+                .query_row("SELECT EXISTS(SELECT 1 FROM writer_scope)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .map_err(sql)?
+        {
+            commit::write(
+                &db,
+                "domain",
+                "INSERT INTO domain(id,scope,owner,quota_bytes) VALUES(?,'private','local',?) ON CONFLICT(id) DO UPDATE SET quota_bytes=excluded.quota_bytes WHERE quota_bytes<>excluded.quota_bytes",
+                [files.domain.raw() as i64, config.quota],
+            )?;
+        }
         Ok(Self {
             db,
             control: None,

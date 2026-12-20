@@ -40,7 +40,10 @@ fn part(h: &mut blake3::Hasher, bytes: &[u8]) {
 }
 fn snapshot(db: &Connection) -> Result<Digest> {
     let mut h = blake3::Hasher::new();
-    let mut tables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name!='prefix' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
+    let mut tables = db.prepare(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name!='prefix' AND name
+            NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
     for table in tables.query_map([], |r| r.get::<_, String>(0))? {
         let name = table?;
         h.update(b"T");
@@ -240,4 +243,53 @@ impl Control {
         self.blocked.set(false);
         Ok(())
     }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn unresolved_before_and_after_local_commit() {
+    let root = std::env::temp_dir().join(format!("mf-prefix-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for committed in [false, true] {
+        let file = root.join(format!("position-{committed}"));
+        let catalog = root.join(format!("catalog-{committed}"));
+        let open = || Control {
+            path: file.clone(),
+            key: [23; 32],
+            identity: [31; 32],
+            confirmed: Slot::new(None),
+            blocked: Slot::new(false),
+        };
+        let mut db = Connection::open(&catalog).unwrap();
+        db.execute_batch("CREATE TABLE prefix(seq INTEGER PRIMARY KEY,command BLOB,state BLOB,digest BLOB);CREATE TABLE effect(id INTEGER PRIMARY KEY)").unwrap();
+        let record = open();
+        record.initialize(db.transaction().unwrap()).unwrap();
+        let initial = record.position().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO effect VALUES(1)", []).unwrap();
+        let state = snapshot(&tx).unwrap();
+        let digest = link(initial.digest, 1, b"effect", state);
+        record.save(initial, Some(digest), false).unwrap();
+        if committed {
+            tx.execute(
+                "INSERT INTO prefix VALUES(1,?,?,?)",
+                params![b"effect", state, digest],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        } else {
+            drop(tx);
+        }
+        drop(db);
+        let db = Connection::open(&catalog).unwrap();
+        let restored = open();
+        assert_eq!(restored.verify(&db), Err(Error::RecoveryOnly));
+        assert_eq!(restored.position(), Some(initial));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM effect", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            i64::from(committed)
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
 }
