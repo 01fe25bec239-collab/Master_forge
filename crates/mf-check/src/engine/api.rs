@@ -1,0 +1,305 @@
+use super::*;
+use mf_types::{Area, Diagnostic, ErrorCode};
+use std::{collections::BTreeSet, sync::Arc};
+
+pub(super) fn refusal(n: u16, message: &str) -> Diagnostic {
+    Diagnostic::new(ErrorCode::of(Area::Check, n), message)
+}
+
+/// Trusted execution identity. The caller resolves these references before
+/// comparison. Changing any component starts a distinct receipt selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub subject: String,
+    pub workload: String,
+    pub attempt: u64,
+    pub epoch: u64,
+    pub seeds: Vec<u64>,
+    pub input: String,
+    pub reference: String,
+    pub carry: String,
+    pub provenance: String,
+    pub evaluator: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Context {
+    pub run: Run,
+    pub evidence: Vec<Evidence>,
+}
+
+/// Raw, little-endian, row-major native words, with no zero or NaN normalization.
+#[derive(Clone, Debug)]
+pub struct Tensor {
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub bytes: Arc<[u8]>,
+}
+
+impl Tensor {
+    pub fn new(dtype: impl Into<String>, shape: Vec<usize>, bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            dtype: dtype.into(),
+            shape,
+            bytes: bytes.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Data {
+    Native {
+        tensor: Tensor,
+        mask: Option<Tensor>,
+    },
+    Document(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Observation {
+    pub run: Run,
+    pub output: String,
+    pub data: Data,
+}
+impl Observation {
+    pub fn native(run: Run, output: impl Into<String>, tensor: Tensor) -> Self {
+        Self {
+            run,
+            output: output.into(),
+            data: Data::Native { tensor, mask: None },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Replay {
+    pub id: String,
+    pub words: Tensor,
+}
+
+/// A separately verified bound record, with a radius for each flat position.
+/// The evaluator still checks identity, coverage, applicability and each error.
+#[derive(Clone, Debug)]
+pub struct Bound {
+    pub id: String,
+    pub hypotheses_checked: bool,
+    pub radii: Vec<f64>,
+}
+
+/// Evidence for a calibrated magnitude run. The oracle computes errors from
+/// the actual observations. A caller cannot provide its disposition.
+#[derive(Clone, Debug)]
+pub struct Magnitudes {
+    pub n: usize,
+    pub values: Vec<f64>,
+    pub in_scope: bool,
+}
+
+/// Optional fields have explicit absence in the commitment. The schedule
+/// replay and the replay of a counterexample have different jobs.
+#[derive(Clone, Debug)]
+pub struct Evidence {
+    pub run: Run,
+    pub output: String,
+    pub schedule: Option<Replay>,
+    pub bound: Option<Bound>,
+    pub tier_p_attested: Option<bool>,
+    pub magnitude: Option<Magnitudes>,
+    pub witness: Option<Replay>,
+    pub records: Vec<Vec<u8>>,
+}
+impl Evidence {
+    pub fn new(run: Run, output: impl Into<String>) -> Self {
+        Self {
+            run,
+            output: output.into(),
+            schedule: None,
+            bound: None,
+            tier_p_attested: None,
+            magnitude: None,
+            witness: None,
+            records: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Metric {
+    RelativeL2,
+    AbsoluteL2,
+}
+
+#[derive(Clone, Debug)]
+pub enum Check {
+    ScheduleConformance {
+        schedule: String,
+    },
+    WithinCertifiedBound,
+    EmpiricalScreen {
+        calibration: Calibration,
+        joint: bool,
+    },
+    AccuracyTarget {
+        metric: Metric,
+        threshold: f64,
+        units: String,
+    },
+}
+impl Check {
+    pub(super) fn index(&self) -> usize {
+        match self {
+            Self::ScheduleConformance { .. } => 0,
+            Self::WithinCertifiedBound => 1,
+            Self::EmpiricalScreen { .. } => 2,
+            Self::AccuracyTarget { .. } => 3,
+        }
+    }
+    pub(super) fn scopes(&self) -> Vec<String> {
+        match self {
+            Self::ScheduleConformance { .. } => {
+                vec!["exact-replay".into(), "certified-bound".into()]
+            }
+            Self::WithinCertifiedBound => vec!["certified-bound".into()],
+            Self::EmpiricalScreen { joint, .. } => {
+                vec![if *joint { "joint" } else { "screen-only" }.into()]
+            }
+            Self::AccuracyTarget { .. } => vec!["tested-inputs".into()],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Continuous {
+    pub name: String,
+    pub reference_dtype: String,
+    pub candidate_dtype: String,
+    pub shape: Vec<usize>,
+    pub expect_nonfinite: bool,
+    pub bound_id: Option<String>,
+    pub checks: Vec<Check>,
+}
+#[derive(Clone, Debug)]
+pub struct Discrete {
+    pub name: String,
+    pub check: String,
+    pub declaration: Vec<u8>,
+    pub accepted_scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Output {
+    Continuous(Continuous),
+    Discrete(Discrete),
+}
+impl Output {
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::Continuous(c) => &c.name,
+            Self::Discrete(d) => &d.name,
+        }
+    }
+}
+
+/// Immutable comparison policy, independent of receipt delivery.
+#[derive(Debug)]
+pub struct Policy {
+    pub(super) id: String,
+    pub(super) version: u64,
+    pub(super) outputs: Vec<Output>,
+}
+impl Policy {
+    pub fn new(
+        id: impl Into<String>,
+        version: u64,
+        outputs: Vec<Output>,
+    ) -> Result<Self, Diagnostic> {
+        let id = id.into();
+        if id.is_empty() || outputs.is_empty() {
+            return Err(refusal(
+                1,
+                "Give the policy an ID and declare at least one output.",
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for output in &outputs {
+            if output.name().is_empty() || !names.insert(output.name()) {
+                return Err(refusal(2, "Give every output a distinct, nonempty name."));
+            }
+            match output {
+                Output::Discrete(d) => {
+                    if !matches!(d.check.as_str(), "tokens" | "argmax" | "topk") {
+                        return Err(refusal(
+                            3,
+                            "This discrete check is unavailable. Choose tokens, argmax or topk.",
+                        ));
+                    }
+                    if d.accepted_scopes.iter().any(|s| {
+                        !matches!(
+                            s.as_str(),
+                            "exact" | "certified-uncertainty" | "empirical-uncertainty"
+                        )
+                    }) {
+                        return Err(refusal(
+                            4,
+                            "Invalid discrete scope. Select only exact or declared uncertainty scopes.",
+                        ));
+                    }
+                }
+                Output::Continuous(c) => {
+                    let mut seen = BTreeSet::new();
+                    if c.checks.is_empty() || c.checks.iter().any(|p| !seen.insert(p.index())) {
+                        return Err(refusal(
+                            5,
+                            "Request at least one check and request each check only once per output.",
+                        ));
+                    }
+                    for check in &c.checks {
+                        if match check {
+                            Check::ScheduleConformance { schedule } => schedule.is_empty(),
+                            Check::AccuracyTarget { units, .. } => units.is_empty(),
+                            Check::EmpiricalScreen { calibration, .. } => calibration.id.is_empty(),
+                            _ => false,
+                        } {
+                            return Err(refusal(
+                                6,
+                                "Supply the required schedule, metric units or calibration identity.",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            id,
+            version,
+            outputs,
+        })
+    }
+}
+
+/// A local committed group. Retain the requirements independently of the
+/// delivered slice. Delivery order, omission and duplication are observable.
+#[derive(Debug)]
+pub struct Group {
+    pub(super) receipts: Vec<NumericReceipt>,
+    pub(super) required: Requirements,
+    pub(super) warnings: Vec<String>,
+}
+impl Group {
+    /// Exact replay keeps priority even when the independently checked bound fails.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+    pub fn required(&self) -> &Requirements {
+        &self.required
+    }
+    pub fn receipts(&self) -> &[NumericReceipt] {
+        &self.receipts
+    }
+}
+impl std::ops::Deref for Group {
+    type Target = [NumericReceipt];
+    fn deref(&self) -> &Self::Target {
+        self.receipts()
+    }
+}

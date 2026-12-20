@@ -1,0 +1,276 @@
+use super::*;
+use forge_decision::{policy, wire};
+
+impl Metric {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::RelativeL2 => "RelativeL2",
+            Self::AbsoluteL2 => "AbsoluteL2",
+        }
+    }
+}
+
+// Only reached after frozen structure validation. For per-position bounds
+// decode native words directly, including signed subnormals. The frozen
+// evaluator itself accumulates the aggregate squared norms.
+fn word(t: &Tensor, i: usize) -> Option<V> {
+    let (e, m) = wire::format(&t.dtype)?;
+    let width = (1 + e + m) / 8;
+    let mut bytes = [0; 8];
+    bytes[..width].copy_from_slice(&t.bytes[i * width..(i + 1) * width]);
+    let bits = u64::from_le_bytes(bytes);
+    let exp = (bits >> m) & ((1 << e) - 1);
+    if exp == (1 << e) - 1 {
+        return None;
+    }
+    let fraction = bits & ((1 << m) - 1);
+    let significand = if exp == 0 {
+        fraction
+    } else {
+        fraction | (1 << m)
+    };
+    let signed = if bits >> (m + e) == 0 {
+        significand as i128
+    } else {
+        -(significand as i128)
+    };
+    let scale = exp.max(1) as i32 + 1 - (1 << (e - 1)) - m as i32;
+    Some(exact_dyadic(signed, scale))
+}
+
+struct Pairs<'a> {
+    reference: &'a Tensor,
+    candidate: &'a Tensor,
+    mask: Option<&'a Tensor>,
+    count: usize,
+}
+impl<'a> Pairs<'a> {
+    fn new(reference: &'a Data, candidate: &'a Data) -> Self {
+        let (Data::Native { tensor: r, mask }, Data::Native { tensor: y, .. }) =
+            (reference, candidate)
+        else {
+            unreachable!("validated native inputs")
+        };
+        let (e, m) = wire::format(&r.dtype).expect("validated floating dtype");
+        Self {
+            reference: r,
+            candidate: y,
+            mask: mask.as_ref(),
+            count: r.bytes.len() / ((1 + e + m) / 8),
+        }
+    }
+    fn errors(&self) -> impl Iterator<Item = (usize, V)> + '_ {
+        (0..self.count).filter_map(|i| {
+            if self.mask.is_some_and(|mask| mask.bytes[i] == 0) {
+                return None;
+            }
+            let (V::Ratio(a), V::Ratio(b)) = (word(self.reference, i)?, word(self.candidate, i)?)
+            else {
+                unreachable!()
+            };
+            Some((i, V::Ratio(if a > b { a - b } else { b - a })))
+        })
+    }
+
+    fn bound(&self, id: Option<&str>, e: &Evidence, witness: Option<&str>) -> Local {
+        let Some(b) = &e.bound else {
+            return policy::bound(id, None);
+        };
+        let mut proof = policy::Proof {
+            id: Some(&b.id),
+            verified: b.hypotheses_checked && b.radii.len() == self.count,
+            disposition: "vacuous",
+            witness: None,
+        };
+        if proof.verified && id == proof.id {
+            for (i, error) in self.errors() {
+                let Some(V::Ratio(radius)) = ratio(b.radii[i]) else {
+                    proof.verified = false;
+                    break;
+                };
+                if b.radii[i] < 0. {
+                    proof.verified = false;
+                    break;
+                }
+                let V::Ratio(error) = error else {
+                    unreachable!()
+                };
+                if error > radius && proof.disposition != "exceeds" {
+                    proof.disposition = "exceeds";
+                    proof.witness = witness.map(|input| policy::Witness {
+                        input,
+                        index: i,
+                        error,
+                        radius,
+                    });
+                } else if proof.disposition == "vacuous" {
+                    proof.disposition = "within";
+                }
+            }
+        }
+        policy::bound(id, Some(&proof))
+    }
+
+    fn magnitude(&self, w: &Workload, m: &Magnitudes) -> Option<policy::Run> {
+        let refused = Some(policy::Run {
+            passes: false,
+            in_scope: false,
+        });
+        let Ok(regime) = policy::scope_check(&scope::workload_key(w).w) else {
+            return refused;
+        };
+        if !m.in_scope
+            || self.candidate.dtype != w.dtype
+            || m.values.len() != self.count
+            || m.n == 0
+        {
+            return refused;
+        }
+        let V::Ratio(u) = exact_dyadic(1, -24) else {
+            unreachable!()
+        };
+        let mut errors = self.errors().peekable();
+        let mut run = None;
+        while errors.peek().is_some() {
+            let mut values = Vec::new();
+            for (i, error) in errors.by_ref().take(wire::LIMIT) {
+                let (V::Ratio(error), Some(V::Ratio(mag))) = (error, ratio(m.values[i])) else {
+                    return refused;
+                };
+                if m.values[i] < 0. {
+                    return refused;
+                }
+                values.push((error, mag));
+            }
+            let part = regime.w2(m.n, &u, &values, true)?;
+            run = Some(policy::Run {
+                passes: part.passes && run.is_none_or(|r: policy::Run| r.passes),
+                in_scope: true,
+            });
+        }
+        run
+    }
+}
+
+fn emit_local(local: Local, check: &Check, witness: Option<&str>) -> c::Outcome {
+    c::Outcome {
+        check: gate::CR[check.index()].into(),
+        status: local.status.into(),
+        reason: local.reason.into(),
+        scope: local.scope.into(),
+        witness: if matches!(local.status, "Disproven" | "Fail") {
+            witness.into()
+        } else {
+            Default::default()
+        },
+    }
+}
+
+pub(super) struct Comparison<'a> {
+    pub spec: &'a Continuous,
+    pub reference: &'a Data,
+    pub candidate: &'a Data,
+    pub evidence: &'a Evidence,
+    pub work: &'a Workload,
+    pub run: &'a Run,
+}
+
+impl Comparison<'_> {
+    pub fn locals(&self, row: &V) -> (Vec<c::Outcome>, bool) {
+        let Self {
+            spec,
+            evidence: e,
+            work,
+            run,
+            ..
+        } = self;
+        // Observation::emit owns the frozen structural override. Do not
+        // evaluate a metric or read optional evidence before this point.
+        let active = match c::validate(row) {
+            Ok(active) => active,
+            Err(issue) => {
+                let local = match issue {
+                    c::Issue::ReferenceInvalid | c::Issue::NoObservations => Local {
+                        status: "Inconclusive",
+                        reason: format!("{issue:?}"),
+                        scope: "none",
+                        branch: "1",
+                    },
+                    _ => Local {
+                        status: "Fail",
+                        reason: format!("Structural({issue:?})"),
+                        scope: "structural",
+                        branch: "1",
+                    },
+                };
+                return (
+                    spec.checks
+                        .iter()
+                        .map(|q| emit_local(local.clone(), q, Some(&run.input)))
+                        .collect(),
+                    false,
+                );
+            }
+        };
+        let pairs = Pairs::new(self.reference, self.candidate);
+        let witness = e
+            .witness
+            .as_ref()
+            .filter(|r| !r.id.is_empty() && active.exact(&binding::raw(&r.words)))
+            .map(|r| r.id.as_str());
+        let bound = pairs.bound(spec.bound_id.as_deref(), e, witness);
+        let mut warning = false;
+        let norms = std::cell::OnceCell::new();
+        let norms = || norms.get_or_init(|| active.norms());
+        let mut results = Vec::new();
+        for check in &spec.checks {
+            let mut source = witness;
+            let local = match check {
+                Check::ScheduleConformance { schedule } => {
+                    let replay = e
+                        .schedule
+                        .as_ref()
+                        .filter(|r| r.id == *schedule)
+                        .map(|r| active.exact(&binding::raw(&r.words)));
+                    warning = replay == Some(true) && bound.status == "Disproven";
+                    if replay == Some(false) {
+                        source = Some(&run.input)
+                    }
+                    policy::schedule(replay, &bound)
+                }
+                Check::WithinCertifiedBound => bound.clone(),
+                Check::AccuracyTarget {
+                    metric, threshold, ..
+                } => accuracy(norms(), metric.name(), *threshold, witness.is_some()),
+                Check::EmpiricalScreen { calibration, joint } => {
+                    let first = e.tier_p_attested.map(|attested| {
+                        let Ok(t) = tier_p_threshold(calibration, work) else {
+                            return policy::Run {
+                                passes: false,
+                                in_scope: false,
+                            };
+                        };
+                        let Some(V::Ratio(q)) = ratio(t) else {
+                            unreachable!("finite calibration threshold")
+                        };
+                        norms().w1(&q, attested)
+                    });
+                    let second = e
+                        .magnitude
+                        .as_ref()
+                        .filter(|_| *joint)
+                        .and_then(|m| pairs.magnitude(work, m));
+                    norms().screen(
+                        &scope::workload_key(work).w,
+                        *joint,
+                        first,
+                        second,
+                        witness.is_some(),
+                    )
+                }
+            };
+            results.push(emit_local(local, check, source));
+        }
+        (results, warning)
+    }
+}
