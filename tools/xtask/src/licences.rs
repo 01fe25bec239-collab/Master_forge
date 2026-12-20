@@ -285,7 +285,7 @@ fn matching_notice(dir: &Path, root: &Path, licence: &str) -> bool {
 // only the family, or a version without an SPDX -only/-or-later suffix.
 enum Declaration {
     Explicit(String),
-    Heading(&'static str, Option<String>),
+    Heading(&'static str, String),
 }
 
 impl Declaration {
@@ -297,7 +297,7 @@ impl Declaration {
     }
 
     fn matches(&self, option: &str) -> bool {
-        let Self::Heading(family, version) = self else {
+        let Self::Heading(family, suffix) = self else {
             return normalize(self.id()) == option;
         };
         let Some(number) = option
@@ -310,14 +310,51 @@ impl Declaration {
             .strip_suffix("-ONLY")
             .or_else(|| number.strip_suffix("-OR-LATER"))
             .unwrap_or(number);
-        fn short(v: &str) -> &str {
-            v.strip_suffix(".0").unwrap_or(v)
-        }
         number
             .split('.')
             .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            && version.as_ref().is_none_or(|v| short(v) == short(number))
+            && heading_matches(suffix, number)
     }
+}
+
+// Only a bare title is version-neutral. Unknown suffixes or conflicting
+// version text must never justify removing a notice.
+fn heading_matches(suffix: &str, number: &str) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    let mut text = suffix
+        .strip_prefix([',', '-', '–', '—'])
+        .unwrap_or(suffix)
+        .trim_start();
+    if let Some(inner) = text.strip_prefix('(') {
+        let Some(inner) = inner.strip_suffix(')') else {
+            return false;
+        };
+        text = inner.trim();
+    }
+    let Some(version) = text.strip_prefix("VERSION ") else {
+        return false;
+    };
+    // GNU headings can end in a publication date, e.g. June 1991 or 29 June 2007.
+    let version = if let Some((v, date)) = version.split_once(',') {
+        let parts = date.split_whitespace().collect::<Vec<_>>();
+        let numeric = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let (month, year) = match parts.as_slice() {
+            [month, year] => (month, year),
+            [day, month, year] if day.len() <= 2 && numeric(day) => (month, year),
+            _ => return false,
+        };
+        let months =
+            "JANUARY FEBRUARY MARCH APRIL MAY JUNE JULY AUGUST SEPTEMBER OCTOBER NOVEMBER DECEMBER";
+        if year.len() != 4 || !numeric(year) || !months.split_whitespace().any(|m| m == *month) {
+            return false;
+        }
+        v.trim_end()
+    } else {
+        version
+    };
+    version.strip_suffix(".0").unwrap_or(version) == number.strip_suffix(".0").unwrap_or(number)
 }
 
 fn declarations(text: &str) -> Vec<Declaration> {
@@ -351,14 +388,15 @@ fn declarations(text: &str) -> Vec<Declaration> {
         if !line.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("GNU")) {
             continue;
         }
-        // Allow five title words followed by "Version N" across lines.
-        let upper = std::iter::once(line)
-            .chain(lines.clone())
-            .flat_map(str::split_whitespace)
-            .take(7)
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_uppercase();
+        // A wrapped title may have up to five words. Keep the whole
+        // version line so a second version cannot be lost to truncation.
+        let mut upper = normalize(line);
+        let mut following = lines.clone();
+        while !upper.contains("LICENSE") && upper.split_whitespace().count() < 5 {
+            let Some(next) = following.next() else { break };
+            upper.push(' ');
+            upper.push_str(&normalize(next));
+        }
         for (title, family) in [
             ("GNU GENERAL PUBLIC LICENSE", "GPL"),
             ("GNU AFFERO GENERAL PUBLIC LICENSE", "AGPL"),
@@ -366,12 +404,25 @@ fn declarations(text: &str) -> Vec<Declaration> {
             ("GNU LIBRARY GENERAL PUBLIC LICENSE", "LGPL"),
         ] {
             if let Some(rest) = upper.strip_prefix(title) {
-                let version = rest
-                    .trim_start()
-                    .strip_prefix("VERSION ")
-                    .and_then(|tail| tail.split_whitespace().next())
-                    .map(|v| v.trim_end_matches(',').to_owned());
-                licences.push(Declaration::Heading(family, version));
+                let mut suffix = rest.trim().to_owned();
+                for next in following.take(2) {
+                    // A second version line makes the heading ambiguous.
+                    if !matches!(
+                        suffix.as_str(),
+                        "" | "," | "-" | "–" | "—" | "(" | "VERSION"
+                    ) && !next
+                        .get(..7)
+                        .is_some_and(|word| word.eq_ignore_ascii_case("version"))
+                    {
+                        break;
+                    }
+                    if !suffix.is_empty() {
+                        suffix.push(' ');
+                    }
+                    suffix.push_str(&normalize(next));
+                }
+                licences.push(Declaration::Heading(family, suffix));
+                break;
             }
         }
     }
@@ -1182,8 +1233,52 @@ fn notice_advice_by_version_and_alternative() {
     let gpl2 = "GNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991";
     let gpl3 = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007";
     let id = "SPDX-License-Identifier: GPL-3.0-only";
+    let comma = "GNU GENERAL PUBLIC LICENSE, Version 2, June 1991";
+    let dash = "GNU GENERAL PUBLIC LICENSE - Version 2, June 1991";
+    let paren = "GNU GENERAL PUBLIC LICENSE (Version 2, June 1991)";
     let mut failed = Vec::new();
     for (expr, notice, remove) in [
+        ("MIT OR GPL-3.0-only", comma, false),
+        ("MIT OR GPL-3.0-only", dash, false),
+        ("MIT OR GPL-3.0-only", paren, false),
+        ("MIT OR GPL-2.0-only", comma, true),
+        ("MIT OR GPL-2.0-only", dash, true),
+        ("MIT OR GPL-2.0-only", paren, true),
+        (
+            "MIT OR GPL-2.0-only",
+            "GNU GENERAL PUBLIC LICENSE (Version 2)",
+            true,
+        ),
+        (
+            "MIT OR LGPL-2.1-only",
+            "GNU LESSER GENERAL PUBLIC LICENSE — Version 2.1, February 1999",
+            true,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "GNU GENERAL PUBLIC LICENSE (Version unknown)",
+            false,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "GNU GENERAL PUBLIC LICENSE Version 3 or 2",
+            false,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "GNU GENERAL PUBLIC LICENSE: v2",
+            false,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "GNU GENERAL PUBLIC LICENSE\nVersion 3\nVersion 2",
+            false,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "GNU GENERAL PUBLIC LICENSE Version 3, Version 2002",
+            false,
+        ),
         ("MIT OR GPL-3.0-only", gpl2, false),
         ("MIT OR GPL-2.0-only", gpl2, true),
         (
