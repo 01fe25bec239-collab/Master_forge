@@ -285,6 +285,7 @@ impl Reader {
 pub type EditError = Error;
 #[derive(Default)]
 pub struct Arena {
+    bindings: BTreeMap<(String, u16), (Definition, Charge)>,
     classes: HashMap<Arc<Key>, (u32, usize)>,
     pub(crate) roots: BTreeMap<RootId, Reader>,
     next_root: u32,
@@ -297,6 +298,9 @@ impl Arena {
             memory: Memory::new(bytes),
             ..Self::default()
         }
+    }
+    pub fn binding_bytes(&self) -> usize {
+        self.bindings.values().map(|(_, c)| c.bytes).sum()
     }
     pub fn node_count(&self) -> usize {
         self.classes.len()
@@ -322,11 +326,16 @@ impl Arena {
                 Kind::Region(_) => None,
             })
             .collect();
-        for key in self.classes.keys() {
-            if let Kind::Op(op) = &key.kind
-                && let Some(candidate) = incoming.get(&(&op.def.name, op.def.version))
-            {
-                candidate.check_reuse(Some(&op.def))?;
+        let mut additions = Vec::new();
+        for ((name, version), candidate) in incoming {
+            let key = (name.clone(), version);
+            if let Some((original, _)) = self.bindings.get(&key) {
+                candidate.check_reuse(Some(original))?;
+            } else {
+                let size = crate::memory::definition(candidate)
+                    .saturating_add(name.len())
+                    .saturating_add(2 * size_of::<((String, u16), Charge)>());
+                additions.push((key, (candidate.clone(), self.reserve(size)?)));
             }
         }
         let id = RootId::from_raw(self.next_root);
@@ -335,6 +344,9 @@ impl Arena {
         if (self.next_class as usize).saturating_add(projected.rows.len()) > u32::MAX as usize {
             return Err(Error::Limit);
         }
+        // Publish only after all fallible checks. These locks outlive
+        // every retired segment, even after the last reader releases it.
+        self.bindings.extend(additions);
         let mut sites: Vec<Site> = Vec::new();
         for (i, row) in projected.rows.into_iter().enumerate() {
             let distinct = matches!(&row.kind,Kind::Op(op) if op.def.effect!="pure");

@@ -249,11 +249,13 @@ impl Arena {
         b.candidate(b.rows.len() - 1)
     }
     /// The first matching primal. No occurrence or derivative permission follows.
-    pub fn root(&self, digest: SemDigest) -> Option<RootId> {
-        self.roots
-            .keys()
-            .copied()
-            .find(|&id| self.se_root(id) == Ok(digest))
+    pub fn root(&self, digest: SemDigest) -> Result<Option<RootId>, Error> {
+        for &id in self.roots.keys() {
+            if self.se_root(id)? == digest {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
     }
     pub fn meanings(&self, id: RootId, deriv: bool) -> Result<Vec<MeaningDigest>, Error> {
         let mut set = BTreeSet::new();

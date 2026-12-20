@@ -25,7 +25,10 @@ impl SegmentStore for Recorded {
                 actual,
             });
         }
-        if let Some((_, h, bytes, _)) = self.pins.iter().find(|p| p.0 == r.request) {
+        if let Some((_, h, bytes, live)) = self.pins.iter().find(|p| p.0 == r.request) {
+            if !live {
+                return Err(SegmentError::Released);
+            }
             return if bytes == r.bytes {
                 Ok(*h)
             } else {
@@ -139,7 +142,7 @@ fn old_reader_survives_sealing_and_reinterning() {
     let sealed = arena.seal(id, R1, &mut s).unwrap();
     assert_eq!(arena.cached(), 0);
     assert!(arena.read(id).is_err());
-    let pinned = arena.used();
+    let pinned = arena.used() - arena.binding_bytes();
     assert!(pinned > 0);
     let owner = arena.intern(&b, 1).unwrap();
     assert_ne!(owner, id);
@@ -188,7 +191,7 @@ fn evict_digests_before_spilling_under_one_cap() {
     let (b, _) = sample();
     let mut measure = Arena::default();
     measure.intern(&b, 1).unwrap();
-    let mut arena = Arena::with_limit(measure.peak() + measure.used());
+    let mut arena = Arena::with_limit(measure.peak() + measure.used() - measure.binding_bytes());
     let mut store = Recorded {
         limit: 4096,
         pins: vec![],
@@ -211,4 +214,88 @@ fn evict_digests_before_spilling_under_one_cap() {
     arena.intern(&b, 1).unwrap();
     assert_eq!(arena.peak(), arena.limit());
     sealed.release(&mut store).unwrap();
+}
+
+fn store() -> Recorded {
+    Recorded {
+        limit: 4096,
+        pins: vec![],
+    }
+}
+#[test]
+fn pins_survive_retirement() {
+    let mut a = Arena::default();
+    let mut s = store();
+    let mut b = AirBuilder::new();
+    let input = b.op(Op::builtin("input", Type::f32([]), 0), &[]);
+    let op = Op::builtin("add", Type::f32([]), 0);
+    let n = b.op(op.clone(), &[input, input]);
+    let id = a.intern(&b, n).unwrap();
+    let sealed = a.seal(id, R1, &mut s).unwrap();
+    assert_eq!(a.node_count(), 0);
+    for field in 0..3 {
+        let mut mutant = op.clone();
+        match field {
+            0 => mutant.def.numerics = Numerics::Opaque,
+            1 => mutant.def.commutative_operands.clear(),
+            _ => mutant.def.reference[0] ^= 1,
+        }
+        let r = b.op(mutant, &[input, input]);
+        assert_eq!(a.intern(&b, r), Err(Error::Binding));
+    }
+    assert!(a.used() > 0);
+    sealed.release(&mut s).unwrap();
+}
+#[test]
+fn released_retry_preserves_root() {
+    let (b, _) = sample();
+    let mut a = Arena::default();
+    let mut s = store();
+    let first = a.intern(&b, 1).unwrap();
+    a.seal(first, R1, &mut s).unwrap().release(&mut s).unwrap();
+    let next = a.intern(&b, 1).unwrap();
+    assert!(matches!(
+        a.seal(next, R1, &mut s),
+        Err(StorageError::Store(SegmentError::Released))
+    ));
+    assert!(a.read(next).is_ok());
+    assert_eq!(s.pins.len(), 1);
+    a.seal(next, R2, &mut s).unwrap().release(&mut s).unwrap();
+}
+#[test]
+fn failed_pressure_edit() {
+    let (b, _) = sample();
+    let mut measure = Arena::default();
+    measure.intern(&b, 1).unwrap();
+    let mut a = Arena::with_limit(measure.peak() + 512);
+    let root = a.intern(&b, 1).unwrap();
+    let before = (
+        a.read(root).unwrap(),
+        a.node_count(),
+        a.se_root(root).unwrap(),
+    );
+    assert_eq!(a.cached(), 1);
+    assert_eq!(a.replace(root, &[0], (&b, 0)), Err(Error::Limit));
+    assert_eq!(a.cached(), 0);
+    assert_eq!(
+        (
+            a.read(root).unwrap(),
+            a.node_count(),
+            a.se_root(root).unwrap()
+        ),
+        before
+    );
+}
+#[test]
+fn pressure_lookup_reports_limit() {
+    let (b, _) = sample();
+    let mut measure = Arena::default();
+    let id = measure.intern(&b, 1).unwrap();
+    let wanted = measure.se_root(id).unwrap();
+    let mut arena = Arena::with_limit(measure.peak() + 512);
+    arena.intern(&b, 1).unwrap();
+    let mut small = AirBuilder::new();
+    small.push(b.rows()[0].clone());
+    arena.intern(&small, 0).unwrap();
+    assert_eq!(arena.root(wanted), Err(Error::Limit));
 }

@@ -25,12 +25,16 @@ fn pinned_single_field_mutants() {
     ] {
         let mut changed = b.clone();
         let mut candidate = lock[1].clone();
-        let fields: Vec<_> = text.split_whitespace().collect();
-        assert_eq!(fields[..2], ["add", "1"]);
-        if fields[2] == "opaque" {
+        let mut lines = text.lines().skip(1);
+        let base: Vec<_> = lines.next().unwrap().split('|').collect();
+        let fields: Vec<_> = lines.next().unwrap().split('|').collect();
+        assert_eq!(base[..7], fields[..7]);
+        assert_eq!(base[7..], ["elementwise", "0,1"]);
+        assert_eq!(fields.iter().zip(&base).filter(|(a, b)| a != b).count(), 1);
+        if fields[7] == "opaque" {
             candidate.numerics = Numerics::Opaque
         }
-        if fields[3] == "none" {
+        if fields[8] == "none" {
             candidate.commutative_operands.clear()
         }
         assert_eq!(candidate.meaning(), lock[1].meaning());
@@ -84,8 +88,8 @@ fn corrupt_input_never_publishes() {
     extra.push(0);
     assert!(decode(&extra, ObjectType::AIR_SEGMENT.id_of(&extra), &lock, LIMIT).is_err());
     let root = arena.load(&bytes, id, &lock, LIMIT).unwrap();
-    assert_eq!(arena.root(arena.se_root(root).unwrap()), Some(root));
-    assert_eq!(arena.root(arena.nc_view(root).unwrap()), None);
+    assert_eq!(arena.root(arena.se_root(root).unwrap()), Ok(Some(root)));
+    assert_eq!(arena.root(arena.nc_view(root).unwrap()), Ok(None));
 }
 
 #[test]
@@ -126,4 +130,60 @@ fn payload_observer_cannot_claim_to_respect_nan() {
     assert_eq!(d.check_reference(&b, r), Ok(()));
     d.reference[0] ^= 1;
     assert_eq!(d.check_reference(&b, r), Err(Error::Binding));
+}
+#[test]
+fn changed_meaning_same_version() {
+    let (b, _) = graph();
+    let mut arena = Arena::default();
+    arena.intern(&b, 2).unwrap();
+    let mut next = b.clone();
+    let mut row = b.rows()[1].clone();
+    if let Kind::Op(op) = &mut row.kind {
+        op.def.reference[0] ^= 1
+    }
+    let n = next.push(row);
+    assert_eq!(arena.intern(&next, n), Err(Error::Binding));
+}
+#[test]
+fn recomputed_storage_id_does_not_authorize_wrong_root_or_extra_row() {
+    let mut b = AirBuilder::new();
+    let op = Op::builtin("const", Type::f32([]), 0);
+    let n = b.op(op.clone(), &[]);
+    let bytes = b.encode_segment(n).unwrap();
+    let decode_bytes = |bytes: &[u8]| {
+        decode(
+            bytes,
+            ObjectType::AIR_SEGMENT.id_of(bytes),
+            std::slice::from_ref(&op.def),
+            LIMIT,
+        )
+    };
+    let mut wrong = bytes.clone();
+    wrong[7] ^= 1;
+    assert!(matches!(
+        decode_bytes(&wrong),
+        Err(Error::Decode {
+            reason: "ordered identity mismatch",
+            ..
+        })
+    ));
+    let mut extra = bytes.clone();
+    extra[39] = 2;
+    extra.extend(&bytes[43..]);
+    assert!(matches!(
+        decode_bytes(&extra),
+        Err(Error::Decode {
+            reason: "noncanonical or surplus record",
+            ..
+        })
+    ));
+}
+#[test]
+fn signed_zero_roots() {
+    let mut b = AirBuilder::new();
+    let roots = [0, 1 << 31].map(|bits| {
+        let n = b.op(Op::builtin("const", Type::f32([]), bits), &[]);
+        b.ordered(n).unwrap()
+    });
+    assert_ne!(roots[0], roots[1]);
 }

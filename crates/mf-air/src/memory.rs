@@ -80,6 +80,8 @@ impl Arena {
     pub fn cached(&self) -> usize {
         self.memory.cache.lock().unwrap().len()
     }
+    // Only derived values are evicted. A failed edit may leave this cache
+    // cold, but cannot retire a class, alter a reader or change an identity.
     pub(crate) fn clear_cache(&self) {
         self.memory.cache.lock().unwrap().clear()
     }
@@ -138,7 +140,7 @@ fn ty(t: &Type) -> usize {
 fn types(ts: &[Type]) -> usize {
     ts.iter().map(ty).fold(0, usize::saturating_add)
 }
-fn definition(d: &Definition) -> usize {
+pub(crate) fn definition(d: &Definition) -> usize {
     [
         d.name.len(),
         d.rule.len(),

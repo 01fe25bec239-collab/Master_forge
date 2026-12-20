@@ -128,3 +128,44 @@ impl Arena {
         Ok(self.intern(&b, last)?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Pinned(Vec<u8>);
+    impl SegmentStore for Pinned {
+        fn seal(&mut self, _: SealRequest<'_>) -> Result<SegmentHandle, SegmentError> {
+            unreachable!("read-only test")
+        }
+        fn read(&self, _: &SegmentHandle) -> Result<Vec<u8>, SegmentError> {
+            Ok(self.0.clone())
+        }
+        fn release(&mut self, _: SegmentHandle) -> Result<(), SegmentError> {
+            unreachable!("read-only test")
+        }
+    }
+    #[test]
+    fn restore_checks_independent_ordered_pin() {
+        let mut b = AirBuilder::new();
+        let op = Op::builtin("const", Type::f32([]), 0);
+        let n = b.op(op.clone(), &[]);
+        let bytes = b.encode_segment(n).unwrap();
+        let bad = Sealed {
+            handle: SegmentHandle::new(ObjectType::AIR_SEGMENT.id_of(&bytes), 1),
+            len: bytes.len(),
+            ordered: SemDigest::from_bytes([0; 32]),
+        };
+        let mut a = Arena::default();
+        let limits = Limits {
+            bytes: bytes.len(),
+            items: 4,
+            depth: 1,
+            nodes: 1,
+        };
+        assert_eq!(
+            a.restore(&bad, &Pinned(bytes), &[op.def], limits),
+            Err(StorageError::Integrity)
+        );
+        assert_eq!(a.node_count(), 0);
+    }
+}
