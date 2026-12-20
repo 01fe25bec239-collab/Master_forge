@@ -3,6 +3,40 @@
 use crate::control::outputs;
 use crate::*;
 
+/// Information flow from the closed signature table. It is derived metadata,
+/// never a new field in an ordered identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoFlow {
+    Tokenwise,
+    CausalMix,
+    ScanState,
+    Global,
+    Stochastic,
+    Opaque,
+    DerivedFromRegions,
+}
+
+impl Op {
+    pub fn info_flow(&self) -> InfoFlow {
+        use InfoFlow::*;
+        match self.def.name.as_str() {
+            "input" | "param" | "const" | "weight" | "add" | "mul" | "sub" | "div" | "neg"
+            | "square" | "bitcast" | "lt" | "ge" | "where" | "tuple" | "proj" | "emit"
+            | "fault" => Tokenwise,
+            "scan" | "state_in" | "state_out" => ScanState,
+            "call" | "cond" | "while" => DerivedFromRegions,
+            "rng_split" | "fold_in" | "rng_bits" | "bernoulli" | "sample" => Stochastic,
+            _ if self.external
+                && self.opaque.is_none()
+                && self.def.rule.ends_with(" elementwise") =>
+            {
+                Tokenwise
+            }
+            _ => Opaque,
+        }
+    }
+}
+
 pub(crate) fn same<'a, 'b>(
     a: impl IntoIterator<Item = &'a Type>,
     b: impl IntoIterator<Item = &'b Type>,

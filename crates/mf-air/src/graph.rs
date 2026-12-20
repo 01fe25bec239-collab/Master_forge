@@ -173,59 +173,6 @@ impl AirBuilder {
         }
         Ok(())
     }
-    fn same_region(&self, at: usize, other: &Self, target: usize) -> Result<bool, Error> {
-        let (inputs, outputs) = self.signature(at)?;
-        let (args, results) = other.signature(target)?;
-        Ok(crate::ports::same(inputs, args) && crate::ports::same(outputs, results))
-    }
-
-    // A slot exists even when it yields no values. Keep its typed signature,
-    // role, state contract and observable effects independent of the ordinary
-    // expressions implementing it. Affine use is checked on the edited graph.
-    fn boundaries(&self) -> impl Iterator<Item = (&Op, &[usize])> {
-        self.rows.iter().filter_map(|r| {
-            let Kind::Op(op) = &r.kind else { return None };
-            (op.role != Role::Value || op.mandatory() || (op.def.name == "input" && op.ty.linear()))
-                .then_some((op.as_ref(), &r.links[..r.regions]))
-        })
-    }
-    fn check_edit(&self, site: usize, other: &Self, target: usize) -> Result<(), Error> {
-        match (&self.rows[site].kind, &other.rows[target].kind) {
-            (Kind::Op(a), Kind::Op(b)) if a.ty.compatible(&b.ty) && a.role == b.role => (),
-            (Kind::Region(_), Kind::Region(_)) if self.same_region(site, other, target)? => (),
-            _ => return Err(Error::Invalid("match the replacement port type and role")),
-        }
-        let mismatch = Error::Invalid("preserve typed slots, source roles and mandatory effects");
-        let mut new = other.boundaries();
-        for (a, regions) in self.boundaries() {
-            let Some((b, children)) = new.next() else {
-                return Err(mismatch);
-            };
-            if a.role != b.role
-                || !a.ty.compatible(&b.ty)
-                || a.def.effect != b.def.effect
-                || (a.def.name == "while") != (b.def.name == "while")
-                || (a.def.name == "input"
-                    && a.ty.linear()
-                    && (b.def.name != "input" || a.words != b.words))
-                || (matches!(a.role, Role::State(_)) && a.control != b.control)
-                || (matches!(a.role, Role::Mechanism(_)) && a.words[1] != b.words[1])
-                || regions.len() != children.len()
-            {
-                return Err(mismatch);
-            }
-            for (&r, &child) in regions.iter().zip(children) {
-                if !self.same_region(r, other, child)? {
-                    return Err(mismatch);
-                }
-            }
-        }
-        if new.next().is_some() {
-            return Err(mismatch);
-        }
-        Ok(())
-    }
-
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
         self.project_edit(root, 0)
@@ -414,14 +361,20 @@ impl Arena {
         // every retired segment, even after the last reader releases it.
         self.bindings.extend(additions);
         let mut sites: Vec<Site> = Vec::new();
+        let distinct: Vec<_> = projected
+            .rows
+            .iter()
+            .map(|row| match &row.kind {
+                Kind::Op(op) => projected.must_sequence(row, op) || op.def.effect == "explicit-key",
+                Kind::Region(_) => false,
+            })
+            .collect();
         for (i, row) in projected.rows.into_iter().enumerate() {
-            let distinct =
-                matches!(&row.kind,Kind::Op(op) if op.mandatory() || op.def.effect=="explicit-key");
             let key = Key {
                 kind: row.kind,
                 regions: row.regions,
                 classes: row.links.iter().map(|&l| sites[l].class).collect(),
-                distinct: distinct.then_some((id, i)),
+                distinct: distinct[i].then_some((id, i)),
             };
             let (body, class) = match self.classes.get_key_value(&key) {
                 Some((body, &(c, _))) => {
@@ -488,6 +441,7 @@ impl Arena {
         }
         let insert = new.0.project(new.1)?;
         let site = at;
+        let owner = parents.last().copied();
         let offset = graph.rows.len();
         for mut r in insert.rows {
             for l in &mut r.links {
@@ -509,9 +463,12 @@ impl Arena {
         for &edge in path {
             target = edited.rows[target].links[edge];
         }
-        graph
-            .resolved_types()?
-            .check_edit(site, edited.resolved_types()?.as_ref(), target)?;
+        graph.resolved_types()?.check_edit(
+            site,
+            owner,
+            edited.resolved_types()?.as_ref(),
+            target,
+        )?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }

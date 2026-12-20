@@ -46,6 +46,8 @@ pub use segment::*;
 mod control;
 mod flow;
 mod ports;
+pub use ports::InfoFlow;
+mod edit;
 pub use control::*;
 mod opaque;
 pub use opaque::*;

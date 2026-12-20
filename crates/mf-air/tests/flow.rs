@@ -66,7 +66,9 @@ fn edit_emit_data() {
     let next = a.replace(root, &[0, 1], (&c, y)).unwrap();
     assert_ne!(a.read(root).unwrap().text(), a.read(next).unwrap().text());
     let z = c.op(Op::builtin("input", token(), 0), &[]);
-    assert!(a.replace(root, &[0], (&c, z)).is_err());
+    // The new site can use fewer channels if it still returns the token.
+    let pass = a.replace(root, &[0], (&c, z)).unwrap();
+    assert_ne!(a.read(root), a.read(pass));
 }
 #[test]
 fn region_ports_and_flow() {

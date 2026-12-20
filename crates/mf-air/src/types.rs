@@ -152,7 +152,25 @@ impl Dim {
         bindings: &std::collections::BTreeMap<String, u32>,
     ) -> Result<Option<u64>, Error> {
         self.depth_check(1)?;
-        self.value(bindings)?
+        let mut value = self.value(bindings)?;
+        if value.is_none() {
+            // Equality and allocation must see the same constant, including
+            // values only exposed by cancelling unbound affine terms.
+            let mut form = Affine::default();
+            if form.add(self, 1)? {
+                let mut total = form.constant;
+                for (name, k) in form.coefficients {
+                    let Some(&x) = bindings.get(name) else {
+                        return Ok(None);
+                    };
+                    total = total
+                        .checked_add(k.checked_mul(i128::from(x)).ok_or(Error::Limit)?)
+                        .ok_or(Error::Limit)?;
+                }
+                value = Some(total);
+            }
+        }
+        value
             .map(|v| {
                 u64::try_from(v)
                     .map_err(|_| Error::Invalid("dimension extent must be nonnegative and fit u64"))
@@ -273,28 +291,32 @@ struct Affine<'a> {
     coefficients: std::collections::BTreeMap<&'a str, i128>,
 }
 impl<'a> Affine<'a> {
-    fn add(&mut self, d: &'a Dim, scale: i128) -> Option<()> {
+    fn add(&mut self, d: &'a Dim, scale: i128) -> Result<bool, Error> {
         match d {
             Dim::Var(name) => {
                 let entry = self.coefficients.entry(name).or_default();
-                *entry = entry.checked_add(scale)?;
+                *entry = entry.checked_add(scale).ok_or(Error::Limit)?;
                 if *entry == 0 {
                     self.coefficients.remove(name.as_str());
                 }
             }
-            Dim::Add(x, y) => {
-                self.add(x, scale)?;
-                self.add(y, scale)?
+            Dim::Add(x, y) => return Ok(self.add(x, scale)? && self.add(y, scale)?),
+            Dim::Scale(n, x) => {
+                return self.add(x, scale.checked_mul(i128::from(*n)).ok_or(Error::Limit)?);
             }
-            Dim::Scale(n, x) => self.add(x, scale.checked_mul(i128::from(*n))?)?,
-            Dim::FloorDiv(x, k) if k.get() == 1 => self.add(x, scale)?,
+            Dim::FloorDiv(x, k) if k.get() == 1 => return self.add(x, scale),
             Dim::Mod(_, k) if k.get() == 1 => (),
             _ => {
-                let value = d.value(&Default::default()).ok()??;
-                self.constant = self.constant.checked_add(value.checked_mul(scale)?)?;
+                let Some(value) = d.value(&Default::default())? else {
+                    return Ok(false);
+                };
+                self.constant = self
+                    .constant
+                    .checked_add(value.checked_mul(scale).ok_or(Error::Limit)?)
+                    .ok_or(Error::Limit)?;
             }
         }
-        Some(())
+        Ok(true)
     }
 }
 impl Dim {
@@ -303,7 +325,7 @@ impl Dim {
             return true;
         }
         let (mut a, mut b) = (Affine::default(), Affine::default());
-        if a.add(self, 1).is_some() && b.add(other, 1).is_some() {
+        if a.add(self, 1) == Ok(true) && b.add(other, 1) == Ok(true) {
             return a == b;
         }
         // Strip identities even when the remaining expression is nonlinear.

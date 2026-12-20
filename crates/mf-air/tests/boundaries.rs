@@ -361,6 +361,7 @@ fn effect_boundary_survives_ordinary_rewrite() {
     for write in [false, true] {
         let (c, q) = build("square", write);
         c.validate(q).unwrap();
-        assert_eq!(a.replace(id, &[], (&c, q)).is_ok(), write);
+        let next = a.replace(id, &[], (&c, q)).unwrap();
+        assert_ne!(a.read(id), a.read(next));
     }
 }
