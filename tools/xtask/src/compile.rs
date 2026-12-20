@@ -66,6 +66,13 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
     )
     .map_err(|e| e.to_string())?;
     let mut built = Artifacts::default();
+    let daemon = table
+        .rows
+        .iter()
+        .find(|row| row.members.iter().any(|m| m == "mf-daemon"))
+        .ok_or("no daemon row")?;
+    let mut targets = Vec::new();
+    let mut dependencies = BTreeSet::new();
     let mut imports = Vec::new();
     for line in out.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
         let msg: Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
@@ -127,9 +134,9 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
         let paths = inputs(root, &deps)?;
         sources(&paths, name, table, meta)?;
         if name == "mf-daemon" {
-            built
-                .daemon_inputs
-                .extend(bind_roots(root, &msg["target"], &paths, table)?);
+            targets.push((msg["target"].clone(), paths));
+        } else if daemon.allowed.contains(name) {
+            dependencies.extend(paths);
         }
         for file in files
             .iter()
@@ -140,6 +147,13 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
                 .libs
                 .insert(name.replace('-', "_"), PathBuf::from(file));
         }
+    }
+    // Collect exports before resolving imports, irrespective of Cargo message order.
+    let macros = macro_names(dependencies)?;
+    for (unit, paths) in targets {
+        built
+            .daemon_inputs
+            .extend(bind_roots(root, &unit, &paths, table, &macros)?);
     }
     std::fs::write(
         target.join(format!("checked-imports-{profile}.txt")),
@@ -257,7 +271,7 @@ pub fn check(root: &Path, table: &Table, meta: &Value, target: &str) -> Result<(
             let Some((module, path)) = &row.module else {
                 continue;
             };
-            let Some(entry) = module_entry(root, path) else {
+            let Some(entry) = module_entry(root, path).filter(|p| daemon_inputs.contains(p)) else {
                 continue;
             };
             let mut source = String::new();
@@ -398,6 +412,7 @@ fn bind_roots(
     target: &Value,
     paths: &[PathBuf],
     table: &Table,
+    macros: &BTreeSet<String>,
 ) -> Result<BTreeSet<PathBuf>, String> {
     let daemon = root.join("crates/mf-daemon");
     let lib = daemon.join("src/lib.rs");
@@ -475,9 +490,13 @@ fn bind_roots(
                     }
                 }
                 "macro_rules" if rest.get(1) == Some(&"!") => {
-                    if macro_declares_module(&rest[3..]) {
-                        return Err(fail("macro_rules! may not declare modules"));
-                    }
+                    return Err(fail("macro_rules! is forbidden in daemon targets"));
+                }
+                "macro_use" if attribute.is_some() => {
+                    return Err(fail("#[macro_use] is forbidden in daemon targets"));
+                }
+                "use" if rest.get(1) != Some(&"<") => {
+                    check_use(&rest[1..], macros).map_err(|e| fail(&e))?;
                 }
                 "path" if attribute.is_some() && rest.get(1) == Some(&"=") => {
                     if file != lib
@@ -488,14 +507,13 @@ fn bind_roots(
                         return Err(fail("unapproved #[path]"));
                     }
                 }
-                "include" if rest.get(1) == Some(&"!") => {
-                    let arg = match rest {
-                        [_, _, _, arg, ")" | "]" | "}", ..]
-                        | [_, _, _, arg, ",", ")" | "]" | "}", ..] => *arg,
-                        _ => return Err(fail("include! requires a literal path")),
-                    };
-                    let literal = literal_path(arg)
-                        .ok_or_else(|| fail("include! requires a literal path"))?;
+                "include" | "include_str" | "include_bytes" if rest.get(1) == Some(&"!") => {
+                    let literal = plain_path(rest).ok_or_else(|| {
+                        fail("expected a plain string literal path without escapes or raw strings")
+                    })?;
+                    if token != "include" {
+                        continue;
+                    }
                     if let Ok(child) = file.parent().unwrap().join(literal).canonicalize()
                         && paths.contains(&child)
                     {
@@ -558,14 +576,8 @@ fn bind_roots(
         }
     }
     if library {
-        for (name, entry) in restricted {
-            if !bound.contains(name)
-                && (name != "compiler"
-                    || entry.is_some()
-                    || paths
-                        .iter()
-                        .any(|p| p.starts_with(daemon.join("src/compiler"))))
-            {
+        for name in restricted.keys().copied() {
+            if name != "compiler" && !bound.contains(name) {
                 return Err(format!(
                     "mf-daemon::{name}: expected an isolated module root in {}",
                     lib.display()
@@ -600,40 +612,110 @@ fn approved_binding(tokens: &[&str]) -> Option<&'static str> {
     }
 }
 
-fn macro_declares_module(body: &[&str]) -> bool {
-    let mut depth = 0;
-    for &token in body {
-        match token {
-            "{" | "[" | "(" => depth += 1,
-            "}" | "]" | ")" => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
+// Public macro names from std and core in the pinned Rust toolchain, including
+// submodules. Refresh this set on toolchain changes. Matching is by leaf:
+// std::vec::Vec is a type, std::vec is also a macro.
+const TOOLCHAIN_MACROS: &str = "
+addr_of addr_of_mut asm assert assert_eq assert_matches assert_ne assert_unsafe_precondition
+cfg cfg_select class column compile_error concat concat_bytes const_error const_format_args
+dbg debug_assert debug_assert_eq debug_assert_matches debug_assert_ne deref env eprint eprintln
+field_of file format format_args global_asm hash_map include include_bytes include_str
+is_aarch64_feature_detected is_arm_feature_detected is_loongarch_feature_detected
+is_mips64_feature_detected is_mips_feature_detected is_powerpc64_feature_detected
+is_powerpc_feature_detected is_riscv_feature_detected is_s390x_feature_detected
+is_x86_feature_detected iter join line log_syntax matches mir module_path naked_asm
+offset_of option_env panic pattern_type pin place print println ready return_address
+selector simd_swizzle stringify thread_local todo trace_macros try type_ascribe
+unimplemented unreachable unwrap_binder vec wrap_binder write writeln";
+
+fn macro_names(files: BTreeSet<PathBuf>) -> Result<BTreeSet<String>, String> {
+    let mut names: BTreeSet<_> = TOOLCHAIN_MACROS
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    for file in files {
+        let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if !text.contains("macro_export") {
+            continue;
+        }
+        let tokens = module_tokens(text)?;
+        let mut export = false;
+        for (i, token) in tokens.iter().enumerate() {
+            match *token {
+                "macro_export" => export = true,
+                "macro_rules" if export => {
+                    if let ["macro_rules", "!", name, ..] = &tokens[i..] {
+                        names.insert((*name).to_owned());
+                    }
+                    export = false;
                 }
+                ";" | "{" | "}" => export = false,
+                _ => {}
             }
-            "mod" => return true,
-            _ => {}
         }
     }
-    false
+    Ok(names)
 }
 
-fn literal_path(token: &str) -> Option<String> {
-    if token.starts_with('"') {
-        return serde_json::from_str(token).ok();
+// Keep the prefix at each brace so aliases and nested use groups are checked
+// against the imported item, even when it is renamed to an unrelated name.
+fn check_use(tokens: &[&str], macros: &BTreeSet<String>) -> Result<(), String> {
+    let mut path = Vec::new();
+    let mut groups = Vec::new();
+    let mut items = tokens.iter().copied();
+    let mut closed_group = false;
+    while let Some(token) = items.next() {
+        match token {
+            ":" => {}
+            "as" => {
+                items.next();
+            }
+            "{" => groups.push(path.len()),
+            "," | "}" | ";" => {
+                let depth = groups.last().copied().unwrap_or(0);
+                if !closed_group && path.len() > depth {
+                    let leaf = match path.as_slice() {
+                        [.., parent, "self"] => *parent,
+                        [.., leaf] => *leaf,
+                        [] => unreachable!(),
+                    };
+                    if leaf == "*" && !matches!(path.first(), Some(&"super" | &"self" | &"crate")) {
+                        return Err(format!(
+                            "external glob may import macros: {}",
+                            path.join("::")
+                        ));
+                    }
+                    if macros.contains(leaf) {
+                        return Err(format!("macro import {} is not allowed", path.join("::")));
+                    }
+                }
+                path.truncate(depth);
+                if token == "}" {
+                    groups.pop();
+                }
+                if token == ";" {
+                    return Ok(());
+                }
+            }
+            _ => path.push(token),
+        }
+        closed_group = token == "}";
     }
-    let raw = token.strip_prefix('r')?;
-    let hashes = &raw[..raw.find('"')?];
-    if !hashes.chars().all(|c| c == '#') {
-        return None;
-    }
-    Some(
-        raw[hashes.len()..]
-            .strip_prefix('"')?
-            .strip_suffix(hashes)?
-            .strip_suffix('"')?
-            .to_owned(),
-    )
+    Err("unresolved macro import".into())
+}
+
+fn plain_path<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+    let literal = match tokens {
+        [_, _, _, arg, ")" | "]" | "}", ..] | [_, _, _, arg, ",", ")" | "]" | "}", ..] => *arg,
+        _ => return None,
+    };
+    literal
+        .strip_prefix('"')?
+        .strip_suffix('"')
+        .filter(|s| !s.contains('\\'))
 }
 
 // Keep Rust identifiers and delimiters separate. Whitespace, nested comments,

@@ -295,7 +295,7 @@ class CompiledInputs(unittest.TestCase):
         self.plant(
             {
                 base + "lib.rs": lib + 'include!("first.inc");',
-                base + "first.inc": 'include!(r"second.inc");',
+                base + "first.inc": 'include!("second.inc");',
                 base + "second.inc": "pub mod compiler {}",
             },
             "compiler",
@@ -307,6 +307,117 @@ class CompiledInputs(unittest.TestCase):
             {
                 base + "mod.rs": 'pub const TEXT: &str = include_str!("tutorial.rs");',
                 base + "tutorial.rs": "mod compiler { pub use mf_platform::store; }",
+            },
+            None,
+        )
+
+    def test_daemon_macro_imports(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        allowed = """
+        pub mod module { pub struct A; pub struct B; }
+        pub use module::{A,B};
+        use std::cmp::Ordering;
+        use std::{vec::{Vec},env::{args},path::Path};
+        use std::collections::{BTreeMap, BTreeSet};
+        use self::module::A as Local;
+        use crate::{A as Other, B as Another};
+        pub mod canon { pub const MAPPING_CHECKS: usize = 1; }
+        pub mod outer { pub mod inner {
+            use super::*;
+            use super::super::canon::MAPPING_CHECKS;
+            use super::super::{A as First, B as Second};
+            use crate::module::*;
+        }}
+        """
+        self.plant({base + "lib.rs": lib + allowed}, None)
+        air = "crates/mf-air/src/lib.rs"
+        exported = (
+            self.root / air
+        ).read_text() + "\n#[macro_export] macro_rules! emit_probe { () => { 0 } }"
+        for code in [
+            "use std::include;",
+            "use core::include_str as load;",
+            "use std::{include_bytes as load};",
+            "use std::println;",
+            "use core::concat as join_strings;",
+            "use std::{cmp::Ordering, env as read_env};",
+            "use std::arch::{asm as assembly};",
+            "use core::mem::size_of; use core::module_path;",
+            "use std::*;",
+            "use core::{cmp::Ordering, *};",
+            "use mf_air::*;",
+            "use mf_air::emit_probe;",
+            "use mf_air::emit_probe as render;",
+            "use mf_air::{emit_probe as render};",
+            "#[macro_use] extern crate mf_air;",
+            "#[macro_use] mod local {}",
+        ]:
+            with self.subTest(code=code):
+                self.plant({base + "lib.rs": lib + code, air: exported}, "macro")
+
+    def test_daemon_macro_expansion(self):
+        base = "crates/mf-daemon/"
+        lib = (self.root / base / "src/lib.rs").read_text()
+        for target in ["src/lib.rs", "src/bin/tool.rs", "tests/tool.rs"]:
+            prefix = lib if target == "src/lib.rs" else "fn main() {}\n"
+            for code in [
+                "macro_rules! declare { ($word:tt, $name:ident) => {pub $word $name {pub use mf_platform::store;}} } declare!(mod, compiler);",
+                'use std::include as embed; embed!("frag.inc");',
+                'use std::{include as embed}; embed!(concat!("fr","ag.inc"));',
+                'use std::include_str as include; const DATA:&str=include!("frag.inc");',
+            ]:
+                with self.subTest(target=target, code=code):
+                    self.plant(
+                        {
+                            base + target: prefix + code,
+                            str(
+                                Path(base + target).parent / "frag.inc"
+                            ): "pub mod compiler {pub use mf_platform::store;}",
+                        },
+                        "macro",
+                    )
+
+    def test_daemon_literal_paths(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        for macro, prefix in [
+            ("include", ""),
+            ("include_str", "pub const S:&str="),
+            ("include_bytes", "pub const B:&[u8]="),
+        ]:
+            for arg in [
+                r'"\x66rag.inc"',
+                r'"fra\u{67}.inc"',
+                'r"frag.inc"',
+                'r#"frag.inc"#',
+                'concat!("frag",".inc")',
+            ]:
+                with self.subTest(macro=macro, arg=arg):
+                    self.plant(
+                        {
+                            base + "lib.rs": lib + f"{prefix}{macro}!({arg});",
+                            base + "frag.inc": "pub fn item() {}",
+                        },
+                        "plain string literal",
+                    )
+
+    def test_daemon_data_paths(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        for name in ["compiler/menu.txt", "compiler.rs", "compiler/mod.rs"]:
+            with self.subTest(name=name):
+                self.plant(
+                    {
+                        base + "lib.rs": lib + f'pub const S:&str=include_str!("{name}");',
+                        base + name: "/* mod compiler { }",
+                    },
+                    None,
+                )
+        self.plant(
+            {
+                "crates/mf-daemon/tests/cells.rs": 'pub const CELLS:&[u8]=include_bytes!("cells.bin");',
+                "crates/mf-daemon/tests/cells.bin": "/* macro_rules! cells {}",
             },
             None,
         )

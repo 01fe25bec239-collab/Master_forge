@@ -3,12 +3,15 @@
 use serde_json::Value;
 use std::{fs, path::Path};
 
-fn policy(role: &str, licence: &str, notice: bool) -> Result<(), &'static str> {
-    let normalized = licence
-        .split_whitespace()
+fn normalize(text: &str) -> String {
+    text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_uppercase();
+        .to_ascii_uppercase()
+}
+
+fn policy(role: &str, licence: &str, notice: bool) -> Result<(), &'static str> {
+    let normalized = normalize(licence);
     let licence = normalized.as_str();
     if licence.is_empty() || matches!(licence, "NONE" | "NOASSERTION") {
         return Err("declare the licence");
@@ -22,24 +25,25 @@ fn policy(role: &str, licence: &str, notice: bool) -> Result<(), &'static str> {
         }
         "library" if !notice => Err("supply the third-party licence notice"),
         "library"
-            if matches!(
-                licence,
-                "MIT"
-                    | "APACHE-2.0"
-                    | "ZLIB"
-                    | "0BSD"
-                    | "MIT-0"
-                    | "BSD-2-Clause"
-                    | "BSD-3-Clause"
-                    | "MIT OR APACHE-2.0"
-                    | "MIT/APACHE-2.0"
-                    | "APACHE-2.0 OR MIT"
-                    | "UNLICENSE OR MIT"
-                    | "(MIT OR APACHE-2.0) AND UNICODE-3.0"
-                    | "APACHE-2.0 WITH LLVM-EXCEPTION OR APACHE-2.0 OR MIT"
-                    | "CC0-1.0 OR APACHE-2.0 OR APACHE-2.0 WITH LLVM-EXCEPTION"
-                    | "CC0-1.0 OR MIT-0 OR APACHE-2.0"
-            ) =>
+            if [
+                "MIT",
+                "APACHE-2.0",
+                "ZLIB",
+                "0BSD",
+                "MIT-0",
+                "BSD-2-Clause",
+                "BSD-3-Clause",
+                "MIT OR APACHE-2.0",
+                "MIT/APACHE-2.0",
+                "APACHE-2.0 OR MIT",
+                "UNLICENSE OR MIT",
+                "(MIT OR APACHE-2.0) AND UNICODE-3.0",
+                "APACHE-2.0 WITH LLVM-EXCEPTION OR APACHE-2.0 OR MIT",
+                "CC0-1.0 OR APACHE-2.0 OR APACHE-2.0 WITH LLVM-EXCEPTION",
+                "CC0-1.0 OR MIT-0 OR APACHE-2.0",
+            ]
+            .iter()
+            .any(|allowed| normalize(allowed) == licence) =>
         {
             Ok(())
         }
@@ -154,6 +158,134 @@ fn preamble(c: char) -> bool {
     c.is_whitespace() || c == '\u{feff}'
 }
 
+const MANIFESTS: [&str; 3] = ["Cargo.toml", "package.json", "pyproject.toml"];
+
+fn manifest_licence(name: &str, text: &str) -> Option<String> {
+    if name == "package.json" {
+        return serde_json::from_str::<Value>(text).ok()?["license"]
+            .as_str()
+            .map(str::to_owned);
+    }
+    let doc = toml::from_str::<toml::Table>(text).ok()?;
+    doc.get(if name == "Cargo.toml" {
+        "package"
+    } else {
+        "project"
+    })?
+    .get("license")?
+    .as_str()
+    .map(str::to_owned)
+}
+
+fn matches_notice(text: &str, licence: &str) -> bool {
+    let expected = normalize(licence);
+    if expected.is_empty() {
+        return false;
+    }
+    // An explicit identifier takes precedence over a title or standard text.
+    let declared = declarations(text);
+    if !declared.is_empty() {
+        return declared.iter().any(|d| normalize(d) == expected);
+    }
+    let body = normalize(text.trim_start_matches(preamble));
+    if body == expected || body.starts_with(&format!("{expected} LICENSE")) {
+        return true;
+    }
+    match expected.as_str() {
+        "MIT" => {
+            body.contains("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE")
+                && body.contains("THE ABOVE COPYRIGHT NOTICE")
+        }
+        "MIT-0" => body.contains("MIT NO ATTRIBUTION"),
+        "APACHE-2.0" => body.contains("APACHE LICENSE") && body.contains("VERSION 2.0"),
+        "BSD-2-CLAUSE" | "BSD-3-CLAUSE" => {
+            let clauses = if expected == "BSD-2-CLAUSE" { 2 } else { 3 };
+            body.contains(&format!("BSD {clauses}-CLAUSE"))
+                || (body.contains("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS")
+                    && body.contains("REDISTRIBUTIONS IN BINARY FORM")
+                    && (body.contains("NEITHER THE NAME") == (clauses == 3)))
+        }
+        "ZLIB" => body.contains("THE ORIGIN OF THIS SOFTWARE MUST NOT BE MISREPRESENTED"),
+        "0BSD" => body.contains("ZERO-CLAUSE BSD") || body.contains("BSD ZERO CLAUSE"),
+        _ => false,
+    }
+}
+
+fn matching_notice(dir: &Path, root: &Path, licence: &str) -> bool {
+    dir.ancestors()
+        .take_while(|p| p.starts_with(root))
+        .any(|folder| {
+            fs::read_dir(folder).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let path = entry.path();
+                    notice_document(&path)
+                        && !path.is_symlink()
+                        && fs::read(&path)
+                            .ok()
+                            .and_then(|bytes| decode(&bytes))
+                            .is_some_and(|text| matches_notice(&text, licence))
+                })
+            })
+        })
+}
+
+fn declarations(text: &str) -> Vec<String> {
+    let mut licences = Vec::new();
+    let mut lines = text
+        .split([
+            '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}',
+        ])
+        .map(|line| {
+            line.trim_start_matches(|c| {
+                preamble(c) || matches!(c, '/' | '#' | '*' | ';' | '<' | '!' | '-')
+            })
+        })
+        .filter(|line| !line.is_empty());
+    while let Some(line) = lines.next() {
+        if let Some((label, expression)) = line.split_once(':')
+            && label
+                .trim_end()
+                .eq_ignore_ascii_case("SPDX-License-Identifier")
+        {
+            let expression = if expression.trim().is_empty() {
+                lines.clone().next().unwrap_or_default()
+            } else {
+                expression
+            };
+            licences.push(
+                expression
+                    .trim_end_matches("*/")
+                    .trim_end_matches("-->")
+                    .trim()
+                    .to_owned(),
+            );
+        }
+        if !line.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("GNU")) {
+            continue;
+        }
+        // The longest heading spans five words and may wrap across lines.
+        let upper = std::iter::once(line)
+            .chain(lines.clone())
+            .flat_map(str::split_whitespace)
+            .take(5)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
+        if [
+            "GNU GENERAL PUBLIC LICENSE",
+            "GNU AFFERO GENERAL PUBLIC LICENSE",
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "GNU LIBRARY GENERAL PUBLIC LICENSE",
+        ]
+        .iter()
+        .any(|title| upper.starts_with(title))
+        {
+            licences.push("GPL".into());
+        }
+    }
+    licences
+}
+
 // Scan only the product tree. An external component declaration can never
 // reclassify an in-tree source file as a separate program or a user engine.
 fn scan(
@@ -168,17 +300,24 @@ fn scan(
 fn scan_component(
     dir: &Path,
     inherited: &str,
-    component: Option<&Path>,
+    inherited_component: Option<(&Path, &str)>,
     members: &[&Path],
     reasons: &mut Vec<String>,
 ) -> std::io::Result<()> {
-    let component = if ["Cargo.toml", "package.json", "pyproject.toml"]
-        .iter()
-        .any(|m| dir.join(m).is_file())
-    {
-        Some(dir)
+    // Determine the default before visiting children, independent of read_dir order.
+    let manifest = MANIFESTS
+        .into_iter()
+        .find(|name| dir.join(name).is_file() && !dir.join(name).is_symlink());
+    let default = if let Some(name) = manifest {
+        decode(&fs::read(dir.join(name))?)
+            .and_then(|text| manifest_licence(name, text.trim_start_matches(preamble)))
     } else {
-        component
+        None
+    };
+    let component = if manifest.is_some() {
+        Some((dir, default.as_deref().unwrap_or_default()))
+    } else {
+        inherited_component
     };
     let role = match dir.file_name().and_then(|n| n.to_str()) {
         _ if matches!(inherited, "template" | "output") => inherited,
@@ -213,86 +352,26 @@ fn scan_component(
             continue;
         };
         let text = text.trim_start_matches(preamble);
-        if name == "Cargo.toml" || name == "pyproject.toml" {
-            if !members.contains(&path.as_path()) {
-                let licence = toml::from_str::<toml::Table>(text).ok().and_then(|doc| {
-                    doc.get(if name == "Cargo.toml" {
-                        "package"
-                    } else {
-                        "project"
-                    })?
-                    .get("license")?
-                    .as_str()
-                    .map(str::to_owned)
-                });
-                licences.push(licence.unwrap_or_default());
-            }
-        } else if name == "package.json" {
-            let licence = serde_json::from_str::<Value>(text)
-                .ok()
-                .and_then(|v| v["license"].as_str().map(str::to_owned));
-            licences.push(licence.unwrap_or_default());
+        if let Some(name) = name.to_str()
+            && MANIFESTS.contains(&name)
+            && !members.contains(&path.as_path())
+        {
+            licences.push(manifest_licence(name, text).unwrap_or_default());
         }
-        let mut lines = text
-            .lines()
-            .map(|line| {
-                line.trim_start_matches(|c| {
-                    preamble(c) || matches!(c, '/' | '#' | '*' | ';' | '<' | '!' | '-')
-                })
-            })
-            .filter(|line| !line.is_empty());
-        while let Some(line) = lines.next() {
-            if let Some((label, expression)) = line.split_once(':')
-                && label
-                    .trim_end()
-                    .eq_ignore_ascii_case("SPDX-License-Identifier")
-            {
-                let expression = if expression.trim().is_empty() {
-                    lines.clone().next().unwrap_or_default()
-                } else {
-                    expression
-                };
-                licences.push(
-                    expression
-                        .trim_end_matches("*/")
-                        .trim_end_matches("-->")
-                        .trim()
-                        .to_owned(),
-                );
-            }
-            if !line.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("GNU")) {
-                continue;
-            }
-            // The longest heading spans five words and may wrap across lines.
-            let upper = std::iter::once(line)
-                .chain(lines.clone())
-                .flat_map(str::split_whitespace)
-                .take(5)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_uppercase();
-            if [
-                "GNU GENERAL PUBLIC LICENSE",
-                "GNU AFFERO GENERAL PUBLIC LICENSE",
-                "GNU LESSER GENERAL PUBLIC LICENSE",
-                "GNU LIBRARY GENERAL PUBLIC LICENSE",
-            ]
-            .iter()
-            .any(|title| upper.starts_with(title))
-            {
-                licences.push("GPL".into());
-            }
-        }
+        licences.extend(declarations(text));
         if role != "source" && licences.is_empty() && !notice_document(&path) {
-            licences.push(String::new());
+            licences.push(component.map_or("", |(_, licence)| licence).to_owned());
         }
         for l in licences {
-            if let Err(e) = policy(
-                role,
-                &l,
-                role == "library" && notices(component.unwrap_or(dir)),
-            ) {
+            if let Err(e) = policy(role, &l, true) {
                 reasons.push(format!("{} ({l}): {e}", path.display()));
+            } else if role == "library"
+                && !matching_notice(dir, component.map_or(dir, |(root, _)| root), &l)
+            {
+                reasons.push(format!(
+                    "{}: missing notice for {l} (supply the third-party licence notice)",
+                    path.display()
+                ));
             }
         }
     }
@@ -669,4 +748,153 @@ fn component_root_notices() {
         fs::remove_dir_all(&root).unwrap();
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn notice_line_boundaries() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("separators-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let mut missed = vec![];
+    for sep in [
+        "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "\u{b}", "\u{c}",
+    ] {
+        for label in [
+            "GNU GENERAL PUBLIC LICENSE",
+            "GNU AFFERO GENERAL PUBLIC LICENSE",
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "GNU LIBRARY GENERAL PUBLIC LICENSE",
+            "// SPDX-License-Identifier: GPL-3.0-only",
+        ] {
+            let text = format!("\u{feff}Copyright 2026{sep}{label}{sep}Version 3");
+            for (enc, bytes) in [
+                ("utf8", text.as_bytes().to_vec()),
+                (
+                    "le",
+                    text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                ),
+                (
+                    "be",
+                    text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                ),
+            ] {
+                fs::write(root.join("NOTICE"), bytes).unwrap();
+                let mut errors = vec![];
+                scan(&root, "source", &[], &mut errors).unwrap();
+                if !errors.iter().any(|e| e.contains("share-alike")) {
+                    missed.push((sep, label, enc));
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn inherited_component_licence() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("inherit-{}", std::process::id()));
+    let mut failures = vec![];
+    for (name, text) in [
+        ("Cargo.toml", "[package]\nlicense='MIT'"),
+        ("package.json", r#"{"license":"MIT"}"#),
+        ("pyproject.toml", "[project]\nlicense='MIT'"),
+    ] {
+        let dir = root.join("vendor/p");
+        fs::create_dir_all(dir.join("src/nested")).unwrap();
+        fs::write(dir.join(name), text).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../LICENSE-MIT"),
+            dir.join("LICENSE"),
+        )
+        .unwrap();
+        fs::write(dir.join("src/nested/lib.rs"), "pub fn item(){}").unwrap();
+        let mut errors = vec![];
+        scan(&root, "source", &[], &mut errors).unwrap();
+        failures.extend(errors);
+        fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn mixed_notice_scope() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("mixed-{}", std::process::id()));
+    let dir = root.join("vendor/p");
+    fs::create_dir_all(dir.join("src/nested")).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nlicense='MIT'").unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../LICENSE-MIT"),
+        dir.join("LICENSE"),
+    )
+    .unwrap();
+    let file = dir.join("src/nested/lib.rs");
+    fs::write(&file, "// SPDX-License-Identifier: BSD-2-Clause").unwrap();
+    let check = || {
+        let mut errors = vec![];
+        scan(&root, "source", &[], &mut errors).unwrap();
+        errors
+    };
+    let mut results = vec![
+        check()
+            .iter()
+            .any(|e| e.contains("missing notice for BSD-2-Clause")),
+    ];
+    for folder in ["", "src", "src/nested"] {
+        let notice = dir.join(folder).join("LICENSE-BSD-2-Clause");
+        fs::write(
+            &notice,
+            "BSD 2-Clause License\nRedistribution and use in source and binary forms",
+        )
+        .unwrap();
+        results.push(check().is_empty());
+        fs::remove_file(notice).unwrap();
+    }
+    fs::write(&file, "// SPDX-License-Identifier: GPL-3.0-only").unwrap();
+    fs::write(
+        dir.join("src/NOTICE"),
+        "SPDX-License-Identifier: GPL-3.0-only",
+    )
+    .unwrap();
+    results.push(
+        check()
+            .iter()
+            .any(|e| e.contains("lib.rs") && e.contains("share-alike")),
+    );
+    fs::remove_dir_all(root).unwrap();
+    assert!(results.iter().all(|&pass| pass), "{results:?}");
+}
+
+#[test]
+fn bsd_vendor_licences() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("bsd-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let mut errors = vec![];
+    for licence in ["BSD-2-Clause", "BSD-3-Clause"] {
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nlicense='{licence}'"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("LICENSE"),
+            format!("SPDX-License-Identifier: {licence}"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("lib.rs"),
+            format!("// SPDX-License-Identifier: {}", licence.to_lowercase()),
+        )
+        .unwrap();
+        scan(&root, "library", &[], &mut errors).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
 }
