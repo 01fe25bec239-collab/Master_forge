@@ -86,7 +86,12 @@ pub fn paired(rows: &[(Value, Value)], plan: Resampling) -> Result<Interval, &'s
     let pairs = blocks(rows)?;
     require(rows[0].1, rows[0].0.unit)?;
     let mean = |sample: &[(f64, f64)]| {
-        finite(sample.iter().map(|(x, y)| x - y).sum::<f64>() / sample.len() as f64)
+        let mut sum = super::exact::Sum::new();
+        for &(x, y) in sample {
+            sum.add(x, 1);
+            sum.add(-y, 1);
+        }
+        sum.mean(sample.len() as u64)
     };
     let estimate = mean(&pairs)?;
     let mut draws = Vec::new();

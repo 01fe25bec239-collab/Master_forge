@@ -49,7 +49,7 @@ fn aggregate(rows: &[(Value, u64)], weighted: bool) -> Result<(Value, u64), &'st
         .0
         .unit;
     let mut count = 0u64;
-    let mut sum = 0.;
+    let mut sum = exact::Sum::new();
     for &(value, n) in rows {
         if n == 0 {
             return Err("Missing denominator. Supply positive counts.");
@@ -61,11 +61,11 @@ fn aggregate(rows: &[(Value, u64)], weighted: bool) -> Result<(Value, u64), &'st
         if !weighted && x < 0. {
             return Err("Negative information. Supply nonnegative log losses.");
         }
-        sum += if weighted { x * n as f64 } else { x };
+        sum.add(x, if weighted { n } else { 1 });
     }
     Ok((
         Value {
-            amount: finite(sum / count as f64)?,
+            amount: sum.mean(count)?,
             unit,
         },
         count,

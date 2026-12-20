@@ -332,3 +332,51 @@ fn fixed_draw_order() {
     assert!((bounds.low - 0.75).abs() < 1e-14);
     assert!((bounds.high - 5.25).abs() < 1e-14);
 }
+
+#[test]
+fn cancellation_in_pooled_means() {
+    let xs = [1e16, 1., -1e16].map(|v| (val(v), 1));
+    assert_eq!(pooled_mean(&xs).unwrap().0.amount, 1. / 3.);
+    assert_eq!(
+        pooled_mean(&[(val(1.), (1 << 53) + 1), (val(-1.), 1 << 53)])
+            .unwrap()
+            .0
+            .amount,
+        2f64.powi(-54)
+    );
+    assert_eq!(
+        pooled_mean(&[(val(f64::MAX), 3)]).unwrap().0.amount,
+        f64::MAX
+    );
+    let tiny = f64::from_bits(1);
+    for (units, rounded) in [(1, 0), (3, 2), (5, 2)] {
+        assert_eq!(
+            pooled_mean(&[(val(f64::from_bits(units)), 1), (val(0.), 1)])
+                .unwrap()
+                .0
+                .amount,
+            rounded as f64 * tiny
+        );
+    }
+}
+
+#[test]
+fn cancellation_in_resampled_pairs() {
+    // Seed 17 draws indices [0,1,2] in the first replicate.
+    let rows = [1e16, 1., -1e16].map(|v| (val(v), val(0.)));
+    let result = paired(
+        &rows,
+        Resampling {
+            seed: 17,
+            draws: 1,
+            confidence: 0.95,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (result.low, result.high, result.estimate),
+        (1. / 3., 1. / 3., 1. / 3.)
+    );
+    let rows = [(val(1e16), val(-1.)), (val(0.), val(1e16))];
+    assert_eq!(paired(&rows, plan()).unwrap().estimate, 0.5);
+}

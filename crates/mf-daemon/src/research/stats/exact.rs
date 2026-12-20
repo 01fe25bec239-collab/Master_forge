@@ -279,3 +279,87 @@ fn certified_factor_brackets() {
         assert!(powered(x).cmp(&target).is_le() && powered(x.next_up()).cmp(&target).is_gt());
     }
 }
+
+/// Every finite binary64 is an integer multiple of 2^-1074. Accumulate both
+/// signs separately in these units, including integer weights, before taking
+/// the difference. No floating-point product or partial sum is rounded.
+pub(super) struct Sum {
+    positive: Nat,
+    negative: Nat,
+}
+
+impl Sum {
+    pub(super) fn new() -> Self {
+        Self {
+            positive: Nat::new(0),
+            negative: Nat::new(0),
+        }
+    }
+
+    pub(super) fn add(&mut self, x: f64, weight: u64) {
+        debug_assert!(x.is_finite());
+        let bits = x.abs().to_bits();
+        let exp = bits >> 52;
+        let mut significand = bits & ((1 << 52) - 1);
+        if exp != 0 {
+            significand |= 1 << 52;
+        }
+        if significand == 0 {
+            return;
+        }
+        let shift = exp.saturating_sub(1) as usize;
+        let mut term = Nat::new(significand);
+        term.scale(weight);
+        term.scale(1 << (shift % 32));
+        term.0.splice(..0, std::iter::repeat_n(0, shift / 32));
+        if x < 0. {
+            self.negative.add(&term);
+        } else {
+            self.positive.add(&term);
+        }
+    }
+
+    /// Divide the exact signed sum by a positive count. Round once to nearest
+    /// with ties to even, using the integer remainder and every discarded bit.
+    pub(super) fn mean(self, count: u64) -> Result<f64, &'static str> {
+        let negative = self.positive.cmp(&self.negative).is_lt();
+        let (mut magnitude, small) = if negative {
+            (self.negative, self.positive)
+        } else {
+            (self.positive, self.negative)
+        };
+        let mut borrow = 0i64;
+        for (i, word) in magnitude.0.iter_mut().enumerate() {
+            let value = *word as i64 - small.0.get(i).copied().unwrap_or(0) as i64 - borrow;
+            *word = value as u32;
+            borrow = i64::from(value < 0);
+        }
+        let remainder = magnitude.div_rem(count);
+        let words = magnitude.0;
+        let length = words.len() * 32 - words.last().map_or(0, |x| x.leading_zeros() as usize);
+        let shift = length.saturating_sub(53);
+        if shift > 2045 {
+            return Err("Mean exceeds binary64 range. Rescale the measurements.");
+        }
+        let bit = |i: usize| (words[i / 32] >> (i % 32)) & 1;
+        let mut mantissa = (shift..length)
+            .rev()
+            .fold(0u64, |m, i| (m << 1) | bit(i) as u64);
+        let half = if shift == 0 {
+            (2 * u128::from(remainder)).cmp(&u128::from(count))
+        } else if bit(shift - 1) == 0 {
+            Ordering::Less
+        } else if remainder != 0 || (0..shift - 1).any(|i| bit(i) != 0) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        };
+        if half.is_gt() || (half.is_eq() && mantissa & 1 != 0) {
+            mantissa += 1;
+        }
+        // The leading normal bit contributes one to the biased exponent.
+        // Addition also carries a rounded-up significand into the next binade.
+        let bits = ((shift as u64) << 52) + mantissa;
+        super::finite(f64::from_bits(bits | ((negative as u64) << 63)))
+    }
+}
