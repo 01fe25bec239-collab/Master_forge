@@ -287,6 +287,62 @@ class Evidence(unittest.TestCase):
                     n1.freeze(self.root)
 
     @mock.patch.object(n1, "SEEDS", ())
+    def test_freeze_single_invalid_field(self):
+        plan = self.plan()
+        path = self.root / "plan.json"
+        # "cc" unpacks to the same two existing files as ["c", "c"].
+        for arm in "AE":
+            (self.root / arm / "c").write_text("body")
+        for valid in [
+            plan,
+            dict(plan, scope="coarser", original_seal="b" * 64),
+            dict(plan, bodies=[["c", "c"]]),
+        ]:
+            path.write_text(json.dumps(valid))
+            n1.freeze(self.root)
+        for field, invalid, reason in [
+            ("coarser", dict(scope="coarser"), "original_seal"),
+            ("original", dict(original_seal="bad"), "original_seal"),
+            ("owner", dict(owners=["group", "  "]), "owners"),
+            ("body", dict(bodies=["cc"]), "pairs"),
+            ("scope", dict(scope="unknown"), "scope"),
+        ]:
+            path.write_text(json.dumps(dict(plan, **invalid)))
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, reason):
+                n1.freeze(self.root)
+
+    @mock.patch.object(n1, "SEEDS", ())
+    def test_control_outcome(self):
+        plan = self.plan()
+        n1.freeze(self.root)
+        for role, wrong in [("positive", "refused"), ("negative", "observed")]:
+            trace = next(iter(plan["controls"]["A"][role].values()))
+            previous = trace["outcome"]
+            trace["outcome"] = wrong
+            (self.root / "plan.json").write_text(json.dumps(plan))
+            with self.subTest(role=role), self.assertRaisesRegex(
+                ValueError, "independent evidence"
+            ):
+                n1.freeze(self.root)
+            trace["outcome"] = previous
+
+    @mock.patch.object(n1, "SEEDS", ())
+    def test_matching_invalid_lock_checksums(self):
+        self.plan()
+        for checksum in ["a" * 64, "z" * 64, "a" * 63, "A" * 64]:
+            for arm in "AE":
+                (self.root / arm / "Cargo.lock").write_text(
+                    f'[[package]]\nname="unit"\nversion="1"\nsource="registry+x"\nchecksum="{checksum}"'
+                )
+            if checksum == "a" * 64:
+                n1.freeze(self.root)
+            else:
+                with self.subTest(checksum=checksum), self.assertRaisesRegex(
+                    ValueError, "checksums"
+                ):
+                    n1.freeze(self.root)
+
+    @mock.patch.object(n1, "SEEDS", ())
     def test_freeze_digest_types(self):
         plan = self.plan()
         for digest in [int("1" * 64), "AB" * 32, "a" * 63, "x" * 64, "ab " * 32, None]:
