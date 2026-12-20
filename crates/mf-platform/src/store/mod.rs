@@ -1,6 +1,9 @@
 //! Local immutable objects and their transactional catalog.
+mod catalog;
 mod files;
+pub use catalog::{Config, Snapshot, Store};
 use files::Files;
+use mf_types::ProjectId;
 use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};
 use std::io;
 

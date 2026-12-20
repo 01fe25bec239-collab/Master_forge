@@ -174,3 +174,68 @@ fn publication_boundaries() {
         cuts.len()
     );
 }
+
+fn config() -> Config {
+    Config::new(Some(2.0), Bytes::new(64)).unwrap()
+}
+
+fn open(root: &Fixture) -> Store {
+    Store::open(&root.0, Grant::fixed(DOMAIN), config()).unwrap()
+}
+
+const PROJECT: ProjectId = ProjectId::from_raw(10);
+
+#[test]
+fn catalog_and_snapshot() {
+    let root = Fixture::new();
+    let mut store = open(&root);
+    assert!(Store::open(&root.0, Grant::fixed(DOMAIN), config()).is_err());
+    let mode: String = store
+        .db
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    assert!(
+        store
+            .db
+            .execute("INSERT INTO project VALUES(10, 999, 10, 'bad', 1)", [])
+            .is_err()
+    );
+    let old = store.snapshot().unwrap();
+    store.create_project(PROJECT).unwrap();
+    assert!(!old.has_project(PROJECT).unwrap());
+    assert!(store.snapshot().unwrap().has_project(PROJECT).unwrap());
+    assert!(store.create_project(PROJECT).is_err());
+    drop(store);
+    assert!(
+        open(&root)
+            .snapshot()
+            .unwrap()
+            .has_project(PROJECT)
+            .unwrap()
+    );
+}
+
+#[test]
+fn reader_age_is_required_and_enforced() {
+    for age in [
+        None,
+        Some(0.),
+        Some(-1.),
+        Some(f64::INFINITY),
+        Some(f64::NAN),
+    ] {
+        assert!(Config::new(age, Bytes::new(64)).is_err());
+    }
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let now = std::rc::Rc::new(std::cell::Cell::new(std::time::Instant::now()));
+    let control = now.clone();
+    store.clock = std::rc::Rc::new(move || control.get());
+    let old = store.snapshot().unwrap();
+    now.set(now.get() + std::time::Duration::from_secs(2));
+    assert!(!old.has_project(PROJECT).unwrap());
+    now.set(now.get() + std::time::Duration::from_nanos(1));
+    assert!(old.has_project(PROJECT).is_err());
+    assert!(store.snapshot().unwrap().has_project(PROJECT).is_ok());
+}
