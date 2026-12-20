@@ -334,6 +334,7 @@ version = "0.1.0"
 dependencies = [
  "mf-types",
  "mf-wire",
+ "serde_json",
 ]
 
 [[package]]
@@ -358,10 +359,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mf-eve"
+version = "0.1.0"
+dependencies = [
+ "mf-reference",
+ "mf-types",
+ "mf-wire",
+]
+
+[[package]]
 name = "mf-os"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "mf-types",
+ "rustix",
 ]
 
 [[package]]
@@ -369,9 +381,30 @@ name = "mf-platform"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "mf-os",
  "mf-types",
  "mf-wire",
  "rusqlite",
+]
+
+[[package]]
+name = "mf-reference"
+version = "0.1.0"
+dependencies = [
+ "mf-air",
+ "mf-types",
+ "mf-wire",
+ "num-bigint",
+ "num-rational",
+]
+
+[[package]]
+name = "mf-sdk"
+version = "0.1.0"
+dependencies = [
+ "mf-client",
+ "mf-types",
+ "mf-wire",
 ]
 
 [[package]]
@@ -397,6 +430,14 @@ dependencies = [
  "prost",
  "prost-derive",
  "prost-types",
+]
+
+[[package]]
+name = "mf-worker"
+version = "0.1.0"
+dependencies = [
+ "mf-types",
+ "mf-wire",
 ]
 
 [[package]]
@@ -484,6 +525,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "proposal-harness"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "mf-air",
+ "mf-client",
+ "mf-sdk",
+ "mf-types",
+ "mf-wire",
 ]
 
 [[package]]

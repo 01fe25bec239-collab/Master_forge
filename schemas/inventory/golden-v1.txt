@@ -1,0 +1,3391 @@
+golden 1
+op input yes
+op param yes
+op const yes
+op weight yes
+op tuple yes
+op proj yes
+op add yes
+op sub yes
+op mul yes
+op div yes
+op neg yes
+op square yes
+op lt yes
+op ge yes
+op where yes
+op call yes
+op cond yes
+op while yes
+op scan yes
+op state_in yes
+op state_out yes
+op rng_split yes
+op fold_in yes
+op rng_bits no
+op bernoulli no
+op sample no
+op bitcast no
+op emit no
+op fault no
+op roll yes
+op matmul yes
+op reduce_sum yes
+op reduce_max yes
+op broadcast yes
+op reshape yes
+op transpose yes
+op convert yes
+op sqrt yes
+op exp yes
+op stop_gradient yes
+# exact -63/16
+case input sample-0 word 0
+in f64[] c00f800000000000
+in f64[] 3ffb000000000000
+region main
+node v input 0 -> f64[]
+return v
+out f64[] c00f800000000000
+end
+# exact -57/16 -21/16
+case input sample-1 word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] c00c800000000000 bff5000000000000
+region main
+node v input 1 -> f64[2]
+return v
+out f64[2] c00c800000000000 bff5000000000000
+end
+# exact 23/16 59/16 -9/8 23/8
+case input sample-2 word 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+region main
+node v input 0 -> f64[2,2]
+return v
+out f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case input special word 1
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+region main
+node v input 1 -> f64[9]
+return v
+out f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+end
+# exact -9/8
+case input one word 1
+in f64[1] bff4000000000000
+in f64[1] bff2000000000000
+region main
+node v input 1 -> f64[1]
+return v
+out f64[1] bff2000000000000
+end
+# exact empty
+case input empty word 1
+in f64[0,1]
+in f64[0,1]
+region main
+node v input 1 -> f64[0,1]
+return v
+out f64[0,1]
+end
+# slot outside table
+case input slot word 1
+in f64[2] bff4000000000000 3ff0000000000000
+region main
+node v input 1 -> f64[2]
+return v
+err SettingInvalid
+end
+# exact -63/16
+case param sample-0 word 0
+in f64[] c00f800000000000
+in f64[] 3ffb000000000000
+region pick
+node v param 0 -> f64[]
+return v
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[]
+node r call 0 x0 x1 -> f64[] @pick
+return r
+out f64[] c00f800000000000
+end
+# exact -57/16 -21/16
+case param sample-1 word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] c00c800000000000 bff5000000000000
+region pick
+node v param 1 -> f64[2]
+return v
+region main
+node x0 input 0 -> f64[2]
+node x1 input 1 -> f64[2]
+node r call 0 x0 x1 -> f64[2] @pick
+return r
+out f64[2] c00c800000000000 bff5000000000000
+end
+# exact 23/16 59/16 -9/8 23/8
+case param sample-2 word 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+region pick
+node v param 0 -> f64[2,2]
+return v
+region main
+node x0 input 0 -> f64[2,2]
+node x1 input 1 -> f64[2,2]
+node r call 0 x0 x1 -> f64[2,2] @pick
+return r
+out f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case param special word 1
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+region pick
+node v param 1 -> f64[9]
+return v
+region main
+node x0 input 0 -> f64[9]
+node x1 input 1 -> f64[9]
+node r call 0 x0 x1 -> f64[9] @pick
+return r
+out f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+end
+# exact -9/8
+case param one word 1
+in f64[1] bff4000000000000
+in f64[1] bff2000000000000
+region pick
+node v param 1 -> f64[1]
+return v
+region main
+node x0 input 0 -> f64[1]
+node x1 input 1 -> f64[1]
+node r call 0 x0 x1 -> f64[1] @pick
+return r
+out f64[1] bff2000000000000
+end
+# exact empty
+case param empty word 1
+in f64[0,1]
+in f64[0,1]
+region pick
+node v param 1 -> f64[0,1]
+return v
+region main
+node x0 input 0 -> f64[0,1]
+node x1 input 1 -> f64[0,1]
+node r call 0 x0 x1 -> f64[0,1] @pick
+return r
+out f64[0,1]
+end
+# second argument missing
+case param position word 1
+in f64[2] bff4000000000000 3ff0000000000000
+region pick
+node v param 1 -> f64[2]
+return v
+region main
+node x0 input 0 -> f64[2]
+node r call 0 x0 -> f64[2] @pick
+return r
+err SettingInvalid
+end
+# exact 1/8
+case const sample-0 word 1040187392
+out f32[] 3fc0000000000000
+end
+# exact -1/4 -1/4 -1/4
+case const sample-1 word 46080
+out f16[3] bfd0000000000000 bfd0000000000000 bfd0000000000000
+end
+# exact 3/8 3/8 3/8 3/8
+case const sample-2 word 16064
+out bf16[2,2] 3fd8000000000000 3fd8000000000000 3fd8000000000000 3fd8000000000000
+end
+# literal f32 bits
+case const zero word 0
+out f32[1] 0000000000000000
+end
+# literal f32 bits
+case const minus-zero word 2147483648
+out f32[1] 8000000000000000
+end
+# literal f32 bits
+case const tiny word 1
+out f32[1] 36a0000000000000
+end
+# literal f32 bits
+case const largest word 2139095039
+out f32[1] 47efffffe0000000
+end
+# literal f32 bits
+case const inf word 2139095040
+out f32[1] 7ff0000000000000
+end
+# literal f32 bits
+case const minus-inf word 4286578688
+out f32[1] fff0000000000000
+end
+# literal f32 bits
+case const nan word 2143289362
+out f32[1] 7ff8000000000000
+end
+# empty literal
+case const empty word 1
+out f16[0]
+end
+# above the f16 width
+case const high-bit word 65536
+region main
+node y const 65536 -> f16[]
+return y
+err SettingInvalid
+end
+# exact -63/16
+case weight sample-0 word 0
+in f64[] c00f800000000000
+in f64[] 3ffb000000000000
+region main
+node v weight 0 -> f64[]
+return v
+out f64[] c00f800000000000
+end
+# exact -57/16 -21/16
+case weight sample-1 word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] c00c800000000000 bff5000000000000
+region main
+node v weight 1 -> f64[2]
+return v
+out f64[2] c00c800000000000 bff5000000000000
+end
+# exact 23/16 59/16 -9/8 23/8
+case weight sample-2 word 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+region main
+node v weight 0 -> f64[2,2]
+return v
+out f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case weight special word 1
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+region main
+node v weight 1 -> f64[9]
+return v
+out f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+end
+# exact -9/8
+case weight one word 1
+in f64[1] bff4000000000000
+in f64[1] bff2000000000000
+region main
+node v weight 1 -> f64[1]
+return v
+out f64[1] bff2000000000000
+end
+# exact empty
+case weight empty word 1
+in f64[0,1]
+in f64[0,1]
+region main
+node v weight 1 -> f64[0,1]
+return v
+out f64[0,1]
+end
+# slot outside table
+case weight slot word 1
+in f64[2] bff4000000000000 3ff0000000000000
+region main
+node v weight 1 -> f64[2]
+return v
+err SettingInvalid
+end
+# exact -63/16 | 27/16
+case tuple sample-0 word 0
+in f64[] c00f800000000000
+in f64[] 3ffb000000000000
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[]
+node t tuple 0 x0 x1 -> tuple
+return t
+out f64[] c00f800000000000
+out f64[] 3ffb000000000000
+end
+# exact -5/4 1 | -57/16 -21/16
+case tuple sample-1 word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] c00c800000000000 bff5000000000000
+region main
+node x0 input 0 -> f64[2]
+node x1 input 1 -> f64[2]
+node t tuple 0 x0 x1 -> tuple
+return t
+out f64[2] bff4000000000000 3ff0000000000000
+out f64[2] c00c800000000000 bff5000000000000
+end
+# exact 23/16 59/16 -9/8 23/8 | -7/8 11/8 -55/16 9/16
+case tuple sample-2 word 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+region main
+node x0 input 0 -> f64[2,2]
+node x1 input 1 -> f64[2,2]
+node t tuple 0 x0 x1 -> tuple
+return t
+out f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+out f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case tuple special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+region main
+node x0 input 0 -> f64[9]
+node x1 input 1 -> f64[9]
+node t tuple 0 x0 x1 -> tuple
+return t
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+end
+# exact -5/4 | -9/8
+case tuple one word 0
+in f64[1] bff4000000000000
+in f64[1] bff2000000000000
+region main
+node x0 input 0 -> f64[1]
+node x1 input 1 -> f64[1]
+node t tuple 0 x0 x1 -> tuple
+return t
+out f64[1] bff4000000000000
+out f64[1] bff2000000000000
+end
+# exact empty | empty
+case tuple empty word 0
+in f64[0,1]
+in f64[0,1]
+region main
+node x0 input 0 -> f64[0,1]
+node x1 input 1 -> f64[0,1]
+node t tuple 0 x0 x1 -> tuple
+return t
+out f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case tuple unused-bit word 1
+in f64[0,1]
+in f64[0,1]
+region main
+node x0 input 0 -> f64[0,1]
+node x1 input 1 -> f64[0,1]
+node t tuple 1 x0 x1 -> tuple
+return t
+err SettingInvalid
+end
+# preserve types and order
+case tuple mixed word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in i64[] 1
+in bool[] 0
+region main
+node x0 input 0 -> f64[2]
+node x1 input 1 -> i64[]
+node x2 input 2 -> bool[]
+node t tuple 0 x0 x1 x2 -> tuple
+return t
+out f64[2] bff4000000000000 3ff0000000000000
+out i64[] 1
+out bool[] 0
+end
+# exact -63/16
+case proj sample-0 word 0
+in f64[] c00f800000000000
+in f64[] 3ffb000000000000
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[]
+node t tuple 0 x0 x1 -> tuple
+node p proj 0 t -> f64[]
+return p
+out f64[] c00f800000000000
+end
+# exact -57/16 -21/16
+case proj sample-1 word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] c00c800000000000 bff5000000000000
+region main
+node x0 input 0 -> f64[2]
+node x1 input 1 -> f64[2]
+node t tuple 0 x0 x1 -> tuple
+node p proj 1 t -> f64[2]
+return p
+out f64[2] c00c800000000000 bff5000000000000
+end
+# exact 23/16 59/16 -9/8 23/8
+case proj sample-2 word 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+region main
+node x0 input 0 -> f64[2,2]
+node x1 input 1 -> f64[2,2]
+node t tuple 0 x0 x1 -> tuple
+node p proj 0 t -> f64[2,2]
+return p
+out f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case proj special word 1
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+region main
+node x0 input 0 -> f64[9]
+node x1 input 1 -> f64[9]
+node t tuple 0 x0 x1 -> tuple
+node p proj 1 t -> f64[9]
+return p
+out f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+end
+# exact -9/8
+case proj one word 1
+in f64[1] bff4000000000000
+in f64[1] bff2000000000000
+region main
+node x0 input 0 -> f64[1]
+node x1 input 1 -> f64[1]
+node t tuple 0 x0 x1 -> tuple
+node p proj 1 t -> f64[1]
+return p
+out f64[1] bff2000000000000
+end
+# exact empty
+case proj empty word 1
+in f64[0,1]
+in f64[0,1]
+region main
+node x0 input 0 -> f64[0,1]
+node x1 input 1 -> f64[0,1]
+node t tuple 0 x0 x1 -> tuple
+node p proj 1 t -> f64[0,1]
+return p
+out f64[0,1]
+end
+# two parts indexed from zero
+case proj index word 2
+in f64[2] bff4000000000000 3ff0000000000000
+region main
+node x0 input 0 -> f64[2]
+node t tuple 0 x0 x0 -> tuple
+node v proj 2 t -> f64[2]
+return v
+err SettingInvalid
+end
+# middle scalar of a mixed tuple
+case proj mixed word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in i64[] 1
+in bool[] 0
+region main
+node x0 input 0 -> f64[2]
+node x1 input 1 -> i64[]
+node x2 input 2 -> bool[]
+node t tuple 0 x0 x1 x2 -> tuple
+node v proj 1 t -> i64[]
+return v
+out i64[] 1
+end
+# exact 7/16
+case add sample-0 word 0
+in f64[] bff4000000000000
+in f64[] 3ffb000000000000
+out f64[] 3fdc000000000000
+end
+# exact -17/8 19/8 11/16
+case add sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+in f32[3] c00c800000000000 bff5000000000000 3ffd000000000000
+out f32[3] c001000000000000 4003000000000000 3fe6000000000000
+end
+# exact -75/16 -3/16 -15/8 -29/16
+case add sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+in f16[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+out f16[2,2] c012c00000000000 bfc8000000000000 bffe000000000000 bffd000000000000
+end
+# IEEE edge values
+case add special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000000 4000000000000000 7fefffffffffffff 7ff0000000000000 7ff0000000000000 0000000000000000 4000000000000000 c000000000000000
+out f64[9] 0000000000000000 0000000000000000 4000000000000000 7ff0000000000000 7ff0000000000000 7ff8000000000000 7ff8000000000000 4000000000000000 ffefffffffffffff
+end
+# exact 3/16
+case add one word 0
+in f64[1] bff4000000000000
+in f64[1] 3ff7000000000000
+out f64[1] 3fc8000000000000
+end
+# exact empty
+case add empty word 0
+in f64[0,1]
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case add unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] bff2000000000000 3ff2000000000000
+err SettingInvalid
+end
+# no implicit expansion
+case add unequal word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[1] bff4000000000000
+err ShapeMismatch
+end
+# signed zeros, infinities, second NaN and ties
+case add signs word 0
+in f64[13] 0000000000000000 8000000000000000 8000000000000000 3ff0000000000000 bff0000000000000 7ff0000000000000 0000000000000000 7ff0000000000000 7fefffffffffffff 0000000000000001 0000000000000003 3ff0000000000000 7fefffffffffffff
+in f64[13] 0000000000000000 8000000000000000 0000000000000000 8000000000000000 0000000000000000 0000000000000000 7ff0000000000000 fff0000000000000 4000000000000000 3fe0000000000000 3fe0000000000000 7ff8000000000000 7fefffffffffffff
+out f64[13] 0000000000000000 8000000000000000 0000000000000000 3ff0000000000000 bff0000000000000 7ff0000000000000 7ff0000000000000 7ff8000000000000 7fefffffffffffff 3fe0000000000000 3fe0000000000000 7ff8000000000000 7ff0000000000000
+end
+# outside u8
+case add u8-overflow word 0
+in u8[] 255
+in u8[] 1
+err IntegerOverflow
+end
+# exact 5
+case add u8-ok word 0
+in u8[] 3
+in u8[] 2
+out u8[] 5
+end
+# outside u16
+case add u16-overflow word 0
+in u16[] 65535
+in u16[] 1
+err IntegerOverflow
+end
+# exact 5
+case add u16-ok word 0
+in u16[] 3
+in u16[] 2
+out u16[] 5
+end
+# outside u32
+case add u32-overflow word 0
+in u32[] 4294967295
+in u32[] 1
+err IntegerOverflow
+end
+# exact 5
+case add u32-ok word 0
+in u32[] 3
+in u32[] 2
+out u32[] 5
+end
+# outside u64
+case add u64-overflow word 0
+in u64[] 18446744073709551615
+in u64[] 1
+err IntegerOverflow
+end
+# exact 5
+case add u64-ok word 0
+in u64[] 3
+in u64[] 2
+out u64[] 5
+end
+# outside i8
+case add i8-overflow word 0
+in i8[] 127
+in i8[] 1
+err IntegerOverflow
+end
+# exact -1
+case add i8-ok word 0
+in i8[] -3
+in i8[] 2
+out i8[] -1
+end
+# outside i16
+case add i16-overflow word 0
+in i16[] 32767
+in i16[] 1
+err IntegerOverflow
+end
+# exact -1
+case add i16-ok word 0
+in i16[] -3
+in i16[] 2
+out i16[] -1
+end
+# outside i32
+case add i32-overflow word 0
+in i32[] 2147483647
+in i32[] 1
+err IntegerOverflow
+end
+# exact -1
+case add i32-ok word 0
+in i32[] -3
+in i32[] 2
+out i32[] -1
+end
+# outside i64
+case add i64-overflow word 0
+in i64[] 9223372036854775807
+in i64[] 1
+err IntegerOverflow
+end
+# exact -1
+case add i64-ok word 0
+in i64[] -3
+in i64[] 2
+out i64[] -1
+end
+# exact -47/16
+case sub sample-0 word 0
+in f64[] bff4000000000000
+in f64[] 3ffb000000000000
+out f64[] c007800000000000
+end
+# exact 5 5 -47/16
+case sub sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+in f32[3] c00c800000000000 bff5000000000000 3ffd000000000000
+out f32[3] 4014000000000000 4014000000000000 c007800000000000
+end
+# exact -47/16 -47/16 5 -47/16
+case sub sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+in f16[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+out f16[2,2] c007800000000000 c007800000000000 4014000000000000 c007800000000000
+end
+# IEEE edge values
+case sub special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000000 4000000000000000 7fefffffffffffff 7ff0000000000000 7ff0000000000000 0000000000000000 4000000000000000 c000000000000000
+out f64[9] 0000000000000000 8000000000000000 c000000000000000 0000000000000000 7ff8000000000000 fff0000000000000 7ff8000000000000 c000000000000000 ffefffffffffffff
+end
+# exact -43/16
+case sub one word 0
+in f64[1] bff4000000000000
+in f64[1] 3ff7000000000000
+out f64[1] c005800000000000
+end
+# exact empty
+case sub empty word 0
+in f64[0,1]
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case sub unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] bff2000000000000 3ff2000000000000
+err SettingInvalid
+end
+# no implicit expansion
+case sub unequal word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[1] bff4000000000000
+err ShapeMismatch
+end
+# signed zeros, infinities, second NaN and ties
+case sub signs word 0
+in f64[13] 0000000000000000 8000000000000000 8000000000000000 3ff0000000000000 bff0000000000000 7ff0000000000000 0000000000000000 7ff0000000000000 7fefffffffffffff 0000000000000001 0000000000000003 3ff0000000000000 7fefffffffffffff
+in f64[13] 0000000000000000 8000000000000000 0000000000000000 8000000000000000 0000000000000000 0000000000000000 7ff0000000000000 fff0000000000000 4000000000000000 3fe0000000000000 3fe0000000000000 7ff8000000000000 7fefffffffffffff
+out f64[13] 0000000000000000 0000000000000000 8000000000000000 3ff0000000000000 bff0000000000000 7ff0000000000000 fff0000000000000 7ff0000000000000 7fefffffffffffff bfe0000000000000 bfe0000000000000 7ff8000000000000 0000000000000000
+end
+# outside u8
+case sub u8-overflow word 0
+in u8[] 0
+in u8[] 1
+err IntegerOverflow
+end
+# exact 1
+case sub u8-ok word 0
+in u8[] 3
+in u8[] 2
+out u8[] 1
+end
+# outside u16
+case sub u16-overflow word 0
+in u16[] 0
+in u16[] 1
+err IntegerOverflow
+end
+# exact 1
+case sub u16-ok word 0
+in u16[] 3
+in u16[] 2
+out u16[] 1
+end
+# outside u32
+case sub u32-overflow word 0
+in u32[] 0
+in u32[] 1
+err IntegerOverflow
+end
+# exact 1
+case sub u32-ok word 0
+in u32[] 3
+in u32[] 2
+out u32[] 1
+end
+# outside u64
+case sub u64-overflow word 0
+in u64[] 0
+in u64[] 1
+err IntegerOverflow
+end
+# exact 1
+case sub u64-ok word 0
+in u64[] 3
+in u64[] 2
+out u64[] 1
+end
+# outside i8
+case sub i8-overflow word 0
+in i8[] -128
+in i8[] 1
+err IntegerOverflow
+end
+# exact -5
+case sub i8-ok word 0
+in i8[] -3
+in i8[] 2
+out i8[] -5
+end
+# outside i16
+case sub i16-overflow word 0
+in i16[] -32768
+in i16[] 1
+err IntegerOverflow
+end
+# exact -5
+case sub i16-ok word 0
+in i16[] -3
+in i16[] 2
+out i16[] -5
+end
+# outside i32
+case sub i32-overflow word 0
+in i32[] -2147483648
+in i32[] 1
+err IntegerOverflow
+end
+# exact -5
+case sub i32-ok word 0
+in i32[] -3
+in i32[] 2
+out i32[] -5
+end
+# outside i64
+case sub i64-overflow word 0
+in i64[] -9223372036854775808
+in i64[] 1
+err IntegerOverflow
+end
+# exact -5
+case sub i64-ok word 0
+in i64[] -3
+in i64[] 2
+out i64[] -5
+end
+# exact -135/64
+case mul sample-0 word 0
+in f64[] bff4000000000000
+in f64[] 3ffb000000000000
+out f64[] c000e00000000000
+end
+# exact -1311/256 -1239/256 -261/128
+case mul sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+in f32[3] c00c800000000000 bff5000000000000 3ffd000000000000
+out f32[3] c0147c0000000000 c0135c0000000000 c000500000000000
+end
+# exact 427/128 -275/128 -1375/256 -171/128
+case mul sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+in f16[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+out f16[2,2] 400ab00000000000 c001300000000000 c0157c0000000000 bff5600000000000
+end
+# IEEE edge values
+case mul special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000000 4000000000000000 7fefffffffffffff 7ff0000000000000 7ff0000000000000 0000000000000000 4000000000000000 c000000000000000
+out f64[9] 8000000000000000 8000000000000000 0000000000000002 7ff0000000000000 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000002 7ff0000000000000
+end
+# exact -115/64
+case mul one word 0
+in f64[1] bff4000000000000
+in f64[1] 3ff7000000000000
+out f64[1] bffcc00000000000
+end
+# exact empty
+case mul empty word 0
+in f64[0,1]
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case mul unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] bff2000000000000 3ff2000000000000
+err SettingInvalid
+end
+# no implicit expansion
+case mul unequal word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[1] bff4000000000000
+err ShapeMismatch
+end
+# signed zeros, infinities, second NaN and ties
+case mul signs word 0
+in f64[13] 0000000000000000 8000000000000000 8000000000000000 3ff0000000000000 bff0000000000000 7ff0000000000000 0000000000000000 7ff0000000000000 7fefffffffffffff 0000000000000001 0000000000000003 3ff0000000000000 7fefffffffffffff
+in f64[13] 0000000000000000 8000000000000000 0000000000000000 8000000000000000 0000000000000000 0000000000000000 7ff0000000000000 fff0000000000000 4000000000000000 3fe0000000000000 3fe0000000000000 7ff8000000000000 7fefffffffffffff
+out f64[13] 0000000000000000 0000000000000000 8000000000000000 8000000000000000 8000000000000000 7ff8000000000000 7ff8000000000000 fff0000000000000 7ff0000000000000 0000000000000000 0000000000000002 7ff8000000000000 7ff0000000000000
+end
+# outside u8
+case mul u8-overflow word 0
+in u8[] 255
+in u8[] 2
+err IntegerOverflow
+end
+# exact 6
+case mul u8-ok word 0
+in u8[] 3
+in u8[] 2
+out u8[] 6
+end
+# outside u16
+case mul u16-overflow word 0
+in u16[] 65535
+in u16[] 2
+err IntegerOverflow
+end
+# exact 6
+case mul u16-ok word 0
+in u16[] 3
+in u16[] 2
+out u16[] 6
+end
+# outside u32
+case mul u32-overflow word 0
+in u32[] 4294967295
+in u32[] 2
+err IntegerOverflow
+end
+# exact 6
+case mul u32-ok word 0
+in u32[] 3
+in u32[] 2
+out u32[] 6
+end
+# outside u64
+case mul u64-overflow word 0
+in u64[] 18446744073709551615
+in u64[] 2
+err IntegerOverflow
+end
+# exact 6
+case mul u64-ok word 0
+in u64[] 3
+in u64[] 2
+out u64[] 6
+end
+# outside i8
+case mul i8-overflow word 0
+in i8[] 127
+in i8[] 2
+err IntegerOverflow
+end
+# exact -6
+case mul i8-ok word 0
+in i8[] -3
+in i8[] 2
+out i8[] -6
+end
+# outside i16
+case mul i16-overflow word 0
+in i16[] 32767
+in i16[] 2
+err IntegerOverflow
+end
+# exact -6
+case mul i16-ok word 0
+in i16[] -3
+in i16[] 2
+out i16[] -6
+end
+# outside i32
+case mul i32-overflow word 0
+in i32[] 2147483647
+in i32[] 2
+err IntegerOverflow
+end
+# exact -6
+case mul i32-ok word 0
+in i32[] -3
+in i32[] 2
+out i32[] -6
+end
+# outside i64
+case mul i64-overflow word 0
+in i64[] 9223372036854775807
+in i64[] 2
+err IntegerOverflow
+end
+# exact -6
+case mul i64-ok word 0
+in i64[] -3
+in i64[] 2
+out i64[] -6
+end
+# exact -3335999723978145/4503599627370496
+case div sample-0 word 0
+in f64[] bff4000000000000
+in f64[] 3ffb000000000000
+out f64[] bfe7b425ed097b42
+end
+# exact -7268967819615537/18014398509481984 -3163242595414991/1125899906842624 -5590675399494409/9007199254740992
+case div sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+in f32[3] c00c800000000000 bff5000000000000 3ffd000000000000
+out f32[3] bfd9d31674c59d31 c00679e79e79e79e bfe3dcb08d3dcb09
+end
+# exact 4905706736957147/1125899906842624 -5117726849284655/4503599627370496 -8188362958855447/18014398509481984 -4753799606668857/1125899906842624
+case div sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+in f16[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+out f16[2,2] 40116db6db6db6db bff22e8ba2e8ba2f bfdd1745d1745d17 c010e38e38e38e39
+end
+# IEEE edge values
+case div special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000000 4000000000000000 7fefffffffffffff 7ff0000000000000 7ff0000000000000 0000000000000000 4000000000000000 c000000000000000
+out f64[9] 7ff8000000000000 7ff8000000000000 0000000000000000 3ff0000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 8000000000000000 7fdfffffffffffff
+end
+# exact -7832347178035645/9007199254740992
+case div one word 0
+in f64[1] bff4000000000000
+in f64[1] 3ff7000000000000
+out f64[1] bfebd37a6f4de9bd
+end
+# exact empty
+case div empty word 0
+in f64[0,1]
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case div unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] bff2000000000000 3ff2000000000000
+err SettingInvalid
+end
+# no implicit expansion
+case div unequal word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[1] bff4000000000000
+err ShapeMismatch
+end
+# signed zeros, infinities, second NaN and ties
+case div signs word 0
+in f64[13] 0000000000000000 8000000000000000 8000000000000000 3ff0000000000000 bff0000000000000 7ff0000000000000 0000000000000000 7ff0000000000000 7fefffffffffffff 0000000000000001 0000000000000003 3ff0000000000000 7fefffffffffffff
+in f64[13] 0000000000000000 8000000000000000 0000000000000000 8000000000000000 0000000000000000 0000000000000000 7ff0000000000000 fff0000000000000 4000000000000000 3fe0000000000000 3fe0000000000000 7ff8000000000000 7fefffffffffffff
+out f64[13] 7ff8000000000000 7ff8000000000000 7ff8000000000000 fff0000000000000 fff0000000000000 7ff0000000000000 0000000000000000 7ff8000000000000 7fdfffffffffffff 0000000000000002 0000000000000006 7ff8000000000000 3ff0000000000000
+end
+# no integer division reference
+case div u8 word 0
+in u8[] 1
+in u8[] 2
+err Unsupported
+end
+# no integer division reference
+case div u16 word 0
+in u16[] 1
+in u16[] 2
+err Unsupported
+end
+# no integer division reference
+case div u32 word 0
+in u32[] 1
+in u32[] 2
+err Unsupported
+end
+# no integer division reference
+case div u64 word 0
+in u64[] 1
+in u64[] 2
+err Unsupported
+end
+# no integer division reference
+case div i8 word 0
+in i8[] 1
+in i8[] 2
+err Unsupported
+end
+# no integer division reference
+case div i16 word 0
+in i16[] 1
+in i16[] 2
+err Unsupported
+end
+# no integer division reference
+case div i32 word 0
+in i32[] 1
+in i32[] 2
+err Unsupported
+end
+# no integer division reference
+case div i64 word 0
+in i64[] 1
+in i64[] 2
+err Unsupported
+end
+# exact 5/4
+case neg sample-0 word 0
+in f64[] bff4000000000000
+out f64[] 3ff4000000000000
+end
+# exact -23/16 -59/16 9/8
+case neg sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+out f32[3] bff7000000000000 c00d800000000000 3ff2000000000000
+end
+# exact 61/16 25/16 -25/16 19/8
+case neg sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+out f16[2,2] 400e800000000000 3ff9000000000000 bff9000000000000 4003000000000000
+end
+# IEEE edge values
+case neg special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 8000000000000000 0000000000000000 8000000000000001 ffefffffffffffff fff0000000000000 7ff0000000000000 7ff8000000000000 0000000000000001 7fefffffffffffff
+end
+# exact 5/4
+case neg one word 0
+in f64[1] bff4000000000000
+out f64[1] 3ff4000000000000
+end
+# exact empty
+case neg empty word 0
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case neg unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+err SettingInvalid
+end
+# outside u8
+case neg u8-overflow word 0
+in u8[] 1
+err IntegerOverflow
+end
+# exact 0
+case neg u8-ok word 0
+in u8[] 0
+out u8[] 0
+end
+# outside u16
+case neg u16-overflow word 0
+in u16[] 1
+err IntegerOverflow
+end
+# exact 0
+case neg u16-ok word 0
+in u16[] 0
+out u16[] 0
+end
+# outside u32
+case neg u32-overflow word 0
+in u32[] 1
+err IntegerOverflow
+end
+# exact 0
+case neg u32-ok word 0
+in u32[] 0
+out u32[] 0
+end
+# outside u64
+case neg u64-overflow word 0
+in u64[] 1
+err IntegerOverflow
+end
+# exact 0
+case neg u64-ok word 0
+in u64[] 0
+out u64[] 0
+end
+# outside i8
+case neg i8-overflow word 0
+in i8[] -128
+err IntegerOverflow
+end
+# exact 3
+case neg i8-ok word 0
+in i8[] -3
+out i8[] 3
+end
+# outside i16
+case neg i16-overflow word 0
+in i16[] -32768
+err IntegerOverflow
+end
+# exact 3
+case neg i16-ok word 0
+in i16[] -3
+out i16[] 3
+end
+# outside i32
+case neg i32-overflow word 0
+in i32[] -2147483648
+err IntegerOverflow
+end
+# exact 3
+case neg i32-ok word 0
+in i32[] -3
+out i32[] 3
+end
+# outside i64
+case neg i64-overflow word 0
+in i64[] -9223372036854775808
+err IntegerOverflow
+end
+# exact 3
+case neg i64-ok word 0
+in i64[] -3
+out i64[] 3
+end
+# no eight-bit float reference
+case neg f8e4m3 word 0
+in f8e4m3[1] 0000000000000000
+err Unsupported
+end
+# no eight-bit float reference
+case neg f8e5m2 word 0
+in f8e5m2[1] 0000000000000000
+err Unsupported
+end
+# exact 25/16
+case square sample-0 word 0
+in f64[] bff4000000000000
+out f64[] 3ff9000000000000
+end
+# exact 529/256 3481/256 81/64
+case square sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+out f32[3] 4000880000000000 402b320000000000 3ff4400000000000
+end
+# exact 3721/256 625/256 625/256 361/64
+case square sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+out f16[2,2] 402d120000000000 4003880000000000 4003880000000000 4016900000000000
+end
+# IEEE edge values
+case square special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 0000000000000000 0000000000000000 0000000000000000 7ff0000000000000 7ff0000000000000 7ff0000000000000 7ff8000000000000 0000000000000000 7ff0000000000000
+end
+# exact 25/16
+case square one word 0
+in f64[1] bff4000000000000
+out f64[1] 3ff9000000000000
+end
+# exact empty
+case square empty word 0
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case square unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+err SettingInvalid
+end
+# outside u8
+case square u8-overflow word 0
+in u8[] 254
+err IntegerOverflow
+end
+# exact 9
+case square u8-ok word 0
+in u8[] 3
+out u8[] 9
+end
+# outside u16
+case square u16-overflow word 0
+in u16[] 65534
+err IntegerOverflow
+end
+# exact 9
+case square u16-ok word 0
+in u16[] 3
+out u16[] 9
+end
+# outside u32
+case square u32-overflow word 0
+in u32[] 4294967294
+err IntegerOverflow
+end
+# exact 9
+case square u32-ok word 0
+in u32[] 3
+out u32[] 9
+end
+# outside u64
+case square u64-overflow word 0
+in u64[] 18446744073709551614
+err IntegerOverflow
+end
+# exact 9
+case square u64-ok word 0
+in u64[] 3
+out u64[] 9
+end
+# outside i8
+case square i8-overflow word 0
+in i8[] 126
+err IntegerOverflow
+end
+# exact 9
+case square i8-ok word 0
+in i8[] -3
+out i8[] 9
+end
+# outside i16
+case square i16-overflow word 0
+in i16[] 32766
+err IntegerOverflow
+end
+# exact 9
+case square i16-ok word 0
+in i16[] -3
+out i16[] 9
+end
+# outside i32
+case square i32-overflow word 0
+in i32[] 2147483646
+err IntegerOverflow
+end
+# exact 9
+case square i32-ok word 0
+in i32[] -3
+out i32[] 9
+end
+# outside i64
+case square i64-overflow word 0
+in i64[] 9223372036854775806
+err IntegerOverflow
+end
+# exact 9
+case square i64-ok word 0
+in i64[] -3
+out i64[] 9
+end
+# exact 1
+case lt sample-0 word 0
+in f64[] bff4000000000000
+in f64[] 3ffb000000000000
+out bool[] 1
+end
+# exact 0 0 1
+case lt sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+in f32[3] c00c800000000000 bff5000000000000 3ffd000000000000
+out f32[3] 0000000000000000 0000000000000000 3ff0000000000000
+end
+# exact 1 1 0 1
+case lt sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+in f16[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+out bool[2,2] 1 1 0 1
+end
+# IEEE edge values
+case lt special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000000 4000000000000000 7fefffffffffffff 7ff0000000000000 7ff0000000000000 0000000000000000 4000000000000000 c000000000000000
+out bool[9] 0 0 1 0 0 1 0 1 1
+end
+# exact 1
+case lt one word 0
+in f64[1] bff4000000000000
+in f64[1] 3ff7000000000000
+out bool[1] 1
+end
+# exact empty
+case lt empty word 0
+in f64[0,1]
+in f64[0,1]
+out bool[0,1]
+end
+# unused setting bit
+case lt unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] bff2000000000000 3ff2000000000000
+err SettingInvalid
+end
+# no implicit expansion
+case lt unequal word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[1] bff4000000000000
+err ShapeMismatch
+end
+# signed zeros, infinities, second NaN and ties
+case lt signs word 0
+in f64[13] 0000000000000000 8000000000000000 8000000000000000 3ff0000000000000 bff0000000000000 7ff0000000000000 0000000000000000 7ff0000000000000 7fefffffffffffff 0000000000000001 0000000000000003 3ff0000000000000 7fefffffffffffff
+in f64[13] 0000000000000000 8000000000000000 0000000000000000 8000000000000000 0000000000000000 0000000000000000 7ff0000000000000 fff0000000000000 4000000000000000 3fe0000000000000 3fe0000000000000 7ff8000000000000 7fefffffffffffff
+out bool[13] 0 0 0 0 1 0 1 0 0 1 1 0 0
+end
+# exact 1
+case lt u8-ok word 0
+in u8[] 254
+in u8[] 255
+out bool[] 1
+end
+# exact 1
+case lt u16-ok word 0
+in u16[] 65534
+in u16[] 65535
+out bool[] 1
+end
+# exact 1
+case lt u32-ok word 0
+in u32[] 4294967294
+in u32[] 4294967295
+out bool[] 1
+end
+# exact 1
+case lt u64-ok word 0
+in u64[] 18446744073709551614
+in u64[] 18446744073709551615
+out bool[] 1
+end
+# exact 1
+case lt i8-ok word 0
+in i8[] 126
+in i8[] 127
+out bool[] 1
+end
+# exact 1
+case lt i16-ok word 0
+in i16[] 32766
+in i16[] 32767
+out bool[] 1
+end
+# exact 1
+case lt i32-ok word 0
+in i32[] 2147483646
+in i32[] 2147483647
+out bool[] 1
+end
+# exact 1
+case lt i64-ok word 0
+in i64[] 9223372036854775806
+in i64[] 9223372036854775807
+out bool[] 1
+end
+# exact 0
+case ge sample-0 word 0
+in f64[] bff4000000000000
+in f64[] 3ffb000000000000
+out bool[] 0
+end
+# exact 1 1 0
+case ge sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+in f32[3] c00c800000000000 bff5000000000000 3ffd000000000000
+out f32[3] 3ff0000000000000 3ff0000000000000 0000000000000000
+end
+# exact 0 0 1 0
+case ge sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+in f16[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+out bool[2,2] 0 0 1 0
+end
+# IEEE edge values
+case ge special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000000 4000000000000000 7fefffffffffffff 7ff0000000000000 7ff0000000000000 0000000000000000 4000000000000000 c000000000000000
+out bool[9] 1 1 0 1 1 0 0 0 0
+end
+# exact 0
+case ge one word 0
+in f64[1] bff4000000000000
+in f64[1] 3ff7000000000000
+out bool[1] 0
+end
+# exact empty
+case ge empty word 0
+in f64[0,1]
+in f64[0,1]
+out bool[0,1]
+end
+# unused setting bit
+case ge unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] bff2000000000000 3ff2000000000000
+err SettingInvalid
+end
+# no implicit expansion
+case ge unequal word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[1] bff4000000000000
+err ShapeMismatch
+end
+# signed zeros, infinities, second NaN and ties
+case ge signs word 0
+in f64[13] 0000000000000000 8000000000000000 8000000000000000 3ff0000000000000 bff0000000000000 7ff0000000000000 0000000000000000 7ff0000000000000 7fefffffffffffff 0000000000000001 0000000000000003 3ff0000000000000 7fefffffffffffff
+in f64[13] 0000000000000000 8000000000000000 0000000000000000 8000000000000000 0000000000000000 0000000000000000 7ff0000000000000 fff0000000000000 4000000000000000 3fe0000000000000 3fe0000000000000 7ff8000000000000 7fefffffffffffff
+out bool[13] 1 1 1 1 0 1 0 1 1 0 0 0 1
+end
+# exact 0
+case ge u8-ok word 0
+in u8[] 254
+in u8[] 255
+out bool[] 0
+end
+# exact 0
+case ge u16-ok word 0
+in u16[] 65534
+in u16[] 65535
+out bool[] 0
+end
+# exact 0
+case ge u32-ok word 0
+in u32[] 4294967294
+in u32[] 4294967295
+out bool[] 0
+end
+# exact 0
+case ge u64-ok word 0
+in u64[] 18446744073709551614
+in u64[] 18446744073709551615
+out bool[] 0
+end
+# exact 0
+case ge i8-ok word 0
+in i8[] 126
+in i8[] 127
+out bool[] 0
+end
+# exact 0
+case ge i16-ok word 0
+in i16[] 32766
+in i16[] 32767
+out bool[] 0
+end
+# exact 0
+case ge i32-ok word 0
+in i32[] 2147483646
+in i32[] 2147483647
+out bool[] 0
+end
+# exact 0
+case ge i64-ok word 0
+in i64[] 9223372036854775806
+in i64[] 9223372036854775807
+out bool[] 0
+end
+# exact -59/16
+case where sample-0 word 0
+in f64[] 0000000000000000
+in f64[] bff2000000000000
+in f64[] c00d800000000000
+out f64[] c00d800000000000
+end
+# exact 25/16 5/4 -1
+case where sample-1 word 0
+in bool[3] 1 0 1
+in f64[3] 3ff9000000000000 400e800000000000 bff0000000000000
+in f64[3] bff0000000000000 3ff4000000000000 c00c800000000000
+out f64[3] 3ff9000000000000 3ff4000000000000 bff0000000000000
+end
+# exact 27/16 -23/16 -7/8 -9/4
+case where sample-2 word 0
+in f64[2,2] 0000000000000000 bff0000000000000 0000000000000000 bff0000000000000
+in f64[2,2] c00d800000000000 bff7000000000000 3ffb000000000000 c002000000000000
+in f64[2,2] 3ffb000000000000 400f800000000000 bfec000000000000 4009000000000000
+out f64[2,2] 3ffb000000000000 bff7000000000000 bfec000000000000 c002000000000000
+end
+# scalar condition applied to every element
+case where scalar-true word 0
+in f64[] c000000000000000
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000 3ff2000000000000 3ff9000000000000
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# scalar condition applied to every element
+case where scalar-false word 0
+in f64[] 8000000000000000
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000 3ff2000000000000 3ff9000000000000
+out f64[9] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000 3ff2000000000000 3ff9000000000000
+end
+# float condition tests nonzero
+case where mask-0 word 0
+in f64[0]
+in f64[0]
+in f64[0]
+out f64[0]
+end
+# float condition tests nonzero
+case where mask-1 word 0
+in f64[1] bff4000000000000
+in f64[1] bff4000000000000
+in f64[1] 3ffb000000000000
+out f64[1] bff4000000000000
+end
+# float condition tests nonzero
+case where mask-9 word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000 3ff2000000000000 3ff9000000000000
+in f64[9] 3ffb000000000000 400f800000000000 bfec000000000000 4009000000000000 3fb0000000000000 c001000000000000 c00b800000000000 c00f000000000000 c00b800000000000
+out f64[9] 3ffb000000000000 400f800000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000 3ff2000000000000 3ff9000000000000
+end
+# mask is not scalar
+case where bad-mask word 0
+in f64[1] bff4000000000000
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] 3ff7000000000000 400d800000000000
+err ShapeMismatch
+end
+# different branch shapes
+case where bad-values word 0
+in bool[] 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[] 0000000000000000
+err ShapeMismatch
+end
+# unused setting bit
+case where unused-bit word 1
+in bool[] 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] 3ff7000000000000 400d800000000000
+err SettingInvalid
+end
+# exact -45/8
+case call sample-0 word 0
+in f64[] c00f800000000000
+in f64[] 3ffb000000000000
+region combine
+node a param 0 -> f64[]
+node b param 1 -> f64[]
+node v sub 0 a b -> f64[]
+return v
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[]
+node r call 0 x0 x1 -> f64[] @combine
+return r
+out f64[] c016800000000000
+end
+# exact 37/16 37/16
+case call sample-1 word 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] c00c800000000000 bff5000000000000
+region combine
+node a param 0 -> f64[2]
+node b param 1 -> f64[2]
+node v sub 0 a b -> f64[2]
+return v
+region main
+node x0 input 0 -> f64[2]
+node x1 input 1 -> f64[2]
+node r call 1 x0 x1 -> f64[2] @combine
+return r
+out f64[2] 4002800000000000 4002800000000000
+end
+# exact 37/16 37/16 37/16 37/16
+case call sample-2 word 2
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+region combine
+node a param 0 -> f64[2,2]
+node b param 1 -> f64[2,2]
+node v sub 0 a b -> f64[2,2]
+return v
+region main
+node x0 input 0 -> f64[2,2]
+node x1 input 1 -> f64[2,2]
+node r call 2 x0 x1 -> f64[2,2] @combine
+return r
+out f64[2,2] 4002800000000000 4002800000000000 4002800000000000 4002800000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case call special word 3
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+region combine
+node a param 0 -> f64[9]
+node b param 1 -> f64[9]
+node v sub 0 a b -> f64[9]
+return v
+region main
+node x0 input 0 -> f64[9]
+node x1 input 1 -> f64[9]
+node r call 3 x0 x1 -> f64[9] @combine
+return r
+out f64[9] 0000000000000000 8000000000000001 ffefffffffffffff fff0000000000000 7ff0000000000000 7ff8000000000000 7ff8000000000000 7fefffffffffffff ffefffffffffffff
+end
+# exact -1/8
+case call one word 1
+in f64[1] bff4000000000000
+in f64[1] bff2000000000000
+region combine
+node a param 0 -> f64[1]
+node b param 1 -> f64[1]
+node v sub 0 a b -> f64[1]
+return v
+region main
+node x0 input 0 -> f64[1]
+node x1 input 1 -> f64[1]
+node r call 1 x0 x1 -> f64[1] @combine
+return r
+out f64[1] bfc0000000000000
+end
+# exact empty
+case call empty word 1
+in f64[0,1]
+in f64[0,1]
+region combine
+node a param 0 -> f64[0,1]
+node b param 1 -> f64[0,1]
+node v sub 0 a b -> f64[0,1]
+return v
+region main
+node x0 input 0 -> f64[0,1]
+node x1 input 1 -> f64[0,1]
+node r call 1 x0 x1 -> f64[0,1] @combine
+return r
+out f64[0,1]
+end
+# exact 27/16
+case cond sample-0 word 0
+in bool[] 0
+in f64[] c00f800000000000
+in f64[] 3ffb000000000000
+region left
+node a param 0 -> f64[]
+node b param 1 -> f64[]
+return a
+region right
+node a param 0 -> f64[]
+node b param 1 -> f64[]
+return b
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> f64[]
+node x2 input 2 -> f64[]
+node r cond 0 x0 x1 x2 -> f64[] @left @right
+return r
+out f64[] 3ffb000000000000
+end
+# exact -5/4 1
+case cond sample-1 word 0
+in bool[] 1
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] c00c800000000000 bff5000000000000
+region left
+node a param 0 -> f64[2]
+node b param 1 -> f64[2]
+return a
+region right
+node a param 0 -> f64[2]
+node b param 1 -> f64[2]
+return b
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> f64[2]
+node x2 input 2 -> f64[2]
+node r cond 0 x0 x1 x2 -> f64[2] @left @right
+return r
+out f64[2] bff4000000000000 3ff0000000000000
+end
+# exact -7/8 11/8 -55/16 9/16
+case cond sample-2 word 0
+in bool[] 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+region left
+node a param 0 -> f64[2,2]
+node b param 1 -> f64[2,2]
+return a
+region right
+node a param 0 -> f64[2,2]
+node b param 1 -> f64[2,2]
+return b
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> f64[2,2]
+node x2 input 2 -> f64[2,2]
+node r cond 0 x0 x1 x2 -> f64[2,2] @left @right
+return r
+out f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case cond special word 0
+in bool[] 1
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+region left
+node a param 0 -> f64[9]
+node b param 1 -> f64[9]
+return a
+region right
+node a param 0 -> f64[9]
+node b param 1 -> f64[9]
+return b
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> f64[9]
+node x2 input 2 -> f64[9]
+node r cond 0 x0 x1 x2 -> f64[9] @left @right
+return r
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# exact -5/4
+case cond one word 0
+in bool[] 1
+in f64[1] bff4000000000000
+in f64[1] bff2000000000000
+region left
+node a param 0 -> f64[1]
+node b param 1 -> f64[1]
+return a
+region right
+node a param 0 -> f64[1]
+node b param 1 -> f64[1]
+return b
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> f64[1]
+node x2 input 2 -> f64[1]
+node r cond 0 x0 x1 x2 -> f64[1] @left @right
+return r
+out f64[1] bff4000000000000
+end
+# exact empty
+case cond empty word 0
+in bool[] 1
+in f64[0,1]
+in f64[0,1]
+region left
+node a param 0 -> f64[0,1]
+node b param 1 -> f64[0,1]
+return a
+region right
+node a param 0 -> f64[0,1]
+node b param 1 -> f64[0,1]
+return b
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> f64[0,1]
+node x2 input 2 -> f64[0,1]
+node r cond 0 x0 x1 x2 -> f64[0,1] @left @right
+return r
+out f64[0,1]
+end
+# unused setting bit
+case cond unused-bit word 1
+in bool[] 1
+in f64[0,1]
+in f64[0,1]
+region left
+node a param 0 -> f64[0,1]
+node b param 1 -> f64[0,1]
+return a
+region right
+node a param 0 -> f64[0,1]
+node b param 1 -> f64[0,1]
+return b
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> f64[0,1]
+node x2 input 2 -> f64[0,1]
+node r cond 1 x0 x1 x2 -> f64[0,1] @left @right
+return r
+err SettingInvalid
+end
+# unchosen branch would overflow
+case cond lazy-0 word 0
+in bool[] 0
+in i32[] -2147483648
+in i32[] 1
+region overflow
+node i param 0 -> i32[]
+node n neg 0 i -> i32[]
+return n
+region safe
+node j param 1 -> i32[]
+return j
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> i32[]
+node x2 input 2 -> i32[]
+node r cond 0 x0 x1 x2 -> i32[] @overflow @safe
+return r
+out i32[] 1
+end
+# unchosen branch would overflow
+case cond lazy-1 word 0
+in bool[] 1
+in i32[] -2147483648
+in i32[] 1
+region overflow
+node i param 0 -> i32[]
+node n neg 0 i -> i32[]
+return n
+region safe
+node j param 1 -> i32[]
+return j
+region main
+node x0 input 0 -> bool[]
+node x1 input 1 -> i32[]
+node x2 input 2 -> i32[]
+node r cond 0 x0 x1 x2 -> i32[] @safe @overflow
+return r
+out i32[] 1
+end
+# exact 0 | -63/16
+case while sample-0 word 0
+in i32[] 0
+in f64[] c00f800000000000
+in i32[] 0
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 0 init x2 -> tuple @test @body bound=3
+return s
+out i32[] 0
+out f64[] c00f800000000000
+end
+# exact 1 | 5/4 -1
+case while sample-1 word 0
+in i32[] 0
+in f64[2] bff4000000000000 3ff0000000000000
+in i32[] 1
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[2]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[2]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[2]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 0 init x2 -> tuple @test @body bound=3
+return s
+out i32[] 1
+out f64[2] 3ff4000000000000 bff0000000000000
+end
+# exact 2 | 23/16 59/16 -9/8 23/8
+case while sample-2 word 0
+in i32[] 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in i32[] 2
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[2,2]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[2,2]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[2,2]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 0 init x2 -> tuple @test @body bound=3
+return s
+out i32[] 2
+out f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case while special word 0
+in i32[] 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in i32[] 3
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[9]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[9]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[9]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 0 init x2 -> tuple @test @body bound=3
+return s
+out i32[] 3
+out f64[9] 8000000000000000 0000000000000000 8000000000000001 ffefffffffffffff fff0000000000000 7ff0000000000000 7ff8000000000000 0000000000000001 7fefffffffffffff
+end
+# exact 1 | 5/4
+case while one word 0
+in i32[] 0
+in f64[1] bff4000000000000
+in i32[] 1
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[1]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[1]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[1]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 0 init x2 -> tuple @test @body bound=3
+return s
+out i32[] 1
+out f64[1] 3ff4000000000000
+end
+# exact 1 | empty
+case while empty word 0
+in i32[] 0
+in f64[0,1]
+in i32[] 1
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[0,1]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[0,1]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[0,1]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 0 init x2 -> tuple @test @body bound=3
+return s
+out i32[] 1
+out f64[0,1]
+end
+# test stays true after two iterations
+case while past-bound word 0
+in i32[] 0
+in f64[2] bff4000000000000 3ff0000000000000
+in i32[] 3
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[2]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[2]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[2]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 0 init x2 -> tuple @test @body bound=2
+return s
+err LoopBoundExceeded
+end
+# test becomes false at bound
+case while at-bound word 0
+in i32[] 0
+in f64[2] bff4000000000000 3ff0000000000000
+in i32[] 2
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[2]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[2]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[2]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 0 init x2 -> tuple @test @body bound=2
+return s
+out i32[] 2
+out f64[2] bff4000000000000 3ff0000000000000
+end
+# unused setting bit
+case while unused-bit word 1
+in i32[] 0
+in f64[2] bff4000000000000 3ff0000000000000
+in i32[] 2
+region test
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node b lt 0 i n -> bool[]
+return b
+region body
+node s param 0 -> tuple
+node n param 1 -> i32[]
+node i proj 0 s -> i32[]
+node v proj 1 s -> f64[2]
+node one const 1 -> i32[]
+node j add 0 i one -> i32[]
+node w neg 0 v -> f64[2]
+node next tuple 0 j w -> tuple
+return next
+region main
+node x0 input 0 -> i32[]
+node x1 input 1 -> f64[2]
+node x2 input 2 -> i32[]
+node init tuple 0 x0 x1 -> tuple
+node s while 1 init x2 -> tuple @test @body bound=2
+return s
+err SettingInvalid
+end
+# exact 5/16 | 16 25/256
+case scan sample-0 word 0
+in f64[] 3fc0000000000000
+in f64[2] c00f800000000000 bffb000000000000
+in f64[] bfe0000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[2]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[2] @cell
+return s y
+out f64[] 3fd4000000000000
+out f64[2] 4030000000000000 3fb9000000000000
+end
+# exact -175/64 | 30625/4096 9025/1024 3969/256
+case scan sample-1 word 0
+in f64[] 3fd0000000000000
+in f64[3] bff4000000000000 3ff0000000000000 c00e800000000000
+in f64[] bfe0000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[3]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[3] @cell reverse
+return s y
+out f64[] c005e00000000000
+out f64[3] 401de84000000000 4021a08000000000 402f020000000000
+end
+# exact 269/64 | 25/16 2401/256 7225/1024 72361/4096
+case scan sample-2 word 0
+in f64[] 3fd8000000000000
+in f64[4] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[] bfe0000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[4]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[4] @cell
+return s y
+out f64[] 4010d00000000000
+out f64[4] 3ff9000000000000 4022c20000000000 401c390000000000 4031aa9000000000
+end
+# exact 1/8 | empty
+case scan empty word 0
+in f64[] 3fc0000000000000
+in f64[0]
+in f64[] 3fe8000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[0]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[0] @cell
+return s y
+out f64[] 3fc0000000000000
+out f64[0]
+end
+# exact -37/32 | 1369/1024
+case scan one word 0
+in f64[] 3fc0000000000000
+in f64[1] bff4000000000000
+in f64[] 3fe8000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[1]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[1] @cell
+return s y
+out f64[] bff2800000000000
+out f64[1] 3ff5640000000000
+end
+# nonfinite carry propagation
+case scan special word 0
+in f64[] 3fc0000000000000
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[] 3fe8000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[9]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[9] @cell
+return s y
+out f64[] 7ff8000000000000
+out f64[9] 3f82000000000000 3f74400000000000 3f66c80000000000 7ff0000000000000 7ff0000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000
+end
+# sixteen recurrent steps
+case scan cell-16 word 0
+in f64[] 3fc0000000000000
+in f64[16] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000 3ff2000000000000 3ff9000000000000 4007000000000000 c007000000000000 3fc8000000000000 c00e800000000000 3ff0000000000000 bff4000000000000 c005000000000000
+in f64[] 3fe8000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[16]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[16] @cell
+return s y
+out f64[] c0114aa9b82b8000
+out f64[16] 3ff5640000000000 3f92100000000000 402b923480000000 401afb2b10000000 403742980e400000 3fe1a02100800000 3ff0305448240000 400c41ebf44a2000 4021aa90745a6c80 403a0d1fc4396e84 3fed10907809c548 3fea0d1b09057ef8 4023aa99a3133177 3ffd3d6206165e96 4014802cd96c254d 4032b005104c4d3f
+end
+# first eight steps
+case scan cell-8a word 0
+in f64[] 3fc0000000000000
+in f64[8] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000 3ff2000000000000
+in f64[] 3fe8000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[8]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[8] @cell
+return s y
+out f64[] 3ffe121200000000
+out f64[8] 3ff5640000000000 3f92100000000000 402b923480000000 401afb2b10000000 403742980e400000 3fe1a02100800000 3ff0305448240000 400c41ebf44a2000
+end
+# resume from first eight steps
+case scan cell-8b word 0
+in f64[] 3ffe121200000000
+in f64[8] 3ff9000000000000 4007000000000000 c007000000000000 3fc8000000000000 c00e800000000000 3ff0000000000000 bff4000000000000 c005000000000000
+in f64[] 3fe8000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node x0 input 0 -> f64[]
+node x1 input 1 -> f64[8]
+node x2 input 2 -> f64[]
+node s,y scan 0 x0 x1 x2 -> f64[] f64[8] @cell
+return s y
+out f64[] c0114aa9b82b8000
+out f64[8] 4021aa90745a6c80 403a0d1fc4396e84 3fed10907809c548 3fea0d1b09057ef8 4023aa99a3133177 3ffd3d6206165e96 4014802cd96c254d 4032b005104c4d3f
+end
+# two scans sharing their carry
+case scan cell-linked word 0
+in f64[] 3fc0000000000000
+in f64[8] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000 3ff2000000000000
+in f64[8] 3ff9000000000000 4007000000000000 c007000000000000 3fc8000000000000 c00e800000000000 3ff0000000000000 bff4000000000000 c005000000000000
+in f64[] 3fe8000000000000
+region cell
+node h param 0 -> f64[]
+node x param 1 -> f64[]
+node w param 2 -> f64[]
+node p mul 0 h w -> f64[]
+node s add 0 p x -> f64[]
+node y square 0 s -> f64[]
+return s y
+region main
+node h state_in 0 -> f64[]
+node a input 1 -> f64[8]
+node b input 2 -> f64[8]
+node w weight 3 -> f64[]
+node mid,u scan 0 h a w -> f64[] f64[8] @cell
+node last,v scan 1 mid b w -> f64[] f64[8] @cell
+node stored state_out 0 h last -> f64[]
+return stored u v
+out f64[] c0114aa9b82b8000
+out f64[8] 3ff5640000000000 3f92100000000000 402b923480000000 401afb2b10000000 403742980e400000 3fe1a02100800000 3ff0305448240000 400c41ebf44a2000
+out f64[8] 4021aa90745a6c80 403a0d1fc4396e84 3fed10907809c548 3fea0d1b09057ef8 4023aa99a3133177 3ffd3d6206165e96 4014802cd96c254d 4032b005104c4d3f
+end
+# exact -63/16
+case state_in sample-0 word 0
+in f64[] c00f800000000000
+region main
+node s state_in 0 -> f64[]
+return s
+out f64[] c00f800000000000
+end
+# exact -5/4 1
+case state_in sample-1 word 0
+in f64[2] bff4000000000000 3ff0000000000000
+region main
+node s state_in 0 -> f64[2]
+return s
+out f64[2] bff4000000000000 3ff0000000000000
+end
+# exact 23/16 59/16 -9/8 23/8
+case state_in sample-2 word 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+region main
+node s state_in 0 -> f64[2,2]
+return s
+out f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case state_in special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+region main
+node s state_in 0 -> f64[9]
+return s
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# exact -5/4
+case state_in one word 0
+in f64[1] bff4000000000000
+region main
+node s state_in 0 -> f64[1]
+return s
+out f64[1] bff4000000000000
+end
+# exact empty
+case state_in empty word 0
+in f64[0,1]
+region main
+node s state_in 0 -> f64[0,1]
+return s
+out f64[0,1]
+end
+# unused setting bit
+case state_in unused-bit word 1
+in f64[0,1]
+region main
+node s state_in 1 -> f64[0,1]
+return s
+err SettingInvalid
+end
+# exact 27/16
+case state_out sample-0 word 0
+in f64[] c00f800000000000
+in f64[] 3ffb000000000000
+region main
+node s state_in 0 -> f64[]
+node v input 1 -> f64[]
+node t state_out 0 s v -> f64[]
+return t
+out f64[] 3ffb000000000000
+end
+# exact -57/16 -21/16
+case state_out sample-1 word 0
+in f64[2] bff4000000000000 3ff0000000000000
+in f64[2] c00c800000000000 bff5000000000000
+region main
+node s state_in 0 -> f64[2]
+node v input 1 -> f64[2]
+node t state_out 0 s v -> f64[2]
+return t
+out f64[2] c00c800000000000 bff5000000000000
+end
+# exact -7/8 11/8 -55/16 9/16
+case state_out sample-2 word 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+in f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+region main
+node s state_in 0 -> f64[2,2]
+node v input 1 -> f64[2,2]
+node t state_out 0 s v -> f64[2,2]
+return t
+out f64[2,2] bfec000000000000 3ff6000000000000 c00b800000000000 3fe2000000000000
+end
+# pass signed zeros, tiny, largest, infinities and NaN
+case state_out special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+region main
+node s state_in 0 -> f64[9]
+node v input 1 -> f64[9]
+node t state_out 0 s v -> f64[9]
+return t
+out f64[9] 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000
+end
+# exact -9/8
+case state_out one word 0
+in f64[1] bff4000000000000
+in f64[1] bff2000000000000
+region main
+node s state_in 0 -> f64[1]
+node v input 1 -> f64[1]
+node t state_out 0 s v -> f64[1]
+return t
+out f64[1] bff2000000000000
+end
+# exact empty
+case state_out empty word 0
+in f64[0,1]
+in f64[0,1]
+region main
+node s state_in 0 -> f64[0,1]
+node v input 1 -> f64[0,1]
+node t state_out 0 s v -> f64[0,1]
+return t
+out f64[0,1]
+end
+# unused setting bit
+case state_out unused-bit word 1
+in f64[0,1]
+in f64[0,1]
+region main
+node s state_in 0 -> f64[0,1]
+node v input 1 -> f64[0,1]
+node t state_out 1 s v -> f64[0,1]
+return t
+err SettingInvalid
+end
+# exact 1592121722 3345145164
+case rng_split sample-0 word 1
+in u32[2] 1 3
+out u32[2] 1592121722 3345145164
+end
+# exact 1144503774 142997786 | 1441834994 695621559
+case rng_split sample-1 word 2
+in u32[2] 3 4
+out u32[2] 1144503774 142997786
+out u32[2] 1441834994 695621559
+end
+# exact 367551995 4158056329 | 305173070 2615843348 | 1119496298 226166492
+case rng_split sample-2 word 3
+in u32[2] 5 5
+out u32[2] 367551995 4158056329
+out u32[2] 305173070 2615843348
+out u32[2] 1119496298 226166492
+end
+# exact 1094285764 1314454335 | 1355514454 2365093262 | 399813750 1719144391
+case rng_split boundary word 3
+in u32[2] 4294967295 4294967295
+out u32[2] 1094285764 1314454335
+out u32[2] 1355514454 2365093262
+out u32[2] 399813750 1719144391
+end
+# exact 1797259609 2579123966
+case rng_split zero word 1
+in u32[2] 0 0
+out u32[2] 1797259609 2579123966
+end
+# key needs two words
+case rng_split short word 2
+in u32[1] 1
+err ShapeMismatch
+end
+# exact 4212698659 4283186063
+case fold_in sample-0 word 0
+in u32[2] 1 3
+in u32[] 4
+out u32[2] 4212698659 4283186063
+end
+# exact 1843719629 283604888
+case fold_in sample-1 word 0
+in u32[2] 3 4
+in u32[] 5
+out u32[2] 1843719629 283604888
+end
+# exact 4169276628 817512462
+case fold_in sample-2 word 0
+in u32[2] 5 5
+in u32[] 6
+out u32[2] 4169276628 817512462
+end
+# exact 2484572516 2455711723
+case fold_in boundary word 0
+in u32[2] 4294967295 4294967295
+in u32[] 4294967295
+out u32[2] 2484572516 2455711723
+end
+# exact 1797259609 2579123966
+case fold_in zero word 0
+in u32[2] 0 0
+in u32[] 0
+out u32[2] 1797259609 2579123966
+end
+# unused setting bit
+case fold_in unused-bit word 1
+in u32[2] 1 2
+in u32[] 1
+err SettingInvalid
+end
+# key needs two words
+case fold_in short word 0
+in u32[1] 1
+in u32[] 1
+err ShapeMismatch
+end
+# no reference registered
+case rng_bits unregistered word 0
+err Unsupported
+end
+# no reference registered
+case bernoulli unregistered word 0
+err Unsupported
+end
+# no reference registered
+case sample unregistered word 0
+err Unsupported
+end
+# no reference registered
+case bitcast unregistered word 0
+err Unsupported
+end
+# no reference registered
+case emit unregistered word 0
+err Unsupported
+end
+# no reference registered
+case fault unregistered word 0
+err Unsupported
+end
+# exact -5/2 19/8 3/16 -63/16 -27/16 23/16
+case roll sample-0 word 256
+in f64[2,3] c00f800000000000 bffb000000000000 3ff7000000000000 c004000000000000 4003000000000000 3fc8000000000000
+out f64[2,3] c004000000000000 4003000000000000 3fc8000000000000 c00f800000000000 bffb000000000000 3ff7000000000000
+end
+# exact 1 -61/16 -5/4 -23/8 23/8 3/16
+case roll sample-1 word 4294966785
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+out f64[2,3] 3ff0000000000000 c00e800000000000 bff4000000000000 c007000000000000 4007000000000000 3fc8000000000000
+end
+# exact 23/8 -3/16 -19/8 23/16 59/16 -9/8
+case roll sample-2 word 768
+in f64[2,3] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000 bfc8000000000000 c003000000000000
+out f64[2,3] 4007000000000000 bfc8000000000000 c003000000000000 3ff7000000000000 400d800000000000 bff2000000000000
+end
+# copy bits in index order
+case roll special word 2147483392
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff
+end
+# copy bits in index order
+case roll one word 2147483392
+in f64[1] bff4000000000000
+out f64[1] bff4000000000000
+end
+# copy bits in index order
+case roll empty word 2147483393
+in f64[0,1]
+out f64[0,1]
+end
+# exact 1 -61/16 -5/4 -23/8 23/8 3/16
+case roll min-shift word 2147483649
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+out f64[2,3] 3ff0000000000000 c00e800000000000 bff4000000000000 c007000000000000 4007000000000000 3fc8000000000000
+end
+# exact 1 -61/16 -5/4 -23/8 23/8 3/16
+case roll max-shift word 2147483393
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+out f64[2,3] 3ff0000000000000 c00e800000000000 bff4000000000000 c007000000000000 4007000000000000 3fc8000000000000
+end
+# absent or zero-length roll axis
+case roll missing word 3
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+err AxisMissing
+end
+# absent or zero-length roll axis
+case roll empty-axis word 0
+in f64[0,1]
+err EmptyAxis
+end
+# circular convolution with taps 3/4 and -1/8
+case roll two-tap word 4294967040
+in f64[7] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000 3ff9000000000000
+in f64[] 3fe8000000000000
+in f64[] bfc0000000000000
+region main
+node x input 0 -> f64[7]
+node a weight 1 -> f64[]
+node b weight 2 -> f64[]
+node k broadcast 1 a -> f64[7]
+node h broadcast 1 b -> f64[7]
+node prev roll 4294967040 x -> f64[7]
+node p mul 0 k x -> f64[7]
+node q mul 0 h prev -> f64[7]
+node y add 0 p q -> f64[7]
+return y
+out f64[7] bff2200000000000 3fed000000000000 c007e00000000000 3fe3c00000000000 c001700000000000 4004200000000000 3fea000000000000
+end
+# exact -2055/256 -5475/256 1679/256 -1061/256
+case matmul sample-0 word 0
+in f64[2,2] c00f800000000000 bffb000000000000 3ff7000000000000 c004000000000000
+in f64[2,2] 3ff9000000000000 400e800000000000 bff0000000000000 4008000000000000
+in f64[2,2] c00c800000000000 bff5000000000000 3ffd000000000000 c001000000000000
+out f64[2,2] c0200e0000000000 c035630000000000 401a3c0000000000 c010940000000000
+end
+# exact -587/128 -191/256
+case matmul sample-1 word 0
+in f64[1,3] bff4000000000000 3ff0000000000000 c00e800000000000
+in f64[3,2] c00d800000000000 bff7000000000000 3ffb000000000000 c002000000000000 4005000000000000 3fdc000000000000
+in f64[1,2] bfec000000000000 3ff6000000000000
+out f64[1,2] c012580000000000 bfe7e00000000000
+end
+# exact 1151/128 189/128
+case matmul sample-2 word 0
+in f64[2,3] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000 bfc8000000000000 c003000000000000
+in f64[3,1] bff0000000000000 3ff4000000000000 c00c800000000000
+in f64[2,1] 3ffd000000000000 c00f000000000000
+out f64[2,1] 4021fc0000000000 3ff7a00000000000
+end
+# single product with negative zero start
+case matmul special word 0
+in f64[9,1] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[1,1] 3ff0000000000000
+in f64[9,1] 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000
+out f64[9,1] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# zero inner length returns start bits
+case matmul empty word 0
+in f64[9,0]
+in f64[0,1]
+in f64[9,1] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9,1] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# exact empty
+case matmul empty-output word 0
+in f64[0,2]
+in f64[2,1] bff4000000000000 3ff0000000000000
+in f64[0,1]
+out f64[0,1]
+end
+# two half ulps round away separately, together they increment the last bit
+case matmul start-first word 0
+in f64[1,2] 3ca0000000000000 3ca0000000000000
+in f64[2,1] 3ff0000000000000 3ff0000000000000
+in f64[1,1] 3ff0000000000000
+out f64[1,1] 3ff0000000000000
+end
+# two half ulps round away separately, together they increment the last bit
+case matmul order word 0
+in f64[1,3] 3ff0000000000000 3ca0000000000000 3ca0000000000000
+in f64[3,1] 3ff0000000000000 3ff0000000000000 3ff0000000000000
+in f64[1,1] 0000000000000000
+out f64[1,1] 3ff0000000000000
+end
+# product rounded first gives 3cc0000000000000, fused gives 3cbfffffffffffff
+case matmul unfused word 0
+in f64[1,1] 3ff0000000000001
+in f64[1,1] 3feffffffffffffe
+in f64[1,1] bfeffffffffffffc
+out f64[1,1] 3cc0000000000000
+end
+# different inner lengths
+case matmul inner word 0
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+in f64[1,2] 3ff7000000000000 400d800000000000
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+err ShapeMismatch
+end
+# start has too few rows
+case matmul start word 0
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+in f64[1,2] 3ff7000000000000 400d800000000000
+err ShapeMismatch
+end
+# unused setting bit
+case matmul unused-bit word 1
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+err SettingInvalid
+end
+# exact -119/16 31/16 -31/16
+case reduce_sum sample-0 word 1
+in f64[2,3] c00f800000000000 bffb000000000000 3ff7000000000000 c004000000000000 4003000000000000 3fc8000000000000
+in f64[3] bff0000000000000 3ff4000000000000 c00c800000000000
+out f64[3] c01dc00000000000 3fff000000000000 bfff000000000000
+end
+# exact -19/8 33/8
+case reduce_sum sample-1 word 2
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+in f64[2] 3ffb000000000000 400f800000000000
+out f64[2] c003000000000000 4010800000000000
+end
+# exact 27/16 -45/8 31/16
+case reduce_sum sample-2 word 5
+in f64[2,3,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000 bfc8000000000000 c003000000000000 c00d800000000000 400e800000000000 c00d800000000000 c003000000000000 bfc8000000000000 4007000000000000
+in f64[3] c00c800000000000 bff5000000000000 3ffd000000000000
+out f64[3] 3ffb000000000000 c016800000000000 3fff000000000000
+end
+# singleton reduction preserves special inputs
+case reduce_sum special word 2
+in f64[9,1] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+in f64[9] 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# no additions preserve every start bit
+case reduce_sum empty word 2
+in f64[9,0]
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# exact empty
+case reduce_sum empty-output word 2
+in f64[0,1]
+in f64[0]
+out f64[0]
+end
+# both zero orders and NaN positions
+case reduce_sum signed word 2
+in f64[6,2] 8000000000000000 0000000000000000 0000000000000000 8000000000000000 8000000000000000 8000000000000000 7ff8000000000000 0000000000000000 7ff0000000000000 7ff8000000000000 fff0000000000000 7ff0000000000000
+in f64[6] 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000 8000000000000000
+out f64[6] 0000000000000000 0000000000000000 8000000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000
+end
+# two half ulps round away separately, together they increment the last bit
+case reduce_sum start-first word 1
+in f64[2] 3ca0000000000000 3ca0000000000000
+in f64[] 3ff0000000000000
+out f64[] 3ff0000000000000
+end
+# two half ulps round away separately, together they increment the last bit
+case reduce_sum order word 1
+in f64[3] 3ff0000000000000 3ca0000000000000 3ca0000000000000
+in f64[] 0000000000000000
+out f64[] 3ff0000000000000
+end
+# two half ulps round away separately, together they increment the last bit
+case reduce_sum row-order word 5
+in f64[2,1,2] 3ca0000000000000 3ff0000000000000 3ca0000000000000 0000000000000000
+in f64[1] 0000000000000000
+out f64[1] 3ff0000000000000
+end
+# product rounded first gives 3cc0000000000000, fused gives 3cbfffffffffffff
+case reduce_sum unfused word 1
+in f64[1] 3ff0000000000001
+in f64[1] 3feffffffffffffe
+in f64[] bfeffffffffffffc
+region main
+node x0 input 0 -> f64[1]
+node x1 input 1 -> f64[1]
+node x2 input 2 -> f64[]
+node p mul 0 x0 x1 -> f64[1]
+node y reduce_sum 1 p x2 -> f64[]
+return y
+out f64[] 3cc0000000000000
+end
+# start rank does not match
+case reduce_sum start word 1
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+in f64[1,2] 3ff7000000000000 400d800000000000
+err ShapeMismatch
+end
+# axis two on rank two
+case reduce_sum absent word 4
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+in f64[2] bff4000000000000 3ff0000000000000
+err AxisMissing
+end
+# duplicate before packing mask
+case reduce_sum duplicate word 1
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+in f64[2] bff4000000000000 3ff0000000000000
+region main
+node x0 input 0 -> f64[2,2]
+node x1 input 1 -> f64[2]
+node y reduce_sum 1 x0 x1 -> f64[2] axes=0,0
+return y
+err AxisRepeated
+end
+# exact -5/2 19/8 23/16
+case reduce_max sample-0 word 1
+in f64[2,3] c00f800000000000 bffb000000000000 3ff7000000000000 c004000000000000 4003000000000000 3fc8000000000000
+out f64[3] c004000000000000 4003000000000000 3ff7000000000000
+end
+# exact 1 23/8
+case reduce_max sample-1 word 2
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+out f64[2] 3ff0000000000000 4007000000000000
+end
+# exact 61/16 23/8 23/8
+case reduce_max sample-2 word 5
+in f64[2,3,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000 bfc8000000000000 c003000000000000 c00d800000000000 400e800000000000 c00d800000000000 c003000000000000 bfc8000000000000 4007000000000000
+out f64[3] 400e800000000000 4007000000000000 4007000000000000
+end
+# singleton reduction preserves special inputs
+case reduce_max special word 2
+in f64[9,1] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# exact empty
+case reduce_max empty-output word 2
+in f64[0,1]
+out f64[0]
+end
+# both zero orders and NaN positions
+case reduce_max signed word 2
+in f64[6,2] 8000000000000000 0000000000000000 0000000000000000 8000000000000000 8000000000000000 8000000000000000 7ff8000000000000 0000000000000000 7ff0000000000000 7ff8000000000000 fff0000000000000 7ff0000000000000
+out f64[6] 0000000000000000 0000000000000000 8000000000000000 7ff8000000000000 7ff8000000000000 7ff0000000000000
+end
+# no first element
+case reduce_max empty-axis word 1
+in f64[0,1]
+err EmptyAxis
+end
+# axis two on rank two
+case reduce_max absent word 4
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+err AxisMissing
+end
+# duplicate before packing mask
+case reduce_max duplicate word 1
+in f64[2,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000
+region main
+node x0 input 0 -> f64[2,2]
+node y reduce_max 1 x0 -> f64[2] axes=0,0
+return y
+err AxisRepeated
+end
+# exact -63/16 -27/16 -63/16 -27/16 -63/16 -27/16
+case broadcast sample-0 word 1
+in f64[2] c00f800000000000 bffb000000000000
+out f64[3,2] c00f800000000000 bffb000000000000 c00f800000000000 bffb000000000000 c00f800000000000 bffb000000000000
+end
+# exact -5/4 -5/4 -5/4 1 1 1
+case broadcast sample-1 word 131072
+in f64[2,1] bff4000000000000 3ff0000000000000
+out f64[2,3] bff4000000000000 bff4000000000000 bff4000000000000 3ff0000000000000 3ff0000000000000 3ff0000000000000
+end
+# exact 23/16 59/16 23/16 59/16 23/16 59/16 23/16 59/16 23/16 59/16 23/16 59/16
+case broadcast sample-2 word 65538
+in f64[1,2] 3ff7000000000000 400d800000000000
+out f64[2,3,2] 3ff7000000000000 400d800000000000 3ff7000000000000 400d800000000000 3ff7000000000000 400d800000000000 3ff7000000000000 400d800000000000 3ff7000000000000 400d800000000000 3ff7000000000000 400d800000000000
+end
+# copy bits in index order
+case broadcast special word 1
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[2,9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# copy bits in index order
+case broadcast one word 1
+in f64[1] bff4000000000000
+out f64[2,1] bff4000000000000 bff4000000000000
+end
+# copy bits in index order
+case broadcast empty word 1
+in f64[0,1]
+out f64[2,0,1]
+end
+# unmarked
+case broadcast unmarked word 0
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+region main
+node x0 input 0 -> f64[2,3]
+node y broadcast 0 x0 -> f64[2,4]
+return y
+err ShapeMismatch
+end
+# not-singleton
+case broadcast not-singleton word 65536
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+region main
+node x0 input 0 -> f64[2,3]
+node y broadcast 65536 x0 -> f64[4,3]
+return y
+err ShapeMismatch
+end
+# unused
+case broadcast unused word 8
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+region main
+node x0 input 0 -> f64[2,3]
+node y broadcast 8 x0 -> f64[2,3]
+return y
+err SettingInvalid
+end
+# exact -63/16 -27/16 23/16 -5/2 19/8 3/16
+case reshape sample-0 word 0
+in f64[2,3] c00f800000000000 bffb000000000000 3ff7000000000000 c004000000000000 4003000000000000 3fc8000000000000
+out f64[6] c00f800000000000 bffb000000000000 3ff7000000000000 c004000000000000 4003000000000000 3fc8000000000000
+end
+# exact -5/4 1 -61/16 3/16 -23/8 23/8
+case reshape sample-1 word 0
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+out f64[3,2] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+end
+# exact 23/16 59/16 -9/8 23/8 -3/16 -19/8
+case reshape sample-2 word 0
+in f64[2,3] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000 bfc8000000000000 c003000000000000
+out f64[1,3,1,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000 bfc8000000000000 c003000000000000
+end
+# copy bits in index order
+case reshape special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[1,9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# copy bits in index order
+case reshape one word 0
+in f64[1] bff4000000000000
+out f64[1,1] bff4000000000000
+end
+# copy bits in index order
+case reshape empty word 0
+in f64[0,1]
+out f64[1,0,1]
+end
+# unused setting bit
+case reshape unused-bit word 1
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+region main
+node x0 input 0 -> f64[2,3]
+node y reshape 1 x0 -> f64[6]
+return y
+err SettingInvalid
+end
+# count
+case reshape count word 0
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+region main
+node x0 input 0 -> f64[2,3]
+node y reshape 0 x0 -> f64[5]
+return y
+err ElementCount
+end
+# exact -63/16 -5/2 -27/16 19/8 23/16 3/16
+case transpose sample-0 word 1
+in f64[2,3] c00f800000000000 bffb000000000000 3ff7000000000000 c004000000000000 4003000000000000 3fc8000000000000
+out f64[3,2] c00f800000000000 c004000000000000 bffb000000000000 4003000000000000 3ff7000000000000 3fc8000000000000
+end
+# exact -5/4 3/16 1 -23/8 -61/16 23/8
+case transpose sample-1 word 258
+in f64[2,1,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+out f64[3,2,1] bff4000000000000 3fc8000000000000 3ff0000000000000 c007000000000000 c00e800000000000 4007000000000000
+end
+# exact 23/16 23/8 59/16 -3/16 -9/8 -19/8
+case transpose sample-2 word 33
+in f64[2,1,3] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000 bfc8000000000000 c003000000000000
+out f64[1,3,2] 3ff7000000000000 4007000000000000 400d800000000000 bfc8000000000000 bff2000000000000 c003000000000000
+end
+# copy bits in index order
+case transpose special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# copy bits in index order
+case transpose one word 0
+in f64[1] bff4000000000000
+out f64[1] bff4000000000000
+end
+# copy bits in index order
+case transpose empty word 1
+in f64[0,1]
+out f64[1,0]
+end
+# exact -5/4 3/16 1 -23/8 -61/16 23/8
+case transpose rank-eight word 19088743
+in f64[1,1,1,1,1,1,2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+out f64[3,2,1,1,1,1,1,1] bff4000000000000 3fc8000000000000 3ff0000000000000 c007000000000000 c00e800000000000 4007000000000000
+end
+# two copies of axis zero
+case transpose repeated word 0
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+err NotPermutation
+end
+# nonzero unused nibble
+case transpose unused word 257
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+err SettingInvalid
+end
+# permutation index outside input
+case transpose out-of-rank word 2
+in f64[2,3] bff4000000000000 3ff0000000000000 c00e800000000000 3fc8000000000000 c007000000000000 4007000000000000
+err NotPermutation
+end
+# exact -63/16 -27/16 23/16
+case convert sample-0 word 0
+in f64[3] c00f800000000000 bffb000000000000 3ff7000000000000
+out f16[3] c00f800000000000 bffb000000000000 3ff7000000000000
+end
+# exact -5/4
+case convert sample-1 word 0
+in f64[] bff4000000000000
+out bf16[] bff4000000000000
+end
+# exact 23/16 59/16 -9/8 23/8
+case convert sample-2 word 0
+in f64[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+out f32[2,2] 3ff7000000000000 400d800000000000 bff2000000000000 4007000000000000
+end
+# halfway at zero, normal boundary, one and overflow
+case convert ties-f16 word 0
+in f64[9] 3ff0020000000000 3ff0060000000000 3e60000000000000 be60000000000000 3e78000000000000 3f0ffc0000000000 40effc0000000000 40effe0000000000 c0effe0000000000
+out f16[9] 3ff0000000000000 3ff0080000000000 0000000000000000 8000000000000000 3e80000000000000 3f10000000000000 40effc0000000000 7ff0000000000000 fff0000000000000
+end
+# floating range and signed zeros
+case convert special-f16 word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f16[9] 0000000000000000 8000000000000000 0000000000000000 7ff0000000000000 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000000 fff0000000000000
+end
+# lossless widening
+case convert widen-f16 word 0
+in f16[5] 8000000000000000 3e70000000000000 bff0000000000000 7ff0000000000000 7ff8000000000000
+out f64[5] 8000000000000000 3e70000000000000 bff0000000000000 7ff0000000000000 7ff8000000000000
+end
+# cannot convert exactly to f16
+case convert precision-f16 word 0
+in u64[] 2049
+region main
+node x0 input 0 -> u64[]
+node y convert 0 x0 -> f16[]
+return y
+err NotExact
+end
+# halfway at zero, normal boundary, one and overflow
+case convert ties-bf16 word 0
+in f64[9] 3ff0100000000000 3ff0300000000000 3790000000000000 b790000000000000 37a8000000000000 380fe00000000000 47efe00000000000 47eff00000000000 c7eff00000000000
+out bf16[9] 3ff0000000000000 3ff0400000000000 0000000000000000 8000000000000000 37b0000000000000 3810000000000000 47efe00000000000 7ff0000000000000 fff0000000000000
+end
+# floating range and signed zeros
+case convert special-bf16 word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out bf16[9] 0000000000000000 8000000000000000 0000000000000000 7ff0000000000000 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000000 fff0000000000000
+end
+# lossless widening
+case convert widen-bf16 word 0
+in bf16[5] 8000000000000000 37a0000000000000 bff0000000000000 7ff0000000000000 7ff8000000000000
+out f64[5] 8000000000000000 37a0000000000000 bff0000000000000 7ff0000000000000 7ff8000000000000
+end
+# cannot convert exactly to bf16
+case convert precision-bf16 word 0
+in u64[] 257
+region main
+node x0 input 0 -> u64[]
+node y convert 0 x0 -> bf16[]
+return y
+err NotExact
+end
+# halfway at zero, normal boundary, one and overflow
+case convert ties-f32 word 0
+in f64[9] 3ff0000010000000 3ff0000030000000 3690000000000000 b690000000000000 36a8000000000000 380fffffe0000000 47efffffe0000000 47effffff0000000 c7effffff0000000
+out f32[9] 3ff0000000000000 3ff0000040000000 0000000000000000 8000000000000000 36b0000000000000 3810000000000000 47efffffe0000000 7ff0000000000000 fff0000000000000
+end
+# floating range and signed zeros
+case convert special-f32 word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f32[9] 0000000000000000 8000000000000000 0000000000000000 7ff0000000000000 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000000 fff0000000000000
+end
+# lossless widening
+case convert widen-f32 word 0
+in f32[5] 8000000000000000 36a0000000000000 bff0000000000000 7ff0000000000000 7ff8000000000000
+out f64[5] 8000000000000000 36a0000000000000 bff0000000000000 7ff0000000000000 7ff8000000000000
+end
+# cannot convert exactly to f32
+case convert precision-f32 word 0
+in u64[] 16777217
+region main
+node x0 input 0 -> u64[]
+node y convert 0 x0 -> f32[]
+return y
+err NotExact
+end
+# exact -5/4
+case convert one word 0
+in f64[1] bff4000000000000
+out f32[1] bff4000000000000
+end
+# exact empty
+case convert empty word 0
+in f64[0,1]
+out bf16[0,1]
+end
+# exact 0 -1 127
+case convert to-int word 0
+in f64[3] 8000000000000000 bff0000000000000 405fc00000000000
+out i8[3] 0 -1 127
+end
+# exact 1 9007199254740992 9223372036854775808
+case convert to-float word 0
+in u64[3] 1 9007199254740992 9223372036854775808
+out f64[3] 3ff0000000000000 4340000000000000 43e0000000000000
+end
+# exact 0 1 255
+case convert int-to-int word 0
+in i64[3] 0 1 255
+out u8[3] 0 1 255
+end
+# cannot convert exactly to i32
+case convert fraction word 0
+in f64[] 3fe0000000000000
+region main
+node x0 input 0 -> f64[]
+node y convert 0 x0 -> i32[]
+return y
+err NotExact
+end
+# cannot convert exactly to i64
+case convert infinite word 0
+in f64[] 7ff0000000000000
+region main
+node x0 input 0 -> f64[]
+node y convert 0 x0 -> i64[]
+return y
+err NotExact
+end
+# cannot convert exactly to u32
+case convert nan word 0
+in f64[2] 3ff0000000000000 7ff8000000000000
+region main
+node x0 input 0 -> f64[2]
+node y convert 0 x0 -> u32[2]
+return y
+err NotExact
+end
+# cannot convert exactly to u8
+case convert negative word 0
+in i32[] -1
+region main
+node x0 input 0 -> i32[]
+node y convert 0 x0 -> u8[]
+return y
+err NotExact
+end
+# cannot convert exactly to u8
+case convert integer-range word 0
+in u16[] 256
+region main
+node x0 input 0 -> u16[]
+node y convert 0 x0 -> u8[]
+return y
+err NotExact
+end
+# cannot convert exactly to f64
+case convert precision-f64 word 0
+in u64[] 9007199254740993
+region main
+node x0 input 0 -> u64[]
+node y convert 0 x0 -> f64[]
+return y
+err NotExact
+end
+# cannot convert exactly to i64
+case convert float-range word 0
+in f64[] 43e0000000000000
+region main
+node x0 input 0 -> f64[]
+node y convert 0 x0 -> i64[]
+return y
+err NotExact
+end
+# no eight-bit float reference
+case convert f8e4m3 word 0
+in f64[1] bff4000000000000
+region main
+node x0 input 0 -> f64[1]
+node y convert 0 x0 -> f8e4m3[1]
+return y
+err Unsupported
+end
+# no eight-bit float reference
+case convert from-f8e4m3 word 0
+in f8e4m3[1] 0000000000000000
+region main
+node x0 input 0 -> f8e4m3[1]
+node y convert 0 x0 -> f64[1]
+return y
+err Unsupported
+end
+# no eight-bit float reference
+case convert f8e5m2 word 0
+in f64[1] bff4000000000000
+region main
+node x0 input 0 -> f64[1]
+node y convert 0 x0 -> f8e5m2[1]
+return y
+err Unsupported
+end
+# no eight-bit float reference
+case convert from-f8e5m2 word 0
+in f8e5m2[1] 0000000000000000
+region main
+node x0 input 0 -> f8e5m2[1]
+node y convert 0 x0 -> f64[1]
+return y
+err Unsupported
+end
+# unused setting bit
+case convert unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+region main
+node x0 input 0 -> f64[2]
+node y convert 1 x0 -> f16[2]
+return y
+err SettingInvalid
+end
+# exact 629397181890197/562949953421312
+case sqrt sample-0 word 0
+in f64[] 3ff4000000000000
+out f64[] 3ff1e3779b97f4a8
+end
+# exact 2699813132665355/2251799813685248 8648201281969883/4503599627370496 4776788754394329/4503599627370496
+case sqrt sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 3ff2000000000000
+out f32[3] 3ff32eee75770416 3ffeb97e455b9edb 3ff0f876ccdf6cd9
+end
+# exact 1099194922815117/562949953421312 5/4 5/4 6940513151682137/4503599627370496
+case sqrt sample-2 word 0
+in f16[2,2] 400e800000000000 3ff9000000000000 3ff9000000000000 4003000000000000
+out f16[2,2] 3fff3db2174e7468 3ff4000000000000 3ff4000000000000 3ff8a85c24f70659
+end
+# IEEE edge values
+case sqrt special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 0000000000000000 8000000000000000 1e60000000000000 5fefffffffffffff 7ff0000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000 7ff8000000000000
+end
+# exact NaN
+case sqrt one word 0
+in f64[1] bff4000000000000
+out f64[1] 7ff8000000000000
+end
+# exact empty
+case sqrt empty word 0
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case sqrt unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+err SettingInvalid
+end
+# near rounding and range boundaries
+case sqrt boundaries word 0
+in f64[6] 4000000000000000 4008000000000000 3fd5555555555555 bff0000000000000 0010000000000000 0000000000000003
+out f64[6] 3ff6a09e667f3bcd 3ffbb67ae8584caa 3fe279a74590331c 7ff8000000000000 2000000000000000 1e6bb67ae8584caa
+end
+# exact 5161211585517647/18014398509481984
+case exp sample-0 word 0
+in f64[] bff4000000000000
+out f64[] 3fd25618372a584f
+end
+# exact 2370107831242641/562949953421312 2810869625814349/70368744177664 182763091377497/562949953421312
+case exp sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+out f32[3] 4010d73376b89f22 4043f8f12b1cfa9a 3fd4c71b2477ab20
+end
+# exact 6367838439674699/288230376151711744 7552046120530375/36028797018963968 5371368045148339/1125899906842624 3351200151593609/36028797018963968
+case exp sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+out f16[2,2] 3f969f83ec2f134b 3fcad48bc25771c7 4013153b1449f8b3 3fb7cfcc2d36c512
+end
+# IEEE edge values
+case exp special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 3ff0000000000000 3ff0000000000000 3ff0000000000000 7ff0000000000000 7ff0000000000000 0000000000000000 7ff8000000000000 3ff0000000000000 0000000000000000
+end
+# exact 5161211585517647/18014398509481984
+case exp one word 0
+in f64[1] bff4000000000000
+out f64[1] 3fd25618372a584f
+end
+# exact empty
+case exp empty word 0
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case exp unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+err SettingInvalid
+end
+# near rounding and range boundaries
+case exp boundaries word 0
+in f64[7] 4086280000000000 4086300000000000 c087400000000000 c087480000000000 c087500000000000 3ca0000000000000 bc90000000000000
+out f64[7] 7fdd422d2be5dc9b 7ff0000000000000 0000000000000002 0000000000000001 0000000000000000 3ff0000000000001 3ff0000000000000
+end
+# neighbors at overflow and underflow
+case exp neighbors word 0
+in f64[6] 40862e42fefa39ee 40862e42fefa39ef 40862e42fefa39f0 c0874910d52d3051 c0874910d52d3052 c0874910d52d3053
+out f64[6] 7feffffffffffb2a 7fefffffffffff2a 7ff0000000000000 0000000000000001 0000000000000000 0000000000000000
+end
+# exact -5/4
+case stop_gradient sample-0 word 0
+in f64[] bff4000000000000
+out f64[] bff4000000000000
+end
+# exact 23/16 59/16 -9/8
+case stop_gradient sample-1 word 0
+in f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+out f32[3] 3ff7000000000000 400d800000000000 bff2000000000000
+end
+# exact -61/16 -25/16 25/16 -19/8
+case stop_gradient sample-2 word 0
+in f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+out f16[2,2] c00e800000000000 bff9000000000000 3ff9000000000000 c003000000000000
+end
+# IEEE edge values
+case stop_gradient special word 0
+in f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+out f64[9] 0000000000000000 8000000000000000 0000000000000001 7fefffffffffffff 7ff0000000000000 fff0000000000000 7ff8000000000000 8000000000000001 ffefffffffffffff
+end
+# exact -5/4
+case stop_gradient one word 0
+in f64[1] bff4000000000000
+out f64[1] bff4000000000000
+end
+# exact empty
+case stop_gradient empty word 0
+in f64[0,1]
+out f64[0,1]
+end
+# unused setting bit
+case stop_gradient unused-bit word 1
+in f64[2] bff4000000000000 3ff0000000000000
+err SettingInvalid
+end

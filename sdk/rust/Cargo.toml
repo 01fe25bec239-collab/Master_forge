@@ -1,0 +1,12 @@
+[package]
+name = "mf-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mf-types.workspace = true
+mf-wire.workspace = true
+mf-client.workspace = true

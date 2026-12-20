@@ -9,3 +9,8 @@ publish.workspace = true
 [dependencies]
 mf-types.workspace = true
 mf-wire.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "mf-sdk-helper"
+path = "src/builder/helper.rs"

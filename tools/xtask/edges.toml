@@ -5,6 +5,9 @@
 # `allowed` is the same list in machine form. A first-party edge outside it is refused.
 # `external` lists the third-party crates a package may name directly.
 # `members` names the workspace packages that belong to the row.
+# `below` lists packages that may come in through an allowed one, never directly.
+# `tests` lists packages that only tests and examples of the members may use.
+# `only` names the one module of an allowed package that the members may use.
 # A row with no member is planned and has no package yet.
 #
 # `xtask edges` checks every resolved dependency of every member, of every kind
@@ -50,20 +53,22 @@ external = ["prost", "prost-types", "prost-derive"]
 
 [row.mf-platform]
 text = "mf-types, mf-wire, mf-os only if required"
+# The supervisor needs the handles of mf-os.
 members = ["mf-platform"]
-allowed = ["mf-types", "mf-wire"]
+allowed = ["mf-types", "mf-wire", "mf-os"]
 external = ["blake3", "rusqlite"]
 
 [row.mf-os]
 text = "mf-types"
 members = ["mf-os"]
 allowed = ["mf-types"]
-external = []
+external = ["rustix", "libc"]
 
 [row.mf-daemon]
 text = "mf-types, mf-wire, mf-air, mf-check, mf-platform. Controller-only compiler modules use mf-types and mf-air"
 members = ["mf-daemon"]
 allowed = ["mf-types", "mf-wire", "mf-air", "mf-check", "mf-platform"]
+below = ["mf-os"]
 external = []
 
 # Restricted subdivision of the daemon row, present when the compiler lands.
@@ -74,9 +79,10 @@ allowed = ["mf-types","mf-air"]
 
 [row.mf-client]
 text = "mf-types, mf-wire"
-members = ["mf-client"]
-allowed = ["mf-types", "mf-wire"]
-external = []
+# mf-sdk is the thin Rust layer over the builder of mf-client.
+members = ["mf-client", "mf-sdk"]
+allowed = ["mf-types", "mf-wire", "mf-client"]
+external = ["serde_json"]
 
 [row.mf-site]
 text = "mf-types, mf-wire, mf-os if required"
@@ -92,8 +98,19 @@ external = []
 
 [row.workers]
 text = "mf-types, mf-wire and only required safe mf-air or mf-check, plus private worker shims. No privileged library or controller dependency"
-members = []
-allowed = ["mf-types", "mf-wire", "mf-air", "mf-check"]
+members = ["mf-worker", "mf-eve"]
+allowed = ["mf-types", "mf-wire", "mf-worker"]
+external = []
+tests = ["mf-reference"]
+
+# The exact reference is a worker that may also read and check a design.
+[row.reference]
+text = "mf-types, mf-wire and only required safe mf-air, plus private worker shims"
+members = ["mf-reference"]
+allowed = ["mf-types", "mf-wire", "mf-worker", "mf-air"]
+only = "mf-air::inspection"
+external = ["num-bigint"]
+tests = ["num-rational"]
 
 [row.standalone]
 text = "No path back to control infrastructure or workspace"
@@ -107,13 +124,29 @@ members = ["xtask"]
 allowed = []
 external = ["serde_json", "toml", "prost-build"]
 
+# Not a row of the design table: stands in for the service in tests.
+[row.harness]
+text = "test tool, never part of a product"
+members = ["proposal-harness"]
+allowed = ["mf-types", "mf-wire", "mf-air"]
+external = ["blake3"]
+tests = ["mf-client", "mf-sdk"]
+
+# Frozen files outside every package, and who may embed them as data.
+[data]
+"schemas/inventory" = ["mf-air", "mf-client", "mf-reference", "mf-eve", "proposal-harness"]
+"schemas/ops" = ["mf-air", "mf-client", "proposal-harness"]
+"schemas/library" = ["mf-air", "mf-client", "mf-sdk", "proposal-harness"]
+"schemas/recorded" = ["mf-wire", "mf-platform", "mf-client", "mf-sdk", "mf-worker", "mf-eve", "mf-os"]
+
 [licences]
 # Share-alike licences are refused anywhere in the locked graph (licence rule, point 1).
 refused_words = ["GPL"]
 
-# No first-party features, build scripts or unsafe exceptions are approved.
-# A new shim needs a file-level review of the missing primitive, ABI, ownership,
-# lifetime, unwind and release tests before this default deny can change.
+# No first-party features or build scripts are approved. Unsafe code is approved
+# only in the library of mf-os, with a reason at each block. A new shim there
+# needs a file-level review of the missing primitive, ABI, ownership, lifetime,
+# unwind and release tests.
 [build]
 target = "aarch64-apple-darwin"
 scripts = ["anyhow", "blake3", "constant_time_eq", "generic-array", "libc",
@@ -124,9 +157,9 @@ links = ["blake3:static=blake3_neon", "libsqlite3-sys:static=sqlite3"]
 imports = ["/usr/lib/libiconv.2.dylib", "/usr/lib/libSystem.B.dylib"]
 
 [build.generated]
-"crates/mf-wire/contract.proto" = "c5e2ee78cf7e7aae81bafec40afbc488cedbfd5af093b81a9ef466825b4d3104"
-"crates/mf-wire/generated/forge.v1.rs" = "e4104283b4c8336584e3255ba75c5cb01d88e7475ded52e6dd0d30a321db4a91"
-"crates/mf-wire/generated/schema.bin" = "059d472dab454bb58a6e99de6ab53dc09fccdb7bca109a707e4a558c5f8c0c1e"
+"crates/mf-wire/contract.proto" = "d7e07fab398eda467ea888ce04a3ba82416b0a267fb08e6e475b08c45fac3a60"
+"crates/mf-wire/generated/forge.v1.rs" = "9b65dc40c3c335f94da667bd496ecede00febe650651eb1964448c1a9cffb7de"
+"crates/mf-wire/generated/schema.bin" = "952c78f1ccf8a9e9f1c5fc8c6284b8c52bdd043775fd1814d0ee9479524e71f0"
 
 # Upper bound on third-party features across the locked host graph.
 [build.features]
@@ -163,7 +196,7 @@ imports = ["/usr/lib/libiconv.2.dylib", "/usr/lib/libSystem.B.dylib"]
 "indexmap@2.14.2" = ["std"]
 "itertools@0.15.0" = ["default", "use_alloc", "use_std"]
 "itoa@1.0.19" = []
-"libc@0.2.191" = ["std"]
+"libc@0.2.191" = ["default", "std"]
 "libsqlite3-sys@0.39.1" = ["bundled", "bundled_bindings", "cc", "default", "min_sqlite_version_3_45_3", "pkg-config", "vcpkg"]
 "log@0.4.35" = []
 "memchr@2.8.4" = ["alloc", "std"]
@@ -186,7 +219,7 @@ imports = ["/usr/lib/libiconv.2.dylib", "/usr/lib/libSystem.B.dylib"]
 "regex-automata@0.4.19" = ["alloc", "meta", "nfa-pikevm", "nfa-thompson", "std", "syntax", "unicode-bool"]
 "regex-syntax@0.8.12" = ["std", "unicode-bool"]
 "rusqlite@0.41.0" = ["bundled", "cache", "default", "ffi-sqlite-wasm-rs", "hashlink", "modern_sqlite"]
-"rustix@1.1.6" = ["alloc", "default", "fs", "std"]
+"rustix@1.1.6" = ["alloc", "default", "event", "fs", "mm", "net", "param", "pipe", "process", "std", "stdio", "thread", "time"]
 "rustversion@1.0.23" = []
 "serde@1.0.230" = ["default", "derive", "serde_derive", "std"]
 "serde_core@1.0.230" = ["alloc", "result", "std"]

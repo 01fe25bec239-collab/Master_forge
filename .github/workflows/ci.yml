@@ -64,8 +64,47 @@ jobs:
       - name: Build and tests, offline
         run: cargo xtask test
 
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Known faults, licences and sources of every crate
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        env:
+          CARGO_NET_OFFLINE: "false"
+        with:
+          command-arguments: advisories licenses sources
+
+  python:
+    name: python-${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: mac
+            runner: macos-latest
+          - system: linux
+            runner: ubuntu-latest
+          - system: windows
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Fetch the locked dependencies
+        run: cargo fetch --locked --config net.offline=false
+      - name: Tests of the Python SDK, offline
+        run: cargo xtask python
+
   ci:
-    needs: [rules, rust]
+    needs: [rules, rust, advisories, python]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -74,6 +113,8 @@ jobs:
         env:
           RULES: ${{ needs.rules.result }}
           RUST: ${{ needs.rust.result }}
+          ADVISORIES: ${{ needs.advisories.result }}
+          PYTHON: ${{ needs.python.result }}
         run: |
-          echo "rules: $RULES, rust on every system: $RUST"
-          [ "$RULES" = success ] && [ "$RUST" = success ]
+          echo "rules: $RULES, rust: $RUST, advisories: $ADVISORIES, python: $PYTHON"
+          [ "$RULES $RUST $ADVISORIES $PYTHON" = "success success success success" ]

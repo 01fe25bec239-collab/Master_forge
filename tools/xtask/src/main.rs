@@ -4,6 +4,7 @@
 //! `cargo xtask ci`     everything below except `wire`, offline
 //! `cargo xtask rules`  format, licences and the edge table (one system is enough)
 //! `cargo xtask test`   compiled parts, lints, build and tests (run on every system)
+//! `cargo xtask python` the tests of the Python SDK with its two helper programs
 //! `cargo xtask edges`  the edge table and the compiled parts only
 //! `cargo xtask licences`  source and third-party use checks only
 //! `cargo xtask wire`   check regeneration separately using protoc
@@ -30,13 +31,15 @@ fn main() -> ExitCode {
         ["ci"] => ci(&root),
         ["rules"] => rules(&root),
         ["test"] => test(&root),
+        ["python"] => python(&root),
         ["edges"] => graph_step(&root).and_then(|()| compiled_step(&root)),
         ["licences"] => licences_step(&root),
         ["wire"] | ["wire", "--write"] => {
             wire::run(&root, names.len() == 2).map_err(|e| vec![e.to_string()])
         }
         _ => Err(vec![
-            "usage: cargo xtask ci | rules | test | edges | licences | wire [--write]".to_string(),
+            "usage: cargo xtask ci | rules | test | python | edges | licences | wire [--write]"
+                .to_string(),
         ]),
     };
     match result {
@@ -82,7 +85,59 @@ fn run(root: &Path, name: &str, args: &[&str]) -> Result<(), Vec<String>> {
 
 fn ci(root: &Path) -> Result<(), Vec<String>> {
     rules(root)?;
-    test(root)
+    test(root)?;
+    python(root)
+}
+
+/// Runs every test below `sdk/python/tests`. Fails on an old Python and also
+/// if no test was found, which older versions would count as a pass.
+const PYTHON_TESTS: &str = "\
+import sys, unittest
+if sys.version_info < (3, 9): sys.exit('Python 3.9 or newer is needed')
+tests = unittest.defaultTestLoader.discover('tests', top_level_dir='.')
+result = unittest.TextTestRunner().run(tests)
+sys.exit(not (result.wasSuccessful() and result.testsRun))
+";
+
+fn python(root: &Path) -> Result<(), Vec<String>> {
+    run(
+        root,
+        "helpers of the Python tests",
+        &[
+            "build",
+            "--offline",
+            "--locked",
+            "-p",
+            "mf-client",
+            "-p",
+            "proposal-harness",
+        ],
+    )?;
+    let built = |name: &str| {
+        root.join("target/xtask-checks/debug")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    let mut last = String::new();
+    for program in ["python3", "python"] {
+        println!("xtask: python: {program} runs the tests in sdk/python");
+        match Command::new(program)
+            .current_dir(root.join("sdk/python"))
+            .env("MF_SDK_HELPER", built("mf-sdk-helper"))
+            .env("MF_PROPOSAL_HARNESS", built("proposal-harness"))
+            .args(["-B", "-c", PYTHON_TESTS])
+            .status()
+        {
+            Ok(s) if s.success() => return Ok(()),
+            Ok(s) => last = format!("the Python tests failed ({s}); see the output above"),
+            // Only a missing program moves on to the next name.
+            Err(e) => {
+                last = format!("could not start {program}: {e}");
+                continue;
+            }
+        }
+        break;
+    }
+    Err(vec![last])
 }
 
 fn rules(root: &Path) -> Result<(), Vec<String>> {
@@ -110,6 +165,8 @@ fn test(root: &Path) -> Result<(), Vec<String>> {
             "--",
             "-D",
             "warnings",
+            "-F",
+            "clippy::undocumented_unsafe_blocks",
         ],
     )?;
     run(

@@ -9,10 +9,12 @@ use mf_types::{
 use prost::Message as _;
 pub mod record;
 mod scan;
+mod stream;
 mod pb {
     include!("../generated/forge.v1.rs");
 }
 use pb::frame::Body;
+pub use stream::StreamError;
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DEPTH: usize = 32;

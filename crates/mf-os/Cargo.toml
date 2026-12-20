@@ -8,3 +8,7 @@ publish.workspace = true
 
 [dependencies]
 mf-types.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+libc.workspace = true

@@ -809,6 +809,65 @@ class CompiledInputs(unittest.TestCase):
                         "file used as both Rust and data: " + str(self.root / base / "both.inc"),
                     )
 
+    def test_unsafe_only_in_the_os_library(self):
+        lib = "crates/mf-os/src/lib.rs"
+        text = (self.root / lib).read_text()
+        block = "pub fn f() -> u8 { let x = 1u8; let p = &raw const x;\n// SAFETY: p points to x.\nunsafe { *p } }\n"
+        self.plant({lib: text + block}, None)
+        self.plant(
+            {lib: text + "/// # Safety\n/// p is valid.\npub unsafe fn f(p: *const u8) -> u8 { *p }"},
+            "unsafe",
+        )
+        self.plant({"crates/mf-os/tests/a.rs": block}, "unsafe")
+        self.plant({"crates/mf-os/examples/a.rs": block + "fn main(){f();}"}, "unsafe")
+        # Another package cannot take the name of the library.
+        self.plant(
+            {
+                "workers/common/Cargo.toml": (self.root / "workers/common/Cargo.toml").read_text()
+                + '\n[lib]\nname="mf_os"\n',
+                "workers/common/src/lib.rs": block,
+            },
+            "unsafe",
+        )
+
+    def test_reference_sees_only_inspection(self):
+        lib = "workers/reference/src/lib.rs"
+        self.plant({lib: "pub use mf_air::inspection::{Reader, decode};"}, None)
+        for code in [
+            "pub use mf_air::AirBuilder;",
+            "pub use mf_air::{inspection, AirBuilder};",
+            "pub use mf_air as air;",
+            "pub use r#mf_air::Arena;",
+            "pub use ::mf_air::*;",
+            "extern crate mf_air as x; pub use x::Arena;",
+            "#[cfg(any())] mod m { use mf_air::Arena; }",
+        ]:
+            with self.subTest(code=code):
+                self.plant({lib: code}, "may name only mf_air::inspection")
+        self.plant(
+            {"workers/reference/tests/a.rs": "use mf_air::Arena;"},
+            "may name only mf_air::inspection",
+        )
+
+    def test_frozen_data(self):
+        code = 'pub const D:&str=include_str!("../../../schemas/inventory/v1.toml");'
+        self.plant({"crates/mf-air/src/extra.inc": code, "crates/mf-client/src/lib.rs": code}, None)
+        self.plant({"crates/mf-site/src/lib.rs": code}, "unreviewed source")
+        self.plant(
+            {
+                "schemas/inventory/a.rs": "pub fn f(){}",
+                "crates/mf-client/src/lib.rs": 'include!("../../../schemas/inventory/a.rs");',
+            },
+            "data folder",
+        )
+        self.plant(
+            {
+                "schemas/inventory/a.inc": "pub fn f(){}",
+                "crates/mf-client/src/lib.rs": 'include!("../../../schemas/inventory/a.inc");',
+            },
+            "data folder",
+        )
+
     def test_release_lint(self):
         self.plant(
             {

@@ -645,7 +645,7 @@ pub struct Proposal {
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ProposalAnswer {
     #[prost(bytes = "vec", optional, tag = "1")]
-    pub test_object: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    pub test_form: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "2")]
     pub test_root: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(string, optional, tag = "3")]

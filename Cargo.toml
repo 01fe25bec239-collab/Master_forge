@@ -12,6 +12,11 @@ members = [
     "crates/mf-client",
     "crates/mf-evaluator",
     "crates/mf-site",
+    "sdk/rust",
+    "workers/common",
+    "workers/eve",
+    "workers/reference",
+    "tools/proposal-harness",
     "tools/xtask",
 ]
 
@@ -33,9 +38,16 @@ mf-air = { path = "crates/mf-air" }
 mf-check = { path = "crates/mf-check" }
 mf-os = { path = "crates/mf-os" }
 mf-platform = { path = "crates/mf-platform" }
+mf-client = { path = "crates/mf-client" }
+mf-sdk = { path = "sdk/rust" }
+mf-reference = { path = "workers/reference" }
 blake3 = { version = "=1.8.9", default-features = false, features = ["std"] }
 rusqlite = { version = "=0.41.0", features = ["bundled"] }
 serde_json = "=1.0.157"
+rustix = { version = "=1.1.6", features = ["event", "fs", "mm", "net", "param", "pipe", "process", "stdio", "thread", "time"] }
+libc = "=0.2.191"
+num-bigint = "=0.4.8"
+num-rational = "=0.4.2"
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 # The old tested checker was built in release with line tables. Keep it so.

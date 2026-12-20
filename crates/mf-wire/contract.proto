@@ -515,7 +515,7 @@ message Proposal {
 }
 // Answer of the test transport. These are test values and never a stored root.
 message ProposalAnswer {
-  optional bytes test_object = 1; // 32 bytes, sealed segment
+  optional bytes test_form = 1;   // 32 bytes, digest of the normal form in this build
   optional bytes test_root = 2;   // 32 bytes, missing if the profile has no encoding
   optional string note = 3;       // why there is no root, exactly without a root
 }

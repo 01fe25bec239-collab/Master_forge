@@ -9,5 +9,6 @@ publish.workspace = true
 [dependencies]
 mf-types.workspace = true
 mf-wire.workspace = true
+mf-os.workspace = true
 blake3.workspace = true
 rusqlite.workspace = true

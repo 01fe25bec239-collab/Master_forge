@@ -7,16 +7,30 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-// Applies to workspace units only, including tests and generated Rust. There
-// are no reviewed unsafe exceptions, even in the OS crate, in this graph.
+// Applies to workspace units only, including tests and generated Rust. The one
+// reviewed exception is the library of the OS crate with its unit tests. Its
+// blocks stand alone even inside an unsafe function, and the lint step asks
+// for a reason at each one.
 pub fn wrapper() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let Some(rustc) = args.next() else {
         return ExitCode::FAILURE;
     };
+    let args: Vec<_> = args.collect();
+    let package = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+    let unit = args
+        .iter()
+        .position(|a| a == "--crate-name")
+        .and_then(|i| args.get(i + 1)?.to_str())
+        .unwrap_or_default();
+    let refused = if (package.as_str(), unit) == ("mf-os", "mf_os") {
+        "-Funsafe-op-in-unsafe-fn"
+    } else {
+        "-Funsafe-code"
+    };
     if Command::new(rustc)
-        .args(args)
-        .arg("-Funsafe-code")
+        .args(&args)
+        .arg(refused)
         .status()
         .is_ok_and(|s| s.success())
     {
@@ -164,7 +178,11 @@ fn artifacts(root: &Path, table: &Table, meta: &Value, profile: &str) -> Result<
             .ok_or_else(|| format!("{name}: missing dep-info for {files:?}"))?;
         let deps = std::fs::read_to_string(file.with_extension("d")).map_err(|e| e.to_string())?;
         let paths = inputs(root, &deps)?;
-        sources(root, &paths, name, table, meta)?;
+        let test = msg["target"]["kind"].as_array().is_some_and(|k| {
+            k.iter()
+                .any(|k| k == "test" || k == "example" || k == "bench")
+        });
+        sources(root, &paths, name, test, table, meta)?;
         if name == "mf-daemon" {
             built
                 .daemon_inputs
@@ -271,7 +289,7 @@ pub fn check(root: &Path, table: &Table, meta: &Value, target: &str) -> Result<(
             ));
         }
     }
-    InputRoles::discover(root, meta)?;
+    InputRoles::discover(root, meta, table)?;
     for profile in ["dev", "release"] {
         let Artifacts {
             libs,
@@ -848,7 +866,7 @@ impl InputRoles {
         Ok(roles)
     }
 
-    fn discover(root: &Path, meta: &Value) -> Result<(), String> {
+    fn discover(root: &Path, meta: &Value, table: &Table) -> Result<(), String> {
         let roles = Self::collect(root, meta, &BTreeSet::new())?;
         let lock = root.join("Cargo.lock");
         if let Some(first) = roles.rust.intersection(&roles.data).next() {
@@ -867,10 +885,19 @@ impl InputRoles {
                 path.display()
             ));
         }
+        if let Some(file) = roles.rust.iter().find(|file| {
+            file.strip_prefix(root)
+                .is_ok_and(|f| table.data.keys().any(|folder| f.starts_with(folder)))
+        }) {
+            return Err(format!("Rust source in a data folder: {}", file.display()));
+        }
         if roles.rust.contains(&lock) {
             return Err("Cargo.lock is data only, never a Rust source".into());
         }
-        roles.errors.into_iter().next().map_or(Ok(()), Err)
+        if let Some(error) = roles.errors.into_iter().next() {
+            return Err(error);
+        }
+        only_parts(&roles.rust, meta, table)
     }
 
     fn scan(&mut self, file: &Path, dir: PathBuf, daemon_lib: bool) -> Result<(), String> {
@@ -1010,6 +1037,41 @@ fn check_input_syntax(tokens: &[&str], daemon_lib: bool) -> Result<(), String> {
                 ));
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+// A row can open one module of a package. The name of that package must then
+// always be followed by this module, in every file and every inactive edge.
+fn only_parts(rust: &BTreeSet<PathBuf>, meta: &Value, table: &Table) -> Result<(), String> {
+    for package in meta["packages"].as_array().ok_or("missing packages")? {
+        let name = package["name"].as_str().unwrap_or_default();
+        let Some((from, part)) = table
+            .rows
+            .iter()
+            .find(|r| package["source"].is_null() && r.members.iter().any(|m| m == name))
+            .and_then(|r| r.only.as_ref())
+        else {
+            continue;
+        };
+        let from = from.replace('-', "_");
+        let dir = Path::new(package["manifest_path"].as_str().ok_or("missing path")?)
+            .parent()
+            .and_then(|d| d.canonicalize().ok())
+            .ok_or("missing directory")?;
+        for file in rust.iter().filter(|f| f.starts_with(&dir)) {
+            let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+            let tokens = module_tokens(&text)?;
+            for (i, token) in tokens.iter().enumerate() {
+                let fits = matches!(&tokens[i + 1..], [":", ":", next, ..] if ident(next) == part);
+                if ident(token) == from && !fits {
+                    return Err(format!(
+                        "{}: {name} may name only {from}::{part}",
+                        file.display()
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -1197,6 +1259,7 @@ fn sources(
     root: &Path,
     paths: &[PathBuf],
     owner: &str,
+    test: bool,
     table: &Table,
     meta: &Value,
 ) -> Result<(), String> {
@@ -1206,10 +1269,28 @@ fn sources(
         .iter()
         .find(|r| r.members.iter().any(|m| m == owner))
         .ok_or("missing owner")?;
+    // Dep-info of a linked unit also lists what its packages are made of.
+    // The graph check has already held each package to its own row.
+    let mut allowed: BTreeSet<&String> = row.allowed.union(&row.below).collect();
+    if test {
+        for name in &row.tests {
+            allowed.insert(name);
+            for other in table.rows.iter().filter(|r| r.members.contains(name)) {
+                allowed.extend(&other.allowed);
+            }
+        }
+    }
     for path in paths {
         // Workspace discovery already ruled out Rust references to the lock,
         // including those below cfg-inactive modules.
         if path == &root.join("Cargo.lock") {
+            continue;
+        }
+        // Frozen data outside every package. Discovery refuses Rust in there.
+        if table.data.iter().any(|(folder, packages)| {
+            path.starts_with(root.join(folder))
+                && packages.iter().any(|p| p == owner || allowed.contains(p))
+        }) {
             continue;
         }
         let source = packages
@@ -1227,7 +1308,7 @@ fn sources(
             ));
         };
         if owner != dependency
-            && !row.allowed.contains(dependency)
+            && !allowed.iter().any(|name| *name == dependency)
             && !(dependency == "forge-decision" && row.allowed.contains("mf-check"))
         {
             return Err(format!(

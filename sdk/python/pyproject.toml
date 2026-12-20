@@ -1,0 +1,7 @@
+[project]
+name = "mf-sdk"
+version = "0.1.0"
+description = "Write Master Forge designs in Python"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.9"
+dependencies = []

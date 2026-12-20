@@ -300,7 +300,7 @@ fn samples() -> Vec<(&'static str, u32, Message)> {
             "ProposalAnswer",
             DESIGNS,
             Message::ProposalAnswer(ProposalAnswer {
-                test_object: digest(15),
+                test_form: digest(15),
                 test_root: digest(16),
                 note: None,
             }),
@@ -578,7 +578,7 @@ fn fields_stand_only_where_they_belong() {
 
     refuse(
         Message::ProposalAnswer(ProposalAnswer {
-            test_object: digest(1),
+            test_form: digest(1),
             test_root: None,
             note: None,
         }),
@@ -668,4 +668,44 @@ fn recorded_answers_are_exactly_these() {
     found.sort();
     expected.sort();
     assert_eq!(found, expected);
+}
+
+#[test]
+fn a_stream_checks_the_length_first() {
+    use mf_wire::StreamError;
+    let codec = Codec::new(4096, 8, ALL).unwrap();
+    let first = frame(Message::Fact(fact(
+        FactKind::TreeGone,
+        Certainty::Confirmed,
+    )));
+    let mut bytes = vec![];
+    codec.send(&mut bytes, first.clone()).unwrap();
+    let one = bytes.len();
+    codec.send(&mut bytes, first.clone()).unwrap();
+    let mut input = bytes.as_slice();
+    assert_eq!(codec.receive(&mut input).unwrap(), Some(first.clone()));
+    assert_eq!(codec.receive(&mut input).unwrap(), Some(first.clone()));
+    assert_eq!(codec.receive(&mut input).unwrap(), None);
+    for cut in (1..one).chain(one + 1..bytes.len()) {
+        let mut input = &bytes[..cut];
+        let end = std::iter::repeat_with(|| codec.receive(&mut input))
+            .find(|r| !matches!(r, Ok(Some(_))))
+            .unwrap();
+        assert!(matches!(end, Err(StreamError::Cut)), "{cut}");
+    }
+    let long = 4097u32.to_le_bytes();
+    assert!(matches!(
+        codec.receive(&mut long.as_slice()),
+        Err(StreamError::TooLong)
+    ));
+    // A refused record leaves the stream at the start of the next one.
+    let mut bad = 1u32.to_le_bytes().to_vec();
+    bad.push(0xff);
+    bad.extend(&bytes[..one]);
+    let mut input = bad.as_slice();
+    assert!(matches!(
+        codec.receive(&mut input),
+        Err(StreamError::Refused(_))
+    ));
+    assert_eq!(codec.receive(&mut input).unwrap(), Some(first));
 }

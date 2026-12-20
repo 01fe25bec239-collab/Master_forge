@@ -10,6 +10,13 @@ pub struct Row {
     pub members: Vec<String>,
     pub allowed: BTreeSet<String>,
     pub external: BTreeSet<String>,
+    /// First-party packages that may be reached through an allowed package,
+    /// but never be declared.
+    pub below: BTreeSet<String>,
+    /// Packages that only the tests and examples of the members may use.
+    pub tests: BTreeSet<String>,
+    /// The only part of one allowed package that the members may name.
+    pub only: Option<(String, String)>,
     pub module: Option<(String, String)>,
 }
 
@@ -19,6 +26,9 @@ pub struct Table {
     pub rows: Vec<Row>,
     pub refused_words: Vec<String>,
     pub build: toml::Table,
+    /// Folders outside every package, with the packages that may embed their
+    /// files as data.
+    pub data: BTreeMap<String, Vec<String>>,
 }
 
 fn strings(v: Option<&toml::Value>, what: &str) -> Result<Vec<String>, String> {
@@ -71,6 +81,15 @@ impl Table {
                 (None, None) => None,
                 _ => return Err(what("module and path go together")),
             };
+            let only = match t.get("only") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .and_then(|s| s.split_once("::"))
+                        .map(|(a, b)| (a.to_string(), b.to_string()))
+                        .ok_or_else(|| what("only must be package::module"))?,
+                ),
+            };
             table.rows.push(Row {
                 name: name.clone(),
                 members: strings(t.get("members"), &what("members"))?,
@@ -80,8 +99,25 @@ impl Table {
                 external: strings(t.get("external"), &what("external"))?
                     .into_iter()
                     .collect(),
+                below: strings(t.get("below"), &what("below"))?
+                    .into_iter()
+                    .collect(),
+                tests: strings(t.get("tests"), &what("tests"))?
+                    .into_iter()
+                    .collect(),
+                only,
                 module,
             });
+        }
+        for (folder, packages) in doc
+            .get("data")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+        {
+            table
+                .data
+                .insert(folder.clone(), strings(Some(packages), "data")?);
         }
         table.refused_words = strings(
             doc.get("licences")
@@ -175,7 +211,13 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
             let kind = dep["kind"].as_str().unwrap_or("normal");
             let alias = dep["rename"].as_str().unwrap_or(to);
             let target = dep["target"].as_str().unwrap_or("all");
-            if !(row.allowed.contains(to) || row.external.contains(to)) || kind == "build" {
+            if row.only.as_ref().is_some_and(|(p, _)| p == to) && !dep["rename"].is_null() {
+                reasons.push(format!("{name} must use {to} under its own name"));
+            }
+            let listed = row.allowed.contains(to)
+                || row.external.contains(to)
+                || kind == "dev" && row.tests.contains(to);
+            if !listed || kind == "build" {
                 reasons.push(format!(
                     "{name} declares forbidden {kind} dependency {to} as {alias} for {target}"
                 ));
@@ -255,6 +297,9 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
                 .map(|k| k["kind"].as_str().unwrap_or("normal").to_string())
                 .collect();
             let kinds = kinds.join("+");
+            if kinds == "dev" && row.tests.contains(&to) {
+                continue;
+            }
             if member_ids.contains(dep["pkg"].as_str().unwrap_or_default()) {
                 if !row.allowed.contains(&to) {
                     reasons.push(format!(
@@ -285,7 +330,13 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         while let Some(next) = stack.pop() {
             for dep in next["deps"].as_array().unwrap_or(&empty) {
                 let id = dep["pkg"].as_str().unwrap_or_default();
-                if !seen.insert(id) {
+                // A test-only package has its own row and its own walk.
+                let test_only = next["id"] == **start
+                    && row.tests.contains(&name_of(id))
+                    && dep["dep_kinds"]
+                        .as_array()
+                        .is_some_and(|k| !k.is_empty() && k.iter().all(|k| k["kind"] == "dev"));
+                if test_only || !seen.insert(id) {
                     continue;
                 }
                 let name = name_of(id);
@@ -293,6 +344,7 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
                     && member_ids.contains(id)
                     && name != owner
                     && !row.allowed.contains(&name)
+                    && !row.below.contains(&name)
                     && !(name == "forge-decision" && row.allowed.contains("mf-check"))
                 {
                     reasons.push(format!(
@@ -487,6 +539,75 @@ refused_words = ["GPL"]
         let r = check_graph(&m, &table());
         assert_eq!(r.len(), 1, "{r:?}");
         assert!(r[0].contains("a depends on b (dev)"), "{r:?}");
+    }
+
+    #[test]
+    fn a_test_only_package_stays_out_of_the_product() {
+        let mut rules = table();
+        rules.rows[0].tests = ["b".to_string()].into();
+        let with = |kinds: Value| {
+            let mut edge = dep("b", None);
+            edge["dep_kinds"] = kinds;
+            let mut m = meta(vec![], vec![edge], vec![]);
+            m["packages"][0]["dependencies"] = json!([{"name":"b","kind":"dev"}]);
+            check_graph(&m, &rules)
+        };
+        assert_eq!(with(json!([{"kind":"dev"}])), Vec::<String>::new());
+        for kinds in [
+            json!([{"kind":null}]),
+            json!([{"kind":"dev"},{"kind":null}]),
+        ] {
+            let r = with(kinds);
+            assert!(r.iter().any(|x| x.contains("a depends on b")), "{r:?}");
+        }
+        let mut m = meta(vec![], vec![], vec![]);
+        m["packages"][0]["dependencies"] = json!([{"name":"b","kind":null}]);
+        assert!(check_graph(&m, &rules)[0].contains("declares forbidden normal dependency b"));
+    }
+
+    #[test]
+    fn a_package_below_another_is_never_declared() {
+        // b may use a, and a uses c. Only `below` lets b reach c, and only so.
+        let mut rules = table();
+        rules.rows.push(Row {
+            name: "c".into(),
+            members: vec!["c".into()],
+            ..Row::default()
+        });
+        rules.rows[0].allowed = ["c".to_string()].into();
+        let graph = |direct: bool| {
+            let mut deps = vec![dep("a", None)];
+            if direct {
+                deps.push(dep("c", None));
+            }
+            let mut m = meta(vec![pkg("c", Some("MIT"))], vec![dep("c", None)], deps);
+            m["workspace_members"] = json!(["a-id", "b-id", "c-id"]);
+            m
+        };
+        let r = check_graph(&graph(false), &rules);
+        assert!(
+            r.iter().any(|x| x.contains("b reaches forbidden c")),
+            "{r:?}"
+        );
+        let b = rules.rows.iter_mut().find(|r| r.name == "b").unwrap();
+        b.below = ["c".to_string()].into();
+        assert_eq!(check_graph(&graph(false), &rules), Vec::<String>::new());
+        let r = check_graph(&graph(true), &rules);
+        assert!(r.iter().any(|x| x.contains("b depends on c")), "{r:?}");
+    }
+
+    #[test]
+    fn a_partly_open_package_keeps_its_name() {
+        let mut rules = table();
+        let b = rules.rows.iter_mut().find(|r| r.name == "b").unwrap();
+        b.only = Some(("a".into(), "inspection".into()));
+        let mut m = meta(vec![], vec![], vec![dep("a", None)]);
+        m["packages"][1]["dependencies"] = json!([{"name":"a","rename":null}]);
+        assert_eq!(check_graph(&m, &rules), Vec::<String>::new());
+        m["packages"][1]["dependencies"] = json!([{"name":"a","rename":"x"}]);
+        assert!(check_graph(&m, &rules)[0].contains("under its own name"));
+        let wrong = TABLE.replace("external = []", "external = []\nonly = \"a\"");
+        assert!(Table::parse(&wrong).is_err());
     }
 
     #[test]
