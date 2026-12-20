@@ -698,3 +698,5 @@ fn bounded_discovery_and_lineage() {
         assert!(plan.contains(index), "{plan}");
     }
 }
+
+mod segments;

@@ -67,9 +67,10 @@ impl SegmentStore for Store {
         }
         if let Some((id, pin, released)) = prior {
             let handle = SegmentHandle::new(id, pin);
-            if !released {
-                SegmentStore::read(self, &handle)?;
+            if released {
+                return Err(SegmentError::Released);
             }
+            SegmentStore::read(self, &handle)?;
             return Ok(handle);
         }
         let spec = ObjectSpec {
@@ -77,19 +78,47 @@ impl SegmentStore for Store {
             length: size,
             expected: actual,
         };
-        let object = self.put(spec, request.bytes, limit).map_err(unavailable)?;
+        // The root lock excludes any competing publication until cleanup ends.
+        let path = self.files.path(actual);
+        let existed = path.try_exists().map_err(|e| unavailable(io_error(e)))?;
+        let object = self.put(spec, request.bytes, limit).map_err(|e| {
+            if e.code == ErrorCode::of(Area::Store, 4) {
+                SegmentError::Damaged { id: actual }
+            } else {
+                unavailable(e)
+            }
+        })?;
         self.reap();
-        let tx = self.db.transaction().map_err(sql).map_err(unavailable)?;
-        let pin = add_pin(&tx, object).map_err(unavailable)?;
-        write(
-            &tx,
-            "segment_request",
-            "INSERT INTO segment_request VALUES(?,?,?,?,0)",
-            params![domain, key, actual.as_bytes(), pin.owner],
-        )
-        .map_err(unavailable)?;
-        finish(tx).map_err(unavailable)?;
-        Ok(SegmentHandle::new(actual, pin.owner as u64))
+        let result = (|| -> Result<SegmentHandle> {
+            let tx = self.db.transaction().map_err(sql)?;
+            let pin = add_pin(&tx, object)?;
+            write(
+                &tx,
+                "segment_request",
+                "INSERT INTO segment_request VALUES(?,?,?,?,0)",
+                params![domain, key, actual.as_bytes(), pin.owner],
+            )?;
+            finish(tx)?;
+            Ok(SegmentHandle::new(actual, pin.owner as u64))
+        })();
+        // A failed commit may be ambiguous. Remove only an unregistered new
+        // publication after the transaction has ended and rollback is observable.
+        if result.is_err() && !existed && self.db.is_autocommit() {
+            let registered: bool = self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM object WHERE domain=? AND digest=?)",
+                    params![domain, actual.as_bytes()],
+                    |row| row.get(0),
+                )
+                .map_err(sql)
+                .map_err(unavailable)?;
+            if !registered {
+                std::fs::remove_file(&path).map_err(|e| unavailable(io_error(e)))?;
+                files::sync_dir(path.parent().unwrap()).map_err(unavailable)?;
+            }
+        }
+        result.map_err(unavailable)
     }
 
     fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
@@ -105,12 +134,6 @@ impl SegmentStore for Store {
             .map_err(sql)
             .map_err(unavailable)?;
         let length = Bytes::new(size as u64);
-        if length > self.config.segment_limit {
-            return Err(SegmentError::TooLarge {
-                limit: self.config.segment_limit,
-                size: length,
-            });
-        }
         let object = VerifiedObject {
             domain: self.files.domain,
             spec: ObjectSpec {
