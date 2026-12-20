@@ -67,6 +67,8 @@ POSITIVE = {
 
 
 def require(condition, reason):
+    if not reason:
+        raise ValueError("missing reason")
     if not condition:
         raise ValueError(reason)
 

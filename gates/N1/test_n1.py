@@ -140,7 +140,7 @@ REVIEWED_METHODS = {
     ],
 }
 REVIEWED_FUNCTIONS = set(
-    "Fraction Path all dict enumerate isinstance len list max min print range set sorted str sum type zip".split()
+    "Fraction Path ValueError all dict enumerate isinstance len list max min print range set sorted str sum type zip".split()
 )
 
 
@@ -807,7 +807,19 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 n1.meter("fixture", "peak", traversal=3)
 
-    def test_freeze_refusal_coverage(self):
+    def test_rebound_require(self):
+        def checked(condition, reason):
+            if not reason:
+                raise ValueError("missing reason")
+            if not condition:
+                raise ValueError(reason)
+
+        with mock.patch.object(n1, "require", checked), self.assertRaisesRegex(
+            AssertionError, "rebound require"
+        ):
+            self.reviewed_refusal_sites()
+
+    def reviewed_refusal_sites(self):
         # Discover guard sites from the source so adding one requires a fixture.
         tree = ast.parse(pathlib.Path(n1.__file__).read_text())
         functions = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
@@ -830,8 +842,11 @@ class Evidence(unittest.TestCase):
             if name in visited:
                 continue
             visited.add(name)
+            code = getattr(n1, name).__code__
             self.assertEqual(
-                getattr(n1, name).__code__.co_firstlineno, functions[name].lineno, f"rebound {name}"
+                (code.co_filename, code.co_firstlineno, code.co_name),
+                (n1.__file__, functions[name].lineno, name),
+                f"rebound {name}",
             )
             nodes = list(ast.walk(functions[name]))
             methods = REVIEWED_METHODS.get(name, ())
@@ -854,14 +869,18 @@ class Evidence(unittest.TestCase):
                     self.assertFalse(node.keywords, f"unreviewed callback at {site}")
                 if callee == "require":
                     required.add(site)
-                elif callee in functions:
+                # Record each guard site and review the helper's own body too.
+                if callee in functions:
                     pending.append(callee)
                 else:
                     self.assertIn(
                         callee, REVIEWED_FUNCTIONS, f"unreviewed call {callee} in {name} at {site}"
                     )
         required.update(raises)
+        return required, raises
 
+    def test_freeze_refusal_coverage(self):
+        required, raises = self.reviewed_refusal_sites()
         refused = set()
 
         def position(frame):
@@ -886,6 +905,8 @@ class Evidence(unittest.TestCase):
         previous = sys.gettrace()
         try:
             sys.settrace(trace)
+            with self.assertRaisesRegex(ValueError, "^missing reason$"):
+                n1.require(True, "")
             self.freeze_refusals()
             self.run_refusals()
             self.arm_refusals()
