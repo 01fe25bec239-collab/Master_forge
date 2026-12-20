@@ -406,3 +406,5 @@ refused_words = ["GPL"]
         );
     }
 }
+
+fn   planted_bad_format( ){}
