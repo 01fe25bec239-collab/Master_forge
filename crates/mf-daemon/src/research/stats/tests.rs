@@ -177,3 +177,141 @@ fn holm_resolves_rational_neighbors_and_recomputes() {
     let b = binomial(128, 0, 10, 100, Tail::Lower).unwrap();
     assert!(a > b && a > p(1, 920) && b < p(1, 1280));
 }
+
+fn registration(n: usize) -> Plan {
+    Plan {
+        order: (0..n as u64).collect(),
+        unit: Unit::NatsPerToken,
+        lower: -1.,
+        upper: 1.,
+        margin: 0.,
+        alpha: 0.05,
+        direction: Direction::Gain,
+    }
+}
+fn records(values: &[f64]) -> Vec<Block> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(id, &x)| Block {
+            id: id as u64,
+            value: val(x),
+        })
+        .collect()
+}
+
+#[test]
+fn changed_plan() {
+    let mut plan = registration(2);
+    let blocks = records(&[1., 1.]);
+    let mut state = Sequential::new(&plan, &blocks).unwrap();
+    assert_eq!(state.update(&blocks[..1], &plan), Decision::Continue);
+    plan.alpha = 0.95;
+    assert!(matches!(
+        state.update(&blocks[1..], &plan),
+        Decision::Stop(_)
+    ));
+}
+
+#[test]
+fn frozen_receipts() {
+    let plan = registration(3);
+    let blocks = records(&[1., -1., 1.]);
+    let run = |sample: &[Block]| sequential_test(sample, &Sequential::new(&plan, &blocks).unwrap());
+    assert_eq!(run(&blocks[..2]), Decision::Continue);
+    assert_eq!(run(&blocks), Decision::Fail);
+    assert!(matches!(run(&[blocks[0], blocks[2]]), Decision::Stop(_)));
+    assert!(matches!(
+        run(&[blocks[1], blocks[0], blocks[2]]),
+        Decision::Stop(_)
+    ));
+    assert!(matches!(run(&[blocks[0], blocks[0]]), Decision::Stop(_)));
+    assert!(matches!(run(&records(&[1., 0., 1.])), Decision::Stop(_)));
+    assert!(Sequential::new(&plan, &blocks[..2]).is_err());
+    let invalid = records(&[1., -1., 1.1]);
+    assert!(matches!(
+        sequential_test(&invalid, &Sequential::new(&plan, &invalid).unwrap()),
+        Decision::Stop(_)
+    ));
+}
+
+#[test]
+fn sequential_peak_and_boundaries() {
+    let mut plan = registration(40);
+    let mut data = [-1.; 40];
+    data[..12].fill(1.);
+    let blocks = records(&data);
+    let mut seq = Sequential::new(&plan, &blocks).unwrap();
+    assert_eq!(seq.update(&blocks[..12], &plan), Decision::Pass);
+    let p = seq.p_upper();
+    assert!(p < 0.05);
+    assert_eq!(seq.update(&blocks[12..], &plan), Decision::Pass);
+    assert_eq!(seq.p_upper(), p);
+    let run = |plan: &Plan| sequential_test(&blocks, &Sequential::new(plan, &blocks).unwrap());
+    plan.margin = -1.;
+    assert_eq!(run(&plan), Decision::Pass);
+    plan.margin = 1.;
+    assert_eq!(run(&plan), Decision::Fail);
+    plan.direction = Direction::Harm;
+    assert_eq!(run(&plan), Decision::Pass);
+    plan.lower = plan.upper;
+    assert!(Sequential::new(&plan, &blocks).is_err());
+}
+
+#[test]
+fn sequential_known_values_and_holm() {
+    let blocks = records(&[1., 1., 0., -1., 1., 1., 1., 1., 1., 1., 1., 1.]);
+    let plan = registration(blocks.len());
+    let mut state = Sequential::new(&plan, &blocks).unwrap();
+    assert!(state.evidence().is_none());
+    // Rounded independently from the 24 products at 80 decimal digits.
+    for (i, expected) in [
+        0.8638026100347703,
+        0.7121733957881153,
+        0.7121733957881153,
+        0.7121733957881153,
+        0.7121733957881153,
+        0.7121733957881153,
+        0.6405462730931514,
+        0.5143937732611671,
+        0.3951979782470551,
+        0.2898832192089372,
+        0.2031750148708338,
+        0.1365211637906017,
+    ]
+    .iter()
+    .enumerate()
+    {
+        state.advance(&blocks[i..=i]);
+        assert!(state.p_upper() >= *expected && state.p_upper() - expected < 1e-12);
+    }
+    let rows = holm(&[0], &[(0, state.evidence().unwrap())], p(1, 5)).unwrap();
+    assert!(rows[0].rejected);
+    assert!(matches!(state.advance(&blocks), Decision::Stop(_)));
+    assert_eq!(state.evidence(), None);
+    assert_eq!(state.p_upper(), 1.);
+}
+
+#[test]
+fn refused_sequence_stays_stopped() {
+    let mut blocks = records(&[1., 1.]);
+    blocks[0].value.unit = Unit::Seconds;
+    let plan = registration(2);
+    let mut state = Sequential::new(&plan, &blocks).unwrap();
+    assert!(matches!(state.update(&blocks, &plan), Decision::Stop(_)));
+    assert!(matches!(
+        state.update(&blocks[1..], &plan),
+        Decision::Stop(_)
+    ));
+    let mut invalid = plan.clone();
+    invalid.order[1] = 0;
+    assert!(Sequential::new(&invalid, &blocks).is_err());
+    let valid = records(&[1., 1.]);
+    let mut ambiguous = plan;
+    ambiguous.alpha = 0.8638026100347703;
+    let mut state = Sequential::new(&ambiguous, &valid).unwrap();
+    assert!(matches!(
+        state.update(&valid[..1], &ambiguous),
+        Decision::Stop(_)
+    ));
+}

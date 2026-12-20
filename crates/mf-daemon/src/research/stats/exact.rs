@@ -107,6 +107,18 @@ pub struct Probability {
 }
 
 impl Probability {
+    // Convert a nonnegative binary64 bound in [0,1] without a decimal round trip.
+    pub(super) fn dyadic(x: f64) -> Self {
+        let bits = x.to_bits();
+        let exponent = bits >> 52;
+        let hidden = if exponent == 0 { 0 } else { 1u64 << 52 };
+        let num = Nat::new((bits & ((1u64 << 52) - 1)) | hidden);
+        let shift = 1075 - exponent.max(1) as usize;
+        let mut den = vec![0; 1 + shift / 32];
+        den[shift / 32] = 1 << (shift % 32);
+        Self { num, den: Nat(den) }
+    }
+
     pub fn new(num: u64, den: u64) -> Result<Self, &'static str> {
         if den == 0 || num > den {
             return Err(
@@ -239,4 +251,31 @@ pub fn holm(
         });
     }
     Ok(rows)
+}
+
+#[test]
+fn certified_factor_brackets() {
+    fn powered(x: f64) -> Nat {
+        // All 24 constants are positive normal binary64 values below 1.
+        let bits = x.to_bits();
+        let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+        let mut raised = Nat::new(1);
+        for _ in 0..23 {
+            raised.scale(mantissa);
+            raised.scale(1000);
+        }
+        raised
+    }
+    for (j, &x) in super::sequential::FACTORS.iter().enumerate() {
+        let mut target = Nat::new(1);
+        for _ in 0..j {
+            target.scale(980);
+        }
+        let shift = 1075 - (x.to_bits() >> 52);
+        assert_eq!(shift, 1075 - (x.next_up().to_bits() >> 52));
+        for _ in 0..23 {
+            target.scale(1u64 << shift);
+        }
+        assert!(powered(x).cmp(&target).is_le() && powered(x.next_up()).cmp(&target).is_gt());
+    }
 }

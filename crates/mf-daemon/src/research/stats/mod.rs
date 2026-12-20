@@ -112,3 +112,9 @@ impl Random {
 
 #[cfg(test)]
 mod tests;
+
+mod sequential;
+pub use sequential::{Block, Decision, Direction, Plan, Sequential, sequential_test};
+
+#[cfg(test)]
+mod nulls;
