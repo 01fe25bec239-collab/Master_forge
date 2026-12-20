@@ -499,3 +499,32 @@ fn infeasible_cannot_dominate() {
 fn duplicate_cannot_dominate() {
     check_excluded_leader(Eligibility::Eligible, Reason::Duplicate(2));
 }
+
+#[test]
+fn asymmetric_timeout_marks_both_relatives() {
+    let cube = |labels: [usize; 8]| {
+        let mut edges = Vec::new();
+        for v in 0..8 {
+            for axis in 0..3 {
+                edges.push((labels[v], labels[v ^ (1 << axis)]));
+            }
+        }
+        Design::new(vec![0; 8], edges).unwrap()
+    };
+    let mut rows = candidates();
+    // Number two opposite square faces cyclically, then swap labels 0 and 3.
+    rows[1].design = cube([0, 1, 3, 2, 4, 5, 7, 6]);
+    rows[9].design = cube([3, 1, 0, 2, 4, 5, 7, 6]);
+    let mark = match [1, 9].map(|i| canonical_with_limit(&rows[i].design, 10)) {
+        [Canonical::Decided(_), Canonical::Undecided(mark)]
+        | [Canonical::Undecided(mark), Canonical::Decided(_)] => mark.possibly_equal,
+        _ => panic!("only one cube labelling should exhaust the limit"),
+    };
+    assert_eq!(mark.len(), 561);
+    let result = select_with_limit(&rows, &lease(), 10).unwrap();
+    for i in [1, 9] {
+        let row = &result.decisions[i];
+        assert!(!matches!(row.reason, Reason::Duplicate(_)));
+        assert_eq!(row.possibly_equal.as_ref(), Some(&mark));
+    }
+}
