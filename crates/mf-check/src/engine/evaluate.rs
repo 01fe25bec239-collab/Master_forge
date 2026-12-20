@@ -42,7 +42,7 @@ fn class(t: &Tensor, i: usize) -> Class {
 
 // Decode finite words directly, including signed subnormals. The frozen
 // evaluator itself accumulates the aggregate squared norms.
-fn word(t: &Tensor, i: usize) -> Option<V> {
+pub(super) fn word(t: &Tensor, i: usize) -> Option<V> {
     let (e, m) = wire::format(&t.dtype)?;
     let bits = bits(t, i, e, m);
     let exp = (bits >> m) & ((1 << e) - 1);

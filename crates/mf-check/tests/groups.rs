@@ -2191,7 +2191,9 @@ fn selection_witness_skips_feasible_rows_and_observes_set_order() {
     );
     let allow = field("allow", frame(b'i', &[0]));
     for (candidate, why, i) in [
-        ([1, 0, 1, 2], "Discrete", 3),
+        // Both IDs in the second row lose to excluded ID 0. In an
+        // unordered row the lower flat index identifies the first failure.
+        ([1, 0, 1, 2], "Discrete", 2),
         ([1, 0, 0, 0], "Structural(DuplicateIndex)", 3),
         ([1, 0, 9, 0], "Structural(IndexDomain)", 2),
         ([1, 0, 0, 9], "Structural(IndexDomain)", 3),
@@ -2392,5 +2394,270 @@ fn invalid_discrete_layout_marks_the_whole_output() {
         let g = check(&[token(1)], &[y], &p, &work(), &ctx()).unwrap();
         assert_eq!(g[0].view().reason(), "Structural(DTypeShapeMismatch)");
         assert_position(g[0].view(), None);
+    }
+}
+
+fn topk_group(
+    reference: &[u8],
+    candidate: &[u8],
+    k: u8,
+    ordered: bool,
+    logits: Vec<u8>,
+    allow: Vec<u8>,
+) -> Group {
+    ids_group(
+        "topk",
+        &[(reference.len() / usize::from(k)) as u8, k],
+        reference,
+        candidate,
+        vec![
+            field("ref_logits", logits),
+            field("allow", allow),
+            field("allowance_source", frame(b's', b"certified")),
+            field("ordered", frame(b'b', &[u8::from(ordered)])),
+            field("k", frame(b'i', &[k])),
+        ],
+    )
+}
+
+#[test]
+fn topk_skips_permitted_changes_inside_the_failing_row() {
+    let reference = [0, 1].repeat(4);
+    for ordered in [false, true] {
+        for row in 0..4 {
+            for (pair, expected) in [
+                ([3, 1], None),
+                ([0, 4], Some(1)),
+                ([3, 4], Some(1)),
+                ([4, 3], Some(0)),
+            ] {
+                let mut y = reference.clone();
+                y[2 * row..2 * row + 2].copy_from_slice(&pair);
+                let mut radii = [0; 20];
+                radii[5 * row..5 * row + 5].copy_from_slice(&[3, 0, 0, 9, 0]);
+                let g = topk_group(
+                    &reference,
+                    &y,
+                    2,
+                    ordered,
+                    wire_tensor("uint8", &[4, 5], &[9, 7, 5, 3, 1].repeat(4)),
+                    wire_tensor("uint8", &[4, 5], &radii),
+                );
+                let v = g[0].view();
+                assert_eq!(v.scope(), "certified-uncertainty");
+                if let Some(rank) = expected {
+                    assert_eq!(v.status(), "Fail");
+                    assert_position(v, Some(2 * row + rank));
+                } else {
+                    assert_eq!(v.status(), "Pass");
+                    assert!(v.witness_record().is_none());
+                }
+            }
+        }
+    }
+}
+
+// Check all pairs on the required paths instead of propagating a floor.
+// A single descending ID on a path forbids a tie between its endpoints.
+fn first_infeasible(ids: &[u8], ordered: bool, scores: &[u8], radii: &[u8]) -> Option<usize> {
+    let lower = |id: u8| i16::from(scores[id as usize]) - i16::from(radii[id as usize]);
+    let mut failed = vec![false; ids.len()];
+    for (rank, &id) in ids.iter().enumerate() {
+        let upper = i16::from(scores[id as usize]) + i16::from(radii[id as usize]);
+        let mut strict = false;
+        let mut last = id;
+        if ordered {
+            for &next in &ids[rank + 1..] {
+                strict |= last > next;
+                if upper < lower(next) || (strict && upper == lower(next)) {
+                    failed[rank] = true;
+                    break;
+                }
+                last = next;
+            }
+        }
+        for outside in 0..scores.len() as u8 {
+            if !ids.contains(&outside)
+                && (upper < lower(outside)
+                    || (upper == lower(outside) && (strict || last > outside)))
+            {
+                failed[rank] = true;
+                break;
+            }
+        }
+    }
+    if ordered {
+        failed.iter().rposition(|&bad| bad)
+    } else {
+        failed.iter().position(|&bad| bad)
+    }
+}
+
+#[test]
+fn topk_witness_matches_pairwise_interval_constraints() {
+    let scores = [6, 5, 4, 3];
+    for radii in [
+        [0, 0, 0, 0],
+        [1, 1, 1, 1],
+        [0, 3, 0, 4],
+        [4, 0, 0, 0],
+        [0, 0, 2, 1],
+    ] {
+        for ordered in [false, true] {
+            for a in 0..4 {
+                for b in 0..4 {
+                    for c in 0..4 {
+                        if a == b || a == c || b == c {
+                            continue;
+                        }
+                        let ids = [a, b, c];
+                        for n in [3, 4] {
+                            if ids.contains(&3) && n == 3 {
+                                continue;
+                            }
+                            let g = topk_group(
+                                &[0, 1, 2],
+                                &ids,
+                                3,
+                                ordered,
+                                wire_tensor("uint8", &[1, n as u8], &scores[..n]),
+                                wire_tensor("uint8", &[n as u8], &radii[..n]),
+                            );
+                            let r = g[0].view();
+                            let expected =
+                                first_infeasible(&ids, ordered, &scores[..n], &radii[..n]);
+                            assert_eq!(
+                                r.status(),
+                                if expected.is_some() { "Fail" } else { "Pass" }
+                            );
+                            assert_eq!(
+                                r.witness_record().map(|w| w.output_index),
+                                expected.map(Some),
+                                "{ids:?} {ordered} {radii:?} {n}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn topk_allowance_broadcasts_preserve_exact_endpoints() {
+    let reference = [0, 1, 0, 1];
+    let y = [0, 1, 2, 3];
+    let scores = [10, 7, 5, 1, 9, 7, 6, 1];
+    for allow in [
+        frame(b'i', &[2]),
+        frame(b'q', &[frame(b'i', &[7]), frame(b'i', &[4])].concat()),
+        wire_tensor("float16", &[], &0x4000u16.to_le_bytes()),
+        wire_tensor("int8", &[1], &[2]),
+        wire_tensor("uint8", &[2, 1], &[0, 2]),
+        wire_tensor("uint8", &[1, 4], &[2; 4]),
+        wire_tensor("uint8", &[2, 4], &[0, 0, 0, 0, 2, 2, 2, 2]),
+    ] {
+        let g = topk_group(
+            &reference,
+            &y,
+            2,
+            false,
+            wire_tensor("uint8", &[2, 4], &scores),
+            allow,
+        );
+        assert_eq!(g[0].view().reason(), "Discrete");
+        assert_position(g[0].view(), Some(3));
+    }
+}
+
+#[test]
+fn topk_witness_keeps_native_precision_and_signed_logits() {
+    for (dtype, width) in [
+        ("float16", 2),
+        ("bfloat16", 2),
+        ("float32", 4),
+        ("float64", 8),
+    ] {
+        // Use subnormal units in the declared dtype.
+        let mut scores = vec![0; 4 * width];
+        for (i, x) in [9, 7, 6, 1].into_iter().enumerate() {
+            scores[i * width] = x;
+        }
+        let mut allow = vec![0; width];
+        allow[0] = 2;
+        let g = topk_group(
+            &[0, 1],
+            &[2, 3],
+            2,
+            true,
+            wire_tensor(dtype, &[1, 4], &scores),
+            wire_tensor(dtype, &[], &allow),
+        );
+        assert_eq!(g[0].view().reason(), "Discrete");
+        assert_position(g[0].view(), Some(1));
+    }
+    for (dtype, base) in [("int64", -5_i128), ("int64", 1 << 60), ("uint64", 1 << 63)] {
+        let scores = [9, 7, 6, 1]
+            .into_iter()
+            .flat_map(|x| ((base + x) as u64).to_le_bytes())
+            .collect::<Vec<_>>();
+        let g = topk_group(
+            &[0, 1],
+            &[2, 3],
+            2,
+            false,
+            wire_tensor(dtype, &[1, 4], &scores),
+            frame(b'i', &[2]),
+        );
+        assert_eq!(g[0].view().reason(), "Discrete");
+        assert_position(g[0].view(), Some(1));
+    }
+}
+
+#[test]
+fn topk_chain_stops_at_the_first_failed_constraint() {
+    // Equal outsider floors retain the smallest ID. An open floor from
+    // rank 2 must propagate through rank 1 when its upper end permits it.
+    for (scores, radii, reference, ids, expected) in [
+        ([0, 0, 0, 0, 0], [0; 5], [0, 1, 2], [0, 1, 3], 2),
+        ([0, 0, 0, 0, 0], [0, 1, 0, 1, 0], [0, 1, 2], [0, 1, 3], 0),
+        ([0, 0, 0, 1, 0], [0, 1, 0, 1, 0], [3, 0, 1], [0, 1, 3], 0),
+        ([0, 0, 0, 0, 1], [0, 1, 1, 1, 0], [4, 0, 1], [0, 1, 2], 0),
+    ] {
+        let g = topk_group(
+            &reference,
+            &ids,
+            3,
+            true,
+            wire_tensor("uint8", &[1, 5], &scores),
+            wire_tensor("uint8", &[5], &radii),
+        );
+        assert_eq!(g[0].view().reason(), "Discrete");
+        assert_position(g[0].view(), Some(expected));
+    }
+}
+
+#[test]
+fn topk_multiple_failures_follow_the_required_order() {
+    // IDs 3 and 4 both lose to excluded ID 1 in the second row.
+    // The unordered witness is the first losing ID in output order.
+    // The ordered chain starts at the last rank and stops at its first failure.
+    for (row, unordered_index, ordered_index) in [
+        ([0, 3, 4], 4, 5),
+        // Here the last rank clears the outsider before the chain fails.
+        ([3, 4, 0], 3, 4),
+    ] {
+        for (ordered, index) in [(false, unordered_index), (true, ordered_index)] {
+            let g = topk_group(
+                &[0, 1, 2, 0, 1, 2],
+                &[0, 1, 2, row[0], row[1], row[2]],
+                3,
+                ordered,
+                wire_tensor("uint8", &[2, 5], &[9, 7, 5, 3, 1].repeat(2)),
+                frame(b'i', &[0]),
+            );
+            assert_eq!(g[0].view().reason(), "Discrete");
+            assert_position(g[0].view(), Some(index));
+        }
     }
 }

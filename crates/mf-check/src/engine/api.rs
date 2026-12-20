@@ -384,7 +384,9 @@ pub struct WitnessRecord {
     pub input: String,
     /// Position of this output in the declared group.
     pub output_ordinal: usize,
-    /// Some(i) identifies the first violating element in flat row-major order.
+    /// Some(i) gives the flat row-major index of the first violating element.
+    /// Within a rejected top-k row, ordered constraints run from the last
+    /// rank to the first. Independent set constraints run in output order.
     /// None marks a whole-output witness, including aggregate norms and
     /// invalid layouts where no individual word can be compared.
     pub output_index: Option<usize>,
