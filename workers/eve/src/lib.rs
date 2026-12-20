@@ -3,3 +3,5 @@
 
 mod generator;
 pub use generator::*;
+mod gradient;
+pub use gradient::*;
