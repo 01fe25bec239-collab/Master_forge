@@ -44,6 +44,27 @@ fn main() {
             let result = b.branch(v, yes, no, &[flag, x]);
             b.region(&[], &[result]);
         }
+        Some("4") => {
+            let w = b.weight(v, 7, 0);
+            let model = b.region(&[], &[x, w]);
+            let tap = b.param(v, 1);
+            let rule = b.region(&[v, v], &[tap]);
+            b.learning(model, None);
+            let s = b.signal(SignalKind::Tap, x, 0, v);
+            let p = b.part(7, 0, PartGroup::Local);
+            b.update(rule, &[s], &[p], &[], None);
+        }
+        Some("5") => {
+            let z = b.param(v, 0);
+            let identity = b.region(&[v], &[z]);
+            let first = b.call(v, identity, 1, &[x]);
+            let second = b.call(v, identity, 1, &[x]);
+            // Fixture bindings for identity and zero pullbacks.
+            b.bind(first, [1; 32]);
+            b.bind(second, [2; 32]);
+            let model = b.region(&[], &[first, second]);
+            b.learning(model, None);
+        }
         _ => panic!("choose a design number"),
     }
     b.submit(&mut std::io::stdout().lock()).unwrap();

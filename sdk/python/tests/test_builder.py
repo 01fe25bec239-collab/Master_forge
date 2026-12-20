@@ -1,5 +1,4 @@
 import datetime
-import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -38,9 +37,23 @@ def model(b, case):
         yes = b.region([v], [inc])
         no = b.region([v], [z])
         b.region([], [b.branch(v, yes, no, [flag, x])])
+    elif case == 4:
+        w = b.weight(v, 7, 0)
+        root = b.region([], [x, w])
+        rule = b.region([v, v], [b.param(v, 1)])
+        b.learning(root, None)
+        tap = b.signal("tap", x, 0, v)
+        slot = b.part(7, 0, "local")
+        b.update(rule, [tap], [slot], [], None)
+    elif case == 5:
+        body = b.region([v], [b.param(v, 0)])
+        calls = [b.call(v, body, 1, [x]) for _ in range(2)]
+        for site, rule in zip(calls, (1, 2)):
+            b.bind(site, bytes([rule]) * 32)
+        b.learning(b.region([], calls), None)
     else:
         raise ValueError(case)
-    return [v,s] if case == 2 else [v]
+    return [v, s] if case == 2 else [v]
 
 
 class Cases(unittest.TestCase):
@@ -51,7 +64,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(b.validate()["root"], "41d7325edb042d6981b035e69cf0ef42e903ae7e7708ef6103c60a9c30592c52")
 
     def test_routes(self):
-        for case in range(1, 4):
+        for case in range(1, 6):
             with self.subTest(case=case), Builder() as b:
                 v = model(b, case)
                 original = b.validate()

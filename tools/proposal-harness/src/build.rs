@@ -25,10 +25,17 @@ pub struct Part {
 #[derive(Debug)]
 pub struct Design {
     root: u32,
+    types: Vec<Type>,
     /// By region number: the root and every region of the learning record.
     pub parts: BTreeMap<u32, Part>,
 }
 impl Design {
+    pub(crate) fn root_index(&self) -> u32 {
+        self.root
+    }
+    pub(crate) fn value_type(&self, at: u32) -> Option<&Type> {
+        self.types.get(at as usize)
+    }
     pub fn root(&self) -> &Part {
         &self.parts[&self.root]
     }
@@ -710,6 +717,10 @@ impl Design {
                 return bad(format!("{name} {at} is never used"));
             }
         }
-        Ok(Self { root, parts })
+        Ok(Self {
+            root,
+            parts,
+            types: t.types.rows.into_iter().map(|(ty, _, _)| ty).collect(),
+        })
     }
 }

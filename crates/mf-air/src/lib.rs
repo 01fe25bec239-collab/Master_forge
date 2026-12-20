@@ -84,3 +84,4 @@ mod memory;
 mod storage;
 pub use edit::{Coverage, Size};
 pub use storage::*;
+pub mod learning;
