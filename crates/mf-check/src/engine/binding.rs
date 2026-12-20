@@ -145,7 +145,9 @@ pub(super) fn key(policy: &Policy, work: &Workload, run: &Run) -> (gate::Key, V)
 pub(super) fn row(c: &Continuous, reference: &Data, candidate: &Data) -> V {
     let pair = |data: &Data| match data {
         Data::Native { tensor, mask } => (raw(tensor), mask.as_ref().map_or(V::Null, raw)),
-        Data::Document(_) => (V::Null, V::Null),
+        // Preserve the submitted bytes under a distinct tag even when
+        // native structure validation will refuse this document.
+        Data::Document(bytes) => (V::Bytes(bytes.clone().into()), V::Null),
     };
     let (r, rm) = pair(reference);
     let (y, ym) = pair(candidate);

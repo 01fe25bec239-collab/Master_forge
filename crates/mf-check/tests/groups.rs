@@ -1128,3 +1128,35 @@ fn unsupported_output_dtypes_are_refused_at_freeze() {
     c.candidate_dtype = "unrecognized".into();
     assert!(Policy::new("v", 1, vec![Output::Continuous(c)]).is_err());
 }
+
+#[test]
+fn document_bytes_bind_each_side_even_when_structure_is_invalid() {
+    let p = Policy::new("v", 1, vec![target("a"), target("b")]).unwrap();
+    let group = |x, y| {
+        let doc = |byte| Observation {
+            run: run(),
+            output: "a".into(),
+            data: Data::Document(vec![byte]),
+        };
+        check(
+            &[doc(x), obs("b", 1.)],
+            &[doc(y), obs("b", 1.)],
+            &p,
+            &work(),
+            &ctx(),
+        )
+        .unwrap()
+    };
+    let first = group(0, 0);
+    assert_eq!(first[0].view().reason(), "ReferenceInvalid");
+    for other in [group(1, 0), group(0, 1)] {
+        assert_ne!(
+            first[1].view().continuous_binding().unwrap().0,
+            other[1].view().continuous_binding().unwrap().0
+        );
+        assert_eq!(
+            consume(&other[1..], first.required()).requirements()[1].reason(),
+            "ConflictingReceipts"
+        );
+    }
+}
