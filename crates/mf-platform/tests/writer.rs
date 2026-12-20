@@ -174,3 +174,32 @@ fn permit(rights: &[Right]) -> Permit {
         quota: 4096,
     }
 }
+#[test]
+fn filtered_access() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let empty = b.list(c).unwrap();
+    let p = proposal(1, Cell::default(), 42);
+    let r = b.review(c, &p).unwrap();
+    let id = b
+        .decide(c, RequestId::from_raw(1), &r, Action::Accept)
+        .unwrap()
+        .object
+        .unwrap();
+    let full = b.list(c).unwrap();
+    assert_ne!(empty.generation, full.generation);
+    assert_eq!(full.entries, vec![id]);
+    let mut grant = permit(&[Right::Read]);
+    grant.parent = Some(c.grant);
+    grant.objects = Some([(id, 0..1)].into());
+    grant.quota = 2;
+    let child = Call { grant: 9, ..c };
+    b.grant(child, grant).unwrap();
+    assert_eq!(b.read(child, id, 0..1), Ok(vec![42]));
+    assert_eq!(b.read(child, id, 0..2), Err(Error::NotFound));
+    assert_eq!(b.read(child, id, 0..1), Ok(vec![42]));
+    assert_eq!(b.read(child, id, 0..1), Err(Error::NotFound));
+    b.revoke(c.grant).unwrap();
+    assert_eq!(b.read(c, id, 0..1), Err(Error::NotFound));
+    assert_eq!(b.list(child), Err(Error::NotFound));
+}

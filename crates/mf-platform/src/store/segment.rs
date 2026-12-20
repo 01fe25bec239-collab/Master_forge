@@ -1,4 +1,4 @@
-//! JOIN: the sealed AIR segment contract, scoped to the store's fixed grant.
+//! Sealed AIR segments within the broker-owned domain.
 use super::*;
 use catalog::sql;
 use commit::{finish, write};

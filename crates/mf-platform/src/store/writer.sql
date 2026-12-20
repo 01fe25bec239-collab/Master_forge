@@ -26,3 +26,6 @@ CREATE TABLE delivery (
 CREATE TABLE grant_range (
  grant_id BLOB REFERENCES permission, digest BLOB, start BLOB NOT NULL, end BLOB NOT NULL, PRIMARY KEY(grant_id,digest)
 ) STRICT;
+CREATE TABLE access_log (
+ id INTEGER PRIMARY KEY, actor BLOB NOT NULL, grant_id BLOB NOT NULL, at_ms BLOB NOT NULL, operation TEXT NOT NULL, allowed INTEGER NOT NULL
+) STRICT;

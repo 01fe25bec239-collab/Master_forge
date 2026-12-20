@@ -204,7 +204,8 @@ pub(super) fn project_key(db: &Connection, domain: i64, project: ProjectId) -> R
 
 impl Store {
     /// Open an existing broker-owned directory on a local volume.
-    pub fn open(root: &Path, grant: Grant, config: Config) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn open(root: &Path, grant: Grant, config: Config) -> Result<Self> {
         Self::connect(root, grant, config, false)
     }
     pub(crate) fn connect(

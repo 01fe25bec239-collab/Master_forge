@@ -1,8 +1,10 @@
 //! The only way to the catalog and the store for a caller.
+mod access;
 use crate::{
     authority::{Call, Permit, Right, Scope, check},
     store::{Config, Store},
 };
+pub use access::{Listing, Segments};
 use mf_types::{ObjectId, RequestId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, path::Path};
@@ -29,6 +31,7 @@ impl From<mf_types::Diagnostic> for Error {
 pub struct Broker {
     store: Store,
     scope: Scope,
+    cache: Option<(ObjectId, std::ops::Range<u64>, Vec<u8>)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cell {
@@ -105,7 +108,11 @@ impl Broker {
             ids,
         )?;
         if !store.db.query_row("SELECT EXISTS(SELECT 1 FROM writer_scope WHERE domain=? AND project=? AND incarnation=?)",ids,|r|r.get::<_,bool>(0))?{return Err(Error::NotFound)}
-        Ok(Self { store, scope })
+        Ok(Self {
+            store,
+            scope,
+            cache: None,
+        })
     }
     pub fn grant(&mut self, c: Call, permit: Permit) -> Result<()> {
         let tx = self.store.db.transaction()?;
@@ -119,10 +126,6 @@ impl Broker {
         tx.execute("UPDATE proposal SET status='Cancelled' WHERE status='Pending' AND grant_id IN (SELECT id FROM permission WHERE revoked=1)",[])?;
         tx.commit()?;
         Ok(())
-    }
-    pub fn cell(&self, c: Call, id: u64) -> Result<Cell> {
-        check(&self.store.db, c, Right::Read)?;
-        current(&self.store.db, id)
     }
     pub fn review(&mut self, c: Call, p: &Proposal) -> Result<Review> {
         let db = &self.store.db;
