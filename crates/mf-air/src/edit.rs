@@ -46,7 +46,7 @@ enum Channel<'a> {
 enum Port<'a> {
     Call(u32),
     Slot(&'a str, u32),
-    Source(&'a Role, u32),
+    Source(u32),
     State(&'a str, bool),
     Named(&'a Role),
 }
@@ -62,20 +62,24 @@ impl Op {
         }
     }
 
-    fn port(&self) -> Option<Port<'_>> {
-        match (&self.role, self.def.name.as_str()) {
+    // A named parameter may be produced by a call or an external input.
+    // Keep the producer's own contract independent of its result's name.
+    fn ports(&self) -> impl Iterator<Item = Port<'_>> {
+        let kind = self.def.name.as_str();
+        let producer = match kind {
+            "input" => Some(Port::Source(self.words[0])),
+            "call" if !matches!(self.role, Role::Mechanism(_)) => Some(Port::Call(self.words[1])),
+            _ => None,
+        };
+        let binding = match (&self.role, kind) {
             (Role::Mechanism(name), _) => Some(Port::Slot(name, self.words[1])),
-            (_, "call") => Some(Port::Call(self.words[1])),
-            (Role::Input, "param") => None,
-            (_, "input") if self.role == Role::Input || self.ty.linear() => {
-                Some(Port::Source(&self.role, self.words[0]))
-            }
-            (Role::State(name), kind @ ("state_in" | "state_out")) => {
+            (Role::State(name), "state_in" | "state_out") => {
                 Some(Port::State(name, kind == "state_out"))
             }
-            (Role::Value | Role::State(_), _) => None,
+            (Role::Value | Role::State(_), _) | (Role::Input, "param" | "input") => None,
             (role, _) => Some(Port::Named(role)),
-        }
+        };
+        producer.into_iter().chain(binding)
     }
 }
 
@@ -107,7 +111,6 @@ impl Schema<'_> {
 }
 
 type Bindings<'a> = HashMap<Port<'a>, Vec<usize>>;
-type Alternatives<'a> = HashMap<Vec<(&'a str, u32)>, [Bindings<'a>; 2]>;
 
 #[derive(Default)]
 struct Site<'a> {
@@ -117,7 +120,6 @@ struct Site<'a> {
 
 struct Facts {
     level: u8,
-    slot: bool,
     fault: bool,
 }
 
@@ -133,7 +135,6 @@ impl AirBuilder {
             let level = |links: &[usize]| links.iter().map(|&j| facts[j].level).max().unwrap_or(0);
             let mut f = Facts {
                 level: level(args),
-                slot: row.links.iter().any(|&j| facts[j].slot),
                 fault: row.links.iter().any(|&j| facts[j].fault),
             };
             if let Kind::Op(op) = &row.kind {
@@ -143,7 +144,6 @@ impl AirBuilder {
                     return Err(FLOW);
                 }
                 f.level = f.level.max(class);
-                f.slot |= matches!(op.role, Role::Mechanism(_));
                 f.fault |= op.def.effect.split(',').any(|s| s.trim() == "may-fail")
                     || op.def.name == "while" && self.must_sequence(row, op);
             }
@@ -179,7 +179,7 @@ impl AirBuilder {
         roles
     }
 
-    fn schema(&self, i: usize) -> Result<Schema<'_>, Error> {
+    fn schema(&self, key: Port<'_>, i: usize) -> Result<Schema<'_>, Error> {
         let row = &self.rows[i];
         let Kind::Op(op) = &row.kind else {
             return Err(Error::Binding);
@@ -192,9 +192,9 @@ impl AirBuilder {
             roles: HashSet::new(),
             state: None,
         };
-        match op.port() {
-            Some(Port::State(..)) => schema.state = op.control.as_ref(),
-            Some(Port::Slot(..) | Port::Call(_)) => {
+        match key {
+            Port::State(..) => schema.state = op.control.as_ref(),
+            Port::Slot(..) | Port::Call(_) => {
                 for &arg in args {
                     schema.inputs.push(self.value_type(arg)?);
                 }
@@ -233,7 +233,7 @@ impl AirBuilder {
                 };
                 site.channels.insert(chan);
             }
-            if let Some(key) = op.port() {
+            for key in op.ports() {
                 site.ports.entry(key).or_default().push(i);
             }
         }
@@ -252,40 +252,29 @@ impl AirBuilder {
         self.site(roots, facts)
     }
 
-    // The same conditional may move as a unit. Preserve the distinction
-    // between its two alternatives when both bind slots, anchoring that
-    // relationship to the participating slot names and instance numbers.
-    fn alternatives(&self, facts: &[Facts]) -> Alternatives<'_> {
-        let mut groups = Alternatives::new();
-        for row in &self.rows {
-            if !matches!(&row.kind, Kind::Op(op) if op.def.name == "cond") {
-                continue;
-            }
-            let (a, b) = (row.links[0], row.links[1]);
-            if !facts[a].slot || !facts[b].slot {
-                continue;
-            }
-            let arms = [a, b].map(|i| self.site(vec![i], facts).ports);
-            let mut ids: Vec<_> = arms
-                .iter()
-                .flat_map(|arm| arm.keys())
-                .filter_map(|key| match key {
-                    Port::Slot(name, id) => Some((*name, *id)),
-                    _ => None,
-                })
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            let group = groups.entry(ids).or_default();
-            for (side, arm) in group.iter_mut().zip(arms) {
-                for (key, uses) in arm {
-                    if matches!(key, Port::Slot(..)) {
-                        side.entry(key).or_default().extend(uses);
-                    }
-                }
-            }
+    // Only a tagged control has ordered arms. Pool each arm across all
+    // occurrences of that tag, even when another control uses the same gates.
+    fn arm(&self, instances: &[usize], index: usize, facts: &[Facts]) -> Bindings<'_> {
+        let roots = instances
+            .iter()
+            .filter_map(|&i| {
+                let row = &self.rows[i];
+                (row.regions > 1 && index < row.regions).then(|| row.links[index])
+            })
+            .collect();
+        self.site(roots, facts).ports
+    }
+
+    // Ordinary data dependencies may become unused. Linear sources and
+    // explicitly declared input ports must remain.
+    fn removable(&self, key: Port<'_>, uses: &[usize]) -> bool {
+        match key {
+            Port::Call(_) => true,
+            Port::Source(_) => uses.iter().all(|&i| {
+                matches!(&self.rows[i].kind, Kind::Op(op) if op.role == Role::Value && !op.ty.linear())
+            }),
+            _ => false,
         }
-        groups
     }
 
     fn same_region(&self, at: usize, other: &Self, target: usize) -> Result<bool, Error> {
@@ -334,12 +323,12 @@ impl AirBuilder {
         }
         for (key, old) in &left.ports {
             let Some(new) = right.ports.get(key) else {
-                if matches!(key, Port::Call(_)) {
+                if self.removable(*key, old) {
                     continue;
                 }
                 return Err(mismatch);
             };
-            if !self.same_schemas(old, other, new)? {
+            if !self.same_schemas(*key, old, other, new)? {
                 return Err(mismatch);
             }
             if matches!(key, Port::Call(_) | Port::Slot(..)) {
@@ -348,17 +337,21 @@ impl AirBuilder {
                 if !b.channels.is_subset(&a.channels) {
                     return Err(CHANNELS);
                 }
-                if !self.keep_slots(&a.ports, other, &b.ports)? {
+                if !self
+                    .keep_bindings(&a.ports, other, &b.ports, |id| matches!(id, Port::Slot(..)))?
+                {
                     return Err(mismatch);
                 }
             }
-        }
-        let alternatives = other.alternatives(&after);
-        for (ids, arms) in self.alternatives(&before) {
-            if let Some(next) = alternatives.get(&ids) {
-                for (a, b) in arms.iter().zip(next) {
-                    if !self.keep_slots(a, other, b)? {
-                        return Err(mismatch);
+            if matches!(key, Port::Slot(..)) {
+                let arms = old.iter().map(|&i| self.rows[i].regions).max().unwrap_or(0);
+                if arms > 1 {
+                    for index in 0..arms {
+                        let a = self.arm(old, index, &before);
+                        let b = other.arm(new, index, &after);
+                        if !self.keep_bindings(&a, other, &b, |id| right.ports.contains_key(id))? {
+                            return Err(mismatch);
+                        }
                     }
                 }
             }
@@ -366,34 +359,41 @@ impl AirBuilder {
         Ok(())
     }
 
-    fn keep_slots(
+    fn keep_bindings<'a>(
         &self,
-        old: &Bindings<'_>,
+        old: &Bindings<'a>,
         other: &Self,
         new: &Bindings<'_>,
+        required: impl Fn(&Port<'a>) -> bool,
     ) -> Result<bool, Error> {
         for (key, uses) in old {
-            if !matches!(key, Port::Slot(..)) {
+            if !required(key) {
                 continue;
             }
             let Some(next) = new.get(key) else {
                 return Ok(false);
             };
-            if !self.same_schemas(uses, other, next)? {
+            if !self.same_schemas(*key, uses, other, next)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn same_schemas(&self, old: &[usize], other: &Self, new: &[usize]) -> Result<bool, Error> {
+    fn same_schemas(
+        &self,
+        key: Port<'_>,
+        old: &[usize],
+        other: &Self,
+        new: &[usize],
+    ) -> Result<bool, Error> {
         let left = old
             .iter()
-            .map(|&i| self.schema(i))
+            .map(|&i| self.schema(key, i))
             .collect::<Result<Vec<_>, _>>()?;
         let right = new
             .iter()
-            .map(|&i| other.schema(i))
+            .map(|&i| other.schema(key, i))
             .collect::<Result<Vec<_>, _>>()?;
         // Membership in both directions ignores multiplicity. Use type
         // compatibility rather than hashing raw symbolic dimensions.

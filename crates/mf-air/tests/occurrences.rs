@@ -437,3 +437,231 @@ fn ordinary_calls_use_the_enclosing_class() {
         }
     }
 }
+
+fn pair_of_controls(extra: bool, repeated: bool, tagged: bool, rev: bool) -> (AirBuilder, usize) {
+    let mut b = AirBuilder::new();
+    let mut outputs = vec![];
+    for i in 0..=1 {
+        if i == 1 && !extra {
+            outputs.push(op(&mut b, "const", f(), 0, &[]));
+            continue;
+        }
+        let guard = op(&mut b, "input", Type::boolean(), i, &[]);
+        let mut arms = [1, 2].map(|width| {
+            let t = v(width);
+            let x = b.op(Op::builtin("const", t.clone(), 0), &[]);
+            let z = b.op(Op::builtin("const", f(), 0), &[]);
+            let r = b.region(&[t], &[z]);
+            let mut o = Op::builtin("call", f(), 0);
+            o.role = Role::Mechanism("gate".into());
+            o.words[1] = if repeated { 7 } else { width + 10 };
+            let s = b.apply(o, &[r], &[x]);
+            b.region(&[], &[s])
+        });
+        if i == 1 && rev {
+            arms.reverse()
+        }
+        let mut c = Op::builtin("cond", f(), 0);
+        c.control = Some(Control::Cond);
+        if tagged {
+            c.role = Role::Mechanism("tokenwise".into());
+            c.words[1] = 31 + i
+        }
+        outputs.push(b.apply(c, &arms, &[guard]));
+    }
+    let sum = b.op(Op::builtin("add", f(), 0), &outputs);
+    let r = b.region(&[], &[sum]);
+    b.validate(r).unwrap();
+    (b, r)
+}
+
+#[test]
+fn independent_controls_can_share_gate_schemas() {
+    for repeated in [false, true] {
+        for tagged in [false, true] {
+            for reverse in [false, true] {
+                let make = |extra| pair_of_controls(extra, repeated, tagged, reverse);
+                assert!(
+                    check_root(make(false), make(true)),
+                    "repeated={repeated} tagged={tagged} reverse={reverse}"
+                );
+                if !tagged {
+                    assert!(check_root(make(true), make(false)));
+                }
+            }
+        }
+    }
+}
+
+fn producer(kind: &str, id: u32, role: Role, boolean: bool) -> (AirBuilder, usize) {
+    let mut b = AirBuilder::new();
+    let t = if boolean { Type::boolean() } else { f() };
+    let mut value = Op::builtin(kind, t.clone(), if kind == "input" { id } else { 0 });
+    value.role = role;
+    let p = if kind == "call" {
+        let y = op(&mut b, "const", t, 0, &[]);
+        let body = b.region(&[], &[y]);
+        value.words[1] = id;
+        b.apply(value, &[body], &[])
+    } else {
+        b.op(value, &[])
+    };
+    let z = op(&mut b, "const", f(), 0, &[]);
+    let y = if boolean {
+        let q = op(&mut b, "const", f(), 1, &[]);
+        op(&mut b, "where", f(), 0, &[p, z, q])
+    } else {
+        op(&mut b, "add", f(), 0, &[p, z])
+    };
+    let r = b.region(&[], &[y]);
+    (b, r)
+}
+
+#[test]
+fn numbered_source_type() {
+    for role in [Role::Input, Role::Value] {
+        let make = |boolean| producer("input", 17, role.clone(), boolean);
+        assert!(!check_root(make(false), make(true)));
+    }
+}
+
+#[test]
+fn parameter_survives_a_change_of_producer() {
+    let param = Role::Parameter {
+        slot: 11,
+        instance: 4,
+    };
+    for first in ["call", "weight"] {
+        let old = || producer(first, 9, param.clone(), false);
+        for next in ["call", "weight"] {
+            assert!(check_root(old(), producer(next, 10, param.clone(), false)));
+            assert!(!check_root(old(), producer(next, 10, param.clone(), true)));
+        }
+    }
+    assert!(!check_root(
+        producer("call", 9, param, false),
+        producer("call", 9, Role::Value, false)
+    ));
+}
+
+fn annotated_call(id: u32, role: Role, index: Option<u32>) -> (AirBuilder, usize) {
+    let mut b = AirBuilder::new();
+    let args = [0, 1].map(|j| {
+        let mut p = Op::builtin("param", f(), j);
+        if index == Some(j) {
+            p.role = Role::Input;
+        }
+        b.op(p, &[])
+    });
+    let z = op(&mut b, "add", f(), 0, &args);
+    let inner = b.region(&[f(), f()], &[z]);
+    let x = op(&mut b, "input", f(), 0, &[]);
+    let mut c = Op::builtin("call", f(), 0);
+    c.words[1] = id;
+    c.role = role;
+    let y = b.apply(c, &[inner], &[x, x]);
+    let r = b.region(&[], &[y]);
+    (b, r)
+}
+
+#[test]
+fn formal_role_follows_its_index() {
+    let make = |id, index| annotated_call(id, Role::Value, index);
+    assert!(!check_root(make(9, Some(0)), make(9, Some(1))));
+    assert!(check_root(make(9, Some(0)), make(10, None)));
+}
+
+#[test]
+fn mechanism_preserves_formal_roles() {
+    let make = |index| annotated_call(9, Role::Mechanism("gate".into()), index);
+    assert!(!check_root(make(Some(0)), make(None)));
+}
+
+#[test]
+fn named_call() {
+    let param = Role::Parameter {
+        slot: 11,
+        instance: 4,
+    };
+    let old = || annotated_call(9, param.clone(), Some(0));
+    assert!(!check_root(old(), annotated_call(9, Role::Value, Some(0))));
+    assert!(!check_root(old(), annotated_call(9, param.clone(), None)));
+    // A different call may use different formals for the same named result.
+    assert!(check_root(old(), annotated_call(10, param.clone(), None)));
+    assert!(check_root(
+        old(),
+        producer("weight", 0, param.clone(), false)
+    ));
+}
+
+fn arm_formal(tag: bool, inner_call: bool, select: bool) -> (AirBuilder, usize) {
+    let mut b = AirBuilder::new();
+    let mut q = Op::builtin("param", f(), 0);
+    if tag {
+        q.role = Role::Input
+    }
+    let p = b.op(q, &[]);
+    let r = b.region(&[f()], &[p]);
+    let x = b.op(
+        Op::builtin(if inner_call { "param" } else { "input" }, f(), 0),
+        &[],
+    );
+    let z = b.op(Op::builtin("const", f(), 0), &[]);
+    let alt = b.region(&[f()], &[z]);
+    let flag = b.op(Op::builtin("const", Type::boolean(), 1), &[]);
+    let mut op = Op::builtin("cond", f(), 0);
+    op.control = Some(Control::Cond);
+    let c = b.apply(op, &[r, alt], &[flag, x]);
+    let root = if inner_call {
+        let body = b.region(&[f()], &[c]);
+        let a = b.op(Op::builtin("input", f(), 0), &[]);
+        b.apply(Op::builtin("call", f(), 0), &[body], &[a])
+    } else {
+        c
+    };
+    b.validate(root).unwrap();
+    (b, if select { p } else { root })
+}
+
+#[test]
+fn anonymous_arm_formal_can_be_reannotated() {
+    assert!(edit(
+        arm_formal(false, false, false),
+        &[0, 0],
+        arm_formal(true, false, true)
+    ))
+}
+
+#[test]
+fn arm_annotation_is_local_to_the_control() {
+    assert!(edit(
+        arm_formal(false, true, false),
+        &[],
+        arm_formal(true, true, false)
+    ))
+}
+
+#[test]
+fn a_fault_in_the_outer_loop_cannot_mask_a_new_inner_fault() {
+    let nested = |flag| {
+        let (mut b, x) = bounded_loop(flag);
+        let p = op(&mut b, "param", f(), 0, &[]);
+        let body = b.region(&[f()], &[p]);
+        let c = op(&mut b, "const", Type::boolean(), 1, &[]);
+        let pred = b.region(&[f()], &[c]);
+        let mut w = Op::builtin("while", f(), 0);
+        w.control = Some(Control::While {
+            maximum: 1,
+            carry: 1,
+        });
+        let z = b.apply(w, &[pred, body], &[x]);
+        b.validate(z).unwrap();
+        (b, z)
+    };
+    // The full candidate is valid even though the narrow edit adds Fault.
+    nested(1);
+    let mut b = AirBuilder::new();
+    let c = op(&mut b, "const", Type::boolean(), 1, &[]);
+    assert!(!edit(nested(0), &[2, 0, 0], (b, c)));
+    assert!(!edit(nested(0), &[2], bounded_loop(1)));
+}

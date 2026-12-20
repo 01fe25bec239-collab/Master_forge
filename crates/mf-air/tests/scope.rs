@@ -142,7 +142,8 @@ mod regions {
             assert!(replace(&b, r, &[], &c, q).is_ok());
             assert!(replace(&b, r, &[], &b, r).is_ok());
             let (swapped, root) = cond_site(duplicate, true);
-            assert!(replace(&b, r, &[], &swapped, root).is_err())
+            // Anonymous arms have no identity. Their gates keep the same schema sets.
+            assert!(replace(&b, r, &[], &swapped, root).is_ok())
         }
     }
 
@@ -520,6 +521,67 @@ mod classes {
         b.apply(o, &[body], &[x, seq])
     }
 
+    fn wrapped(owner: &str, kind: &str, conditional: bool) -> (AirBuilder, usize, usize) {
+        let mut b = AirBuilder::new();
+        let ports = [word(), word()];
+        let p = op(&mut b, "param", word(), 0, &[]);
+        let q = op(&mut b, "param", word(), 1, &[]);
+        let y = match kind {
+            "scan" | "reverse" => scan(&mut b, p, q, kind == "reverse"),
+            "opaque" => historical(&mut b, p),
+            _ => {
+                let mut c = Op::builtin("const", word(), 0);
+                if kind == "global" {
+                    c.role = Role::Mechanism("global".into())
+                }
+                b.op(c, &[])
+            }
+        };
+        let leaf = b.region(&ports, &[y]);
+        let y = if conditional {
+            let mut c = Op::builtin("cond", word(), 0);
+            c.control = Some(Control::Cond);
+            let flag = op(&mut b, "const", Type::boolean(), 1, &[]);
+            let alt = b.region(&ports, &[p]);
+            b.apply(c, &[leaf, alt], &[flag, p, q])
+        } else {
+            let mut c = Op::builtin("call", word(), 0);
+            c.words[1] = 101;
+            b.apply(c, &[leaf], &[p, q])
+        };
+        let body = b.region(&ports, &[y]);
+        let mut c = Op::builtin("call", word(), 0);
+        c.role = Role::Mechanism(owner.into());
+        let x = op(&mut b, "input", word(), 0, &[]);
+        let d = op(&mut b, "input", word(), 1, &[]);
+        let z = b.apply(c, &[body], &[x, d]);
+        (b, z, leaf)
+    }
+
+    #[test]
+    fn ordinary_wrappers_propagate_child_flow() {
+        for conditional in [false, true] {
+            for owner in ["tokenwise", "causal-mix"] {
+                let (a, x, _) = wrapped(owner, "local", conditional);
+                a.validate(x).unwrap();
+                for kind in ["scan", "reverse", "global", "opaque"] {
+                    let (b, y, body) = wrapped(owner, kind, conditional);
+                    let fits = owner == "causal-mix" && matches!(kind, "scan" | "reverse");
+                    for result in [
+                        b.validate(y),
+                        replace(&a, x, &[], &b, y).map(drop),
+                        replace(&a, x, &[0, 0, 0], &b, body).map(drop),
+                    ] {
+                        assert_eq!(
+                            result.is_ok(),
+                            fits,
+                            "{owner} {kind} conditional={conditional}: {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
     fn model(owner: &str, incoming: &str, depth: usize) -> (AirBuilder, usize, usize) {
         let mut b = AirBuilder::new();
         let p = op(&mut b, "param", word(), 0, &[]);
