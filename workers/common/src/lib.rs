@@ -5,11 +5,11 @@
 mod tests;
 
 use mf_types::{ObjectId, ObjectType};
+pub use mf_wire::record::Call;
 use mf_wire::{
     Codec, Frame, Message, StreamError,
     record::{
-        Assignment, Call, CallKind, Capture, Charge, Chunk, Final, Heartbeat, NamedObject, Outcome,
-        Value,
+        Assignment, CallKind, Capture, Charge, Chunk, Final, Heartbeat, NamedObject, Outcome, Value,
     },
 };
 use std::{
@@ -173,13 +173,7 @@ pub fn serve(
                         }
                         let id = ObjectType::BLOB.id_of(&bytes);
                         let path = dir.join(id.to_hex());
-                        if File::create_new(path)
-                            .and_then(|mut f| {
-                                f.write_all(&bytes)?;
-                                f.sync_all()
-                            })
-                            .is_err()
-                        {
+                        if stage(&path, &bytes).is_err() {
                             break 'calls (Outcome::Failed, Some("Could not stage output".into()));
                         }
                         let mut offset = 0;
@@ -224,4 +218,22 @@ pub fn stdio(worker: &mut impl Worker) -> Result<(), StreamError> {
         Path::new("."),
         worker,
     )
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match File::create_new(path) {
+        Ok(mut f) => {
+            f.write_all(bytes)?;
+            f.sync_all()
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if meta.is_file() && meta.len() == bytes.len() as u64 && fs::read(path)? == bytes {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
 }

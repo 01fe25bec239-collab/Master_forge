@@ -104,3 +104,16 @@ fn ordered_loop() {
         assert!(matches!(drive(&kinds,cut).as_slice(),[Message::Final(f)] if f.outcome()==want));
     }
 }
+#[test]
+fn identical_outputs_share_one_checked_file() {
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("../../target")
+        .join(format!("same-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(ObjectType::BLOB.id_of(b"abc").to_hex());
+    stage(&p, b"abc").unwrap();
+    stage(&p, b"abc").unwrap();
+    assert!(stage(&p, b"bad").is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
