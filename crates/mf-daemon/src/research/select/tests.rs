@@ -393,3 +393,46 @@ fn control_shortfall_defers_remaining_queue() {
     );
     assert!(!result.decisions.iter().any(|d| d.reason == Reason::Promote));
 }
+
+#[test]
+fn duplicate_reservation_checks_mapping() {
+    use super::super::canon::MAPPING_CHECKS;
+    let mut rows = candidates();
+    rows[6].design = Design::new(vec![1, 2], vec![(0, 1)]).unwrap();
+    rows[7].design = Design::new(vec![2, 1], vec![(1, 0)]).unwrap();
+    let before = MAPPING_CHECKS.get();
+    let result = select(&rows, &lease()).unwrap();
+    assert_eq!(result.decisions[7].reason, Reason::Duplicate(6));
+    assert!(
+        MAPPING_CHECKS.get() > before,
+        "reservation removed without mapping"
+    );
+}
+
+#[test]
+fn invalid_rung_definition() {
+    let mut plan = lease();
+    plan.factor = 1;
+    assert!(select(&candidates(), &plan).is_err());
+    plan.factor = 2;
+    plan.objectives.clear();
+    let mut rows = candidates();
+    for c in &mut rows {
+        c.scores.clear();
+    }
+    assert!(select(&rows, &plan).is_err());
+}
+
+#[test]
+fn duplicate_queue_family() {
+    let mut plan = lease();
+    plan.new_families.push(2);
+    assert!(select(&candidates(), &plan).is_err());
+}
+
+#[test]
+fn duplicate_candidate_id() {
+    let mut rows = candidates();
+    rows[8].id = 9;
+    assert!(select(&rows, &lease()).is_err());
+}

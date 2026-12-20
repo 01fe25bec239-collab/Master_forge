@@ -380,3 +380,72 @@ fn cancellation_in_resampled_pairs() {
     let rows = [(val(1e16), val(-1.)), (val(0.), val(1e16))];
     assert_eq!(paired(&rows, plan()).unwrap().estimate, 0.5);
 }
+
+#[test]
+fn zero_row_count() {
+    assert!(pooled_mean(&[(val(3.), 1), (val(1.), 0)]).is_err());
+    let bits = Value {
+        amount: 1.,
+        unit: Unit::Bits,
+    };
+    assert!(bits_per_byte(&[(bits, 1), (bits, 0)]).is_err());
+}
+
+#[test]
+fn negative_information() {
+    for unit in [Unit::Bits, Unit::Nats] {
+        assert!(bits_per_byte(&[(Value { amount: -1., unit }, 4)]).is_err());
+    }
+}
+
+#[test]
+fn invalid_resampling() {
+    let pairs = [(val(1.), val(2.)), (val(3.), val(4.))];
+    for confidence in [0., 1., f64::NAN] {
+        let config = Resampling {
+            confidence,
+            draws: 2,
+            ..plan()
+        };
+        assert!(paired(&pairs, config).is_err());
+        assert!(rank_intervals(&pairs, config).is_err());
+    }
+    let config = Resampling { draws: 0, ..plan() };
+    assert!(paired(&pairs, config).is_err());
+}
+
+#[test]
+fn invalid_probability() {
+    assert!(Probability::new(0, 0).is_err());
+    assert!(Probability::new(3, 2).is_err());
+}
+
+#[test]
+fn invalid_holm_family_or_level() {
+    assert!(holm(&[], &[], p(1, 20)).is_err());
+    for level in [p(0, 1), p(1, 1)] {
+        assert!(holm(&[1], &[], level).is_err());
+    }
+}
+
+#[test]
+fn invalid_sequential_level() {
+    let blocks = records(&[1., 1.]);
+    for alpha in [0., 1., f64::NAN] {
+        let plan = Plan {
+            alpha,
+            ..registration(2)
+        };
+        assert!(Sequential::new(&plan, &blocks).is_err());
+    }
+}
+
+#[test]
+fn empty_sequential_chunk() {
+    let plan = registration(2);
+    let blocks = records(&[1., 1.]);
+    let mut state = Sequential::new(&plan, &blocks).unwrap();
+    assert_eq!(state.advance(&blocks[..1]), Decision::Continue);
+    assert!(matches!(state.advance(&[]), Decision::Stop(_)));
+    assert!(state.evidence().is_none());
+}

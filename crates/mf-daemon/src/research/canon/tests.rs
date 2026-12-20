@@ -250,3 +250,15 @@ fn comparison_runs_the_independent_check() {
         "mapping returned without verification"
     );
 }
+
+#[test]
+fn endpoints_exclude_synthetic_ports() {
+    let nodes = typed(false);
+    let mut links = inputs();
+    links[0].from = nodes.len();
+    assert!(Design::encode(&nodes, &links).is_err());
+    links[0].from = 0;
+    links[0].to = nodes.len();
+    links[0].role = Role::Alias;
+    assert!(Design::encode(&nodes, &links).is_err());
+}
