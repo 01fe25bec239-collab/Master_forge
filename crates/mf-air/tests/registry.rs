@@ -1,0 +1,112 @@
+use mf_air::{registry::*, *};
+
+#[test]
+fn inventory_and_rebinding() {
+    let source = include_str!("../../../schemas/inventory/v1.toml");
+    let mut seen = std::collections::BTreeSet::new();
+    for section in source.split("\n[[op]]\n").skip(1) {
+        let fields: std::collections::BTreeMap<_, _> = section
+            .lines()
+            .filter_map(|s| s.split_once(" = "))
+            .map(|(k, v)| (k, v.trim_matches('"')))
+            .collect();
+        let name = fields["name"];
+        assert!(seen.insert(name));
+        let op = entry(name, 1).unwrap();
+        assert_eq!(op.meaning, fields["meaning"]);
+        assert_eq!(op.ports, fields["ports"]);
+        assert_eq!(op.derivative, fields["derivative"]);
+        assert_eq!(op.setting, fields["setting"]);
+        assert_eq!(op.reference, fields["reference"] == "true");
+        assert!(!op.cost.is_empty());
+        assert_eq!(register(op), Ok(()));
+        for mutate in [
+            |o: &mut Entry| o.definition.rule.clear(),
+            |o: &mut Entry| o.definition.effect.clear(),
+            |o: &mut Entry| o.meaning = "",
+            |o: &mut Entry| o.definition.reference[0] ^= 1,
+            |o: &mut Entry| o.derivative = "unknown",
+            |o: &mut Entry| o.definition.numerics = Numerics::Opaque,
+            |o: &mut Entry| o.definition.commutative_operands.push((3, 4)),
+        ] {
+            let mut candidate = op.clone();
+            mutate(&mut candidate);
+            assert_eq!(register(&candidate), Err(Error::Binding), "{name}");
+        }
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        names().collect::<Vec<_>>()
+    );
+}
+
+fn validate(name: &str, words: [u32; 2], args: &[&[u32]], result: &[u32]) -> Result<(), Error> {
+    let mut g = AirBuilder::new();
+    let t = |v: &[u32]| Type::f32(v.iter().copied().map(Dim::Lit).collect::<Vec<_>>());
+    let inputs = args
+        .iter()
+        .enumerate()
+        .map(|(i, d)| g.op(Op::builtin("input", t(d), i as u32), &[]))
+        .collect::<Vec<_>>();
+    let op = Op::new(lookup(name, 1).unwrap().clone(), t(result), words);
+    let y = g.op(op, &inputs);
+    let root = g.region(&[], &[y]);
+    g.validate(root)
+}
+#[test]
+fn settings_before_operands() {
+    for name in [
+        "sqrt",
+        "exp",
+        "reshape",
+        "convert",
+        "stop_gradient",
+        "matmul",
+    ] {
+        assert_eq!(
+            validate(name, [1, 0], &[], &[]),
+            Err(Error::Invalid("SettingInvalid"))
+        );
+    }
+    for name in ["roll", "reduce_sum", "reduce_max", "transpose", "broadcast"] {
+        assert_eq!(
+            validate(name, [0, 1], &[], &[]),
+            Err(Error::Invalid("SettingInvalid"))
+        );
+    }
+    for (name, w, x, y, reason) in [
+        ("transpose", 0, &[2, 3][..], &[3, 2][..], "NotPermutation"),
+        ("transpose", 257, &[2, 3], &[3, 2], "SettingInvalid"),
+        ("reshape", 0, &[2, 3], &[5], "ElementCount"),
+        ("broadcast", 8, &[2], &[2, 2], "SettingInvalid"),
+        ("broadcast", 65536, &[2], &[3], "ShapeMismatch"),
+        ("reduce_max", 1, &[0], &[], "EmptyAxis"),
+        ("reduce_max", 2, &[2], &[], "AxisMissing"),
+        ("roll", 1, &[2], &[2], "AxisMissing"),
+        ("roll", 0, &[0], &[0], "EmptyAxis"),
+    ] {
+        assert_eq!(validate(name, [w, 0], &[x], y), Err(Error::Invalid(reason)));
+    }
+}
+
+#[test]
+fn no_unbound_setting_or_wide_literal() {
+    assert_eq!(
+        validate("add", [1, 0], &[], &[]),
+        Err(Error::Invalid("SettingInvalid"))
+    );
+    let mut g = AirBuilder::new();
+    let y = g.op(
+        Op::builtin(
+            "const",
+            Type::Scalar(Precision {
+                requested: DType::F64,
+                floor: None,
+                unit: None,
+            }),
+            0,
+        ),
+        &[],
+    );
+    assert_eq!(g.validate(y), Err(Error::Invalid("SettingInvalid")));
+}

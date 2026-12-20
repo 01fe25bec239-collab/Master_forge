@@ -19,21 +19,13 @@ pub enum InfoFlow {
 impl Op {
     pub fn info_flow(&self) -> InfoFlow {
         use InfoFlow::*;
-        match self.def.name.as_str() {
-            "input" | "param" | "const" | "weight" | "add" | "mul" | "sub" | "div" | "neg"
-            | "square" | "bitcast" | "lt" | "ge" | "where" | "tuple" | "proj" | "emit"
-            | "fault" => Tokenwise,
-            "scan" | "state_in" | "state_out" => ScanState,
-            "call" | "cond" | "while" => DerivedFromRegions,
-            "rng_split" | "fold_in" | "rng_bits" | "bernoulli" | "sample" => Stochastic,
-            _ if self.external
-                && self.opaque.is_none()
-                && self.def.rule.ends_with(" elementwise") =>
-            {
-                Tokenwise
+        if self.external {
+            if self.opaque.is_none() && self.def.rule.ends_with(" elementwise") {
+                return Tokenwise;
             }
-            _ => Opaque,
+            return Opaque;
         }
+        registry::entry(&self.def.name, self.def.version.into()).map_or(Opaque, |e| e.flow)
     }
 }
 
@@ -176,6 +168,14 @@ impl AirBuilder {
         if op.external != d.external_outputs.is_some() {
             return Err(Error::Binding);
         }
+        if let Some(e) = registry::entry(name, d.version.into())
+            && e.setting == "0"
+            && e.definition == *d
+            // The original profile uses word two for named mechanism instances.
+            && (op.words[0] != 0 || (op.words[1]!=0 && !(e.check=="core" && matches!(op.role,Role::Mechanism(_)))))
+        {
+            return Err(Error::Invalid("SettingInvalid"));
+        }
         if d.commutative_operands
             .iter()
             .any(|&(a, b)| a == b || usize::from(a.max(b)) >= args.len())
@@ -195,6 +195,14 @@ impl AirBuilder {
         let value = ordinary(ty) && args.iter().all(|t| ordinary(t));
         let pure = d.effect == "pure";
         let keyed = d.effect == "explicit-key";
+        if let Some(e) = registry::entry(name, d.version.into())
+            && e.check != "core"
+        {
+            if !simple || op.external || op.opaque.is_some() {
+                return Err(Error::Binding);
+            }
+            return e.check_tensor(op, args);
+        }
         let valid = match name {
             "input" => simple && pure && args.is_empty() && !ty.contains_state(),
             "param" => simple && pure && args.is_empty(),
@@ -208,8 +216,8 @@ impl AirBuilder {
                     && let Type::Tensor(p, _) | Type::Scalar(p) = ty
                 {
                     let bits = p.requested.bits();
-                    if (bits < 32 && op.words[0] >> bits != 0) || (bits <= 32 && op.words[1] != 0) {
-                        return Err(Error::Invalid("literal does not fit its declared dtype"));
+                    if (bits < 32 && op.words[0] >> bits != 0) || bits > 32 || op.words[1] != 0 {
+                        return Err(Error::Invalid("SettingInvalid"));
                     }
                 }
                 simple && pure && args.is_empty() && value

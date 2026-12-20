@@ -47,6 +47,7 @@ pub use segment::*;
 mod control;
 mod flow;
 mod ports;
+mod tensor;
 pub use ports::InfoFlow;
 mod edit;
 pub use control::*;
