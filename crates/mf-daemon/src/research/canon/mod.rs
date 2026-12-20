@@ -130,3 +130,6 @@ pub fn verify_mapping(a: &Design, b: &Design, map: &[usize]) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod oracle;

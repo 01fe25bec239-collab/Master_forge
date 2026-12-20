@@ -200,3 +200,41 @@ fn state_cycles_keep_initialization_and_delay() {
     assert_eq!(same(&make(1, 0), &make(2, 0)), Comparison::Different);
     assert_eq!(same(&make(1, 0), &make(1, 1)), Comparison::Different);
 }
+
+#[test]
+fn every_renumbering() {
+    let cases = oracle::cases();
+    assert_eq!(cases.len(), 60_000);
+    let mut forward = BTreeMap::new();
+    let mut reverse = BTreeMap::new();
+    let keys: Vec<_> = std::thread::scope(|scope| {
+        let tasks: Vec<_> = cases
+            .chunks_exact(15_000)
+            .map(|chunk| scope.spawn(move || chunk.iter().map(oracle::minimum).collect::<Vec<_>>()))
+            .collect();
+        tasks.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(keys.len(), cases.len());
+    for (i, (case, key)) in cases.iter().zip(keys).enumerate() {
+        assert_eq!(
+            oracle::minimum(case),
+            key,
+            "serial and parallel reference at {i}"
+        );
+        let graph = Design::new(case.colors.clone(), case.edges.clone()).unwrap();
+        let Canonical::Decided(bytes) = canonical(&graph) else {
+            panic!("undecided graph {i}")
+        };
+        assert_eq!(
+            *forward.entry(bytes.clone()).or_insert(key),
+            key,
+            "merge at {i}"
+        );
+        assert_eq!(
+            *reverse.entry(key).or_insert_with(|| bytes.clone()),
+            bytes,
+            "split at {i}"
+        );
+    }
+    assert_eq!((forward.len(), reverse.len()), (26_412, 26_412));
+}
