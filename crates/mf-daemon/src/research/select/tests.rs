@@ -320,3 +320,76 @@ fn undecided_designs_keep_shared_mark() {
         Reason::Duplicate(1)
     );
 }
+
+#[test]
+fn control_reservations_report_partial_funding() {
+    let rows = candidates();
+    let mut plan = lease();
+    plan.new_families.clear();
+    plan.pilots = 0;
+    plan.controls = 3;
+    let full = select(&rows, &plan).unwrap();
+    assert_eq!(
+        full.decisions
+            .iter()
+            .filter(|r| r.reason == Reason::Control)
+            .count(),
+        3
+    );
+    assert!(full.deferred_controls.is_none());
+    plan.slots = 4;
+    let partial = select(&rows, &plan).unwrap();
+    assert_eq!(
+        partial
+            .decisions
+            .iter()
+            .filter(|r| r.reason == Reason::Control)
+            .count(),
+        2
+    );
+    assert_eq!(
+        partial.deferred_controls,
+        Some(ControlDeferral {
+            requested: 3,
+            funded: 2,
+            shortfall: 1
+        })
+    );
+    assert_eq!(
+        partial.decisions[2].control_probability,
+        Probability::new(2, 8).unwrap()
+    );
+    plan.slots = 2;
+    assert!(select(&rows, &plan).unwrap_err().contains("control"));
+    plan.slots = 12;
+    plan.controls = 10;
+    let scarce = select(&rows, &plan).unwrap();
+    assert_eq!(
+        scarce.deferred_controls,
+        Some(ControlDeferral {
+            requested: 10,
+            funded: 8,
+            shortfall: 2
+        })
+    );
+    assert!(select(&rows[..2], &plan).unwrap_err().contains("control"));
+}
+
+#[test]
+fn control_shortfall_defers_remaining_queue() {
+    let mut plan = lease();
+    plan.controls = 4;
+    plan.slots = 3;
+    let result = select(&candidates(), &plan).unwrap();
+    assert_eq!(result.next_families, plan.new_families);
+    assert_eq!(result.deferred_controls.unwrap().shortfall, 3);
+    assert_eq!(
+        result
+            .decisions
+            .iter()
+            .filter(|d| d.reason.funded())
+            .count(),
+        3
+    );
+    assert!(!result.decisions.iter().any(|d| d.reason == Reason::Promote));
+}

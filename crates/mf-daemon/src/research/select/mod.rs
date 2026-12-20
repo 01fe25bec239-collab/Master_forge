@@ -92,7 +92,16 @@ pub struct Decision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlDeferral {
+    pub requested: usize,
+    pub funded: usize,
+    /// Retry when more full-budget slots or eligible designs are available.
+    pub shortfall: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
+    pub deferred_controls: Option<ControlDeferral>,
     pub decisions: Vec<Decision>,
     pub next_families: Vec<u64>,
 }
@@ -248,22 +257,24 @@ fn select_with_limit(
     }
     let reserved = reasons.values().filter(|r| r.funded()).count();
     let n = pool.len();
-    if n > 0 && lease.controls == 0 {
-        return Err("No independent control. Reserve a full-budget draw.");
+    let capacity = lease.slots.saturating_sub(reserved);
+    let controls = lease.controls.min(n).min(capacity);
+    if controls == 0 {
+        return Err(
+            "No independent control can be funded. Reserve a full-budget slot and a distinct eligible candidate.",
+        );
     }
-    let controls = lease.controls.min(n);
-    let mut slots = lease
-        .slots
-        .checked_sub(reserved)
-        .and_then(|s| s.checked_sub(controls))
-        .ok_or(
-            "Unfunded reservations. Increase capacity for choices, confirmations and controls.",
-        )?;
+    let deferred_controls = (controls < lease.controls).then_some(ControlDeferral {
+        requested: lease.controls,
+        funded: controls,
+        shortfall: lease.controls - controls,
+    });
+    let mut slots = capacity - controls;
     let zero = Probability::new(0, 1)?;
     let one = Probability::new(1, 1)?;
-    let draw = Probability::new(controls as u64, n.max(1) as u64)?;
+    let draw = Probability::new(controls as u64, n as u64)?;
     let population: BTreeSet<_> = pool.iter().map(|c| c.id).collect();
-    // Partial Fisher-Yates on ID order, before looking at any scores.
+    // Uniform draw on ID order independent of the measured scores.
     let mut rng = Random(lease.seed);
     for i in 0..controls {
         let j = i + rng.below(n - i);
@@ -284,11 +295,8 @@ fn select_with_limit(
             served.push(family);
             slots -= 1;
         } else {
-            if candidate.is_some() && served.is_empty() && slots == 0 {
-                return Err(
-                    "No protected capacity. Fund a pilot or provide an authorized allocation.",
-                );
-            }
+            // A control shortfall leaves no ordinary promotions. Keep
+            // unfunded families at the front for the next allocation.
             remaining.push(family);
         }
     }
@@ -379,6 +387,7 @@ fn select_with_limit(
         .collect();
     decisions.sort_by_key(|d| d.id);
     Ok(Selection {
+        deferred_controls,
         decisions,
         next_families: remaining,
     })
