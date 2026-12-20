@@ -213,6 +213,7 @@ impl Requirements {
 
     /// Select (output, check, accepted scopes) for each consumer requirement.
     /// Scope names match the receipt exactly. An empty set accepts no scope.
+    /// The reserved scope "none" cannot be requested, even in a larger set.
     /// The producer's policy, group and evidence commitments stay unchanged.
     pub fn select_with_scopes(
         &self,
@@ -231,6 +232,12 @@ impl Requirements {
     ) -> Result<Self, Diagnostic> {
         let mut pending = BTreeMap::new();
         for (pair, scopes) in required {
+            if scopes.is_some_and(|names| names.contains(&"none")) {
+                return Err(refusal(
+                    18,
+                    "Remove the reserved scope 'none' from the requirement.",
+                ));
+            }
             if pending.insert(pair, scopes).is_some() {
                 return Err(refusal(16, "Request each output and check pair only once."));
             }

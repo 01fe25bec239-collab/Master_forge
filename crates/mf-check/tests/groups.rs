@@ -1777,3 +1777,185 @@ fn witness_uses_first_violating_flat_element() {
         }
     }
 }
+
+fn all_checks() -> (Continuous, Evidence) {
+    let (mut c, mut e) = with_bound(0.);
+    c.checks.extend([
+        Check::EmpiricalScreen {
+            calibration: calibrated(&work(), 0.),
+            joint: false,
+        },
+        Check::AccuracyTarget {
+            metric: Metric::AbsoluteL2,
+            threshold: 0.,
+            units: "units".into(),
+        },
+    ]);
+    e.tier_p_attested = Some(true);
+    (c, e)
+}
+
+fn assert_scope_insufficient(g: &Group, i: usize, accepted: &[&str]) {
+    let r = g[i].view();
+    let req = g
+        .required()
+        .select_with_scopes(&[(r.output(), r.check(), accepted)])
+        .unwrap();
+    let result = consume(g, &req);
+    assert_eq!(result.status(), "Unknown", "{} {accepted:?}", r.check());
+    let q = &result.requirements()[0];
+    assert!(
+        q.reason().starts_with("ScopeInsufficient("),
+        "{}",
+        q.reason()
+    );
+    let local = q.members().next().unwrap();
+    assert_eq!(local.status(), r.status());
+    assert_eq!(local.reason(), r.reason());
+    assert_eq!(local.scope(), r.scope());
+}
+
+#[test]
+fn no_requirement_accepts_the_reserved_scope() {
+    let (c, e) = all_checks();
+    let g = one(c, 1., 2., e);
+    let p = Policy::new("d", 1, vec![Output::Discrete(discrete("tokens", "exact"))]).unwrap();
+    let d = check(&[token(1)], &[token(2)], &p, &work(), &ctx()).unwrap();
+    for group in [&g, &d] {
+        for receipt in group.iter() {
+            let v = receipt.view();
+            for scopes in [&["none"][..], &["none", v.scope()], &[v.scope(), "none"]] {
+                assert!(
+                    group
+                        .required()
+                        .select_with_scopes(&[("a", v.check(), scopes)])
+                        .is_err(),
+                    "{} {scopes:?}",
+                    v.check()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scope_none_preserves_local_reasons_on_every_check() {
+    let (c, e) = all_checks();
+    let p = Policy::new("v", 1, vec![Output::Continuous(c.clone())]).unwrap();
+    let empty = check(
+        &[masked(tensor(1.), 0)],
+        &[masked(tensor(2.), 0)],
+        &p,
+        &work(),
+        &ctx(),
+    )
+    .unwrap();
+    for (g, why) in [
+        (one(c.clone(), f64::NAN, 2., e), "ReferenceInvalid"),
+        (empty, "NoObservations"),
+    ] {
+        assert_eq!(g.len(), 4);
+        for (i, receipt) in g.iter().enumerate() {
+            assert_eq!(receipt.view().scope(), "none");
+            assert_eq!(receipt.view().reason(), why);
+            assert_scope_insufficient(
+                &g,
+                i,
+                &[
+                    "exact-replay",
+                    "certified-bound",
+                    "screen-only",
+                    "tested-inputs",
+                ],
+            );
+        }
+    }
+    let g = one(c, 1., 1., Evidence::new(run(), "a"));
+    assert_eq!(g[0].view().reason(), "ScheduleNotIdentified");
+    assert_scope_insufficient(&g, 0, &["exact-replay", "certified-bound"]);
+}
+
+#[test]
+fn consumer_scopes_filter_every_continuous_check() {
+    for y in [1., 2.] {
+        let (c, mut e) = all_checks();
+        e.schedule = Some(Replay {
+            id: "schedule".into(),
+            words: tensor(1.),
+        });
+        let g = one(c, 1., y, e);
+        assert_eq!(g.len(), 4);
+        for (i, receipt) in g.iter().enumerate() {
+            let v = receipt.view();
+            let selected = g
+                .required()
+                .select_with_scopes(&[("a", v.check(), &[v.scope()])])
+                .unwrap();
+            assert_eq!(
+                consume(&g, &selected).status(),
+                if y == 1. { "Pass" } else { "Fail" }
+            );
+            assert_scope_insufficient(&g, i, &[]);
+            let wrong = if v.scope() == "tested-inputs" {
+                "certified-bound"
+            } else {
+                "tested-inputs"
+            };
+            assert_scope_insufficient(&g, i, &[wrong]);
+        }
+    }
+}
+
+#[test]
+fn mps_checks_workload_and_candidate_dtypes_independently() {
+    for (dtype, bytes) in [
+        ("float32", 2f32.to_le_bytes().to_vec()),
+        ("bfloat16", 0x4000u16.to_le_bytes().to_vec()),
+        ("float64", 2f64.to_le_bytes().to_vec()),
+    ] {
+        for declared in [
+            "float64", "float32", "bfloat16", "f32", "bf16", " F32 ", "Bf16",
+        ] {
+            if dtype == "float64" && declared == "float64" {
+                continue;
+            }
+            for radius in [0., 1.] {
+                let (mut c, mut e) = all_checks();
+                c.candidate_dtype = dtype.into();
+                e.bound.as_mut().unwrap().radii[0] = radius;
+                let words = Tensor::new(dtype, vec![1], bytes.clone());
+                e.witness.as_mut().unwrap().words = words.clone();
+                let p = Policy::new("mixed", 1, vec![Output::Continuous(c)]).unwrap();
+                let w = Workload {
+                    device: " Mps:0 ".into(),
+                    dtype: declared.into(),
+                    ..work()
+                };
+                let g = check(
+                    &[obs("a", 1.)],
+                    &[Observation::native(run(), "a", words)],
+                    &p,
+                    &w,
+                    &Context {
+                        run: run(),
+                        evidence: vec![e],
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    g[0].view().reason(),
+                    "ScheduleNotIdentified",
+                    "{declared} {dtype}"
+                );
+                assert_eq!(
+                    g[1].view().reason(),
+                    "BoundInapplicable(hypothesis)",
+                    "{declared} {dtype}"
+                );
+                for r in g.iter() {
+                    assert_eq!(r.view().evidence().bound, Disposition::Inconclusive);
+                }
+            }
+        }
+    }
+}
