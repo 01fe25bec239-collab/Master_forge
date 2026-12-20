@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use mf_check::*;
 
 fn run() -> Run {
@@ -925,22 +927,32 @@ fn bad_radius_and_wrong_schedule_do_not_decide() {
     }
 }
 
-fn subnormal_results() -> [bool; 5] {
-    let tiny = std::hint::black_box(f64::from_bits(1));
-    let mut w = work();
-    w.population
-        .insert("sigma".into(), Population::Bounds(vec![tiny, 0.]));
-    let reversed = tier_p_threshold(&calibrated(&w, 1.), &w).is_err();
-    w.population
-        .insert("sigma".into(), Population::Number(tiny));
-    let negative = tier_p_threshold(&calibrated(&w, -tiny), &w).is_err();
-    let mut changed = w.clone();
-    changed
-        .population
-        .insert("sigma".into(), Population::Number(0.));
-    let distinct = tier_p_threshold(&calibrated(&w, 1.), &changed).is_err();
-    let (c, e) = with_bound(-tiny);
-    let radius = one(c, 1., 2., e)[1].view().reason() == "BoundInapplicable(hypothesis)";
+// For zeros and subnormals the signed fraction is the exact integer
+// coefficient of 2^-1074. No floating arithmetic or product helpers needed.
+fn subnormal_units(bits: u64) -> i64 {
+    assert_eq!((bits >> 52) & 0x7ff, 0);
+    let fraction = (bits & ((1 << 52) - 1)) as i64;
+    if bits >> 63 == 0 { fraction } else { -fraction }
+}
+
+fn check_subnormal_sign(x: f64, units: i64) {
+    let w = work();
+    let threshold = tier_p_threshold(&calibrated(&w, x), &w);
+    assert_eq!(threshold.is_err(), units < 0);
+    if let Ok(value) = threshold {
+        assert_eq!(value.to_bits(), x.to_bits());
+    }
+    let (c, e) = with_bound(x);
+    let bound = one(c, 1., 2., e);
+    // The witnessed error is one, greater than every subnormal radius.
+    assert_eq!(
+        bound[1].view().reason(),
+        if units < 0 {
+            "BoundInapplicable(hypothesis)"
+        } else {
+            "BoundExceeded"
+        }
+    );
     let w = scan();
     let mut c = continuous(vec![Check::EmpiricalScreen {
         calibration: calibrated(&w, 0.),
@@ -952,7 +964,7 @@ fn subnormal_results() -> [bool; 5] {
     e.tier_p_attested = Some(true);
     e.magnitude = Some(Magnitudes {
         n: 1,
-        values: vec![-tiny],
+        values: vec![x],
         in_scope: true,
     });
     let y = Observation::native(
@@ -971,55 +983,45 @@ fn subnormal_results() -> [bool; 5] {
         },
     )
     .unwrap();
-    [
-        reversed,
-        negative,
-        distinct,
-        radius,
-        g[0].view().reason() == "NoCalibratedPolicyForScope",
-    ]
+    // Here the error is zero, so every nonnegative magnitude suffices.
+    assert_eq!(
+        g[0].view().reason(),
+        if units < 0 {
+            "NoCalibratedPolicyForScope"
+        } else {
+            "Validated"
+        }
+    );
 }
 
 #[test]
-fn subnormal_checks_survive_flush_mode_changes() {
-    assert_eq!(subnormal_results(), [true; 5]);
-    #[cfg(all(target_arch = "aarch64", not(target_os = "windows")))]
-    {
-        // Only the test thread's FPCR is touched. Save the full register and
-        // restore it before making assertions, including on unwinding.
-        fn read() -> u64 {
-            let value: u64;
-            // SAFETY: reads only the current thread's FP control register.
-            unsafe {
-                std::arch::asm!("mrs {}, fpcr",out(reg) value,options(nostack));
-            }
-            value
-        }
-        fn set(value: u64) {
-            // SAFETY: the value is the saved FPCR with only FZ toggled.
-            unsafe {
-                std::arch::asm!("msr fpcr, {}", "isb",in(reg) value,options(nostack));
-            }
-        }
-        struct Restore(u64);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                set(self.0);
-            }
-        }
-        let saved = Restore(read());
-        const FZ: u64 = 1 << 24;
-        let results = [0, FZ, 0].map(|bit| {
-            set((saved.0 & !FZ) | bit);
-            (read() & FZ, subnormal_results())
-        });
-        drop(saved);
-        assert_eq!(results, [(0, [true; 5]), (FZ, [true; 5]), (0, [true; 5])]);
-    }
-    #[cfg(any(not(target_arch = "aarch64"), target_os = "windows"))]
+fn subnormal_checks_match_signed_fraction_bits_in_current_mode() {
     eprintln!(
-        "FPCR switching not checked on this target. Native subnormal cases ran in the current mode."
+        "FPCR switching not checked in the repository: it needs an unsafe register wrapper that only mf-os may hold, and mf-check may not depend on mf-os"
     );
+    const SIGN: u64 = 1 << 63;
+    const MAX: u64 = (1 << 52) - 1;
+    let words = [0, SIGN, 1, SIGN | 1, 2, SIGN | 2, MAX, SIGN | MAX];
+    for a in words {
+        let x = f64::from_bits(a);
+        let left = subnormal_units(a);
+        check_subnormal_sign(x, left);
+        for b in words {
+            let y = f64::from_bits(b);
+            let right = subnormal_units(b);
+            let mut w = work();
+            w.population
+                .insert("sigma".into(), Population::Bounds(vec![x, y]));
+            assert_eq!(
+                tier_p_threshold(&calibrated(&w, 1.), &w).is_err(),
+                left > right
+            );
+            w.population.insert("sigma".into(), Population::Number(x));
+            let record = calibrated(&w, 1.);
+            w.population.insert("sigma".into(), Population::Number(y));
+            assert_eq!(tier_p_threshold(&record, &w).is_err(), left != right);
+        }
+    }
 }
 
 #[test]
