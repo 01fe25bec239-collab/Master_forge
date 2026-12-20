@@ -115,7 +115,11 @@ fn check_data(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn upgrade(db: &mut Connection, path: &Path, domain: i64, quota: i64) -> Result<()> {
+pub(super) fn upgrade(
+    db: &mut Connection,
+    path: &Path,
+    quotas: &std::collections::BTreeMap<DomainId, Bytes>,
+) -> Result<()> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql)?;
@@ -141,12 +145,29 @@ pub(super) fn upgrade(db: &mut Connection, path: &Path, domain: i64, quota: i64)
     cut("migration begin");
     for (i, script) in STEPS.iter().enumerate().skip(version) {
         if i == 3 {
-            commit::write(
-                &tx,
-                "legacy quota",
-                "UPDATE domain SET quota_bytes=? WHERE id=? AND quota_bytes IS NULL",
-                [quota, domain],
-            )?;
+            let needs = tx
+                .prepare("SELECT id FROM domain WHERE quota_bytes IS NULL ORDER BY id")
+                .map_err(sql)?
+                .query_map([], |r| {
+                    r.get::<_, i64>(0).map(|v| DomainId::from_raw(v as u64))
+                })
+                .map_err(sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql)?;
+            let required = needs.iter().map(|id| id.raw()).collect::<Vec<_>>();
+            let values = needs.iter().map(|id| {
+                quotas.get(id).and_then(|q|i64::try_from(q.get()).ok())
+                    .ok_or_else(||error(42,format!("Legacy domains {required:?} require explicit quotas. Supply a valid quota for domain {}.",id.raw())))
+            }).collect::<Result<Vec<_>>>()?;
+            cut("before legacy quota");
+            for (id, quota) in needs.into_iter().zip(values) {
+                tx.execute(
+                    "UPDATE domain SET quota_bytes=? WHERE id=? AND quota_bytes IS NULL",
+                    [quota, id.raw() as i64],
+                )
+                .map_err(sql)?;
+            }
+            cut("after legacy quota");
             for statement in definitions(script) {
                 rebuild(&tx, &statement)?;
             }

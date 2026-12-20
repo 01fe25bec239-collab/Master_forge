@@ -166,6 +166,12 @@ impl Store {
         if change.license_id.trim().is_empty() {
             return Err(error(27, "Artifact license missing. Supply a license ID."));
         }
+        if (change.revision_type == RevisionType::Architecture) != change.air.is_some() {
+            return Err(error(
+                25,
+                "Supply an AIR identity exactly for architecture revisions.",
+            ));
+        }
         let domain = self.domain();
         let request = change.request.raw().to_le_bytes();
         let body = change.body.id();
@@ -200,6 +206,26 @@ impl Store {
         let tx = self.db.transaction().map_err(sql)?;
         cut("after begin");
         let key = project(&tx, domain, id)?;
+        // The first registration fixes both presence and value, including
+        // registrations made by pins and dependencies in other projects.
+        let registered = tx
+            .query_row(
+                "SELECT s.semantic_root FROM object o LEFT JOIN air_identity s
+             ON s.domain=o.domain AND s.digest=o.digest
+             AND s.profile='ordered' AND s.schema_version='air-se/2'
+             WHERE o.domain=? AND o.digest=?",
+                params![domain, body.as_bytes()],
+                |r| r.get::<_, Option<[u8; 32]>>(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        if registered.is_some_and(|root| root != change.air.map(|air| *air.ordered_root.as_bytes()))
+        {
+            return Err(error(
+                25,
+                "The AIR identity differs from the registered body. Check the original identity.",
+            ));
+        }
         let replay = tx
             .query_row(
                 "SELECT r.revision,e.payload,v.type,a.license_id
@@ -261,16 +287,13 @@ impl Store {
                 ));
             }
         }
-        if let Some(air) = change.air {
-            let n = write(&tx, "air_identity","INSERT INTO air_identity VALUES(?,?,'ordered','air-se/2',?)
-                ON CONFLICT DO UPDATE SET semantic_root=excluded.semantic_root WHERE semantic_root=excluded.semantic_root",
-                params![domain,body.as_bytes(),air.ordered_root.as_bytes()])?;
-            if n != 1 {
-                return Err(error(
-                    25,
-                    "The semantic root disagrees. Check the AIR identity.",
-                ));
-            }
+        if let (None, Some(air)) = (registered, change.air) {
+            write(
+                &tx,
+                "air_identity",
+                "INSERT INTO air_identity VALUES(?,?,'ordered','air-se/2',?)",
+                params![domain, body.as_bytes(), air.ordered_root.as_bytes()],
+            )?;
         }
         write(
             &tx,

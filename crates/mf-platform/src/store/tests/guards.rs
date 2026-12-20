@@ -137,3 +137,74 @@ fn two_writers_at_barrier() {
     assert_eq!(results, [0, 6006]);
     assert_one(&open(&root));
 }
+
+fn truncate(db: &rusqlite::Connection) -> (i32, i32, i32) {
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .unwrap()
+}
+
+#[test]
+fn reopen_reaps_before_quota_write() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let now = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+    let control = now.clone();
+    store.clock = std::sync::Arc::new(move || *control.lock().unwrap());
+    let untouched = store.snapshot().unwrap();
+    drop(store);
+    *now.lock().unwrap() += Duration::from_secs(3);
+    for quota in [5000, 6000] {
+        let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(quota)).unwrap();
+        let writer = Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap();
+        writer.db.busy_timeout(Duration::ZERO).unwrap();
+        assert_eq!(truncate(&writer.db), (0, 0, 0));
+    }
+    drop(untouched);
+}
+
+#[test]
+fn idle_reader_releases_for_other_process() {
+    require_local_store!();
+    if std::env::var_os("MF_CHECKPOINT_CHILD").is_some() {
+        let root = std::env::current_dir().unwrap();
+        assert_eq!(
+            root.parent().unwrap(),
+            fs::canonicalize(std::env::temp_dir()).unwrap()
+        );
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("store-")
+        );
+        let mut writer = Store::open(&root, Grant::fixed(DOMAIN), config()).unwrap();
+        writer.create_project(PROJECT).unwrap();
+        writer.db.busy_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(truncate(&writer.db), (0, 0, 0));
+        return;
+    }
+    let root = Fixture::new();
+    let cfg = Config::new(Some(0.5), Bytes::new(64), Bytes::new(4096)).unwrap();
+    let mut store = Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap();
+    let untouched = store.snapshot().unwrap();
+    store.create_project(ProjectId::from_raw(2)).unwrap();
+    store.db.busy_timeout(Duration::ZERO).unwrap();
+    assert_eq!(truncate(&store.db).0, 1);
+    drop(store);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::tests::guards::idle_reader_releases_for_other_process",
+            "--nocapture",
+        ])
+        .current_dir(&root.0)
+        .env("MF_CHECKPOINT_CHILD", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    drop(untouched);
+}

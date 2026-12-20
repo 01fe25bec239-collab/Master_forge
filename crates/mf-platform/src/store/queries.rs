@@ -78,7 +78,7 @@ impl Snapshot {
                  JOIN artifact a ON a.project=r.project AND a.id=r.body
                  JOIN object o ON o.domain=a.domain AND o.digest=a.digest
                  LEFT JOIN air_identity s ON s.domain=o.domain AND s.digest=o.digest
-                   AND r.type='architecture' AND s.profile='ordered' AND s.schema_version='air-se/2'
+                   AND s.profile='ordered' AND s.schema_version='air-se/2'
                  WHERE r.project=? AND r.id=?",
                     params![key, number(revision)?],
                     |r| {
