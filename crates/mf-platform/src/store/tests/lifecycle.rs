@@ -1,10 +1,13 @@
+mod faults;
 use super::*;
+use faults::Fault;
 use mf_types::segment::{
     SealRequest,
     SegmentError::{Damaged, DigestMismatch, Released, Unavailable},
     SegmentHandle, SegmentStore,
     examples::*,
 };
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,8 +26,14 @@ enum Op {
     Advance,
     Remove,
     Corrupt,
-    FailSync,
-    FailCatalog,
+    Fail(Fault),
+    FailRollback(Fault),
+    FailPinSync,
+    FailCommitSync,
+    FailDependencySync,
+    FailPutStage,
+    FailPutBucket,
+    FailPutCleanup,
     WrongId,
     TooLarge,
     Conflict(usize),
@@ -32,35 +41,50 @@ enum Op {
 
 fn sequence(mut seed: u64) -> Vec<Op> {
     use Op::*;
-    (0..64)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let slot = (seed as usize >> 8) % 4;
-            match seed % 24 {
-                0..=2 => Put,
-                3 => Pin,
-                4 => Unpin,
-                5 | 6 => Collect,
-                7 => Reopen,
-                8..=10 => Seal(slot),
-                11 | 12 => Release(slot),
-                13 => Commit(true),
-                14 => Commit(false),
-                15 => Stale,
-                16 => Reader,
-                17 => Advance,
-                18 => Remove,
-                19 => Corrupt,
-                20 => FailSync,
-                21 => FailCatalog,
-                22 => WrongId,
-                _ if seed & 256 == 0 => TooLarge,
-                _ => Conflict(slot),
-            }
-        })
-        .collect()
+    // Exercise publication before random damage can mask a planned error.
+    // Keep the original histories starting from an empty catalog.
+    let mut ops = Vec::new();
+    if matches!(seed, 17..=19) {
+        match seed {
+            17 => ops.extend(faults::AFTER_RENAME.iter().copied().map(FailRollback)),
+            18 => ops.extend([Put, FailPinSync, FailCommitSync, FailDependencySync]),
+            _ => ops.push(Seal(0)),
+        }
+        ops.push(FailPutCleanup);
+        ops.extend(faults::all().map(Fail));
+        if seed == 17 {
+            ops.extend([FailPutStage, FailPutBucket, Reopen, FailPutBucket, Collect]);
+        }
+        ops.push(Reopen);
+    }
+    ops.extend((0..64).map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let slot = (seed as usize >> 8) % 4;
+        match seed % 24 {
+            0..=2 => Put,
+            3 => Pin,
+            4 => Unpin,
+            5 | 6 => Collect,
+            7 => Reopen,
+            8..=10 => Seal(slot),
+            11 | 12 => Release(slot),
+            13 => Commit(true),
+            14 => Commit(false),
+            15 => Stale,
+            16 => Reader,
+            17 => Advance,
+            18 => Remove,
+            19 => Corrupt,
+            20 => Fail(Fault::Bucket),
+            21 => Fail(Fault::ReadOnly),
+            22 => WrongId,
+            _ if seed & 256 == 0 => TooLarge,
+            _ => Conflict(slot),
+        }
+    }));
+    ops
 }
 
 fn object() -> VerifiedObject {
@@ -79,7 +103,7 @@ const AIR: AirIdentity = AirIdentity {
 };
 
 // One content ID shared by direct pins, revisions and independent seal requests.
-// Only successful operations change the model. Damage is an external input.
+// Model catalog changes separately from external damage and unregistered files.
 #[derive(Default)]
 struct Model {
     bytes: Option<&'static [u8]>,
@@ -105,7 +129,7 @@ impl Model {
         self.registered = true;
         self.identity.get_or_insert(air);
     }
-    fn check(&self, store: &mut Store, now: Instant) {
+    fn check(&self, store: &mut Store, now: Instant, coverage: &mut Coverage) {
         let path = store.files.path(segment_id());
         let bytes = match fs::read(path) {
             Ok(b) => Some(b),
@@ -177,6 +201,7 @@ impl Model {
             let head = view.head(PROJECT);
             if now.duration_since(*start) > Duration::from_secs(2) {
                 assert_eq!(head.unwrap_err().code.get(), 6012);
+                coverage.hit("expired reader check");
             } else {
                 assert_eq!(head.unwrap().generation, *generation);
             }
@@ -210,7 +235,75 @@ fn rows(store: &Store) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
         .collect()
 }
 
+// Only observed outcomes count. Ineligible operations and attempts refused
+// before reaching their target must not satisfy the coverage requirements.
+#[derive(Default)]
+struct Coverage {
+    hits: BTreeMap<&'static str, usize>,
+    faults: BTreeMap<(Fault, faults::Publication), usize>,
+}
+
+impl Coverage {
+    fn hit(&mut self, kind: &'static str) {
+        *self.hits.entry(kind).or_default() += 1;
+    }
+
+    fn verify(&self) {
+        eprintln!("lifecycle outcomes {:?}", self.hits);
+        for kind in [
+            "put",
+            "pin",
+            "unpin",
+            "collect",
+            "reopen",
+            "seal",
+            "replay",
+            "release",
+            "architecture",
+            "report",
+            "pin after AIR",
+            "seal after AIR",
+            "reader",
+            "advance",
+            "expired reader check",
+            "remove",
+            "corrupt",
+            "missing head",
+            "stale head",
+            "released request",
+            "damaged seal",
+            "repeat release",
+            "identity conflict",
+            "missing body",
+            "damaged body",
+            "damaged put",
+            "missing pin body",
+            "damaged pin body",
+            "pin sync",
+            "commit sync",
+            "dependency sync",
+            "put stage",
+            "put bucket",
+            "reused put bucket",
+            "put cleanup",
+            "wrong digest",
+            "too large",
+            "conflict",
+        ] {
+            assert!(
+                self.hits.get(kind).is_some_and(|&n| n > 0),
+                "no observed {kind} transition"
+            );
+        }
+        self.verify_faults();
+    }
+}
+
 fn run(ops: &[Op]) {
+    exercise(ops, &mut Coverage::default());
+}
+
+fn exercise(ops: &[Op], coverage: &mut Coverage) {
     use Op::*;
     let root = Fixture::new();
     let mut store = seeded(&root);
@@ -235,9 +328,11 @@ fn run(ops: &[Op]) {
                 let result = store.put(obj.spec, SEGMENT, obj.spec.length);
                 if model.bytes == Some(DAMAGED) {
                     assert_eq!(result.unwrap_err().code.get(), 6004);
+                    coverage.hit("damaged put");
                     refused = true;
                 } else {
                     assert_eq!(result.unwrap(), obj);
+                    coverage.hit("put");
                     model.bytes = Some(SEGMENT);
                 }
             }
@@ -246,9 +341,19 @@ fn run(ops: &[Op]) {
                     let result = store.pin(obj);
                     if good {
                         model.pin = Some(result.unwrap());
+                        coverage.hit("pin");
+                        if model.identity.flatten().is_some() {
+                            coverage.hit("pin after AIR");
+                        }
                         model.register(None);
                     } else {
-                        assert!(result.is_err());
+                        if model.bytes.is_some() {
+                            assert_eq!(result.unwrap_err().code.get(), 6004);
+                            coverage.hit("damaged pin body");
+                        } else {
+                            assert_eq!(result.unwrap_err().code.get(), 6005);
+                            coverage.hit("missing pin body");
+                        }
                         refused = true;
                     }
                 }
@@ -256,12 +361,14 @@ fn run(ops: &[Op]) {
             Unpin => {
                 if let Some(pin) = model.pin.take() {
                     store.release(pin).unwrap();
+                    coverage.hit("unpin");
                 }
             }
             Collect => {
                 let collect = model.pins() == 0 && model.generation == 0 && model.bytes.is_some();
                 assert_eq!(store.gc(step as u64).unwrap(), u64::from(collect));
                 if collect {
+                    coverage.hit("collect");
                     model.bytes = None;
                     model.registered = false;
                 }
@@ -269,6 +376,7 @@ fn run(ops: &[Op]) {
             Reopen => {
                 drop(store);
                 store = open(&root);
+                coverage.hit("reopen");
                 store.clock = now.clone();
             }
             Seal(slot) => {
@@ -276,12 +384,15 @@ fn run(ops: &[Op]) {
                 let prior = model.requests[slot];
                 if matches!(prior, Some((_, true))) {
                     assert_eq!(result, Err(Released));
+                    coverage.hit("released request");
                     refused = true;
                 } else if model.bytes == Some(DAMAGED) || (model.registered && !good) {
                     assert_eq!(result, Err(Damaged { id: segment_id() }));
+                    coverage.hit("damaged seal");
                     refused = true;
                 } else if let Some((handle, _)) = prior {
                     assert_eq!(result, Ok(handle));
+                    coverage.hit("replay");
                 } else {
                     let handle = result.unwrap();
                     assert_eq!(handle.id(), segment_id());
@@ -293,6 +404,10 @@ fn run(ops: &[Op]) {
                             .all(|(old, _)| *old != handle)
                     );
                     model.requests[slot] = Some((handle, false));
+                    coverage.hit("seal");
+                    if model.identity.flatten().is_some() {
+                        coverage.hit("seal after AIR");
+                    }
                     model.bytes = Some(SEGMENT);
                     model.register(None);
                 }
@@ -302,10 +417,12 @@ fn run(ops: &[Op]) {
                     let result = SegmentStore::release(&mut store, *handle);
                     if *released {
                         assert_eq!(result, Err(Released));
+                        coverage.hit("repeat release");
                         refused = true;
                     } else {
                         result.unwrap();
                         *released = true;
+                        coverage.hit("release");
                     }
                 }
             }
@@ -331,53 +448,129 @@ fn run(ops: &[Op]) {
                     _ => Some(expected),
                 };
                 let result = store.commit(PROJECT, prior, req);
-                if matches!(op, Stale) || !good || model.identity.is_some_and(|first| first != air)
-                {
-                    assert!(
-                        result.is_err(),
-                        "accepted {op:?} after {:?}",
-                        model.identity
-                    );
+                let failure = if prior.is_none() {
+                    Some((6021, "missing head"))
+                } else if model.bytes.is_none() {
+                    Some((6005, "missing body"))
+                } else if !good {
+                    Some((6004, "damaged body"))
+                } else if model.identity.is_some_and(|first| first != air) {
+                    Some((6025, "identity conflict"))
+                } else if matches!(op, Stale) {
+                    Some((6023, "stale head"))
+                } else {
+                    None
+                };
+                if let Some((code, reason)) = failure {
+                    assert_eq!(result.unwrap_err().code.get(), code, "{op:?}");
+                    coverage.hit(reason);
                     refused = true;
                 } else {
                     model.generation += 1;
                     assert_eq!(result.unwrap().generation, model.generation);
                     model.register(air);
+                    coverage.hit(if air.is_some() {
+                        "architecture"
+                    } else {
+                        "report"
+                    });
                 }
             }
-            Reader => model
-                .readers
-                .push((store.snapshot().unwrap(), now(), model.generation)),
-            Advance => *clock.lock().unwrap() += Duration::from_secs(2),
+            Reader => {
+                model
+                    .readers
+                    .push((store.snapshot().unwrap(), now(), model.generation));
+                coverage.hit("reader");
+            }
+            Advance => {
+                *clock.lock().unwrap() += Duration::from_secs(2);
+                coverage.hit("advance");
+            }
             Remove => {
                 if model.bytes.take().is_some() {
                     fs::remove_file(&path).unwrap();
+                    coverage.hit("remove");
                 }
             }
             Corrupt => {
                 if model.bytes.is_some() {
                     fs::write(&path, DAMAGED).unwrap();
+                    if good {
+                        coverage.hit("corrupt");
+                    }
                     model.bytes = Some(DAMAGED);
                 }
             }
-            FailSync | FailCatalog => {
-                let damaged = model.bytes == Some(DAMAGED) || (model.registered && !good);
-                if matches!(op, FailSync) {
-                    publication::fail_sync(path.parent().unwrap());
-                }
-                if matches!(op, FailCatalog) {
-                    store.db.execute_batch("PRAGMA query_only=ON").unwrap();
-                }
-                let result = store.seal(request(4));
-                if matches!(op, FailSync) {
-                    assert_eq!(publication::clear_fault(), damaged);
-                }
-                store.db.execute_batch("PRAGMA query_only=OFF").unwrap();
-                if damaged {
-                    assert_eq!(result, Err(Damaged { id: segment_id() }));
+            Fail(fault) | FailRollback(fault) => {
+                fault.exercise(
+                    &mut store,
+                    &model,
+                    request(4),
+                    matches!(op, FailRollback(_)),
+                    coverage,
+                );
+                refused = true;
+            }
+            FailPutStage | FailPutBucket => {
+                let stage = matches!(op, FailPutStage);
+                publication::fail_sync(if stage {
+                    Path::new("pending")
                 } else {
-                    assert!(matches!(result, Err(Unavailable(_))));
+                    path.parent().unwrap()
+                });
+                let result = store.put(obj.spec, SEGMENT, obj.spec.length);
+                assert_eq!(result.unwrap_err().code.get(), 6001);
+                assert!(!publication::clear_fault());
+                if stage {
+                    coverage.hit("put stage");
+                } else {
+                    // A direct put leaves renamed bytes for reuse or collection.
+                    model.bytes = Some(SEGMENT);
+                    coverage.hit(if good {
+                        "reused put bucket"
+                    } else {
+                        "put bucket"
+                    });
                 }
+                refused = true;
+            }
+            FailPutCleanup => {
+                publication::reset_events();
+                publication::fail_sync(Path::new("current upload"));
+                let result = store.put(obj.spec, DAMAGED, obj.spec.length);
+                assert_eq!(result.unwrap_err().code.get(), 6004);
+                assert!(!publication::clear_fault());
+                publication::assert_incoming_after_fault(&root.0.join("domains/1/incoming"));
+                coverage.hit("put cleanup");
+                refused = true;
+            }
+            FailPinSync | FailCommitSync | FailDependencySync => {
+                let dependency = matches!(op, FailDependencySync);
+                publication::fail_nth_sync(path.parent().unwrap(), 1 + usize::from(dependency));
+                let (error, kind) = if matches!(op, FailPinSync) {
+                    (store.pin(obj).unwrap_err(), "pin sync")
+                } else {
+                    let req = Change {
+                        dependencies: if dependency {
+                            std::slice::from_ref(&obj)
+                        } else {
+                            &[]
+                        },
+                        ..change(obj, step as u128 + 1)
+                    };
+                    let error = store.commit(PROJECT, Some(Head::EMPTY), req).unwrap_err();
+                    (
+                        error,
+                        if dependency {
+                            "dependency sync"
+                        } else {
+                            "commit sync"
+                        },
+                    )
+                };
+                assert_eq!(error.code.get(), 6001);
+                assert!(!publication::clear_fault());
+                coverage.hit(kind);
                 refused = true;
             }
             WrongId => {
@@ -392,6 +585,7 @@ fn run(ops: &[Op]) {
                         actual
                     })
                 );
+                coverage.hit("wrong digest");
                 refused = true;
             }
             TooLarge => {
@@ -405,6 +599,7 @@ fn run(ops: &[Op]) {
                         size: Bytes::new(65)
                     })
                 );
+                coverage.hit("too large");
                 refused = true;
             }
             Conflict(slot) => {
@@ -423,6 +618,9 @@ fn run(ops: &[Op]) {
                             }
                         })
                     );
+                    if !released {
+                        coverage.hit("conflict");
+                    }
                     refused = true;
                 }
             }
@@ -430,7 +628,7 @@ fn run(ops: &[Op]) {
         if refused {
             assert_eq!(rows(&store), before, "{op:?}");
         }
-        model.check(&mut store, now());
+        model.check(&mut store, now(), coverage);
         assert_eq!(
             fs::read_dir(root.0.join("domains/1/incoming"))
                 .unwrap()
@@ -444,18 +642,31 @@ fn run(ops: &[Op]) {
 fn lifecycle_sequences() {
     require_local_store!();
     let start = Instant::now();
-    for seed in 1..=16 {
+    let mut coverage = Coverage::default();
+    // Seeds that register architecture before the first ordinary pin
+    // exercise both ways of pinning a body with a non-null identity.
+    let seeds = (1..=19).chain([36, 39, 59, 156]);
+    let mut steps = 0;
+    let mut count = 0;
+    for seed in seeds {
         eprintln!("lifecycle seed {seed}");
-        run(&sequence(seed));
+        let ops = sequence(seed);
+        steps += ops.len();
+        count += 1;
+        exercise(&ops, &mut coverage);
     }
-    eprintln!("16 lifecycle seeds x 64 steps in {:?}", start.elapsed());
+    coverage.verify();
+    eprintln!(
+        "{count} lifecycle seeds, {steps} steps in {:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
 fn missing_segment_rejected_before_sync() {
     require_local_store!();
     use Op::*;
-    run(&[Seal(3), Remove, FailSync]);
+    run(&[Seal(3), Remove, Fail(Fault::Bucket)]);
 }
 
 #[test]
@@ -553,4 +764,18 @@ fn v4_decisions_survive_upgrade_and_collection() {
         );
         store.commit(PROJECT, Some(head), right).unwrap();
     }
+}
+
+#[test]
+fn pin_preserves_architecture_identity() {
+    require_local_store!();
+    use Op::*;
+    run(&[Put, Commit(true), Pin]);
+}
+
+#[test]
+fn seal_preserves_architecture_identity() {
+    require_local_store!();
+    use Op::*;
+    run(&[Put, Commit(true), Seal(0)]);
 }

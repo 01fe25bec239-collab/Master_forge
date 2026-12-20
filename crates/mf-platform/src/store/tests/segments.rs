@@ -230,8 +230,10 @@ fn upload_directory_sync_failure() {
     require_local_store!();
     let root = Fixture::new();
     let mut store = open(&root);
+    publication::reset_events();
     publication::fail_sync(Path::new("current upload"));
     assert_sync_failed(&mut store);
+    publication::assert_incoming_after_fault(&root.0.join("domains/1/incoming"));
 }
 
 #[test]
@@ -264,6 +266,7 @@ fn cleanup_preserves_original_failure() {
     require_local_store!();
     let root = Fixture::new();
     let mut store = open(&root);
+    publication::reset_events();
     publication::fail_sync(Path::new("current upload"));
     assert_eq!(
         store
@@ -274,6 +277,7 @@ fn cleanup_preserves_original_failure() {
         6004
     );
     assert!(!publication::clear_fault());
+    publication::assert_incoming_after_fault(&root.0.join("domains/1/incoming"));
     assert_eq!(
         fs::read_dir(root.0.join("domains/1/incoming"))
             .unwrap()

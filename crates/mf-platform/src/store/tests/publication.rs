@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 
 thread_local! {
     static EVENTS: RefCell<Vec<PathBuf>> = const {RefCell::new(Vec::new())};
@@ -101,7 +102,7 @@ fn upload_directories_are_unique() {
 }
 
 thread_local! {
-    static FAIL_SYNC: RefCell<Option<(PathBuf,usize)>> = const { RefCell::new(None) };
+    static FAIL_SYNC: RefCell<VecDeque<(PathBuf,usize)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 pub(super) fn fail_sync(path: &Path) {
@@ -110,7 +111,8 @@ pub(super) fn fail_sync(path: &Path) {
 
 pub(super) fn fail_nth_sync(path: &Path, n: usize) {
     FAIL_SYNC.with_borrow_mut(|target| {
-        assert!(target.replace((path.to_owned(), n)).is_none());
+        assert!(target.is_empty());
+        target.push_back((path.to_owned(), n));
     });
 }
 
@@ -120,7 +122,7 @@ pub(super) fn fail_nth_sync(path: &Path, n: usize) {
 pub(in crate::store) fn sync_target(file: fs::File, path: &Path) -> fs::File {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     FAIL_SYNC.with_borrow_mut(|target| {
-        let Some((p, left)) = target.as_mut() else {
+        let Some((p, left)) = target.front_mut() else {
             return file;
         };
         // The generated UUID is the directory immediately under incoming.
@@ -131,7 +133,8 @@ pub(in crate::store) fn sync_target(file: fs::File, path: &Path) -> fs::File {
             if *left > 0 {
                 return file;
             }
-            target.take();
+            target.pop_front();
+            record(Path::new("injected sync fault"));
             let (socket, _) = UnixStream::pair().unwrap();
             return fs::File::from(OwnedFd::from(socket));
         }
@@ -221,5 +224,53 @@ fn bucket_sync_failure_prevents_registration() {
 }
 
 pub(super) fn clear_fault() -> bool {
-    FAIL_SYNC.with_borrow_mut(|target| target.take().is_some())
+    FAIL_SYNC.with_borrow_mut(|target| !std::mem::take(target).is_empty())
+}
+
+pub(super) fn reset_events() {
+    EVENTS.with_borrow_mut(Vec::clear);
+}
+
+pub(super) fn assert_incoming_after_fault(incoming: &Path) {
+    let incoming = incoming.canonicalize().unwrap();
+    EVENTS.with_borrow(|events| {
+        let failure = events
+            .iter()
+            .position(|e| e == Path::new("injected sync fault"))
+            .unwrap();
+        assert!(
+            events[failure + 1..].contains(&incoming),
+            "missing incoming sync after failed upload cleanup: {events:?}"
+        );
+    });
+}
+
+pub(super) fn then_fail_sync(path: &Path) {
+    FAIL_SYNC.with_borrow_mut(|queue| {
+        assert!(!queue.is_empty());
+        queue.push_back((path.to_owned(), 1));
+    });
+}
+
+pub(super) fn assert_aborted_at(point: &str) {
+    EVENTS.with_borrow(|events| {
+        assert!(
+            events.contains(&PathBuf::from(format!("before {point}"))),
+            "never reached {point}: {events:?}"
+        );
+        assert!(
+            !events.contains(&PathBuf::from(format!("after {point}"))),
+            "passed {point}: {events:?}"
+        );
+    });
+}
+
+pub(super) fn assert_sync_count(path: &Path, expected: usize) {
+    EVENTS.with_borrow(|events| {
+        assert_eq!(
+            events.iter().filter(|e| e.as_path() == path).count(),
+            expected,
+            "sync count for {path:?}: {events:?}"
+        );
+    });
 }
