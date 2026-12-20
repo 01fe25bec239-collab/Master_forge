@@ -94,7 +94,18 @@ fn notices(dir: &Path) -> bool {
 
 // Scan only the product tree. An external component declaration can never
 // reclassify an in-tree source file as a separate program or a user engine.
-fn scan(dir: &Path, template: bool, reasons: &mut Vec<String>) -> std::io::Result<()> {
+fn scan(
+    dir: &Path,
+    inherited: &str,
+    members: &[&Path],
+    reasons: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let role = match dir.file_name().and_then(|n| n.to_str()) {
+        Some("template" | "templates") => "template",
+        Some("outputs" | "output") => "output",
+        Some("vendor" | "third_party" | "third-party") => "library",
+        _ => inherited,
+    };
     for item in fs::read_dir(dir)? {
         let item = item?;
         let path = item.path();
@@ -108,30 +119,27 @@ fn scan(dir: &Path, template: bool, reasons: &mut Vec<String>) -> std::io::Resul
         }
         if item.file_type()?.is_dir() {
             if name != "target" && name != "node_modules" && name != "__pycache__" {
-                scan(
-                    &path,
-                    template || name == "templates" || name == "template",
-                    reasons,
-                )?;
+                scan(&path, role, members, reasons)?;
             }
             continue;
         }
         let mut licences = Vec::new();
         let bytes = fs::read(&path)?;
         let Ok(text) = std::str::from_utf8(&bytes) else {
-            if template {
+            if role != "source" {
                 reasons.push(format!("{}: template licence unavailable", path.display()));
             }
             continue;
         };
         if name == "Cargo.toml" {
-            if let Ok(doc) = toml::from_str::<toml::Table>(text)
-                && let Some(l) = doc
-                    .get("package")
-                    .and_then(|p| p.get("license"))
-                    .and_then(|v| v.as_str())
-            {
-                licences.push(l.to_string());
+            if !members.contains(&path.as_path()) {
+                let licence = toml::from_str::<toml::Table>(text).ok().and_then(|doc| {
+                    doc.get("package")?
+                        .get("license")?
+                        .as_str()
+                        .map(str::to_owned)
+                });
+                licences.push(licence.unwrap_or_default());
             }
         } else if name == "package.json" {
             let licence = serde_json::from_str::<Value>(text)
@@ -141,7 +149,9 @@ fn scan(dir: &Path, template: bool, reasons: &mut Vec<String>) -> std::io::Resul
         }
         for line in text.lines() {
             let line = line.trim_start_matches([' ', '\t', '/', '#', '*', ';', '<', '!', '-']);
-            if let Some(l) = line.strip_prefix("SPDX-License-Identifier:") {
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("SPDX-LICENSE-IDENTIFIER:") {
+                let l = &line["SPDX-LICENSE-IDENTIFIER:".len()..];
                 licences.push(
                     l.trim_end_matches("*/")
                         .trim_end_matches("-->")
@@ -149,18 +159,23 @@ fn scan(dir: &Path, template: bool, reasons: &mut Vec<String>) -> std::io::Resul
                         .to_owned(),
                 );
             }
-            if line
-                .to_ascii_uppercase()
-                .starts_with("GNU GENERAL PUBLIC LICENSE")
+            if [
+                "GNU GENERAL PUBLIC LICENSE",
+                "GNU AFFERO GENERAL PUBLIC LICENSE",
+                "GNU LESSER GENERAL PUBLIC LICENSE",
+                "GNU LIBRARY GENERAL PUBLIC LICENSE",
+            ]
+            .iter()
+            .any(|title| upper.starts_with(title))
             {
                 licences.push("GPL".into());
             }
         }
-        if template && licences.is_empty() {
+        if role != "source" && licences.is_empty() {
             licences.push(String::new());
         }
         for l in licences {
-            if let Err(e) = policy(if template { "template" } else { "source" }, &l, false) {
+            if let Err(e) = policy(role, &l, role == "library" && notices(dir)) {
                 reasons.push(format!("{} ({l}): {e}", path.display()));
             }
         }
@@ -179,12 +194,18 @@ pub fn check(root: &Path, meta: &Value) -> Result<(), Vec<String>> {
             reasons.push(format!("restore the product licence in {file}"));
         }
     }
+    let mut manifests = Vec::new();
     for p in meta["packages"]
         .as_array()
         .filter(|p| !p.is_empty())
         .ok_or_else(|| vec!["missing package inventory".to_string()])?
     {
-        let own = p["source"].is_null();
+        let own = meta["workspace_members"]
+            .as_array()
+            .is_some_and(|ids| ids.contains(&p["id"]));
+        if own && let Some(path) = p["manifest_path"].as_str() {
+            manifests.push(Path::new(path));
+        }
         let role = if own { "source" } else { "library" };
         let notice = !own
             && p["manifest_path"]
@@ -213,7 +234,7 @@ pub fn check(root: &Path, meta: &Value) -> Result<(), Vec<String>> {
     ] {
         let path = root.join(folder);
         if path.exists()
-            && let Err(e) = scan(&path, folder == "templates", &mut reasons)
+            && let Err(e) = scan(&path, "source", &manifests, &mut reasons)
         {
             reasons.push(format!("cannot inspect {folder}: {e}"));
         }
@@ -264,4 +285,67 @@ mod tests {
             assert!(!inventory(&record).is_empty());
         }
     }
+}
+
+#[test]
+fn filesystem_notices() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("notice-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let mut failed = vec![];
+    for (dir, file, body, ok) in [
+        ("sdk", "LICENSE", "GNU AFFERO GENERAL PUBLIC LICENSE", false),
+        ("sdk", "LICENSE", "GNU LESSER GENERAL PUBLIC LICENSE", false),
+        (
+            "sdk",
+            "LICENSE",
+            "GNU LIBRARY GENERAL PUBLIC LICENSE",
+            false,
+        ),
+        (
+            "sdk",
+            "file.rs",
+            "// spdx-license-identifier: GPL-3.0-only",
+            false,
+        ),
+        ("sdk", "Cargo.toml", "[package]\nname='unclassified'", false),
+        (
+            "sdk",
+            "Cargo.toml",
+            "[package]\nlicense.workspace=true",
+            false,
+        ),
+        (
+            "outputs",
+            "example.rs",
+            "// SPDX-License-Identifier: MIT-0",
+            true,
+        ),
+        (
+            "outputs",
+            "example.rs",
+            "// SPDX-License-Identifier: 0BSD",
+            true,
+        ),
+        (
+            "outputs",
+            "example.rs",
+            "// SPDX-License-Identifier: GPL-3.0-only",
+            false,
+        ),
+        ("outputs", "example.rs", "// unclassified", false),
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        let path = root.join(dir).join(file);
+        fs::write(&path, body).unwrap();
+        let mut errors = vec![];
+        scan(&root, "source", &[], &mut errors).unwrap();
+        if errors.is_empty() != ok {
+            failed.push(body);
+        }
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
 }

@@ -113,13 +113,13 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
             .unwrap_or(id)
             .to_string()
     };
-    let members: BTreeSet<String> = meta["workspace_members"]
+    let member_ids: BTreeSet<&str> = meta["workspace_members"]
         .as_array()
         .unwrap_or(&empty)
         .iter()
         .filter_map(Value::as_str)
-        .map(name_of)
         .collect();
+    let members: BTreeSet<_> = member_ids.iter().map(|id| name_of(id)).collect();
 
     // Every member belongs to exactly one row, and every named member exists.
     let mut row_of: BTreeMap<&str, &Row> = BTreeMap::new();
@@ -144,11 +144,18 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         }
     }
 
+    let member_row = |id: &str| {
+        if !member_ids.contains(id) {
+            return None;
+        }
+        row_of.get(name_of(id).as_str()).copied()
+    };
+
     // Cargo filters resolved nodes by platform, but preserves declarations for
     // inactive targets. Check both, using package identity even for aliases.
     for p in packages {
         let name = p["name"].as_str().unwrap_or_default();
-        let member = row_of.get(name);
+        let member = member_row(p["id"].as_str().unwrap_or_default());
         for target in p["targets"].as_array().unwrap_or(&empty) {
             for kind in target["kind"].as_array().unwrap_or(&empty) {
                 let group = match kind.as_str() {
@@ -193,7 +200,7 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
                 .get("features")
                 .and_then(|v| v.get(&key))
                 .and_then(|a| a.as_array());
-            if !members.contains(&from)
+            if !member_ids.contains(id)
                 && !table.build.is_empty()
                 && (allowed.is_none()
                     || p["source"] != "registry+https://github.com/rust-lang/crates.io-index")
@@ -225,7 +232,7 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
             }
         }
 
-        let Some(row) = row_of.get(from.as_str()) else {
+        let Some(row) = member_row(id) else {
             continue;
         };
         for dep in node["deps"].as_array().unwrap_or(&empty) {
@@ -237,7 +244,7 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
                 .map(|k| k["kind"].as_str().unwrap_or("normal").to_string())
                 .collect();
             let kinds = kinds.join("+");
-            if members.contains(&to) {
+            if member_ids.contains(dep["pkg"].as_str().unwrap_or_default()) {
                 if !row.allowed.contains(&to) {
                     reasons.push(format!(
                         "{from} depends on {to} ({kinds}); row {} of the table does not allow it",
@@ -259,7 +266,7 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         .collect();
     for (start, node) in &by_node {
         let owner = name_of(start);
-        let Some(row) = row_of.get(owner.as_str()) else {
+        let Some(row) = member_row(start) else {
             continue;
         };
         let mut stack = vec![*node];
@@ -272,7 +279,7 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
                 }
                 let name = name_of(id);
                 if *start != next["id"].as_str().unwrap_or_default()
-                    && members.contains(&name)
+                    && member_ids.contains(id)
                     && name != owner
                     && !row.allowed.contains(&name)
                     && !(name == "forge-decision" && row.allowed.contains("mf-check"))
@@ -428,6 +435,36 @@ refused_words = ["GPL"]
 
     fn table() -> Table {
         Table::parse(TABLE).unwrap()
+    }
+
+    #[test]
+    fn otherwise_allowed_build_is_rejected() {
+        let mut m = meta(vec![], vec![dep("ok-crate", Some("build"))], vec![]);
+        m["packages"][0]["dependencies"] = json!([{"name":"ok-crate","kind":"build"}]);
+        let reasons = check_graph(&m, &table());
+        assert_eq!(
+            reasons,
+            ["a declares forbidden build dependency ok-crate as ok-crate for all"]
+        );
+    }
+
+    #[test]
+    fn outside_namesake_is_not_a_workspace_member() {
+        let mut m = meta(vec![], vec![], vec![dep("a", None)]);
+        m["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"a","id":"external-id","license":"MIT"}));
+        m["resolve"]["nodes"][1]["deps"][0]["pkg"] = json!("external-id");
+        m["resolve"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"external-id","deps":[]}));
+        assert!(
+            check_graph(&m, &table())
+                .iter()
+                .any(|r| r.contains("outside crate a"))
+        );
     }
 
     #[test]

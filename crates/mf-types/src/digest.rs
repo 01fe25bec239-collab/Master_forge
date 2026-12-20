@@ -67,7 +67,7 @@ macro_rules! kind {
 }
 
 kind!(
-    /// air-se/2 semantic digest: the ordered root or its NaN-canonical view.
+    /// air-se/2 ordered root. Matching views use a distinct kind.
     Sem,
     "sem"
 );
@@ -81,6 +81,13 @@ kind!(
     Object,
     "object"
 );
+
+kind!(
+    /// Candidate matching only. This kind has no external identity codec.
+    NanView,
+    "nan-view"
+);
+pub type NanViewDigest = Digest<NanView>;
 
 /// air-se/2 semantic digest.
 pub type SemDigest = Digest<Sem>;

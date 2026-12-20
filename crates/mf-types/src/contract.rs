@@ -68,7 +68,6 @@ impl fmt::Display for Reason {
 impl std::error::Error for Reason {}
 
 /// Use only for the ordered root. A matching-only NaN view has no external codec.
-/// Callers computing both must keep the origins distinct before erasing them to bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrderedRoot(pub SemDigest);
 

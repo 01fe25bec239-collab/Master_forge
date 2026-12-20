@@ -66,6 +66,12 @@ members = ["mf-daemon"]
 allowed = ["mf-types", "mf-wire", "mf-air", "mf-check", "mf-platform"]
 external = []
 
+# Restricted subdivision of the daemon row, present when the compiler lands.
+[row.compiler]
+module = "mf-daemon::compiler"
+path = "crates/mf-daemon/src/compiler"
+allowed = ["mf-types","mf-air"]
+
 [row.mf-client]
 text = "mf-types, mf-wire"
 members = ["mf-client"]

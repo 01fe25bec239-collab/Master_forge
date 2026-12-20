@@ -66,3 +66,13 @@ fn read_only_receipt_layout() {
     raw[0] = 2;
     assert_eq!(Receipt::read(&raw).unwrap_err(), Reason::Version);
 }
+
+#[test]
+fn view_kind_is_distinct() {
+    let view = mf_types::NanViewDigest::from_bytes([1; 32]);
+    assert_eq!(view.as_bytes(), &[1; 32]);
+    assert_ne!(
+        std::any::TypeId::of::<mf_types::NanViewDigest>(),
+        std::any::TypeId::of::<SemDigest>()
+    );
+}

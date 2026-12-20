@@ -140,6 +140,12 @@ impl Codec {
             .copied()
             .collect())
     }
+    /// Check a decoded reply against the original offer before using it.
+    pub fn check_reply(&self, hello: &ClientHello, reply: &[u32]) -> Result<(), Reason> {
+        let available = self.negotiate(hello)?;
+        subset(reply, &available)?;
+        subset(&hello.required, reply)
+    }
     fn validate(&self, frame: &Frame) -> Result<(), Reason> {
         use Message::*;
         let (feature, depth) = match &frame.body {

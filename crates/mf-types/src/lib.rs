@@ -12,7 +12,7 @@ pub mod object;
 pub mod segment;
 pub mod units;
 
-pub use digest::{Digest, MeaningDigest, SemDigest};
+pub use digest::{Digest, MeaningDigest, NanViewDigest, SemDigest};
 pub use dyadic::{Dyadic, DyadicError};
 pub use error::{Area, Diagnostic, ErrorCode};
 pub use id::{BackingId, DomainId, ProjectId, RequestId, RevisionId, RootId};

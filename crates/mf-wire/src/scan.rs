@@ -165,3 +165,20 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn list_budgets_before_decode() {
+    use crate::{ALL, Codec, MAX_BYTES, MAX_DEPTH};
+    let codec = Codec::new(MAX_BYTES, MAX_DEPTH, ALL).unwrap();
+    for payload in [
+        [vec![26, 67, 10, 65], vec![1; 65]].concat(),
+        [vec![26, 130, 1], [8, 1].repeat(65)].concat(),
+        [vec![82, 130, 16], [10, 0].repeat(1025)].concat(),
+    ] {
+        let mut data = vec![8, 1, 18, 16, 1];
+        data.resize(20, 0);
+        data.extend(payload);
+        assert_eq!(check(&data, MAX_DEPTH), Err(Reason::Count));
+        assert_eq!(codec.decode(&data), Err(Reason::Count));
+    }
+}

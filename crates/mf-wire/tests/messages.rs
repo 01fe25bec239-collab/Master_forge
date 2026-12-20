@@ -94,7 +94,31 @@ fn all_messages_round_trip() {
     let mut mismatch = received;
     mismatch[4] = 2;
     assert_eq!(c.decode(&mismatch), Err(Reason::InvalidReceipt));
-    for f in [
+    // Hand-framed from the v1 field numbers. All body lengths fit one byte.
+    let header = [8, 1, 18, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let vectors = [
+        vec![26, 3, 10, 1, 1],
+        vec![34, 3, 10, 1, 1],
+        [
+            &[42, 64, 10, 60, 8, 4, 18, 32][..],
+            &[0x99; 32],
+            &[26, 22, 8, 1, 18, 16, 12],
+            &[0; 15],
+            &[24, 0, 16, 2],
+        ]
+        .concat(),
+        [&[50, 70, 10, 68][..], &record].concat(),
+        vec![58, 6, 8, 2, 16, 3, 24, 5],
+        vec![66, 13, 8, 2, 16, 3, 24, 6, 34, 5, 114, 101, 97, 100, 121],
+        vec![74, 6, 8, 2, 16, 7, 24, 0],
+        [&[82, 36, 10, 32][..], &[0x44; 32], &[16, 6]].concat(),
+        [&[90, 36, 8, 9, 18, 32][..], &[0x44; 32]].concat(),
+        [&[98, 38, 8, 9, 16, 7, 26, 32][..], &[0x44; 32]].concat(),
+        vec![
+            106, 12, 8, 188, 16, 18, 7, 114, 101, 102, 114, 101, 115, 104,
+        ],
+    ];
+    let frames = [
         frame(Message::Negotiate(ClientHello {
             offered: vec![1],
             required: vec![],
@@ -104,12 +128,12 @@ fn all_messages_round_trip() {
         reply,
         frame(Message::Watch {
             project,
-            incarnation: 2,
+            incarnation: 3,
             after_seq: 5,
         }),
         frame(Message::Event {
             project,
-            incarnation: 2,
+            incarnation: 3,
             sequence: 6,
             detail: "ready".into(),
         }),
@@ -135,8 +159,11 @@ fn all_messages_round_trip() {
             code: Reason::StaleHead.code(),
             detail: "refresh".into(),
         }),
-    ] {
-        let bytes = c.encode(f.clone()).unwrap();
+    ];
+    assert_eq!(frames.len(), vectors.len());
+    for (f, vector) in frames.into_iter().zip(vectors) {
+        let bytes = [header.as_slice(), &vector].concat();
+        assert_eq!(c.encode(f.clone()).unwrap(), bytes);
         let decoded = c.decode(&bytes).unwrap();
         assert_eq!(decoded, f);
         assert_eq!(c.encode(decoded).unwrap(), bytes);
@@ -223,4 +250,62 @@ fn reject_wrong_width_digests_and_untyped_or_lossy_values() {
         bad[i] -= 2;
     }
     assert_eq!(c.decode(&bad), Err(Reason::Unit));
+}
+
+#[test]
+fn correlate_features() {
+    let hello = ClientHello {
+        offered: vec![1, 2],
+        required: vec![1],
+    };
+    let c = codec();
+    assert_eq!(c.check_reply(&hello, &[2]), Err(Reason::Required));
+    assert_eq!(c.check_reply(&hello, &[1, 3]), Err(Reason::Required));
+    assert_eq!(c.check_reply(&hello, &[1, 1]), Err(Reason::Duplicate));
+    assert_eq!(c.check_reply(&hello, &[1]), Ok(()));
+}
+
+#[test]
+fn reject_mixed_requests_and_duplicate_body() {
+    let mut wrong = submit();
+    wrong.request = RequestId::from_raw(2);
+    assert_eq!(codec().encode(wrong), Err(Reason::Malformed));
+    let mut mixed = vec![8, 1, 18, 16, 1];
+    mixed.resize(20, 0);
+    mixed.extend([26, 0, 34, 0]);
+    assert_eq!(codec().decode(&mixed), Err(Reason::Duplicate));
+}
+
+#[test]
+fn compatibility_preserves_epoch_and_disconnect_for_the_receiver() {
+    // A stale cursor is conveyed unchanged for the receiver to request a snapshot.
+    let mut bytes = vec![8, 1, 18, 16, 1];
+    bytes.resize(20, 0);
+    let c = codec();
+    let watch = [bytes.as_slice(), &[58, 6, 8, 3, 16, 4, 24, 7]].concat();
+    for _ in 0..2 {
+        assert_eq!(
+            c.decode(&watch),
+            Ok(frame(Message::Watch {
+                project: ProjectId::from_raw(3),
+                incarnation: 4,
+                after_seq: 7
+            }))
+        );
+    }
+    for (code, reason) in [(191u8, Reason::ExpiredCursor), (192, Reason::Disconnected)] {
+        let raw = [bytes.as_slice(), &[106, 5, 8, code, 16, 18, 0]].concat();
+        assert_eq!(
+            c.decode(&raw),
+            Ok(frame(Message::Failure {
+                code: reason.code(),
+                detail: String::new()
+            }))
+        );
+    }
+    for version in [0, 2] {
+        let mut other = watch.clone();
+        other[1] = version;
+        assert_eq!(c.decode(&other), Err(Reason::Version));
+    }
 }
