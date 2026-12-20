@@ -315,12 +315,11 @@ pub fn read_rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
+type RustFiles = Result<Vec<(String, String)>, String>;
+
 /// Checks that the source of each module row names no first-party crate or sibling
 /// module outside its allowed list. Line comments are ignored.
-pub fn check_modules(
-    table: &Table,
-    read: &dyn Fn(&str) -> Result<Vec<(String, String)>, String>,
-) -> Vec<String> {
+pub fn check_modules(table: &Table, read: &dyn Fn(&str) -> RustFiles) -> Vec<String> {
     let mut reasons = Vec::new();
     let mut idents: BTreeSet<String> = table
         .rows

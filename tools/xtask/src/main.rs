@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 //! Build checks of this repository.
 //!
-//! `cargo xtask ci`     format, build, tests and the edge table, offline
-//! `cargo xtask edges`  the edge table and the licence ban only
+//! `cargo xtask ci`     format, edges, licences, lints, build and tests, offline
+//! `cargo xtask edges`  resolved dependencies, emitted code and compile probes
+//! `cargo xtask licences`  source and third-party use checks
+//! `cargo xtask wire`  check regeneration separately using protoc
 //!
 //! Exit code 0 means yes. Otherwise every reason is printed and the exit code is 1.
 //! This never starts a gate, a training run or a timed test.
@@ -21,15 +23,13 @@ fn main() -> ExitCode {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = workspace_root();
-    let result = match args.first().map(String::as_str) {
-        Some("wire") => wire::run(&root, args.get(1).map(String::as_str) == Some("--write"))
-            .map_err(|e| vec![e.to_string()]),
-        Some("ci") => ci(&root),
-        Some("edges") => edges_step(&root),
-        Some("licences") => metadata(&root).and_then(|(_,meta)|licences::check(&root,&meta)),
-        _ => Err(vec![
-            "usage: cargo xtask ci | cargo xtask edges | cargo xtask licences | cargo xtask wire [--write]".to_string(),
-        ]),
+    let names: Vec<_> = args.iter().map(String::as_str).collect();
+    let result=match names.as_slice() {
+        ["wire"]|["wire","--write"]=>wire::run(&root,names.len()==2).map_err(|e|vec![e.to_string()]),
+        ["ci"]=>ci(&root),
+        ["edges"]=>edges_step(&root),
+        ["licences"]=>metadata(&root).and_then(|(_,meta)| licences::check(&root,&meta)),
+        _=>Err(vec!["usage: cargo xtask ci | cargo xtask edges | cargo xtask licences | cargo xtask wire [--write]".into()])
     };
     match result {
         Ok(()) => {
@@ -71,23 +71,30 @@ fn run(root: &Path, name: &str, args: &[&str]) -> Result<(), Vec<String>> {
 
 fn ci(root: &Path) -> Result<(), Vec<String>> {
     run(root, "format", &["fmt", "--all", "--", "--check"])?;
+    let (target, meta) = metadata(root)?;
+    println!("xtask: licences: verify source, notices and use");
+    licences::check(root, &meta)?;
+    println!("xtask: edges: verify graph, build all targets and run compiler probes");
+    check_edges(root, &target, &meta)?;
     run(
         root,
-        "build",
+        "lints",
         &[
-            "build",
+            "clippy",
             "--workspace",
             "--all-targets",
             "--offline",
             "--locked",
+            "--",
+            "-D",
+            "warnings",
         ],
     )?;
     run(
         root,
         "tests",
         &["test", "--workspace", "--offline", "--locked"],
-    )?;
-    edges_step(root)
+    )
 }
 
 fn host_target() -> Result<String, Vec<String>> {
@@ -107,7 +114,7 @@ fn metadata(root: &Path) -> Result<(String, serde_json::Value), Vec<String>> {
     // target is added as its own run when it exists.
     let target = host_target()?;
     println!(
-        "xtask: edges: cargo metadata --format-version 1 --all-features --offline --locked --filter-platform {target}"
+        "xtask: graph: cargo metadata --format-version 1 --all-features --offline --locked --filter-platform {target}"
     );
     let out = cargo(root)
         .args([
@@ -134,16 +141,19 @@ fn metadata(root: &Path) -> Result<(String, serde_json::Value), Vec<String>> {
 }
 fn edges_step(root: &Path) -> Result<(), Vec<String>> {
     let (target, meta) = metadata(root)?;
+    check_edges(root, &target, &meta)
+}
+fn check_edges(root: &Path, target: &str, meta: &serde_json::Value) -> Result<(), Vec<String>> {
     let table_path = root.join("tools/xtask/edges.toml");
     let text = std::fs::read_to_string(&table_path)
         .map_err(|e| vec![format!("cannot read {}: {e}", table_path.display())])?;
     let table = edges::Table::parse(&text).map_err(|e| vec![e])?;
-    let mut reasons = edges::check_graph(&meta, &table);
+    let mut reasons = edges::check_graph(meta, &table);
     reasons.extend(edges::check_modules(&table, &|rel| {
         edges::read_rust_files(&root.join(rel))
     }));
     if reasons.is_empty() {
-        compile::check(root, &table, &meta, &target).map_err(|e| vec![e])
+        compile::check(root, &table, meta, target).map_err(|e| vec![e])
     } else {
         Err(reasons)
     }
