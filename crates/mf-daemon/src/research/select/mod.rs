@@ -1,7 +1,9 @@
 //! One frozen rung with equal-cost slots. The caller registers objective
 //! directions, tie keys, protected allocations and the visible checkpoints.
 //! Feed next_families into the following lease for round-robin access.
-use super::canon::{Canonical, Comparison, Design, canonical, same};
+use super::canon::{
+    Canonical, Comparison, Design, LIMIT, canonical_with_limit, refinement_mark, same,
+};
 use super::stats::{Probability, Random, Unit, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +82,8 @@ pub struct Decision {
     pub id: u64,
     pub checkpoint: u64,
     pub reason: Reason,
+    /// Shared refinement mark for unresolved relatives. Never a deletion key.
+    pub possibly_equal: Option<Vec<u8>>,
     /// Uniform inclusion probability in the independent control draw.
     pub control_probability: Probability,
     /// Control inclusion for controls. At deterministic stages this is
@@ -144,6 +148,8 @@ fn validate(rows: &[Candidate], lease: &Lease) -> Result<(), &'static str> {
 fn initial<'a>(
     rows: &'a [Candidate],
     lease: &Lease,
+    limit: usize,
+    unresolved: &mut BTreeSet<Vec<u8>>,
 ) -> Result<(Vec<&'a Candidate>, BTreeMap<u64, Reason>), &'static str> {
     let by_id: BTreeMap<_, _> = rows.iter().map(|c| (c.id, c)).collect();
     if by_id.len() != rows.len() {
@@ -182,20 +188,25 @@ fn initial<'a>(
             );
             continue;
         }
-        if let Canonical::Decided(key) = canonical(&c.design) {
-            let bucket = representatives.entry(key).or_default();
-            if let Some(other) = bucket
-                .iter()
-                .find(|r| matches!(same(&r.design, &c.design), Comparison::Mapping(_)))
-            {
-                if reasons.insert(c.id, Reason::Duplicate(other.id)).is_some() {
-                    return Err(
-                        "Two reservations for equal designs. Keep one checked representative.",
-                    );
-                }
-                continue;
+        match canonical_with_limit(&c.design, limit) {
+            Canonical::Undecided(mark) => {
+                unresolved.insert(mark.possibly_equal);
             }
-            bucket.push(c);
+            Canonical::Decided(key) => {
+                let bucket = representatives.entry(key).or_default();
+                if let Some(other) = bucket
+                    .iter()
+                    .find(|r| matches!(same(&r.design, &c.design), Comparison::Mapping(_)))
+                {
+                    if reasons.insert(c.id, Reason::Duplicate(other.id)).is_some() {
+                        return Err(
+                            "Two reservations for equal designs. Keep one checked representative.",
+                        );
+                    }
+                    continue;
+                }
+                bucket.push(c);
+            }
         }
         // An undecided comparison always keeps both candidates eligible.
         if !reasons.contains_key(&c.id) {
@@ -206,8 +217,17 @@ fn initial<'a>(
 }
 
 pub fn select(candidates: &[Candidate], lease: &Lease) -> Result<Selection, &'static str> {
+    select_with_limit(candidates, lease, LIMIT)
+}
+
+fn select_with_limit(
+    candidates: &[Candidate],
+    lease: &Lease,
+    limit: usize,
+) -> Result<Selection, &'static str> {
     validate(candidates, lease)?;
-    let (mut pool, mut reasons) = initial(candidates, lease)?;
+    let mut unresolved = BTreeSet::new();
+    let (mut pool, mut reasons) = initial(candidates, lease, limit, &mut unresolved)?;
     // Reservations consume slots, but their measured vectors still determine
     // the frontier. Freeze it before drawing controls or assigning pilots.
     let mut dominated = BTreeSet::new();
@@ -335,6 +355,13 @@ pub fn select(candidates: &[Candidate], lease: &Lease) -> Result<Selection, &'st
                 id: c.id,
                 checkpoint: c.checkpoint,
                 reason,
+                // A relabelling may finish within the budget even when its
+                // peer does not. Report the shared mark on both records.
+                possibly_equal: if unresolved.is_empty() || c.eligibility != Eligibility::Eligible {
+                    None
+                } else {
+                    unresolved.get(&refinement_mark(&c.design)).cloned()
+                },
                 control_probability: if population.contains(&c.id) {
                     draw.clone()
                 } else {

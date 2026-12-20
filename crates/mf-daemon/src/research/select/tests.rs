@@ -1,4 +1,4 @@
-use super::super::canon::Design;
+use super::super::canon::{Design, canonical};
 use super::*;
 
 fn candidates() -> Vec<Candidate> {
@@ -297,4 +297,26 @@ fn reserved_candidates_still_define_the_frontier() {
             Reason::Promote
         );
     }
+}
+
+#[test]
+fn undecided_designs_keep_shared_mark() {
+    let mut rows = candidates();
+    let graph = Design::new(vec![1, 1, 1], vec![(0, 1), (1, 2), (2, 0)]).unwrap();
+    rows[1].design = graph.clone();
+    rows[9].design = graph.clone();
+    let Canonical::Undecided(mark) = canonical_with_limit(&graph, 1) else {
+        panic!("expected an unresolved tie")
+    };
+    let result = select_with_limit(&rows, &lease(), 1).unwrap();
+    for i in [1, 9] {
+        let row = &result.decisions[i];
+        assert!(!matches!(row.reason, Reason::Duplicate(_)));
+        assert_eq!(row.possibly_equal.as_ref(), Some(&mark.possibly_equal));
+    }
+    assert!(result.decisions[4].possibly_equal.is_none());
+    assert_eq!(
+        select(&rows, &lease()).unwrap().decisions[9].reason,
+        Reason::Duplicate(1)
+    );
 }

@@ -146,7 +146,7 @@ impl Frame {
     }
 }
 
-pub(super) fn run(g: &Design, limit: usize) -> Result<Leaf, StepLimit> {
+fn partition(g: &Design) -> Vec<usize> {
     let mut labels: Vec<_> = g.labels.iter().collect();
     labels.sort_unstable();
     let mut cell: Vec<_> = g
@@ -155,6 +155,15 @@ pub(super) fn run(g: &Design, limit: usize) -> Result<Leaf, StepLimit> {
         .map(|label| labels.partition_point(|&l| l < label))
         .collect();
     refine(g, &mut cell);
+    cell
+}
+
+pub(in super::super) fn refinement_mark(g: &Design) -> Vec<u8> {
+    write(g, &partition(g), 0)
+}
+
+pub(super) fn run(g: &Design, limit: usize) -> Result<Leaf, StepLimit> {
+    let mut cell = partition(g);
     let initial = cell.clone();
     let (mut first, mut best): (Option<Leaf>, Option<Leaf>) = (None, None);
     let mut sym = vec![];

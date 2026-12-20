@@ -3,8 +3,9 @@
 mod encoding;
 mod search;
 pub use encoding::{Connection, Node, Role};
+pub(super) use search::refinement_mark;
 
-const LIMIT: usize = 20_000;
+pub(super) const LIMIT: usize = 20_000;
 
 #[derive(Debug, Clone)]
 pub struct Design {
@@ -70,7 +71,11 @@ pub enum Comparison {
 }
 
 pub fn canonical(design: &Design) -> Canonical {
-    match search::run(design, LIMIT) {
+    canonical_with_limit(design, LIMIT)
+}
+
+pub(super) fn canonical_with_limit(design: &Design, limit: usize) -> Canonical {
+    match search::run(design, limit) {
         Ok(leaf) => Canonical::Decided(leaf.bytes),
         Err(reason) => Canonical::Undecided(reason),
     }
