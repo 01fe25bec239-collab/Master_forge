@@ -231,8 +231,7 @@ impl Arena {
     }
     pub fn intern(&mut self, b: &AirBuilder, root: usize) -> Result<RootId, Error> {
         let projected = b.project(root)?;
-        projected.check_control()?;
-        projected.check_opaque()?;
+        projected.check_graph()?;
         let id = RootId::from_raw(self.roots.len().try_into().map_err(|_| Error::Limit)?);
         if self.classes.len().saturating_add(projected.rows.len()) > u32::MAX as usize {
             return Err(Error::Limit);

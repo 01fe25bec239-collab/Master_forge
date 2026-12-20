@@ -200,6 +200,7 @@ fn compute(row: &Row, prior: &[Computed], want_view: bool) -> Result<Computed, E
 impl AirBuilder {
     fn compute_all(&self, root: usize, view: bool) -> Result<Vec<Computed>, Error> {
         let p = self.project(root)?;
+        p.check_graph()?;
         let mut result = Vec::new();
         let mut defs = HashMap::new();
         for row in &p.rows {
