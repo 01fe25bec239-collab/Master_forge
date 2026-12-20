@@ -43,6 +43,7 @@ pub struct Op {
     pub ty: Type,
     pub words: [u32; 2],
     pub role: Role,
+    pub control: Option<crate::Control>,
     /// External operations use their meaning in place of a local slot.
     pub external: bool,
 }
@@ -53,6 +54,7 @@ impl Op {
             ty,
             words,
             role: Role::Value,
+            control: None,
             external: false,
         }
     }
@@ -227,6 +229,7 @@ impl Arena {
     }
     pub fn intern(&mut self, b: &AirBuilder, root: usize) -> Result<RootId, Error> {
         let projected = b.project(root)?;
+        projected.check_control()?;
         let id = RootId::from_raw(self.roots.len().try_into().map_err(|_| Error::Limit)?);
         if self.classes.len().saturating_add(projected.rows.len()) > u32::MAX as usize {
             return Err(Error::Limit);
