@@ -1,10 +1,12 @@
 //! The only way to the catalog and the store for a caller.
 mod access;
+pub(crate) mod control;
 use crate::{
     authority::{Call, Permit, Right, Scope, check},
     store::{Config, Store},
 };
 pub use access::{Listing, Segments};
+pub use control::{Local, Position};
 use mf_types::{ObjectId, RequestId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, path::Path};
@@ -96,38 +98,73 @@ fn validate(db: &Connection, p: &Proposal, c: Call) -> Result<()> {
     Ok(())
 }
 impl Broker {
-    pub fn open(root: &Path, scope: Scope, config: Config) -> Result<Self> {
-        let store = Store::managed(root, scope.domain, config)?;
+    pub fn create(root: &Path, scope: Scope, config: Config, local: Local) -> Result<Self> {
+        Self::connect(root, scope, config, local, true)
+    }
+    pub fn open(root: &Path, scope: Scope, config: Config, local: Local) -> Result<Self> {
+        Self::connect(root, scope, config, local, false)
+    }
+    fn connect(
+        root: &Path,
+        scope: Scope,
+        config: Config,
+        local: Local,
+        create: bool,
+    ) -> Result<Self> {
+        let control = control::Control::new(root, scope, local)?;
+        let mut store = Store::managed(root, scope.domain, config)?;
         let ids = [
             scope.domain.raw() as i64,
             scope.project.raw() as i64,
             scope.incarnation as i64,
         ];
-        store.db.execute(
-            "INSERT OR IGNORE INTO writer_scope VALUES(1,?,?,?,1,1)",
-            ids,
-        )?;
-        if !store.db.query_row("SELECT EXISTS(SELECT 1 FROM writer_scope WHERE domain=? AND project=? AND incarnation=?)",ids,|r|r.get::<_,bool>(0))?{return Err(Error::NotFound)}
+        if create{
+ let tx=store.db.transaction()?;
+ if tx.execute("INSERT OR IGNORE INTO writer_scope VALUES(1,?,?,?,1,1)",ids)?!=1{return Err(Error::Conflict)}
+ control.initialize(tx)?;
+ }else if control.verify(&store.db).is_ok() && !store.db.query_row("SELECT EXISTS(SELECT 1 FROM writer_scope WHERE domain=? AND project=? AND incarnation=?)",ids,|r|r.get::<_,bool>(0))?{return Err(Error::NotFound)}
+        store.control = Some(control);
         Ok(Self {
             store,
             scope,
             cache: None,
         })
     }
+    fn ready(&self) -> Result<()> {
+        self.store
+            .control
+            .as_ref()
+            .ok_or(Error::RecoveryOnly)?
+            .verify(&self.store.db)
+    }
+    pub fn position(&self) -> Option<Position> {
+        self.store.control.as_ref()?.position()
+    }
     pub fn grant(&mut self, c: Call, permit: Permit) -> Result<()> {
+        self.ready()?;
         let tx = self.store.db.transaction()?;
         permit.issue(&tx, c)?;
-        tx.commit()?;
+        self.store
+            .control
+            .as_ref()
+            .ok_or(Error::RecoveryOnly)?
+            .commit(tx, &c.grant.to_le_bytes())?;
         Ok(())
     }
     pub fn revoke(&mut self, id: u128) -> Result<()> {
+        self.ready()?;
         let tx = self.store.db.transaction()?;
         tx.execute("WITH RECURSIVE withdrawn(id) AS (SELECT ? UNION SELECT p.id FROM permission p JOIN withdrawn w ON p.parent=w.id) UPDATE permission SET revoked=1 WHERE id IN withdrawn",[id.to_le_bytes()])?;
         tx.execute("UPDATE proposal SET status='Cancelled' WHERE status='Pending' AND grant_id IN (SELECT id FROM permission WHERE revoked=1)",[])?;
-        tx.commit()?;
+        self.store
+            .control
+            .as_ref()
+            .ok_or(Error::RecoveryOnly)?
+            .commit(tx, &id.to_le_bytes())?;
         Ok(())
     }
     pub fn review(&mut self, c: Call, p: &Proposal) -> Result<Review> {
+        self.ready()?;
         let db = &self.store.db;
         check(db, c, Right::WriteNew)?;
         check(db, c, Right::Read)?;
@@ -185,7 +222,11 @@ impl Broker {
         for object in objects {
             Store::retain(&tx, object)?;
         }
-        tx.commit()?;
+        self.store
+            .control
+            .as_ref()
+            .ok_or(Error::RecoveryOnly)?
+            .commit(tx, &binding)?;
         Ok(Review {
             proposal: p.clone(),
             binding,
@@ -198,6 +239,7 @@ impl Broker {
         review: &Review,
         action: Action,
     ) -> Result<Cell> {
+        self.ready()?;
         let p = &review.proposal;
         let right = if action == Action::Cancel {
             Right::Cancel
@@ -274,7 +316,11 @@ impl Broker {
         }
         tx.execute("INSERT INTO decision(request,binding,action,generation,digest,proposal) VALUES(?,?,?,?,?,?)",params![req,review.binding,action_name,receipt.generation as i64,receipt.object.map(|o|*o.as_bytes()),p.id as i64])?;
         tx.execute("INSERT INTO delivery VALUES(last_insert_rowid())", [])?;
-        tx.commit()?;
+        self.store
+            .control
+            .as_ref()
+            .ok_or(Error::RecoveryOnly)?
+            .commit(tx, &req)?;
         Ok(receipt)
     }
 }

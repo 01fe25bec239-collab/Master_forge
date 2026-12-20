@@ -9,7 +9,9 @@ pub struct Listing {
 }
 impl Broker {
     fn log(&self, c: Call, operation: &str, allowed: bool) -> Result<()> {
-        self.store.db.execute(
+        self.ready()?;
+        let tx = self.store.db.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO access_log(actor,grant_id,at_ms,operation,allowed) VALUES(?,?,?,?,?)",
             params![
                 c.actor.bytes(),
@@ -19,14 +21,18 @@ impl Broker {
                 allowed
             ],
         )?;
-        Ok(())
+        self.store
+            .control
+            .as_ref()
+            .ok_or(Error::RecoveryOnly)?
+            .commit(tx, operation.as_bytes())
     }
     fn logged<T>(&self, c: Call, op: &str, value: Result<T>) -> Result<T> {
-        self.log(c, op, value.is_ok())
-            .map_err(|_| Error::NotFound)?;
+        self.log(c, op, value.is_ok())?;
         value.map_err(|_| Error::NotFound)
     }
     pub fn list(&self, c: Call) -> Result<Listing> {
+        self.ready()?;
         let db = &self.store.db;
         let result = (|| {
             check(db, c, Right::Read)?;
@@ -48,6 +54,7 @@ impl Broker {
         self.logged(c, "list", result)
     }
     pub fn cell(&self, c: Call, id: u64) -> Result<Cell> {
+        self.ready()?;
         let result = (|| {
             check(&self.store.db, c, Right::Read)?;
             let cell = current(&self.store.db, id)?;
@@ -58,6 +65,7 @@ impl Broker {
     }
     /// Only independently verified bytes leave this process. No revocable file descriptors.
     pub fn read(&mut self, c: Call, id: ObjectId, range: Range<u64>) -> Result<Vec<u8>> {
+        self.ready()?;
         let hit = self
             .cache
             .as_ref()
@@ -80,7 +88,11 @@ impl Broker {
             };
             let tx = self.store.db.transaction()?;
             access(&tx, c, Right::Read, Some((id, range.clone())), true)?;
-            tx.commit()?;
+            self.store
+                .control
+                .as_ref()
+                .ok_or(Error::RecoveryOnly)?
+                .commit(tx, id.as_bytes())?;
             self.cache = Some((id, range, bytes.clone()));
             Ok(bytes)
         })();
@@ -132,7 +144,13 @@ impl SegmentStore for Segments {
             true,
         )
         .map_err(|_| SegmentError::UnknownHandle)?;
-        tx.commit().map_err(|_| SegmentError::UnknownHandle)?;
+        self.broker
+            .store
+            .control
+            .as_ref()
+            .ok_or(SegmentError::UnknownHandle)?
+            .commit(tx, handle.id().as_bytes())
+            .map_err(|_| SegmentError::UnknownHandle)?;
         Ok(bytes)
     }
     fn release(&mut self, handle: SegmentHandle) -> SegmentResult<()> {

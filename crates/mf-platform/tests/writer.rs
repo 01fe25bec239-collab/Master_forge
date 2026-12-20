@@ -13,19 +13,34 @@ impl Dir {
             ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
+        for dir in ["control", "catalog", "project", "backup"] {
+            fs::create_dir(path.join(dir)).unwrap();
+        }
         Self(path)
     }
     fn open(&self) -> Broker {
-        Broker::open(
-            &self.0,
+        self.connect(!self.0.join("catalog/catalog.sqlite").exists())
+            .unwrap()
+    }
+    fn connect(&self, create: bool) -> Result<Broker> {
+        let open = if create { Broker::create } else { Broker::open };
+        open(
+            &self.0.join("catalog"),
             Scope {
                 domain: DomainId::from_raw(1),
                 project: ProjectId::from_raw(2),
                 incarnation: 3,
             },
             Config::new(Some(30.), Bytes::new(4096), Bytes::new(65536)).unwrap(),
+            Local {
+                control: self.0.join("control"),
+                project: self.0.join("project"),
+                backup: self.0.join("backup"),
+                key: [0x42; 32],
+                store_id: 1,
+                generation: 1,
+            },
         )
-        .unwrap()
     }
 }
 impl Drop for Dir {
@@ -202,4 +217,38 @@ fn filtered_access() {
     b.revoke(c.grant).unwrap();
     assert_eq!(b.read(c, id, 0..1), Err(Error::NotFound));
     assert_eq!(b.list(child), Err(Error::NotFound));
+}
+
+#[test]
+fn rollback_is_held() {
+    let (d, b) = setup();
+    drop(b);
+    let db = d.0.join("catalog/catalog.sqlite");
+    let before = fs::read(&db).unwrap();
+    let mut b = d.open();
+    b.revoke(call().grant).unwrap();
+    let tip = b.position().unwrap();
+    drop(b);
+    fs::write(db, before).unwrap();
+    let b = d.open();
+    assert_eq!(b.position(), Some(tip));
+    assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+    drop(b);
+    assert!(d.connect(true).is_err());
+}
+#[test]
+fn missing_and_damaged_control() {
+    let (d, b) = setup();
+    drop(b);
+    let file = fs::read_dir(d.0.join("control"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&file, b"broken").unwrap();
+    assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+    fs::remove_file(file).unwrap();
+    assert!(d.connect(true).is_err());
+    assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
 }

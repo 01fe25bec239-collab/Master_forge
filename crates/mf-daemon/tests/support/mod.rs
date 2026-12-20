@@ -1,7 +1,7 @@
 use mf_air::{AirBuilder, Definition, Dim, Limits, Op, Type};
 use mf_platform::{
     authority::{Actor, Call, Constraint, Factor, Permit, Policy, Right, Scope},
-    broker::{Broker, Segments},
+    broker::{Broker, Local, Segments},
     store::Config,
 };
 use mf_types::{Bytes, DomainId, ProjectId};
@@ -30,7 +30,29 @@ pub fn open(path: &Path, limit: Bytes) -> Segments {
         project: ProjectId::from_raw(1),
         incarnation: 1,
     };
-    let mut broker = Broker::open(path, scope, config).unwrap();
+    for dir in ["catalog", "control", "project", "backup"] {
+        std::fs::create_dir_all(path.join(dir)).unwrap();
+    }
+    let catalog = path.join("catalog");
+    let open = if catalog.join("catalog.sqlite").exists() {
+        Broker::open
+    } else {
+        Broker::create
+    };
+    let mut broker = open(
+        &catalog,
+        scope,
+        config,
+        Local {
+            control: path.join("control"),
+            project: path.join("project"),
+            backup: path.join("backup"),
+            key: [0x17; 32],
+            store_id: 1,
+            generation: 1,
+        },
+    )
+    .unwrap();
     let actor = Actor {
         principal: 1,
         session: 1,

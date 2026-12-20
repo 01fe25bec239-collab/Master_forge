@@ -122,6 +122,7 @@ fn reap_path(path: &Path) {
 
 /// One catalog writer. A reader sees the committed state as of snapshot creation.
 pub struct Store {
+    pub(crate) control: Option<crate::broker::control::Control>,
     pub(crate) db: Connection,
     pub(super) files: Files,
     path: PathBuf,
@@ -245,6 +246,7 @@ impl Store {
         )?;
         Ok(Self {
             db,
+            control: None,
             files,
             path,
             config,
