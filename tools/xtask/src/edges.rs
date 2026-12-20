@@ -19,6 +19,7 @@ pub struct Row {
 pub struct Table {
     pub rows: Vec<Row>,
     pub refused_words: Vec<String>,
+    pub build: toml::Table,
 }
 
 fn strings(v: Option<&toml::Value>, what: &str) -> Result<Vec<String>, String> {
@@ -37,10 +38,23 @@ fn strings(v: Option<&toml::Value>, what: &str) -> Result<Vec<String>, String> {
 }
 
 impl Table {
+    pub fn permits(&self, key: &str, value: &str) -> bool {
+        self.build
+            .get(key)
+            .and_then(|a| a.as_array())
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(value)))
+    }
     pub fn parse(text: &str) -> Result<Self, String> {
         let doc: toml::Table =
             toml::from_str(text).map_err(|e| format!("edges.toml is not valid: {e}"))?;
-        let mut table = Table::default();
+        let mut table = Table {
+            build: doc
+                .get("build")
+                .and_then(toml::Value::as_table)
+                .cloned()
+                .unwrap_or_default(),
+            ..Table::default()
+        };
         let rows = doc
             .get("row")
             .and_then(toml::Value::as_table)
@@ -130,6 +144,39 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         }
     }
 
+    // Cargo filters resolved nodes by platform, but preserves declarations for
+    // inactive targets. Check both, using package identity even for aliases.
+    for p in packages {
+        let name = p["name"].as_str().unwrap_or_default();
+        let member = row_of.get(name);
+        for target in p["targets"].as_array().unwrap_or(&empty) {
+            for kind in target["kind"].as_array().unwrap_or(&empty) {
+                let group = match kind.as_str() {
+                    Some("custom-build") => "scripts",
+                    Some("proc-macro") => "macros",
+                    _ => continue,
+                };
+                if member.is_some() || !table.permits(group, name) {
+                    reasons.push(format!("{name} has an unreviewed {kind} target"));
+                }
+            }
+        }
+        let Some(row) = member else {
+            continue;
+        };
+        for dep in p["dependencies"].as_array().unwrap_or(&empty) {
+            let to = dep["name"].as_str().unwrap_or_default();
+            let kind = dep["kind"].as_str().unwrap_or("normal");
+            let alias = dep["rename"].as_str().unwrap_or(to);
+            let target = dep["target"].as_str().unwrap_or("all");
+            if !(row.allowed.contains(to) || row.external.contains(to)) || kind == "build" {
+                reasons.push(format!(
+                    "{name} declares forbidden {kind} dependency {to} as {alias} for {target}"
+                ));
+            }
+        }
+    }
+
     let nodes = meta["resolve"]["nodes"].as_array().unwrap_or(&empty);
     if nodes.is_empty() {
         reasons.push("cargo metadata gave no resolved graph".into());
@@ -138,6 +185,29 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
         let id = node["id"].as_str().unwrap_or_default();
         let from = name_of(id);
 
+        if let Some(p) = by_id.get(id) {
+            let version = p["version"].as_str().unwrap_or_default();
+            let key = format!("{from}@{version}");
+            let allowed = table
+                .build
+                .get("features")
+                .and_then(|v| v.get(&key))
+                .and_then(|a| a.as_array());
+            if !members.contains(&from)
+                && !table.build.is_empty()
+                && (allowed.is_none()
+                    || p["source"] != "registry+https://github.com/rust-lang/crates.io-index")
+            {
+                reasons.push(format!("unreviewed package or source: {key}"));
+            }
+            for f in node["features"].as_array().unwrap_or(&empty) {
+                if !allowed.is_some_and(|a| a.iter().any(|x| x.as_str() == f.as_str())) {
+                    reasons.push(format!("{from} resolved unreviewed feature {f}"));
+                }
+            }
+        } else {
+            reasons.push(format!("missing package for {id}"));
+        }
         // Licence ban over the whole locked graph.
         match by_id.get(id).and_then(|p| p["license"].as_str()) {
             None => reasons.push(format!(
@@ -179,6 +249,42 @@ pub fn check_graph(meta: &Value, table: &Table) -> Vec<String> {
                     "{from} depends on the outside crate {to} ({kinds}), which row {} does not list",
                     row.name
                 ));
+            }
+        }
+    }
+    // Enforce transitive exclusions even through otherwise legal bridges.
+    let by_node: BTreeMap<_, _> = nodes
+        .iter()
+        .filter_map(|n| Some((n["id"].as_str()?, n)))
+        .collect();
+    for (start, node) in &by_node {
+        let owner = name_of(start);
+        let Some(row) = row_of.get(owner.as_str()) else {
+            continue;
+        };
+        let mut stack = vec![*node];
+        let mut seen = BTreeSet::new();
+        while let Some(next) = stack.pop() {
+            for dep in next["deps"].as_array().unwrap_or(&empty) {
+                let id = dep["pkg"].as_str().unwrap_or_default();
+                if !seen.insert(id) {
+                    continue;
+                }
+                let name = name_of(id);
+                if *start != next["id"].as_str().unwrap_or_default()
+                    && members.contains(&name)
+                    && name != owner
+                    && !row.allowed.contains(&name)
+                    && !(name == "forge-decision" && row.allowed.contains("mf-check"))
+                {
+                    reasons.push(format!(
+                        "{owner} reaches forbidden {name} through {}",
+                        name_of(next["id"].as_str().unwrap_or_default())
+                    ));
+                }
+                if let Some(next) = by_node.get(id) {
+                    stack.push(next);
+                }
             }
         }
     }
@@ -404,5 +510,35 @@ refused_words = ["GPL"]
             r[0].contains("research/x.rs:3: module b::mf_research uses mf_verify"),
             "{r:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod resolved {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_aliases_hidden_targets_scripts_and_features() {
+        let table = Table::parse(include_str!("../edges.toml")).unwrap();
+        let meta = json!({"workspace_members":["c","p"],
+           "packages":[{"name":"mf-client","id":"c","license":"MIT",
+             "dependencies":[{"name":"mf-platform","rename":"helper","target":"cfg(windows)","kind":"build"}],
+             "targets":[{"kind":["custom-build"]}]},
+             {"name":"mf-platform","id":"p","license":"MIT"}],
+           "resolve":{"nodes":[{"id":"c","features":["sneaky"],"deps":[{"name":"alias","pkg":"p","dep_kinds":[{"kind":"build"}]}]},{"id":"p","deps":[]}]}});
+        let errors = check_graph(&meta, &table).join("\n");
+        for evidence in [
+            "mf-client depends on mf-platform (build)",
+            "helper",
+            "cfg(windows)",
+            "custom-build",
+            "sneaky",
+        ] {
+            assert!(
+                errors.contains(evidence),
+                "{evidence} missing from {errors}"
+            );
+        }
     }
 }

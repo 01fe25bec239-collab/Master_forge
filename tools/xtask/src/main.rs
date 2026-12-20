@@ -7,6 +7,7 @@
 //! Exit code 0 means yes. Otherwise every reason is printed and the exit code is 1.
 //! This never starts a gate, a training run or a timed test.
 
+mod compile;
 mod edges;
 mod wire;
 
@@ -14,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
+    if std::env::var_os("MF_CHECK_UNIT").is_some() {
+        return compile::wrapper();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = workspace_root();
     let result = match args.first().map(String::as_str) {
@@ -133,7 +137,7 @@ fn edges_step(root: &Path) -> Result<(), Vec<String>> {
         edges::read_rust_files(&root.join(rel))
     }));
     if reasons.is_empty() {
-        Ok(())
+        compile::check(root, &table, &meta, &target).map_err(|e| vec![e])
     } else {
         Err(reasons)
     }
