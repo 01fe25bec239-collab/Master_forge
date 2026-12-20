@@ -377,11 +377,15 @@ pub struct Dispositions {
 }
 
 /// A refutation's replay inputs and the declared criterion, including its
-/// threshold or bound identity. The index is in the ordered output group.
+/// threshold or bound identity.
 #[derive(Clone, Debug)]
 pub struct WitnessRecord {
     pub id: String,
     pub input: String,
+    /// Position of this output in the declared group.
+    pub output_ordinal: usize,
+    /// Flat row-major index of the first violating bound or replay word.
+    /// Whole-output witnesses start at zero.
     pub output_index: usize,
     pub observed: Data,
     pub reference: Data,

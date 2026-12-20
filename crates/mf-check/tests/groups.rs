@@ -1484,7 +1484,7 @@ fn witness_keeps_declared_output_ordinal() {
         &ctx(),
     )
     .unwrap();
-    assert_eq!(g[1].view().witness_record().unwrap().output_index, 1);
+    assert_eq!(g[1].view().witness_record().unwrap().output_ordinal, 1);
 }
 
 #[test]
@@ -1673,4 +1673,107 @@ fn consumer_scopes_are_per_check_and_preserve_identity_and_coverage() {
         consume(&changed, &replay).requirements()[0].reason(),
         "ConflictingReceipts"
     );
+}
+
+#[test]
+fn zero_norm_does_not_record_a_screen_failure() {
+    for joint in [true, false] {
+        for attested in [Some(true), Some(false), None] {
+            for (reference, candidate) in [(0., 0.), (-0., 2.)] {
+                let g = screen_group(reference, candidate, joint, attested);
+                let r = g[0].view();
+                assert_eq!(r.reason(), "ZeroNormNoBound");
+                assert_eq!(r.status(), "Inconclusive");
+                assert!(r.witness_record().is_none());
+                assert_eq!(r.evidence().screen_w1, Disposition::NotEvaluated);
+                assert_eq!(
+                    r.evidence().screen_w2,
+                    if joint {
+                        Disposition::NotEvaluated
+                    } else {
+                        Disposition::NotRequested
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn witness_uses_first_violating_flat_element() {
+    for (shape, values, mask, radii, expected) in [
+        (vec![2], vec![4., 5.], None, vec![0., 0.5], 1),
+        (
+            vec![2, 2],
+            vec![9., 4., 5., 7.],
+            Some(vec![0, 1, 1, 1]),
+            vec![0.; 4],
+            2,
+        ),
+        (vec![2, 2], vec![4., 4., 4., 5.], None, vec![0.; 4], 3),
+    ] {
+        let native = |values: Vec<f64>| {
+            Tensor::new(
+                "float64",
+                shape.clone(),
+                values
+                    .into_iter()
+                    .flat_map(f64::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let observation = |tensor| Observation {
+            run: run(),
+            output: "a".into(),
+            data: Data::Native {
+                tensor,
+                mask: mask.clone().map(|m| Tensor::new("bool", shape.clone(), m)),
+            },
+        };
+        let reference = native(vec![4.; values.len()]);
+        let candidate = native(values);
+        let (mut c, mut e) = with_bound(0.);
+        c.shape = shape.clone();
+        e.bound.as_mut().unwrap().radii = radii;
+        e.witness.as_mut().unwrap().words = candidate.clone();
+        let p = Policy::new("bounds", 1, vec![Output::Continuous(c)]).unwrap();
+        let first_active = mask
+            .as_ref()
+            .map_or(0, |m| m.iter().position(|&x| x != 0).unwrap());
+        for replay in [None, Some(expected), Some(first_active)] {
+            e.schedule = replay.map(|index| {
+                let mut values = vec![4.; shape.iter().product::<usize>()];
+                values[index] = 3.;
+                Replay {
+                    id: "schedule".into(),
+                    words: native(values),
+                }
+            });
+            let g = check(
+                &[observation(reference.clone())],
+                &[observation(candidate.clone())],
+                &p,
+                &work(),
+                &Context {
+                    run: run(),
+                    evidence: vec![e.clone()],
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                g[0].view().reason(),
+                if replay.is_some() {
+                    "ReplayDiffers"
+                } else {
+                    "BoundExceeded"
+                }
+            );
+            assert_eq!(g[1].view().reason(), "BoundExceeded");
+            assert_eq!(
+                g[0].view().witness_record().unwrap().output_index,
+                replay.unwrap_or(expected)
+            );
+            assert_eq!(g[1].view().witness_record().unwrap().output_index, expected);
+        }
+    }
 }

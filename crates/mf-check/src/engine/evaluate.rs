@@ -92,15 +92,33 @@ impl<'a> Pairs<'a> {
         })
     }
 
+    fn first_replay_difference(&self, replay: &Tensor) -> Option<usize> {
+        if replay.dtype != self.candidate.dtype
+            || replay.shape != self.candidate.shape
+            || replay.bytes.len() != self.candidate.bytes.len()
+        {
+            return None;
+        }
+        let (e, m) = wire::format(&replay.dtype)?;
+        let width = (1 + e + m) / 8;
+        replay
+            .bytes
+            .chunks_exact(width)
+            .zip(self.candidate.bytes.chunks_exact(width))
+            .enumerate()
+            .find(|(i, (a, b))| self.mask.is_none_or(|mask| mask.bytes[*i] != 0) && a != b)
+            .map(|(i, _)| i)
+    }
+
     fn bound(
         &self,
         work: &Workload,
         id: Option<&str>,
         e: &Evidence,
         witness: Option<&str>,
-    ) -> Local {
+    ) -> (Local, Option<usize>) {
         let Some(b) = &e.bound else {
-            return policy::bound(id, None);
+            return (policy::bound(id, None), None);
         };
         let mut proof = policy::Proof {
             id: Some(&b.id),
@@ -136,7 +154,10 @@ impl<'a> Pairs<'a> {
                 }
             }
         }
-        policy::bound(id, Some(&proof))
+        (
+            policy::bound(id, Some(&proof)),
+            proof.witness.map(|w| w.index),
+        )
     }
 
     fn magnitude(&self, w: &Workload, m: &Magnitudes) -> Option<policy::Run> {
@@ -248,8 +269,24 @@ impl Dispositions {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Positions {
+    bound: Option<usize>,
+    replay: Option<usize>,
+}
+
+impl Positions {
+    pub(super) fn index(&self, receipt: &gate::Receipt) -> usize {
+        match receipt.reason.as_str() {
+            Some("BoundExceeded") => self.bound.expect("a bound refutation has a witness"),
+            Some("ReplayDiffers") => self.replay.unwrap_or_default(),
+            _ => 0,
+        }
+    }
+}
+
 impl Comparison<'_> {
-    pub fn locals(&self, row: &V, root: &str) -> (Vec<c::Outcome>, Dispositions, bool) {
+    pub fn locals(&self, row: &V, root: &str) -> (Vec<c::Outcome>, Dispositions, bool, Positions) {
         let Self {
             spec,
             evidence: e,
@@ -286,6 +323,7 @@ impl Comparison<'_> {
                         .collect(),
                     dispositions,
                     false,
+                    Positions::default(),
                 );
             }
         };
@@ -295,7 +333,11 @@ impl Comparison<'_> {
             .as_ref()
             .filter(|r| !r.id.is_empty() && active.exact(&binding::raw(&r.words)))
             .map(|r| r.id.as_str());
-        let bound = pairs.bound(work, spec.bound_id.as_deref(), e, witness);
+        let (bound, index) = pairs.bound(work, spec.bound_id.as_deref(), e, witness);
+        let mut positions = Positions {
+            bound: index,
+            replay: None,
+        };
         if dispositions.bound != Disposition::NotRequested {
             dispositions.bound = disposition(&bound);
         }
@@ -316,6 +358,10 @@ impl Comparison<'_> {
                     dispositions.replay = match replay {
                         Some(true) => Disposition::Pass,
                         Some(false) => {
+                            positions.replay = e
+                                .schedule
+                                .as_ref()
+                                .and_then(|r| pairs.first_replay_difference(&r.words));
                             source = Some(schedule.as_str());
                             Disposition::Fail
                         }
@@ -338,6 +384,16 @@ impl Comparison<'_> {
                     rational(numerator, denominator),
                     witness.is_some(),
                 ),
+                // The relative screen stops before either oracle if its
+                // denominator is zero. Keep selected oracles unevaluated.
+                Check::EmpiricalScreen { joint, .. } if norms().reference == 0.into() => norms()
+                    .screen(
+                        &scope::workload_key(work).w,
+                        *joint,
+                        None,
+                        None,
+                        witness.is_some(),
+                    ),
                 Check::EmpiricalScreen { calibration, joint } => {
                     let first = e.tier_p_attested.map(|attested| {
                         let Ok(t) = tier_p_threshold(calibration, work) else {
@@ -377,7 +433,7 @@ impl Comparison<'_> {
             }
             results.push(emit_local(local, check, source));
         }
-        (results, dispositions, warning)
+        (results, dispositions, warning, positions)
     }
 }
 

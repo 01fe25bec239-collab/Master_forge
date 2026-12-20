@@ -407,15 +407,19 @@ pub fn check(
     };
     let mut receipts = vec![];
     let mut warnings = vec![];
-    for (output_index, ((o, r), y)) in grouped().enumerate() {
+    for (output_ordinal, ((o, r), y)) in grouped().enumerate() {
         let name = o.name();
         let empty = Evidence::new(run.clone(), name);
         let e = evidence.get(name).copied().unwrap_or(&empty);
-        let record = |receipt: gate::Receipt, evidence: Dispositions, warning: Option<String>| {
+        let record = |receipt: gate::Receipt,
+                      evidence: Dispositions,
+                      warning: Option<String>,
+                      output_index: usize| {
             let witness = receipt.witness_ref.as_str().map(|id| {
                 std::sync::Arc::new(WitnessRecord {
                     id: id.into(),
                     input: run.input.clone(),
+                    output_ordinal,
                     output_index,
                     observed: y.data.clone(),
                     reference: r.data.clone(),
@@ -455,6 +459,7 @@ pub fn check(
                     discrete(d, reference, candidate, &records, &key),
                     Dispositions::default(),
                     None,
+                    0,
                 ));
             }
             Output::Continuous(spec) => {
@@ -484,7 +489,7 @@ pub fn check(
                     evidence: e,
                     work,
                 };
-                let (locals, dispositions, warning) = cmp.locals(
+                let (locals, dispositions, warning, positions) = cmp.locals(
                     next.next().expect("one row per continuous output"),
                     &committed.0,
                 );
@@ -508,7 +513,8 @@ pub fn check(
                     } else {
                         None
                     };
-                    record(r, dispositions, warning)
+                    let index = positions.index(&r);
+                    record(r, dispositions, warning, index)
                 }));
             }
         }
