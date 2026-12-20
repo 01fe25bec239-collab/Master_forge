@@ -106,3 +106,39 @@ fn cut(_name: &str) {
         panic!("parent disconnected at {_name}");
     }
 }
+
+impl Store {
+    pub(crate) fn managed(
+        root: &std::path::Path,
+        domain: DomainId,
+        config: Config,
+    ) -> Result<Self> {
+        Self::connect(
+            root,
+            Grant {
+                domain,
+                scope: None,
+            },
+            config,
+            true,
+        )
+    }
+    pub(crate) fn stage(&mut self, data: &[u8]) -> Result<VerifiedObject> {
+        let kind = ObjectType::BLOB;
+        let length = Bytes::new(data.len() as u64);
+        let object = self.put(
+            ObjectSpec {
+                kind,
+                length,
+                expected: kind.id_of(data),
+            },
+            data,
+            self.config.segment_limit,
+        )?;
+        self.files.durable(object)?;
+        Ok(object)
+    }
+    pub(crate) fn retain(db: &rusqlite::Connection, object: VerifiedObject) -> Result<()> {
+        handles::add_pin(db, object).map(drop)
+    }
+}

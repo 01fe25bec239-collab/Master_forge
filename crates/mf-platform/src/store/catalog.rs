@@ -122,7 +122,7 @@ fn reap_path(path: &Path) {
 
 /// One catalog writer. A reader sees the committed state as of snapshot creation.
 pub struct Store {
-    pub(super) db: Connection,
+    pub(crate) db: Connection,
     pub(super) files: Files,
     path: PathBuf,
     pub(super) config: Config,
@@ -204,7 +204,15 @@ pub(super) fn project_key(db: &Connection, domain: i64, project: ProjectId) -> R
 
 impl Store {
     /// Open an existing broker-owned directory on a local volume.
-    pub fn open(root: &Path, grant: Grant, mut config: Config) -> Result<Self> {
+    pub fn open(root: &Path, grant: Grant, config: Config) -> Result<Self> {
+        Self::connect(root, grant, config, false)
+    }
+    pub(crate) fn connect(
+        root: &Path,
+        grant: Grant,
+        mut config: Config,
+        managed: bool,
+    ) -> Result<Self> {
         let files = Files::open(root, grant)?;
         let path = root
             .canonicalize()
@@ -227,7 +235,7 @@ impl Store {
         let conflict = quotas
             .insert(files.domain, local)
             .is_some_and(|q| q != local);
-        migration::upgrade(&mut db, &path, &quotas, conflict)?;
+        migration::upgrade(&mut db, &path, &quotas, conflict, managed)?;
         commit::write(
             &db,
             "domain",
