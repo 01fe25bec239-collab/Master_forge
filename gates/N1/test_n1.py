@@ -1,6 +1,8 @@
 """Untimed contract checks. Never build or launch a measured arm here."""
 
 import ast
+import builtins
+import inspect
 import hashlib
 import sys
 import copy
@@ -463,7 +465,7 @@ class Evidence(unittest.TestCase):
                 )
             spawn.assert_not_called()
 
-    def controller(self, change=None, wrong_answer=False, ready=True, extra=False):
+    def controller(self, change=None, wrong_answer=False, ready=True, extra=False, status=0):
         context = dict(arm="E", run_id="new", seed=211)
         requests = self.root / "requests"
         requests.mkdir(exist_ok=True)
@@ -498,7 +500,7 @@ class Evidence(unittest.TestCase):
         ) as meter:
             child = popen.return_value.__enter__.return_value
             child.stdout = stream
-            child.wait.return_value = 0
+            child.wait.return_value = status
             _, observations = n1.traverse(
                 self.root / "bin", self.root, 211, out, "fixture", context
             )
@@ -566,19 +568,42 @@ class Evidence(unittest.TestCase):
             if name in visited:
                 continue
             visited.add(name)
-            for call in ast.walk(functions[name]):
-                if isinstance(call, ast.Raise):
-                    raises.add(call.lineno)
-                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            nodes = list(ast.walk(functions[name]))
+            nested = {n.name for n in nodes if isinstance(n, ast.FunctionDef)}
+            helpers = functions.keys() | nested
+            direct = {n.func for n in nodes if isinstance(n, ast.Call)}
+            for node in nodes:
+                site = (node.lineno, node.col_offset) if hasattr(node, "lineno") else None
+                if isinstance(node, ast.Raise):
+                    raises.add(site)
+                # A local helper may appear only as a direct callee. Passing it
+                # to a callback or storing it would hide edges from this walk.
+                if isinstance(node, ast.Name) and node.id in helpers:
+                    self.assertIn(node, direct, f"indirect helper reference at {site}")
+                if not isinstance(node, ast.Call):
                     continue
-                callee = call.func.id
+                if isinstance(node.func, ast.Attribute):
+                    self.assertNotEqual(node.func.attr, "getattr", f"dynamic call at {site}")
+                    continue
+                self.assertIsInstance(node.func, ast.Name, f"indirect call at {site}")
+                callee = node.func.id
+                self.assertNotIn(callee, {"getattr", "eval", "exec"}, f"dynamic call at {site}")
+                if callee == "map":
+                    self.assertEqual(ast.unparse(node.args[0]), "str", f"indirect map at {site}")
                 if callee == "require":
-                    required.add(call.lineno)
+                    required.add(site)
                 elif callee in functions:
                     pending.append(callee)
+                elif callee not in nested and callee not in ("Path", "Fraction"):
+                    self.assertTrue(hasattr(builtins, callee), f"indirect call at {site}")
         required.update(raises)
 
         refused = set()
+
+        def position(frame):
+            # Python 3.11+ exposes the executing instruction's AST span.
+            span = inspect.getframeinfo(frame, context=0).positions
+            return span.lineno, span.col_offset
 
         def trace(frame, event, arg):
             if (
@@ -586,10 +611,10 @@ class Evidence(unittest.TestCase):
                 and frame.f_code is n1.require.__code__
                 and not frame.f_locals["condition"]
             ):
-                refused.add(frame.f_back.f_lineno)
+                refused.add(position(frame.f_back))
             if raises and frame.f_code.co_filename == n1.__file__:
-                if event == "exception" and frame.f_lineno in raises:
-                    refused.add(frame.f_lineno)
+                if event == "exception" and (site := position(frame)) in raises:
+                    refused.add(site)
                 frame.f_trace_lines = False
                 return trace
             return None
@@ -603,7 +628,7 @@ class Evidence(unittest.TestCase):
             self.measurement_refusals()
         finally:
             sys.settrace(previous)
-        self.assertFalse(required - refused, f"untested refusal lines: {sorted(required-refused)}")
+        self.assertFalse(required - refused, f"untested refusal sites: {sorted(required-refused)}")
 
     @mock.patch.object(n1, "SEEDS", ())
     def freeze_refusals(self):
@@ -885,6 +910,8 @@ class Evidence(unittest.TestCase):
                 return n1.arm_run(root, 211, "A", plan, pathlib.Path(out) / "A", "fixture")
 
         self.assertEqual(exercise(None)["disk"], 1)
+        with self.assertRaisesRegex(ValueError, "unresolved measurement"):
+            exercise("release_peak")
         for bad in [
             "cache",
             "graph",
@@ -904,10 +931,25 @@ class Evidence(unittest.TestCase):
                 exercise(bad)
 
     def measurement_refusals(self):
+        def wrong_operation(*args, input, **kwargs):
+            record = dict(json.loads(input), operation="reserve", resolved=True, tree=1)
+            return mock.Mock(stdout=json.dumps(record))
+
+        with mock.patch("subprocess.run", side_effect=wrong_operation), self.assertRaisesRegex(
+            ValueError, "unresolved peak evidence"
+        ):
+            n1.meter("fixture", "peak")
         costs = {pair: dict.fromkeys(n1.LIMITS, 1) for pair in n1.schedule()}
         for field, kwargs, reason in [
             ("ready", dict(ready=False), "readiness"),
             ("extra", dict(extra=True), "extra output"),
+            ("exit", dict(status=7), "failed controller"),
+            (
+                "copies",
+                dict(change={"copies": dict(edit=-1, view=4, p=5)}),
+                "unresolved measurement",
+            ),
+            ("ipc", dict(change={"ipc": dict(edit=-1, view=4, p=5)}), "unresolved measurement"),
             ("context", dict(change={"arm": "A"}), "stale traversal"),
             ("calls", dict(change={"calls": {}}), "path counts"),
             ("ordered", dict(wrong_answer=True), "ordered record"),
