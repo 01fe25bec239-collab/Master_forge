@@ -281,7 +281,46 @@ fn matching_notice(dir: &Path, root: &Path, licence: &str) -> bool {
         })
 }
 
-fn declarations(text: &str) -> Vec<String> {
+// An explicit identifier is matched verbatim. A GNU heading may give
+// only the family, or a version without an SPDX -only/-or-later suffix.
+enum Declaration {
+    Explicit(String),
+    Heading(&'static str, Option<String>),
+}
+
+impl Declaration {
+    fn id(&self) -> &str {
+        match self {
+            Self::Explicit(id) => id,
+            Self::Heading(family, _) => family,
+        }
+    }
+
+    fn matches(&self, option: &str) -> bool {
+        let Self::Heading(family, version) = self else {
+            return normalize(self.id()) == option;
+        };
+        let Some(number) = option
+            .strip_prefix(family)
+            .and_then(|s| s.strip_prefix('-'))
+        else {
+            return false;
+        };
+        let number = number
+            .strip_suffix("-ONLY")
+            .or_else(|| number.strip_suffix("-OR-LATER"))
+            .unwrap_or(number);
+        fn short(v: &str) -> &str {
+            v.strip_suffix(".0").unwrap_or(v)
+        }
+        number
+            .split('.')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            && version.as_ref().is_none_or(|v| short(v) == short(number))
+    }
+}
+
+fn declarations(text: &str) -> Vec<Declaration> {
     let mut licences = Vec::new();
     let mut lines = lines(text)
         .map(|line| {
@@ -301,22 +340,22 @@ fn declarations(text: &str) -> Vec<String> {
             } else {
                 expression
             };
-            licences.push(
+            licences.push(Declaration::Explicit(
                 expression
                     .trim_end_matches("*/")
                     .trim_end_matches("-->")
                     .trim()
                     .to_owned(),
-            );
+            ));
         }
         if !line.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("GNU")) {
             continue;
         }
-        // The longest heading spans five words and may wrap across lines.
+        // Allow five title words followed by "Version N" across lines.
         let upper = std::iter::once(line)
             .chain(lines.clone())
             .flat_map(str::split_whitespace)
-            .take(5)
+            .take(7)
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_uppercase();
@@ -326,27 +365,28 @@ fn declarations(text: &str) -> Vec<String> {
             ("GNU LESSER GENERAL PUBLIC LICENSE", "LGPL"),
             ("GNU LIBRARY GENERAL PUBLIC LICENSE", "LGPL"),
         ] {
-            if upper.starts_with(title) {
-                licences.push(family.into());
+            if let Some(rest) = upper.strip_prefix(title) {
+                let version = rest
+                    .trim_start()
+                    .strip_prefix("VERSION ")
+                    .and_then(|tail| tail.split_whitespace().next())
+                    .map(|v| v.trim_end_matches(',').to_owned());
+                licences.push(Declaration::Heading(family, version));
             }
         }
     }
     licences
 }
 
-// A title can identify a GNU family without specifying a version. An
-// explicit versioned identifier must match the declared alternative exactly.
-fn notice_is_alternative(expression: &str, licence: &str) -> bool {
-    let expression = normalize(expression).replace('/', " OR ");
-    let licence = normalize(licence);
+// Give removal advice only when one complete alternative accounts for
+// every declaration in the file, including any version in its heading.
+fn notice_is_alternative(expression: &str, declarations: &[Declaration]) -> bool {
+    let expression = normalize(&expression.replace('/', " OR "));
     expression.contains(" OR ")
         && expression.split(" OR ").any(|option| {
-            option == licence
-                || matches!(licence.as_str(), "GPL" | "AGPL" | "LGPL")
-                    && option
-                        .strip_prefix(&licence)
-                        .and_then(|s| s.strip_prefix('-'))
-                        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+            declarations
+                .iter()
+                .all(|declaration| declaration.matches(option))
         })
 }
 
@@ -420,32 +460,40 @@ fn scan_component(
             && MANIFESTS.contains(&name)
             && !members.contains(&path.as_path())
         {
-            licences.push(manifest_licence(name, text).unwrap_or_default());
+            licences.push(Declaration::Explicit(
+                manifest_licence(name, text).unwrap_or_default(),
+            ));
         }
         licences.extend(declarations(text));
         if role != "source" && licences.is_empty() && !notice_document(&path) {
-            licences.push(component.map_or("", |(_, licence)| licence).to_owned());
+            licences.push(Declaration::Explicit(
+                component.map_or("", |(_, licence)| licence).to_owned(),
+            ));
         }
-        for l in licences {
-            let root = component.map_or(dir, |(root, _)| root);
-            if let Err(e) = component_policy(role, &l, |id| {
-                notice_document(&path) || matching_notice(dir, root, id)
-            }) {
-                let mut reason = format!("{} ({l}): {e}", path.display());
-                if notice_document(&path) {
-                    if let Some((_, expression)) = component
-                        && notice_is_alternative(expression, &l)
-                    {
-                        reason.push_str(&format!(
-                            " (component {expression}): remove the unused alternative's licence text"
-                        ));
-                    } else {
-                        reason
-                            .push_str(": licence notice not allowed in this component: review it");
-                    }
-                }
-                reasons.push(reason);
+        let root = component.map_or(dir, |(root, _)| root);
+        let notice = notice_document(&path);
+        let mut errors = Vec::new();
+        for declaration in &licences {
+            let l = declaration.id();
+            if let Err(e) = component_policy(role, l, |id| notice || matching_notice(dir, root, id))
+            {
+                errors.push(format!("({l}): {e}"));
             }
+        }
+        if !errors.is_empty() {
+            let mut reason = format!("{} {}", path.display(), errors.join(", "));
+            if notice {
+                if let Some((_, expression)) = component
+                    && notice_is_alternative(expression, &licences)
+                {
+                    reason.push_str(&format!(
+                        " (component {expression}): remove the unused alternative's licence text"
+                    ));
+                } else {
+                    reason.push_str(": licence notice not allowed in this component: review it");
+                }
+            }
+            reasons.push(reason);
         }
     }
     Ok(())
@@ -1122,4 +1170,72 @@ fn unrelated_notice() {
         );
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn notice_advice_by_version_and_alternative() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("notice-version-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("LICENSE-MIT"), "MIT License").unwrap();
+    let gpl2 = "GNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991";
+    let gpl3 = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007";
+    let id = "SPDX-License-Identifier: GPL-3.0-only";
+    let mut failed = Vec::new();
+    for (expr, notice, remove) in [
+        ("MIT OR GPL-3.0-only", gpl2, false),
+        ("MIT OR GPL-2.0-only", gpl2, true),
+        (
+            "MIT OR GPL-2.0-only OR GPL-3.0-only",
+            "SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991",
+            false,
+        ),
+        (
+            "MIT OR LGPL-2.1-or-later",
+            "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999",
+            true,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier: GPL-2.0-only\nGNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991",
+            false,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991",
+            false,
+        ),
+        ("MIT OR GPL-3.0-only", gpl3, true),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
+            true,
+        ),
+        ("MIT / GPL-3.0-only", id, true),
+        ("MIT/GPL-3.0-only", id, true),
+        (
+            "MIT   OR   GPL-3.0-only   AND   MPL-2.0",
+            "GNU GENERAL PUBLIC LICENSE",
+            false,
+        ),
+        ("MIT OR GPL-3.0-only AND MPL-2.0", id, false),
+    ] {
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nlicense='{expr}'"),
+        )
+        .unwrap();
+        fs::write(root.join("LICENSE-GPL"), notice).unwrap();
+        let mut errors = Vec::new();
+        scan(&root, "library", &[], &mut errors).unwrap();
+        let advice = errors.join("\n");
+        if advice.matches("remove the unused").count() != usize::from(remove)
+            || advice.matches("review it").count() != usize::from(!remove)
+        {
+            failed.push((expr, notice, advice));
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
 }

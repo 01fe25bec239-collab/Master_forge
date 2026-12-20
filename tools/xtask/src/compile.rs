@@ -806,7 +806,7 @@ impl InputRoles {
         }
     }
 
-    fn discover(root: &Path, meta: &Value) -> Result<(), String> {
+    fn collect(root: &Path, meta: &Value, blocked: &BTreeSet<PathBuf>) -> Result<Self, String> {
         let mut roles = Self::default();
         let members = meta["workspace_members"]
             .as_array()
@@ -827,6 +827,7 @@ impl InputRoles {
         let mut seen = BTreeSet::new();
         while let Some((file, dir)) = roles.pending.pop_first() {
             if file == lock
+                || blocked.contains(&file)
                 || roles.data.contains(&file)
                 || !seen.insert((file.clone(), dir.clone()))
             {
@@ -844,9 +845,23 @@ impl InputRoles {
                 roles.errors.insert(format!("{}: {error}", file.display()));
             }
         }
-        // A later sibling can establish the data role of an earlier source,
-        // including bytes that aren't UTF-8 or well-formed Rust.
-        if let Some(path) = roles.rust.intersection(&roles.data).next() {
+        Ok(roles)
+    }
+
+    fn discover(root: &Path, meta: &Value) -> Result<(), String> {
+        let roles = Self::collect(root, meta, &BTreeSet::new())?;
+        let lock = root.join("Cargo.lock");
+        if let Some(first) = roles.rust.intersection(&roles.data).next() {
+            // An earlier source may have been scanned before a sibling named
+            // it as data. Ignore edges through such files when choosing the
+            // diagnostic. Cycles with no independent conflict use stable order.
+            let blocked = roles.rust.intersection(&roles.data).cloned().collect();
+            let direct = Self::collect(root, meta, &blocked)?;
+            let path = direct
+                .rust
+                .intersection(&direct.data)
+                .next()
+                .unwrap_or(first);
             return Err(format!(
                 "file used as both Rust and data: {}",
                 path.display()
@@ -920,6 +935,33 @@ impl InputRoles {
     }
 }
 
+// Expansion can forward attributes onto a module or rename an include
+// macro. Refuse these tokens even in matchers and inactive macro arms.
+fn check_macro_body(tokens: &[&str]) -> Result<(), String> {
+    let mut depth = 0usize;
+    for (i, &token) in tokens.iter().enumerate() {
+        match ident(token) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            "mod" | "use" | "include" | "include_str" | "include_bytes" => {
+                return Err(format!(
+                    "macro_rules! body contains forbidden token {token}"
+                ));
+            }
+            "extern" if tokens.get(i + 1).is_some_and(|t| ident(t) == "crate") => {
+                return Err("macro_rules! body contains forbidden extern crate".into());
+            }
+            _ => {}
+        }
+    }
+    Err("unterminated macro_rules! body".into())
+}
+
 // These restrictions apply to every workspace owner. Only the two
 // reviewed top-level daemon bindings may override the module directory.
 fn check_input_syntax(tokens: &[&str], daemon_lib: bool) -> Result<(), String> {
@@ -954,6 +996,9 @@ fn check_input_syntax(tokens: &[&str], daemon_lib: bool) -> Result<(), String> {
                         })?;
                     }
                 }
+            }
+            _ if ident(token) == "macro_rules" && rest.get(1) == Some(&"!") => {
+                check_macro_body(rest.get(3..).ok_or("missing macro_rules! body")?)?;
             }
             "use" if rest.get(1) != Some(&"<") => check_use(&rest[1..], false)?,
             _ if matches!(ident(token), "include" | "include_str" | "include_bytes")
@@ -1028,6 +1073,16 @@ fn check_use(tokens: &[&str], daemon: bool) -> Result<(), String> {
         match token {
             "*" if daemon => {
                 return Err("macro glob import refused: only use super::* is allowed".into());
+            }
+            "*" if matches!(
+                path.as_slice(),
+                ["std" | "core", ..] | ["", "std" | "core", ..]
+            ) =>
+            {
+                return Err(
+                    "glob import from std or core can bind include macros: name imports explicitly"
+                        .into(),
+                );
             }
             ":" if path.is_empty() => path.push(""),
             ":" => {}
@@ -1247,6 +1302,18 @@ fn workspace_input_syntax() {
     assert!(check_input_syntax(&tokens, false).is_err());
     for (text, ok) in [
         ("use crate::helpers::*;", true),
+        ("use ::core::{fmt::{self, *}};", false),
+        ("use {std::io::*, crate::helpers::*};", false),
+        (
+            "macro_rules! m { ($m:meta) => {#[$m] pub struct S;} } mod next;",
+            true,
+        ),
+        (r#"macro_rules! m { () => {"mod use include"} }"#, true),
+        ("macro_rules! m { () => {{r#use x;}} }", false),
+        (
+            "macro_rules! m { ($x:ident) => {extern /* gap */ crate x;} }",
+            false,
+        ),
         ("use std::{fs::read, io::Write};", true),
         ("use std::{include as load};", false),
         ("use std::r#include_str;", false),

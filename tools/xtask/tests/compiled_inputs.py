@@ -426,8 +426,8 @@ class CompiledInputs(unittest.TestCase):
         air = "crates/mf-air/src/lib.rs"
         orig = (self.root / air).read_text()
         # A direct export exercises daemon bindings without a forbidden include alias.
-        paste = "#[macro_export] macro_rules! paste { ($path:literal) => {pub mod compiler {pub use mf_platform::store;}} }"
-        draw = "#[macro_export] macro_rules! draw { () => {pub mod compiler {pub use mf_platform::store;}} }"
+        paste = "#[macro_export] macro_rules! paste { ($path:literal) => {pub fn generated(){}} }"
+        draw = "#[macro_export] macro_rules! draw { () => {pub fn generated(){}} }"
         for dep, code, reason in [
             (paste, 'use mf_air::paste; paste!("piece.rs");', "macro"),
             (paste, 'use mf_air::paste as output; output!("piece.rs");', "macro"),
@@ -540,8 +540,8 @@ class CompiledInputs(unittest.TestCase):
         air = "crates/mf-air/src/lib.rs"
         original = (self.root / air).read_text()
         # A direct export exercises daemon bindings without a forbidden include alias.
-        paste = "#[macro_export] macro_rules! paste { ($path:literal) => {pub mod compiler {pub use mf_platform::store;}} }"
-        draw = "#[macro_export] macro_rules! join { () => { pub mod compiler {pub use mf_platform::store;} } }"
+        paste = "#[macro_export] macro_rules! paste { ($path:literal) => {pub fn generated(){}} }"
+        draw = "#[macro_export] macro_rules! join { () => { pub fn generated(){} } }"
         for cfg in ["", "#[cfg(any())]"]:
             with self.subTest(cfg=cfg):
                 self.plant(
@@ -730,19 +730,84 @@ class CompiledInputs(unittest.TestCase):
             {base + "lib.rs": 'pub const LOCK:&str=std::include_str!("../../../Cargo.lock");'}, None
         )
 
-    def test_conflict_precedes_nested_lock(self):
+    def test_workspace_macro_edges(self):
         base = "crates/mf-air/src/"
-        for order in ["mod one; mod two;", "mod two; mod one;"]:
-            with self.subTest(order=order):
+        for name, source in [
+            (
+                "macro_attr_real",
+                'macro_rules! platform { ($($meta:meta),*) => { $(#[$meta])* pub mod backend; }; } platform!(cfg_attr(unix,path="unix.rs"),cfg_attr(windows,path="win.rs")); pub const TEXT:&str=include_str!("unix.rs");',
+            ),
+            (
+                "macro_attr",
+                'macro_rules! backend { ($attr:meta) => { #[$attr] pub mod codec; }; } backend!(path="alt.rs"); pub const DATA:&str=include_str!("alt.rs");',
+            ),
+            (
+                "macro_attr_lock",
+                'macro_rules! backend { ($attr:meta) => { #[$attr] pub mod codec; }; } backend!(cfg_attr(unix,path="alt.rs"));',
+            ),
+            (
+                "macro_alias",
+                'macro_rules! bind { ($item:ident as $alias:ident) => { pub use std::$item as $alias; }; } bind!(include as load); load!("x.inc"); pub const DATA:&str=include_str!("x.inc");',
+            ),
+            ("extern", "macro_rules! m [ () => {{extern crate alloc;}} ];"),
+            ("include", 'macro_rules! m ( () => {include!("x.inc")} );'),
+            ("include_str", 'macro_rules! m { () => {r#include_str!("x.inc")} }'),
+            ("include_bytes", 'macro_rules! m { () => {::core::include_bytes!("x.inc")} }'),
+        ]:
+            with self.subTest(name=name):
                 self.plant(
                     {
-                        base + "lib.rs": order,
-                        base + "one.rs": 'pub const X:&str=include_str!("both.inc");',
-                        base + "two.rs": '#[cfg(any())] include!("both.inc");',
-                        base + "both.inc": 'include!("../../../Cargo.lock");',
+                        base + "lib.rs": source,
+                        base + "unix.rs": "pub fn f(){}",
+                        base + "win.rs": "pub fn f(){}",
+                        base
+                        + "alt.rs": (
+                            '#[cfg(any())] include!("../../../Cargo.lock");'
+                            if name == "macro_attr_lock"
+                            else "pub fn f(){}"
+                        ),
+                        base + "x.inc": "pub fn f(){}",
                     },
-                    "file used as both Rust and data",
+                    "macro_rules!",
                 )
+        self.plant(
+            {
+                base
+                + "lib.rs": 'macro_rules! ok { ($m:meta) => {#[$m] pub struct S;}; } ok!(derive(Debug)); pub const LABEL:&str="mod use include";'
+            },
+            None,
+        )
+
+    def test_workspace_toolchain_globs(self):
+        file = "crates/mf-air/src/lib.rs"
+        for path in [
+            "std::*",
+            "::std::io::*",
+            "core::prelude::v1::*",
+            "::core::*",
+            "std::{fmt::*,fs::read}",
+            "{::core::fmt::*, std::fs::read}",
+            "r#std::prelude::rust_2024::*",
+        ]:
+            with self.subTest(path=path):
+                self.plant({file: f"pub use {path};"}, "glob")
+
+    def test_conflict_precedes_nested_lock(self):
+        base = "crates/mf-air/src/"
+        source = '#[cfg(any())] include!("both.inc");'
+        data = 'pub const X:&str=include_str!("both.inc");'
+        for lock in ["", 'pub const L:&str=include_str!("../../../Cargo.lock");']:
+            for first, last in [(source, data + lock), (data + lock, source)]:
+                with self.subTest(first=first, lock=lock):
+                    self.plant(
+                        {
+                            base + "lib.rs": "mod aaa; mod zzz;",
+                            base + "aaa.rs": first,
+                            base + "zzz.rs": last,
+                            base + "both.inc": 'include!("../../../Cargo.lock");',
+                        },
+                        "file used as both Rust and data: " + str(self.root / base / "both.inc"),
+                    )
 
     def test_release_lint(self):
         self.plant(
