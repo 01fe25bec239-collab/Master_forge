@@ -43,6 +43,7 @@ pub struct Op {
     pub ty: Type,
     pub words: [u32; 2],
     pub role: Role,
+    pub interaction: crate::Interaction,
     pub control: Option<crate::Control>,
     pub opaque: Option<crate::Opaque>,
     /// External operations use their meaning in place of a local slot.
@@ -55,6 +56,7 @@ impl Op {
             ty,
             words,
             role: Role::Value,
+            interaction: crate::Interaction::FirstOrder,
             control: None,
             opaque: None,
             external: false,
@@ -125,6 +127,7 @@ impl AirBuilder {
 
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
+        if self.rows.iter().any(|row|matches!(&row.kind,Kind::Op(op) if op.interaction!=crate::Interaction::FirstOrder)) { return Err(Error::UnsupportedInteraction) }
         let mut state = vec![None; self.rows.len()];
         let mut stack = vec![(root, 0)];
         let mut out = Self::new();

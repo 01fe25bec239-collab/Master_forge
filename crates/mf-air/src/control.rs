@@ -171,3 +171,13 @@ impl AirBuilder {
         Ok(())
     }
 }
+
+/// Observations required of the source, independent of a proposed batch
+/// implementation. Only the first-order interface has a representation.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Interaction {
+    FirstOrder,
+    Live,
+    Fairness,
+    UnboundedWait,
+}
