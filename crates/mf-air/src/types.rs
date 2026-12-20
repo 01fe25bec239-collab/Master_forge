@@ -265,8 +265,48 @@ impl Type {
     }
 }
 
+// Signed affine comparison only. Overflow or a genuinely nonlinear term
+// leaves the equality undecided, never equal by cancellation of errors.
+#[derive(Default, PartialEq)]
+struct Affine<'a> {
+    constant: i128,
+    coefficients: std::collections::BTreeMap<&'a str, i128>,
+}
+impl<'a> Affine<'a> {
+    fn add(&mut self, d: &'a Dim, scale: i128) -> Option<()> {
+        match d {
+            Dim::Var(name) => {
+                let entry = self.coefficients.entry(name).or_default();
+                *entry = entry.checked_add(scale)?;
+                if *entry == 0 {
+                    self.coefficients.remove(name.as_str());
+                }
+            }
+            Dim::Add(x, y) => {
+                self.add(x, scale)?;
+                self.add(y, scale)?
+            }
+            Dim::Scale(n, x) => self.add(x, scale.checked_mul(i128::from(*n))?)?,
+            Dim::FloorDiv(x, k) if k.get() == 1 => self.add(x, scale)?,
+            Dim::Mod(_, k) if k.get() == 1 => (),
+            _ => {
+                let value = d.value(&Default::default()).ok()??;
+                self.constant = self.constant.checked_add(value.checked_mul(scale)?)?;
+            }
+        }
+        Some(())
+    }
+}
 impl Dim {
     pub(crate) fn equivalent(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let (mut a, mut b) = (Affine::default(), Affine::default());
+        if a.add(self, 1).is_some() && b.add(other, 1).is_some() {
+            return a == b;
+        }
+        // Strip identities even when the remaining expression is nonlinear.
         fn reduced(mut d: &Dim) -> &Dim {
             loop {
                 d = match d {
@@ -279,18 +319,13 @@ impl Dim {
             }
         }
         let (a, b) = (reduced(self), reduced(other));
-        let empty = Default::default();
-        if a == b || matches!((a.extent(&empty),b.extent(&empty)),(Ok(Some(x)),Ok(Some(y))) if x==y)
-        {
-            return true;
-        }
         match (a, b) {
             (Self::Add(x, y), Self::Add(u, v)) => x.equivalent(u) && y.equivalent(v),
             (Self::Scale(m, x), Self::Scale(n, y)) => m == n && x.equivalent(y),
             (Self::FloorDiv(x, m), Self::FloorDiv(y, n)) | (Self::Mod(x, m), Self::Mod(y, n)) => {
                 m == n && x.equivalent(y)
             }
-            _ => false,
+            _ => a == b,
         }
     }
 }

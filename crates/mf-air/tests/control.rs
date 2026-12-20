@@ -48,6 +48,7 @@ fn bounded_loop_checks_carry() {
     for (carry, valid) in [(1, true), (0, false), (2, false)] {
         let mut op = Op::builtin("while", ty.clone(), 0);
         op.control = Some(Control::While { maximum: 0, carry });
+        let mut b = b.clone();
         let r = b.apply(op, &[cond, body], &[x]);
         assert_eq!(Arena::default().intern(&b, r).is_ok(), valid);
         assert!(b.encode(r).is_err());

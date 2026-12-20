@@ -57,6 +57,7 @@ fn external(n: usize, ty: Type) -> Op {
 fn changed_arity_cannot_load() {
     let mut b = AirBuilder::new();
     let mut op = external(1, f(1));
+    op.def.rule = "()->(f32) elementwise".into();
     let x = b.op(op.clone(), &[]);
     let bytes = b.encode_segment(x).unwrap();
     open(&bytes, op.def.clone()).unwrap();
@@ -92,6 +93,7 @@ fn neg_cannot_claim_external() {
     let mut b = AirBuilder::new();
     let x = constant(&mut b, f(1));
     let mut op = external(1, f(1));
+    op.def.rule = "(f32)->(f32) elementwise".into();
     op.def.name = "neg".into();
     let n = b.op(op, &[x]);
     assert!(b.validate(n).is_err());

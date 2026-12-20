@@ -1,10 +1,9 @@
 //! Postorder region summaries. Each flattened result field keeps its own
 //! resource origin. Substitution at a call maps formal positions to actual
-//! fields, without expanding the call DAG. Edits also compare data sources.
+//! fields, without expanding the call DAG.
 use crate::*;
 use std::{
     collections::{HashMap, HashSet},
-    hash::{Hash, Hasher},
     sync::Arc,
 };
 
@@ -25,60 +24,47 @@ struct Field {
 }
 type Fields = Vec<Field>;
 
-// One entry per row, including zero-result slots. Keep ordered links instead
-// of copying the transitive set of inputs into every downstream field.
-pub(crate) struct Summary {
+struct Summary {
     fields: Fields,
     latest: Option<usize>,
     predecessor: Option<usize>,
-    pub(crate) contract: [u8; 32],
 }
 
-// An ephemeral comparison within one edit. Never serialized or used as a
-// semantic identity. A plain data constant can change its payload.
-struct Local(blake3::Hasher);
-impl Hasher for Local {
-    fn write(&mut self, b: &[u8]) {
-        self.0.update(&(b.len() as u64).to_le_bytes());
-        self.0.update(b);
-    }
-    fn finish(&self) -> u64 {
-        u64::from_le_bytes(self.0.finalize().as_bytes()[..8].try_into().unwrap())
+impl Op {
+    pub(crate) fn mandatory(&self) -> bool {
+        // Even a pure body can exhaust the source bound and raise a fault.
+        self.def.name == "while" || !matches!(self.def.effect.as_str(), "pure" | "explicit-key")
     }
 }
-fn contract(row: &Row, prior: &[Summary]) -> [u8; 32] {
-    let mut h = Local(blake3::Hasher::new());
-    match &row.kind {
-        Kind::Region(params) => ("region", params.len()).hash(&mut h),
-        Kind::Op(op) => {
-            let name = op.def.name.as_str();
-            // Preserve the operation and instance of each slot, the predicate,
-            // ordered branches, loop transfer and projection/split positions.
-            let words = if name == "const" && op.role == Role::Value {
-                [0, 0]
-            } else {
-                op.words
-            };
-            (
-                "value",
-                name,
-                words,
-                &op.role,
-                &op.control,
-                op.def.external_outputs,
-            )
-                .hash(&mut h);
-            if op.external || op.role != Role::Value || op.def.effect != "pure" {
-                op.def.meaning().as_bytes().hash(&mut h);
-            }
+
+impl AirBuilder {
+    pub(crate) fn must_sequence(&self, row: &Row, op: &Op) -> bool {
+        if !op.mandatory() {
+            return false;
         }
+        if op.def.name != "while" || op.def.effect != "pure" {
+            return true;
+        }
+        // A literal false predicate cannot exhaust even a zero trip bound.
+        // Projection can encounter an unvalidated row, so follow checked links.
+        let predicate = row.links.first().and_then(|&j| self.rows.get(j));
+        let Some(Row {
+            kind: Kind::Region(_),
+            links,
+            ..
+        }) = predicate
+        else {
+            return true;
+        };
+        let [flag] = links.as_slice() else {
+            return true;
+        };
+        !matches!(self.rows.get(*flag),Some(Row{kind:Kind::Op(test),links,..})
+            if test.def.name=="const" && test.ty==Type::boolean()
+            && test.words==[0,0] && links.is_empty())
     }
-    (row.regions, row.links.len()).hash(&mut h);
-    for &j in &row.links {
-        prior[j].contract.hash(&mut h)
-    }
-    *h.0.finalize().as_bytes()
 }
+
 impl Field {
     fn constrain(&mut self, label: &Arc<str>) -> Result<(), Error> {
         if self.label.as_ref().is_some_and(|s| s != label)
@@ -310,7 +296,7 @@ impl AirBuilder {
         Ok(out)
     }
 
-    pub(crate) fn trace(&self, edit: bool) -> Result<Vec<Summary>, Error> {
+    pub(crate) fn trace(&self) -> Result<(), Error> {
         let mut prior: Vec<Summary> = Vec::with_capacity(self.rows.len());
         let mut tests = HashSet::new();
         let mut scans = HashSet::new();
@@ -341,18 +327,16 @@ impl AirBuilder {
                         }
                         _ => (),
                     }
-                    let mandatory = !matches!(op.def.effect.as_str(), "pure" | "explicit-key")
+                    let mandatory = self.must_sequence(row, op)
                         || children.iter().any(|&j| prior[j].latest.is_some());
                     (self.trace_op(row, op, &prior)?, mandatory)
                 }
             };
             let latest = if mandatory { Some(i) } else { predecessor };
-            let contract = if edit { contract(row, &prior) } else { [0; 32] };
             prior.push(Summary {
                 fields,
                 latest,
                 predecessor,
-                contract,
             });
         }
         for (i, row) in self.rows.iter().enumerate() {
@@ -366,7 +350,7 @@ impl AirBuilder {
                 self.scope(&[i], &[], true, false, &prior)?
             }
         }
-        Ok(prior)
+        Ok(())
     }
 
     fn scope(

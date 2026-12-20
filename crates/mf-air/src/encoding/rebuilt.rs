@@ -95,7 +95,12 @@ fn marker(name: &str, word: u32) -> Op {
             name: format!("research.{name}"),
             external_outputs: Some(1),
             version: 1,
-            rule: format!("structural {name}"),
+            rule: if name == "first_fault" {
+                "(f32[])->(f32[]) elementwise"
+            } else {
+                "(f32[],f32[])->(f32[]) elementwise"
+            }
+            .into(),
             effect: "pure".into(),
             respects_nan: false,
             reference: *blake3::hash(name.as_bytes()).as_bytes(),
@@ -189,7 +194,7 @@ fn build(k: u32, order: u32, edit: usize) -> (AirBuilder, usize) {
     }
     slot[12] = b.op(marker("compare", attrs[12]), &[slot[9], slot[4]]);
     slot[13] = b.op(marker("bounded_state", attrs[13]), &[slot[12], slot[10]]);
-    slot[14] = b.op(marker("fault", attrs[14]), &[slot[3]]);
+    slot[14] = b.op(marker("first_fault", attrs[14]), &[slot[3]]);
     slot[15] = b.op(marker("fault", attrs[15]), &[slot[14], slot[13]]);
     slot[16] = b.op(marker("exit", 0), &[slot[15], slot[11]]);
     let last = 16 + (k % 113) as usize;

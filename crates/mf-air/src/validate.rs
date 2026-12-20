@@ -197,7 +197,7 @@ impl AirBuilder {
             }
             self.check_ports(row, op, &args, &mut ranges)?;
         }
-        self.trace(false)?;
+        self.trace()?;
         Ok(())
     }
 }
@@ -249,9 +249,17 @@ impl Dim {
                 }
             }
             Self::Product(a, b) => {
-                if let (Some(&x), Some(&y)) = (pins.get(&a.name), pins.get(&b.name)) {
-                    *self = Self::Scale(i64::from(x), Box::new(Self::Lit(y)));
-                }
+                let (factor, other) = match (pins.get(&a.name), pins.get(&b.name)) {
+                    (Some(&x), Some(&y)) => (x, Self::Lit(y)),
+                    (Some(&x), None) => (x, Self::Var(b.name.clone())),
+                    (None, Some(&y)) => (y, Self::Var(a.name.clone())),
+                    _ => return,
+                };
+                *self = match factor {
+                    0 => Self::Lit(0),
+                    1 => other,
+                    _ => Self::Scale(i64::from(factor), Box::new(other)),
+                };
             }
             Self::Add(a, b) => {
                 a.specialize(pins);

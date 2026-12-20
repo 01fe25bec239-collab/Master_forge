@@ -142,6 +142,7 @@ fn segment_tag_matches_definition() {
         let mut op = Op::builtin("const", t(), 0);
         if external {
             op.def.name = "leaf".into();
+            op.def.rule = "()->(f32) elementwise".into();
             op.def.external_outputs = Some(1);
             op.external = true
         }

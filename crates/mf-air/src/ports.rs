@@ -41,22 +41,57 @@ fn external(op: &Op, args: &[&Type]) -> Result<(), Error> {
     {
         return Err(Error::Binding);
     }
-    if d.rule.trim_start().starts_with('(') || d.rule.contains("->") || marker(&op.ty) {
+    if let Some(boundary) = &op.opaque {
+        // The original declaration and ABI are checked separately. These
+        // are the resolved input types, including graph-wide constraints.
+        if !same(&boundary.inputs, args.iter().copied()) {
+            return Err(Error::Binding);
+        }
+    } else if d.rule == "declared signature" {
+        // The historical unary payload observer predates written port lists.
+        // Bind the entire definition, including the reference and both defaults.
+        if d.name != "test.payload_observer"
+            || d.version != 1
+            || n != 1
+            || d.reference != crate::meaning::derive("w1 worker artifact", &[&17u32.to_le_bytes()])
+            || d.effect != "pure"
+            || d.respects_nan
+            || d.numerics != Numerics::Opaque
+            || !d.commutative_operands.is_empty()
+            || !matches!(args,[a] if word(a))
+            || !word(&op.ty)
+        {
+            return Err(Error::Binding);
+        }
+    } else {
         let (input, result) = d
             .rule
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(") elementwise"))
             .and_then(|s| s.split_once(")->("))
             .ok_or(Error::Binding)?;
+        let rank_zero = result.starts_with("f32[]");
+        let field = if rank_zero { "f32[]" } else { "f32" };
+        let matches_field = |t: &Type| {
+            if rank_zero {
+                t == &Type::f32([])
+            } else {
+                word(t)
+            }
+        };
         let fields = |s: &str| {
+            if s.is_empty() {
+                return Some(0);
+            }
             s.split(',')
-                .all(|v| v == "f32")
+                .all(|v| v == field)
                 .then(|| s.split(',').count())
         };
         if fields(input) != Some(args.len())
             || fields(result) != Some(n)
-            || !args.iter().all(|a| word(a))
-            || (!marker(&op.ty) && !outputs(&op.ty).iter().all(word))
+            || !args.iter().all(|a| matches_field(a))
+            || (marker(&op.ty) && rank_zero)
+            || (!marker(&op.ty) && !outputs(&op.ty).iter().all(matches_field))
         {
             return Err(Error::Binding);
         }
@@ -130,6 +165,11 @@ impl AirBuilder {
             "input" => simple && pure && args.is_empty() && !ty.contains_state(),
             "param" => simple && pure && args.is_empty(),
             "const" | "weight" => {
+                if name == "const" && matches!(ty,Type::Tuple(parts) if !parts.is_empty()) {
+                    return Err(Error::Invalid(
+                        "construct aggregates from typed tuple operands",
+                    ));
+                }
                 if name == "const"
                     && let Type::Tensor(p, _) | Type::Scalar(p) = ty
                 {

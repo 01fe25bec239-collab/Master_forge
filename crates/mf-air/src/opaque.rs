@@ -68,13 +68,6 @@ impl AirBuilder {
                 || row.derivative.is_some()
                 || !boundary.inputs.contains(&channel)
                 || !crate::control::outputs(&op.ty).contains(&channel)
-                || !crate::ports::same(
-                    row.links
-                        .iter()
-                        .map(|&i| self.value_type(i))
-                        .collect::<Result<Vec<_>, _>>()?,
-                    &boundary.inputs,
-                )
             {
                 return Err(Error::Invalid(
                     "keep opaque calls as leaves with their declared ports and foreign token",

@@ -46,12 +46,19 @@ fn scan(b: &mut AirBuilder, ty: Type, n: usize, body: usize, args: &[usize]) -> 
     });
     b.apply(op, &[body], args)
 }
-fn compare_edit(old: (AirBuilder, usize), new: (AirBuilder, usize)) {
+fn compare_edit(allowed: bool, old: (AirBuilder, usize), new: (AirBuilder, usize)) {
     let mut arena = Arena::default();
     let id = arena.intern(&old.0, old.1).unwrap();
     new.0.validate(new.1).unwrap();
     let before = (arena.read(id), arena.used(), arena.node_count());
-    assert!(arena.replace(id, &[], (&new.0, new.1)).is_err());
+    let result = arena.replace(id, &[], (&new.0, new.1));
+    if allowed {
+        let changed = arena.read(result.unwrap()).unwrap();
+        assert_ne!(changed, before.0.clone().unwrap());
+        assert_eq!(arena.read(id), before.0);
+        return;
+    }
+    assert!(result.is_err());
     assert_eq!(before, (arena.read(id), arena.used(), arena.node_count()));
 }
 #[test]
@@ -151,16 +158,21 @@ fn nested_effects_need_an_order() {
         let t = token(name);
         let x = input(&mut b, t.clone(), u32::from(name == "audit"));
         let p = param(&mut b, t.clone(), 0);
-        let mut op = Op::builtin(&format!("example.{name}"), t.clone(), 0);
-        op.def.effect = format!("visible({name})");
-        op.external = true;
-        op.def.external_outputs = Some(1);
-        let n = b.op(op, &[p]);
+        let n = if name == "log" {
+            effect(&mut b, "emit", "visible(log)", t.clone(), &[p])
+        } else {
+            effect(&mut b, "fault", "may-fail", t.clone(), &[p])
+        };
         let r = b.region(std::slice::from_ref(&t), &[n]);
         b.apply(Op::builtin("call", t, 0), &[r], &[x])
     });
     let r = b.region(&[], &terms);
-    assert!(b.validate(r).is_err());
+    assert_eq!(
+        b.validate(r),
+        Err(Error::Invalid(
+            "sequence conflicting effects across channels"
+        ))
+    );
 }
 fn legacy_scan(initial: u32, element: u32, result: u32, attr: u32) -> (AirBuilder, usize) {
     let mut b = AirBuilder::new();
@@ -314,11 +326,11 @@ fn affine_alternatives() {
 }
 #[test]
 fn second_branch_mapping() {
-    compare_edit(branch(f(), [0, 0], false), branch(f(), [0, 1], false))
+    compare_edit(true, branch(f(), [0, 0], false), branch(f(), [0, 1], false))
 }
 #[test]
 fn ordered_alternatives() {
-    compare_edit(branch(f(), [0, 1], false), branch(f(), [1, 0], false))
+    compare_edit(true, branch(f(), [0, 1], false), branch(f(), [1, 0], false))
 }
 #[test]
 fn split_port_mapping() {
@@ -333,7 +345,7 @@ fn split_port_mapping() {
         let root = b.region(&[], &[y]);
         (b, root)
     };
-    compare_edit(build(0), build(1))
+    compare_edit(true, build(0), build(1))
 }
 #[test]
 fn loop_transfer_mapping() {
@@ -351,7 +363,7 @@ fn loop_transfer_mapping() {
         let r = b.region(&[], &[n]);
         (b, r)
     };
-    compare_edit(build(true), build(false))
+    compare_edit(true, build(true), build(false))
 }
 #[test]
 fn empty_mechanism_slot() {
@@ -367,7 +379,7 @@ fn empty_mechanism_slot() {
         };
         (b, x)
     };
-    compare_edit(build(true), build(false))
+    compare_edit(false, build(true), build(false))
 }
 #[test]
 fn empty_role_mismatch() {

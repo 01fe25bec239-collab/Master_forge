@@ -173,15 +173,64 @@ impl AirBuilder {
         }
         Ok(())
     }
+    fn same_region(&self, at: usize, other: &Self, target: usize) -> Result<bool, Error> {
+        let (inputs, outputs) = self.signature(at)?;
+        let (args, results) = other.signature(target)?;
+        Ok(crate::ports::same(inputs, args) && crate::ports::same(outputs, results))
+    }
+
+    // A slot exists even when it yields no values. Keep its typed signature,
+    // role, state contract and observable effects independent of the ordinary
+    // expressions implementing it. Affine use is checked on the edited graph.
+    fn boundaries(&self) -> impl Iterator<Item = (&Op, &[usize])> {
+        self.rows.iter().filter_map(|r| {
+            let Kind::Op(op) = &r.kind else { return None };
+            (op.role != Role::Value || op.mandatory() || (op.def.name == "input" && op.ty.linear()))
+                .then_some((op.as_ref(), &r.links[..r.regions]))
+        })
+    }
+    fn check_edit(&self, site: usize, other: &Self, target: usize) -> Result<(), Error> {
+        match (&self.rows[site].kind, &other.rows[target].kind) {
+            (Kind::Op(a), Kind::Op(b)) if a.ty.compatible(&b.ty) && a.role == b.role => (),
+            (Kind::Region(_), Kind::Region(_)) if self.same_region(site, other, target)? => (),
+            _ => return Err(Error::Invalid("match the replacement port type and role")),
+        }
+        let mismatch = Error::Invalid("preserve typed slots, source roles and mandatory effects");
+        let mut new = other.boundaries();
+        for (a, regions) in self.boundaries() {
+            let Some((b, children)) = new.next() else {
+                return Err(mismatch);
+            };
+            if a.role != b.role
+                || !a.ty.compatible(&b.ty)
+                || a.def.effect != b.def.effect
+                || (a.def.name == "while") != (b.def.name == "while")
+                || (a.def.name == "input"
+                    && a.ty.linear()
+                    && (b.def.name != "input" || a.words != b.words))
+                || (matches!(a.role, Role::State(_)) && a.control != b.control)
+                || (matches!(a.role, Role::Mechanism(_)) && a.words[1] != b.words[1])
+                || regions.len() != children.len()
+            {
+                return Err(mismatch);
+            }
+            for (&r, &child) in regions.iter().zip(children) {
+                if !self.same_region(r, other, child)? {
+                    return Err(mismatch);
+                }
+            }
+        }
+        if new.next().is_some() {
+            return Err(mismatch);
+        }
+        Ok(())
+    }
+
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
-        self.project_edit(root, &Default::default())
+        self.project_edit(root, 0)
     }
-    fn project_edit(
-        &self,
-        root: usize,
-        superseded: &std::collections::HashSet<usize>,
-    ) -> Result<Self, Error> {
+    fn project_edit(&self, root: usize, original_rows: usize) -> Result<Self, Error> {
         self.depth_check()?;
         if self.rows.iter().any(|row| {
             matches!(&row.kind, Kind::Op(op) if op.interaction != crate::Interaction::FirstOrder)
@@ -222,12 +271,12 @@ impl AirBuilder {
             }
         }
         for (i, (row, visited)) in self.rows.iter().zip(state).enumerate() {
-            if visited.is_some() || superseded.contains(&i) {
+            if visited.is_some() || i < original_rows {
                 continue;
             }
             if let Kind::Op(op) = &row.kind
                 && (matches!(op.def.name.as_str(), "state_in" | "state_out")
-                    || !matches!(op.def.effect.as_str(), "pure" | "explicit-key"))
+                    || self.must_sequence(row, op))
             {
                 return Err(Error::Invalid(
                     "return the terminal dependency of each mandatory effect",
@@ -366,7 +415,8 @@ impl Arena {
         self.bindings.extend(additions);
         let mut sites: Vec<Site> = Vec::new();
         for (i, row) in projected.rows.into_iter().enumerate() {
-            let distinct = matches!(&row.kind,Kind::Op(op) if op.def.effect!="pure");
+            let distinct =
+                matches!(&row.kind,Kind::Op(op) if op.mandatory() || op.def.effect=="explicit-key");
             let key = Key {
                 kind: row.kind,
                 regions: row.regions,
@@ -423,7 +473,7 @@ impl Arena {
     ) -> Result<RootId, EditError> {
         new.0.depth_check()?;
         let source = self.read(root)?;
-        // Reserve both linear flow tables before cloning either graph.
+        // Reserve both boundary and validation workspaces before copying.
         let bytes = source.bytes().saturating_add(new.0.footprint());
         let _work = self.reserve(scratch(bytes).saturating_add(bytes.saturating_mul(2)))?;
         let mut graph = source.graph();
@@ -437,27 +487,7 @@ impl Arena {
                 .ok_or(Error::Invalid("edit path runs past a port"))?;
         }
         let insert = new.0.project(new.1)?;
-        let original = graph.resolved_types()?;
-        let replacement = insert.resolved_types()?;
-        match (
-            &original.rows[at].kind,
-            &replacement.rows.last().unwrap().kind,
-        ) {
-            (Kind::Op(a), Kind::Op(b)) if a.ty.compatible(&b.ty) && a.role == b.role => (),
-            (Kind::Region(a), Kind::Region(b)) if crate::ports::same(a, b) => {
-                let target = insert.rows.len() - 1;
-                if !crate::ports::same(original.signature(at)?.1, replacement.signature(target)?.1)
-                {
-                    return Err(Error::Invalid(
-                        "match the region yields and information flow",
-                    ));
-                }
-            }
-            _ => return Err(Error::Invalid("match the replacement port type and role")),
-        }
-        let before = original.trace(true)?;
-        drop(original);
-        drop(replacement);
+        let site = at;
         let offset = graph.rows.len();
         for mut r in insert.rows {
             for l in &mut r.links {
@@ -465,32 +495,23 @@ impl Arena {
             }
             at = graph.push(r)
         }
-        // Only the old copies on the rewritten spine are superseded.
-        // Never exempt a removed operand or the edited occurrence itself.
-        let superseded = parents.iter().map(|(p, _)| *p).collect();
         for (p, e) in parents.into_iter().rev() {
             let mut r = graph.rows[p].clone();
             r.links[e] = at;
             at = graph.push(r);
         }
-        let edited = graph.project_edit(at, &superseded)?;
+        // Both inputs were projected independently. Validate all wiring in
+        // the composed scope, then compare its boundary with the old root.
+        let edited = graph.project_edit(at, offset)?;
+        graph.rows.truncate(offset);
         edited.check_graph()?;
-        let after = edited.resolved_types()?.trace(true)?;
-        // Check every enclosing slot as well as the edited value. A region
-        // yield edit must preserve the same formal mapping as a whole-region edit.
-        let mut old = before.len() - 1;
-        let mut next = after.len() - 1;
-        for step in 0..=path.len() {
-            if before[old].contract != after[next].contract {
-                return Err(Error::Invalid(
-                    "preserve positional dependencies and slot contracts",
-                ));
-            }
-            if let Some(&edge) = path.get(step) {
-                old = graph.rows[old].links[edge];
-                next = edited.rows[next].links[edge];
-            }
+        let mut target = edited.rows.len() - 1;
+        for &edge in path {
+            target = edited.rows[target].links[edge];
         }
+        graph
+            .resolved_types()?
+            .check_edit(site, edited.resolved_types()?.as_ref(), target)?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }

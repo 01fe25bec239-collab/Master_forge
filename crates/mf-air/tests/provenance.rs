@@ -178,18 +178,19 @@ fn selector(swap: bool, mechanism: bool) -> (AirBuilder, usize) {
     (b, root)
 }
 #[test]
-fn selector_substitutes_positional_dependencies() {
+fn selector_allows_ordinary_rewiring() {
     let (b, r) = selector(false, false);
     let mut a = Arena::default();
     let id = a.intern(&b, r).unwrap();
     let (changed, q) = selector(true, false);
     for path in [&[][..], &[0][..]] {
-        assert!(a.replace(id, path, (&changed, q - path.len())).is_err());
+        let changed_id = a.replace(id, path, (&changed, q - path.len())).unwrap();
+        assert_ne!(a.read(id), a.read(changed_id));
     }
     a.replace(id, &[], (&b, r)).unwrap();
 }
 #[test]
-fn edits_check_enclosing_region() {
+fn ordinary_edits_in_enclosing_region() {
     let mut b = AirBuilder::new();
     let x = input(&mut b, f(), 0);
     let y = input(&mut b, f(), 1);
@@ -198,7 +199,8 @@ fn edits_check_enclosing_region() {
     let mut a = Arena::default();
     let id = a.intern(&b, r).unwrap();
     for path in [&[0][..], &[0, 0][..]] {
-        assert!(a.replace(id, path, (&b, y)).is_err());
+        let changed_id = a.replace(id, path, (&b, y)).unwrap();
+        assert_ne!(a.read(id), a.read(changed_id));
     }
 }
 #[test]
@@ -228,7 +230,7 @@ fn state_cannot_be_relabelled_then_restored() {
     assert!(b.validate(out).is_err());
 }
 #[test]
-fn nested_call_maps_formals_through_projections() {
+fn ordinary_nested_call_can_rewire_formals() {
     fn graph(swap: bool) -> (AirBuilder, usize) {
         let mut b = AirBuilder::new();
         let x = input(&mut b, f(), 0);
@@ -252,6 +254,8 @@ fn nested_call_maps_formals_through_projections() {
     let (c, q) = graph(true);
     let mut a = Arena::default();
     let id = a.intern(&b, r).unwrap();
-    assert!(a.replace(id, &[], (&c, q)).is_err());
-    assert!(a.replace(id, &[0], (&c, q - 1)).is_err());
+    let changed_id = a.replace(id, &[], (&c, q)).unwrap();
+    assert_ne!(a.read(id), a.read(changed_id));
+    let changed_id = a.replace(id, &[0], (&c, q - 1)).unwrap();
+    assert_ne!(a.read(id), a.read(changed_id));
 }
