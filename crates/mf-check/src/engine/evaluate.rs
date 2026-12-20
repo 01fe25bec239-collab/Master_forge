@@ -72,13 +72,24 @@ impl<'a> Pairs<'a> {
         })
     }
 
-    fn bound(&self, id: Option<&str>, e: &Evidence, witness: Option<&str>) -> Local {
+    fn bound(
+        &self,
+        work: &Workload,
+        id: Option<&str>,
+        e: &Evidence,
+        witness: Option<&str>,
+    ) -> Local {
         let Some(b) = &e.bound else {
             return policy::bound(id, None);
         };
         let mut proof = policy::Proof {
             id: Some(&b.id),
-            verified: b.hypotheses_checked && b.radii.len() == self.count,
+            verified: b.hypotheses_checked
+                && b.radii.len() == self.count
+                && !(work.device.eq_ignore_ascii_case("mps")
+                    && [work.dtype.as_str(), self.candidate.dtype.as_str()]
+                        .iter()
+                        .any(|s| matches!(*s, "float32" | "bfloat16"))),
             disposition: "vacuous",
             witness: None,
         };
@@ -88,7 +99,7 @@ impl<'a> Pairs<'a> {
                     proof.verified = false;
                     break;
                 };
-                if b.radii[i] < 0. {
+                if !scope::nonnegative(b.radii[i]) {
                     proof.verified = false;
                     break;
                 }
@@ -140,7 +151,7 @@ impl<'a> Pairs<'a> {
                 let (V::Ratio(error), Some(V::Ratio(mag))) = (error, ratio(m.values[i])) else {
                     return refused;
                 };
-                if m.values[i] < 0. {
+                if !scope::nonnegative(m.values[i]) {
                     return refused;
                 }
                 values.push((error, mag));
@@ -221,7 +232,7 @@ impl Comparison<'_> {
             .as_ref()
             .filter(|r| !r.id.is_empty() && active.exact(&binding::raw(&r.words)))
             .map(|r| r.id.as_str());
-        let bound = pairs.bound(spec.bound_id.as_deref(), e, witness);
+        let bound = pairs.bound(work, spec.bound_id.as_deref(), e, witness);
         let mut warning = false;
         let norms = std::cell::OnceCell::new();
         let norms = || norms.get_or_init(|| active.norms());
@@ -275,5 +286,48 @@ impl Comparison<'_> {
             results.push(emit_local(local, check, source));
         }
         (results, warning)
+    }
+}
+
+#[test]
+fn magnitude_guards_reject_unattested_mismatched_or_negative_inputs() {
+    let w = Workload {
+        id: "probe".into(),
+        op: "attention".into(),
+        t: 1,
+        d: 1,
+        c: 1,
+        dtype: "float32".into(),
+        device: "cpu".into(),
+        implementation: "impls.attn_online".into(),
+        population: [
+            ("dist".into(), Population::Categories(vec!["normal".into()])),
+            ("sigma".into(), Population::Number(1.)),
+        ]
+        .into(),
+    };
+    for (dtype, size, attested, value, valid) in [
+        ("float32", 4, true, 1., true),
+        ("float64", 8, true, 1., false),
+        ("float32", 4, false, 1., false),
+        ("float32", 4, true, -1., false),
+        ("float32", 4, true, f64::INFINITY, false),
+    ] {
+        let t = Tensor::new(dtype, vec![1], vec![0; size]);
+        let pairs = Pairs {
+            reference: &t,
+            candidate: &t,
+            mask: None,
+            count: 1,
+        };
+        let result = pairs.magnitude(
+            &w,
+            &Magnitudes {
+                n: 1,
+                values: vec![value],
+                in_scope: attested,
+            },
+        );
+        assert_eq!(result.map(|r| r.in_scope), Some(valid));
     }
 }

@@ -2,11 +2,35 @@ use super::*;
 use forge_decision::policy::{self, Misfit};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Population {
     Number(f64),
     Bounds(Vec<f64>),
     Categories(Vec<String>),
+}
+
+// The caller may flush subnormals. Compare the exact represented values,
+// treating the two signed zeros alike, without a host floating operation.
+fn finite(x: f64) -> Option<Dyadic> {
+    Dyadic::from_f64(x).ok()
+}
+
+pub(super) fn nonnegative(x: f64) -> bool {
+    finite(x).is_some_and(|d| !d.is_negative())
+}
+
+impl PartialEq for Population {
+    fn eq(&self, other: &Self) -> bool {
+        let equal = |a: &f64, b: &f64| finite(*a).zip(finite(*b)).is_some_and(|(a, b)| a == b);
+        match (self, other) {
+            (Self::Number(a), Self::Number(b)) => equal(a, b),
+            (Self::Bounds(a), Self::Bounds(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b))
+            }
+            (Self::Categories(a), Self::Categories(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// A workload ID binds the tested inputs. The remaining fields describe the
@@ -81,9 +105,9 @@ pub(super) fn workload_key(w: &Workload) -> gate::Key {
 
 fn ordered(population: &Population) -> bool {
     match population {
-        Population::Number(n) => n.is_finite(),
+        Population::Number(n) => finite(*n).is_some(),
         Population::Bounds(xs) => {
-            matches!(xs.as_slice(), [lo, hi] if lo.is_finite() && hi.is_finite() && lo <= hi)
+            matches!(xs.as_slice(), [lo, hi] if finite(*lo).zip(finite(*hi)).is_some_and(|(a,b)| a<=b))
         }
         Population::Categories(xs) => !xs.is_empty() && xs.iter().all(|s| !s.is_empty()),
     }
@@ -106,7 +130,11 @@ pub(super) fn validate_workload(work: &Workload) -> Result<(), OutOfScope> {
             "Supply the full calibrated workload and its population.",
         ));
     }
-    if !work.population.values().all(ordered) {
+    if matches!(
+        work.population.get("sigma"),
+        Some(Population::Categories(_))
+    ) || !work.population.values().all(ordered)
+    {
         return Err(reason("Supply finite ordered population bounds."));
     }
     Ok(())
@@ -119,8 +147,7 @@ pub fn scope_check(work: &Workload, oracle: Oracle<'_>) -> Result<Regime, OutOfS
             if forge_decision::wire::format(&work.dtype).is_none()
                 || calibration.id.is_empty()
                 || &calibration.workload != work
-                || !calibration.threshold.is_finite()
-                || calibration.threshold < 0.
+                || !nonnegative(calibration.threshold)
             {
                 Err(reason(
                     "Use a matching tier P record with a finite nonnegative threshold.",

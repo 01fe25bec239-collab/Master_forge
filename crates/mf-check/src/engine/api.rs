@@ -201,10 +201,13 @@ impl Output {
 }
 
 fn float8(dtype: &str) -> bool {
-    let key = dtype.to_ascii_lowercase();
-    ["float8", "fp8", "e4m3", "e5m2"]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
+    let key = dtype.trim().to_ascii_lowercase();
+    key.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            ["float8", "fp8", "e4m3", "e5m2", "mxfp8", "nvfp8", "f8"]
+                .iter()
+                .any(|prefix| token.starts_with(prefix))
+        })
 }
 
 /// Immutable comparison policy, independent of receipt delivery.
@@ -257,6 +260,15 @@ impl Policy {
                         return Err(refusal(
                             14,
                             "Eight-bit floats have no numerical approval. Supply a supported native output.",
+                        ));
+                    }
+                    if [&c.reference_dtype, &c.candidate_dtype]
+                        .iter()
+                        .any(|d| forge_decision::wire::format(d).is_none())
+                    {
+                        return Err(refusal(
+                            15,
+                            "Declare both outputs as float16, bfloat16, float32 or float64.",
                         ));
                     }
                     let mut seen = BTreeSet::new();

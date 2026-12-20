@@ -840,3 +840,291 @@ fn huge_exact_ratio_is_defined_even_when_display_would_overflow() {
     assert_eq!(g[0].view().status(), "Disproven");
     assert_eq!(g[0].view().witness(), Some("seen"));
 }
+
+#[test]
+fn invalid_evidence_is_refused_before_comparison() {
+    let p = Policy::new("v", 1, vec![target("a")]).unwrap();
+    let e = Evidence::new(run(), "a");
+    let mut foreign = e.clone();
+    foreign.run.attempt += 1;
+    for evidence in [
+        vec![foreign],
+        vec![Evidence::new(run(), "unknown")],
+        vec![e.clone(), e],
+    ] {
+        let x = [obs("a", 1.)];
+        assert_eq!(
+            check(
+                &x,
+                &x,
+                &p,
+                &work(),
+                &Context {
+                    run: run(),
+                    evidence
+                }
+            )
+            .unwrap_err()
+            .code
+            .get(),
+            4010
+        );
+    }
+}
+
+fn calibrated(w: &Workload, threshold: f64) -> Calibration {
+    Calibration {
+        id: "fit".into(),
+        workload: w.clone(),
+        threshold,
+    }
+}
+
+#[test]
+fn infinite_population_is_outside_tier_p() {
+    for n in [f64::INFINITY, f64::NEG_INFINITY] {
+        let mut w = work();
+        w.population.insert("sigma".into(), Population::Number(n));
+        assert!(tier_p_threshold(&calibrated(&w, 0.), &w).is_err());
+    }
+}
+
+fn with_bound(radius: f64) -> (Continuous, Evidence) {
+    let mut c = continuous(vec![
+        Check::ScheduleConformance {
+            schedule: "schedule".into(),
+        },
+        Check::WithinCertifiedBound,
+    ]);
+    c.bound_id = Some("limit".into());
+    let mut e = Evidence::new(run(), "a");
+    e.bound = Some(Bound {
+        id: "limit".into(),
+        hypotheses_checked: true,
+        radii: vec![radius],
+    });
+    e.witness = Some(Replay {
+        id: "witness".into(),
+        words: tensor(2.),
+    });
+    (c, e)
+}
+
+#[test]
+fn bad_radius_and_wrong_schedule_do_not_decide() {
+    for radius in [-1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let (c, mut e) = with_bound(radius);
+        e.schedule = Some(Replay {
+            id: "unrelated".into(),
+            words: tensor(2.),
+        });
+        let g = one(c, 1., 2., e);
+        assert_eq!(g[0].view().reason(), "ScheduleNotIdentified");
+        assert_eq!(g[1].view().reason(), "BoundInapplicable(hypothesis)");
+        assert_eq!(consume(&g, g.required()).status(), "Unknown");
+    }
+}
+
+fn subnormal_results() -> [bool; 5] {
+    let tiny = std::hint::black_box(f64::from_bits(1));
+    let mut w = work();
+    w.population
+        .insert("sigma".into(), Population::Bounds(vec![tiny, 0.]));
+    let reversed = tier_p_threshold(&calibrated(&w, 1.), &w).is_err();
+    w.population
+        .insert("sigma".into(), Population::Number(tiny));
+    let negative = tier_p_threshold(&calibrated(&w, -tiny), &w).is_err();
+    let mut changed = w.clone();
+    changed
+        .population
+        .insert("sigma".into(), Population::Number(0.));
+    let distinct = tier_p_threshold(&calibrated(&w, 1.), &changed).is_err();
+    let (c, e) = with_bound(-tiny);
+    let radius = one(c, 1., 2., e)[1].view().reason() == "BoundInapplicable(hypothesis)";
+    let w = scan();
+    let mut c = continuous(vec![Check::EmpiricalScreen {
+        calibration: calibrated(&w, 0.),
+        joint: true,
+    }]);
+    c.candidate_dtype = "float32".into();
+    let p = Policy::new("fit", 1, vec![Output::Continuous(c)]).unwrap();
+    let mut e = Evidence::new(run(), "a");
+    e.tier_p_attested = Some(true);
+    e.magnitude = Some(Magnitudes {
+        n: 1,
+        values: vec![-tiny],
+        in_scope: true,
+    });
+    let y = Observation::native(
+        run(),
+        "a",
+        Tensor::new("float32", vec![1], 1f32.to_le_bytes().to_vec()),
+    );
+    let g = check(
+        &[obs("a", 1.)],
+        &[y],
+        &p,
+        &w,
+        &Context {
+            run: run(),
+            evidence: vec![e],
+        },
+    )
+    .unwrap();
+    [
+        reversed,
+        negative,
+        distinct,
+        radius,
+        g[0].view().reason() == "NoCalibratedPolicyForScope",
+    ]
+}
+
+#[test]
+fn subnormal_checks_survive_flush_mode_changes() {
+    assert_eq!(subnormal_results(), [true; 5]);
+    #[cfg(all(target_arch = "aarch64", not(target_os = "windows")))]
+    {
+        // Only the test thread's FPCR is touched. Save the full register and
+        // restore it before making assertions, including on unwinding.
+        fn read() -> u64 {
+            let value: u64;
+            // SAFETY: reads only the current thread's FP control register.
+            unsafe {
+                std::arch::asm!("mrs {}, fpcr",out(reg) value,options(nostack));
+            }
+            value
+        }
+        fn set(value: u64) {
+            // SAFETY: the value is the saved FPCR with only FZ toggled.
+            unsafe {
+                std::arch::asm!("msr fpcr, {}", "isb",in(reg) value,options(nostack));
+            }
+        }
+        struct Restore(u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set(self.0);
+            }
+        }
+        let saved = Restore(read());
+        const FZ: u64 = 1 << 24;
+        let results = [0, FZ, 0].map(|bit| {
+            set((saved.0 & !FZ) | bit);
+            (read() & FZ, subnormal_results())
+        });
+        drop(saved);
+        assert_eq!(results, [(0, [true; 5]), (FZ, [true; 5]), (0, [true; 5])]);
+    }
+    #[cfg(any(not(target_arch = "aarch64"), target_os = "windows"))]
+    eprintln!(
+        "FPCR switching not checked on this target. Native subnormal cases ran in the current mode."
+    );
+}
+
+#[test]
+fn sigma_requires_numeric_ordered_values() {
+    for sigma in [
+        Population::Categories(vec!["normal".into()]),
+        Population::Number(f64::INFINITY),
+        Population::Bounds(vec![1., 0.]),
+        Population::Bounds(vec![f64::NAN, 1.]),
+    ] {
+        let mut w = work();
+        w.population.insert("sigma".into(), sigma);
+        let c = continuous(vec![Check::EmpiricalScreen {
+            calibration: calibrated(&w, 0.),
+            joint: false,
+        }]);
+        let mut e = Evidence::new(run(), "a");
+        e.tier_p_attested = Some(true);
+        let p = Policy::new("v", 1, vec![Output::Continuous(c)]).unwrap();
+        let x = [obs("a", 1.)];
+        let g = check(
+            &x,
+            &x,
+            &p,
+            &w,
+            &Context {
+                run: run(),
+                evidence: vec![e],
+            },
+        )
+        .unwrap();
+        assert_eq!(g[0].view().reason(), "NoCalibratedPolicyForScope");
+        assert!(tier_p_threshold(&calibrated(&w, 0.), &w).is_err());
+    }
+}
+
+#[test]
+fn mps_bounds_neither_prove_nor_refute() {
+    for (dtype, bytes) in [
+        ("float32", 2f32.to_le_bytes().to_vec()),
+        ("bfloat16", 0x4000u16.to_le_bytes().to_vec()),
+    ] {
+        for radius in [0.5, 1.] {
+            let (mut c, mut e) = with_bound(radius);
+            c.candidate_dtype = dtype.into();
+            let words = Tensor::new(dtype, vec![1], bytes.clone());
+            e.witness.as_mut().unwrap().words = words.clone();
+            let w = Workload {
+                device: "mps".into(),
+                dtype: dtype.into(),
+                ..work()
+            };
+            let p = Policy::new("v", 1, vec![Output::Continuous(c)]).unwrap();
+            let g = check(
+                &[obs("a", 1.)],
+                &[Observation::native(run(), "a", words)],
+                &p,
+                &w,
+                &Context {
+                    run: run(),
+                    evidence: vec![e],
+                },
+            )
+            .unwrap();
+            assert_eq!(g[1].view().reason(), "BoundInapplicable(hypothesis)");
+            assert_eq!(g[0].view().reason(), "ScheduleNotIdentified");
+            assert_eq!(consume(&g, g.required()).status(), "Unknown");
+        }
+    }
+}
+
+#[test]
+fn unsupported_output_dtypes_are_refused_at_freeze() {
+    for dtype in [
+        "torch.float8_e4m3fn",
+        "ml_dtypes.float8_e5m2",
+        "f8_e4m3",
+        "f8_e5m2",
+        "mxfp8",
+        "nvfp8",
+        " float8_e4m3fn",
+        " FP8 ",
+        "F8_E5M2",
+    ] {
+        for reference in [true, false] {
+            let Output::Continuous(mut c) = target("a") else {
+                unreachable!()
+            };
+            if reference {
+                c.reference_dtype = dtype.into()
+            } else {
+                c.candidate_dtype = dtype.into()
+            }
+            assert_eq!(
+                Policy::new("v", 1, vec![Output::Continuous(c)])
+                    .unwrap_err()
+                    .code
+                    .get(),
+                4014
+            );
+        }
+    }
+    let Output::Continuous(mut c) = target("a") else {
+        unreachable!()
+    };
+    c.candidate_dtype = "unrecognized".into();
+    assert!(Policy::new("v", 1, vec![Output::Continuous(c)]).is_err());
+}
