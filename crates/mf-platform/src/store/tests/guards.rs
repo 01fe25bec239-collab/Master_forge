@@ -237,3 +237,63 @@ fn duplicate_descriptor_cannot_extend_writer_lifetime() {
     );
     drop(replacement);
 }
+
+#[test]
+fn stalled_query_does_not_hold_other_catalogs() {
+    require_local_store!();
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let cfg = Config::new(Some(0.2), Bytes::new(64), Bytes::new(4096)).unwrap();
+    let mut first = Store::open(&a.0, Grant::fixed(DOMAIN), cfg.clone()).unwrap();
+    let mut second = Store::open(&b.0, Grant::fixed(DOMAIN), cfg).unwrap();
+    let stalled = first.snapshot().unwrap();
+    let untouched = second.snapshot().unwrap();
+    second.create_project(PROJECT).unwrap();
+    second.db.busy_timeout(Duration::ZERO).unwrap();
+    assert_eq!(truncate(&second.db).0, 1);
+    let (began, ready) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let checkpoint = std::thread::scope(|scope| {
+        let busy = scope.spawn(move || {
+            stalled.query(|_, _| {
+                began.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(550));
+        let checkpoint = truncate(&second.db);
+        resume.send(()).unwrap();
+        assert_eq!(busy.join().unwrap().unwrap_err().code.get(), 6012);
+        checkpoint
+    });
+    assert_eq!(checkpoint, (0, 0, 0));
+    assert_eq!(untouched.has_project(PROJECT).unwrap_err().code.get(), 6012);
+}
+
+#[test]
+fn retry_timer_start_in_another_catalog() {
+    require_local_store!();
+    // A new process gives this test sole control of the first timer start.
+    if std::env::var_os("MF_FAIL_TIMER_ONCE").is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::guards::retry_timer_start_in_another_catalog",
+                "--nocapture",
+            ])
+            .env("MF_FAIL_TIMER_ONCE", "1")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let mut first = open(&a);
+    assert_eq!(first.snapshot().err().unwrap().code.get(), 6001);
+    let mut second = open(&b);
+    assert!(!second.snapshot().unwrap().has_project(PROJECT).unwrap());
+    assert!(first.snapshot().is_ok());
+}

@@ -452,3 +452,35 @@ fn legacy_revision_labels_do_not_mask_body_identity() {
         );
     }
 }
+
+#[test]
+fn conflict_lists_all_required_quotas() {
+    require_local_store!();
+    let root = Fixture::new();
+    let db = legacy(&root);
+    db.execute_batch(
+        "INSERT INTO domain VALUES(787,'private','local',NULL),(989,'private','local',NULL)",
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.migration_quotas.insert(DOMAIN, Bytes::new(1));
+    let err = Store::open(&root.0, Grant::fixed(DOMAIN), cfg)
+        .err()
+        .unwrap();
+    assert_eq!(err.code.get(), 6042);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("787") && msg.contains("989") && msg.contains("conflict"),
+        "{msg}"
+    );
+    assert_eq!(version(&db), 3);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM domain WHERE quota_bytes IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+}

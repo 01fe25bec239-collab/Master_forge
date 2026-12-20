@@ -2,7 +2,7 @@ use super::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -58,7 +58,28 @@ type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 static READERS: Mutex<Vec<Weak<Reader>>> = Mutex::new(Vec::new());
 
 static CHANGED: Condvar = Condvar::new();
-static TIMER: OnceLock<Result<()>> = OnceLock::new();
+fn start_timer() -> Result<()> {
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*started {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static FAILED: AtomicBool = AtomicBool::new(false);
+            if std::env::var_os("MF_FAIL_TIMER_ONCE").is_some()
+                && !FAILED.swap(true, Ordering::Relaxed)
+            {
+                return Err(io_error(io::Error::other("injected timer start failure")));
+            }
+        }
+        std::thread::Builder::new()
+            .name("snapshot expiry".into())
+            .spawn(expire_idle)
+            .map_err(io_error)?;
+        *started = true;
+    }
+    Ok(())
+}
 
 // One timer for this process, independent of writer lifetimes. A newly
 // registered reader may have an earlier deadline, so recompute on notification.
@@ -70,7 +91,7 @@ fn expire_idle() {
             let Some(reader) = entry.upgrade() else {
                 return false;
             };
-            let Some(left) = reader.remaining() else {
+            let Some(left) = reader.reap() else {
                 return false;
             };
             next = Some(left.min(next.unwrap_or(left)));
@@ -95,7 +116,7 @@ fn reap_path(path: &Path) {
         .retain(|entry| {
             entry
                 .upgrade()
-                .is_some_and(|reader| reader.path != path || reader.remaining().is_some())
+                .is_some_and(|reader| reader.path != path || reader.reap().is_some())
         });
 }
 
@@ -118,10 +139,23 @@ struct Reader {
 }
 
 impl Reader {
+    // A long query owns only its connection. Never wait for its mutex
+    // while holding the process registry, even during writer-side reaping.
+    fn reap(&self) -> Option<Duration> {
+        if let Some(left) = self.remaining() {
+            return Some(left);
+        }
+        match self.db.try_lock() {
+            Ok(mut db) => db.take(),
+            Err(TryLockError::Poisoned(e)) => e.into_inner().take(),
+            Err(TryLockError::WouldBlock) => return Some(Duration::from_millis(5)),
+        };
+        None
+    }
+
     fn remaining(&self) -> Option<Duration> {
         let elapsed = (self.clock)().duration_since(self.started);
         if elapsed > self.age {
-            self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
             return None;
         }
         Some((self.age - elapsed).saturating_add(Duration::from_nanos(1)))
@@ -134,6 +168,7 @@ impl Snapshot {
     pub(super) fn query<T>(&self, f: impl FnOnce(&Connection, i64) -> Result<T>) -> Result<T> {
         let expired = || error(12, "The snapshot expired. Open a fresh snapshot.");
         if self.0.remaining().is_none() {
+            self.0.reap();
             return Err(expired());
         }
         let value = f(
@@ -146,6 +181,7 @@ impl Snapshot {
             self.0.domain,
         )?;
         if self.0.remaining().is_none() {
+            self.0.reap();
             return Err(expired());
         }
         Ok(value)
@@ -188,16 +224,10 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA trusted_schema=OFF;").map_err(sql)?;
         let mut quotas = std::mem::take(&mut config.migration_quotas);
         let local = Bytes::new(config.quota as u64);
-        if quotas
+        let conflict = quotas
             .insert(files.domain, local)
-            .is_some_and(|q| q != local)
-        {
-            return Err(error(
-                42,
-                "Conflicting quotas for the active domain. Supply one value.",
-            ));
-        }
-        migration::upgrade(&mut db, &path, &quotas)?;
+            .is_some_and(|q| q != local);
+        migration::upgrade(&mut db, &path, &quotas, conflict)?;
         commit::write(
             &db,
             "domain",
@@ -224,15 +254,7 @@ impl Store {
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
         self.reap();
-        TIMER
-            .get_or_init(|| {
-                std::thread::Builder::new()
-                    .name("snapshot expiry".into())
-                    .spawn(expire_idle)
-                    .map(|_| ())
-                    .map_err(io_error)
-            })
-            .clone()?;
+        start_timer()?;
         let started = (self.clock)();
         let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql)?;

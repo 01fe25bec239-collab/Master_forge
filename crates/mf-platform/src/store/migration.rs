@@ -119,6 +119,7 @@ pub(super) fn upgrade(
     db: &mut Connection,
     path: &Path,
     quotas: &std::collections::BTreeMap<DomainId, Bytes>,
+    conflict: bool,
 ) -> Result<()> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -128,6 +129,12 @@ pub(super) fn upgrade(
     }
     let version = version as usize;
     validate(db, version)?;
+    if version >= 4 && conflict {
+        return Err(error(
+            42,
+            "Active domain quotas conflict. Supply one value.",
+        ));
+    }
     if version == STEPS.len() {
         return Ok(());
     }
@@ -155,6 +162,14 @@ pub(super) fn upgrade(
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sql)?;
             let required = needs.iter().map(|id| id.raw()).collect::<Vec<_>>();
+            if conflict {
+                return Err(error(
+                    42,
+                    format!(
+                        "Active domain quotas conflict. Supply one value and explicit quotas for legacy domains {required:?}."
+                    ),
+                ));
+            }
             let values = needs.iter().map(|id| {
                 quotas.get(id).and_then(|q|i64::try_from(q.get()).ok())
                     .ok_or_else(||error(42,format!("Legacy domains {required:?} require explicit quotas. Supply a valid quota for domain {}.",id.raw())))
