@@ -2661,3 +2661,74 @@ fn topk_multiple_failures_follow_the_required_order() {
         }
     }
 }
+
+fn check_topk_native_endpoints(ordered: bool) {
+    // The strongest excluded ID has lower endpoint base + 7. ID 2 can
+    // reach base + 8, but ID 3 can only reach base + 3. Swapping the two
+    // moves the witness while keeping the same infeasible selection.
+    let (ids, expected) = if ordered { ([3, 2], 0) } else { ([2, 3], 1) };
+    for (dtype, width, base) in [
+        // Small positive bit patterns count subnormal units in each format.
+        ("float16", 2, 0_u64),
+        ("bfloat16", 2, 0),
+        ("float32", 4, 0),
+        ("float64", 8, 0),
+        // Cross each sign bit within the row, and the 32-bit limit in u64.
+        ("uint8", 1, (1 << 7) - 6),
+        ("uint16", 2, (1 << 15) - 6),
+        ("uint32", 4, (1 << 31) - 6),
+        ("uint64", 8, (1 << 32) - 6),
+        ("uint64", 8, (1 << 63) - 6),
+    ] {
+        let mut scores = Vec::new();
+        for offset in [9, 7, 6, 1] {
+            scores.extend_from_slice(&(base + offset).to_le_bytes()[..width]);
+        }
+        let allow = if dtype.starts_with("uint") {
+            frame(b'i', &[2])
+        } else {
+            wire_tensor(dtype, &[], &2_u64.to_le_bytes()[..width])
+        };
+        let g = topk_group(
+            &[0, 1],
+            &ids,
+            2,
+            ordered,
+            wire_tensor(dtype, &[1, 4], &scores),
+            allow,
+        );
+        let view = g[0].view();
+        assert_eq!(view.reason(), "Discrete", "{dtype} base {base}");
+        assert_eq!(
+            view.witness_record().unwrap().output_index,
+            Some(expected),
+            "{dtype} base {base}"
+        );
+    }
+}
+
+#[test]
+fn unordered_topk_preserves_native_interval_endpoints() {
+    check_topk_native_endpoints(false);
+}
+
+#[test]
+fn ordered_topk_preserves_native_interval_endpoints() {
+    check_topk_native_endpoints(true);
+}
+
+#[test]
+fn ordered_topk_tie_updates_the_floor_id() {
+    // ID 0 wins a tie with excluded ID 2 and takes its place as the
+    // lower bound. ID 1 would beat ID 2 on a tie, but loses to ID 0.
+    let g = topk_group(
+        &[0, 1],
+        &[1, 0],
+        2,
+        true,
+        wire_tensor("uint8", &[1, 5], &[0; 5]),
+        frame(b'i', &[0]),
+    );
+    assert_eq!(g[0].view().reason(), "Discrete");
+    assert_position(g[0].view(), Some(0));
+}
