@@ -1,4 +1,4 @@
-use crate::{Error, RootId, Type};
+use crate::{Error, MeaningDigest, RootId, Type};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -302,5 +302,83 @@ impl Arena {
             at = graph.push(r);
         }
         self.intern(&graph, at)
+    }
+}
+
+/// Borrowed occurrence view. Links index the same immutable snapshot.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub kind: &'a Kind,
+    pub children: &'a [usize],
+    pub operands: &'a [usize],
+    pub derivative: Option<MeaningDigest>,
+}
+impl Reader {
+    pub fn views(&self) -> impl ExactSizeIterator<Item = View<'_>> {
+        self.0.iter().map(|s| {
+            let (children, operands) = s.links.split_at(s.body.regions);
+            View {
+                kind: &s.body.kind,
+                children,
+                operands,
+                derivative: s.derivative.map(MeaningDigest::from_bytes),
+            }
+        })
+    }
+
+    /// Deterministic diagnostic text. Numbering follows reachable ordered
+    /// occurrences, independent of local class numbers and insertion order.
+    /// Never hash this human-readable form as a graph identity.
+    pub fn text(&self) -> String {
+        use std::fmt::Write;
+        let mut text = String::from("air text 1\n");
+        for (i, site) in self.views().enumerate() {
+            write!(text, "%{i} = ").unwrap();
+            match site.kind {
+                Kind::Region(params) => write!(text, "region {params:?} yield").unwrap(),
+                Kind::Op(op) => {
+                    let d = &op.def;
+                    write!(
+                        text,
+                        "{:?}@{} meaning={} {:?} {:?} 0x{:08x} 0x{:08x} {:?} {:?}",
+                        d.name,
+                        d.version,
+                        d.meaning(),
+                        op.ty,
+                        op.role,
+                        op.words[0],
+                        op.words[1],
+                        d.numerics,
+                        d.commutative_operands
+                    )
+                    .unwrap();
+                    if op.external {
+                        text.push_str(" external")
+                    }
+                    if let Some(c) = &op.control {
+                        write!(text, " {c:?}").unwrap()
+                    }
+                    if let Some(o) = &op.opaque {
+                        write!(text, " opaque {:?}", o.inputs).unwrap()
+                    }
+                    if !site.children.is_empty() {
+                        write!(text, " regions={:?}", site.children).unwrap()
+                    }
+                }
+            }
+            write!(text, " (").unwrap();
+            for (port, n) in site.operands.iter().enumerate() {
+                if port != 0 {
+                    text.push_str(", ")
+                }
+                write!(text, "%{n}").unwrap();
+            }
+            text.push(')');
+            if let Some(rule) = site.derivative {
+                write!(text, " derivative={rule}").unwrap()
+            }
+            text.push('\n')
+        }
+        text
     }
 }

@@ -47,3 +47,28 @@ pub use control::*;
 mod opaque;
 pub use opaque::*;
 mod validate;
+
+/// Inspection surface for consumers that never execute or lower an operation.
+pub mod inspection {
+    use crate::{Arena, SemDigest};
+    pub use crate::{Definition, Error, Kind, Limits, Reader, View, inspect};
+    use mf_types::ObjectId;
+
+    pub fn decode(
+        bytes: &[u8],
+        id: ObjectId,
+        lock: &[Definition],
+        limits: Limits,
+    ) -> Result<Reader, Error> {
+        let mut arena = Arena::default();
+        let root = arena.load(bytes, id, lock, limits)?;
+        arena.read(root)
+    }
+    pub fn validate(reader: &Reader) -> Result<(), Error> {
+        reader.graph().check_graph()
+    }
+    pub fn digest(reader: &Reader) -> Result<SemDigest, Error> {
+        let b = reader.graph();
+        b.ordered(b.rows().len() - 1)
+    }
+}
