@@ -1,3 +1,227 @@
 #![forbid(unsafe_code)]
 //! What every worker program shares: the loop over records on standard input
 //! and output, the work folder and the final record.
+#[cfg(test)]
+mod tests;
+
+use mf_types::{ObjectId, ObjectType};
+use mf_wire::{
+    Codec, Frame, Message, StreamError,
+    record::{
+        Assignment, Call, CallKind, Capture, Charge, Chunk, Final, Heartbeat, NamedObject, Outcome,
+        Value,
+    },
+};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
+};
+
+#[derive(Default)]
+pub struct Answer {
+    pub outputs: Vec<Value>,
+    pub state: Vec<Value>,
+    pub nonfinite: u64,
+    /// New staged objects, keyed by logical name.
+    pub blobs: Vec<(String, Vec<u8>)>,
+}
+/// Load returns the exact input names for the design. Run receives one
+/// repeat at a time. An operation error belongs to that capture.
+pub trait Worker {
+    fn load(&mut self, bytes: &[u8]) -> Result<Vec<String>, String>;
+    fn run(&mut self, call: &Call, repeat: u32) -> Result<Answer, String>;
+    fn unload(&mut self);
+    fn used(&self) -> Vec<Charge> {
+        vec![]
+    }
+}
+
+fn blob(dir: &Path, a: &Assignment, id: &[u8]) -> io::Result<Vec<u8>> {
+    let denied = io::ErrorKind::PermissionDenied;
+    let input = a.inputs.iter().find(|i| i.object() == id).ok_or(denied)?;
+    let id = ObjectId::from_bytes(id.try_into().map_err(|_| denied)?);
+    let path = dir.join(id.to_hex());
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.len() != input.length() {
+        return Err(denied.into());
+    }
+    let mut bytes = vec![];
+    File::open(path)?
+        .take(input.length())
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != input.length() || ObjectType::BLOB.id_of(&bytes) != id {
+        return Err(denied.into());
+    }
+    Ok(bytes)
+}
+
+pub fn serve(
+    input: &mut impl Read,
+    out: &mut impl Write,
+    dir: &Path,
+    worker: &mut impl Worker,
+) -> Result<(), StreamError> {
+    let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS])
+        .map_err(StreamError::Refused)?;
+    let Some(Frame {
+        request,
+        body: Message::Assignment(a),
+    }) = codec.receive(input)?
+    else {
+        return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+    };
+    let mut seq = 1;
+    let mut next = 1;
+    let mut case = 0;
+    let mut outputs: Vec<NamedObject> = vec![];
+    let mut loaded = None;
+    let mut send = |body| codec.send(out, Frame { request, body });
+    let (outcome, reason) = 'calls: loop {
+        let c = match codec.receive(input) {
+            Ok(None) => break (Outcome::Complete, None),
+            Ok(Some(Frame {
+                body: Message::Call(c),
+                ..
+            })) if c.attempt == a.attempt && c.sequence() == next => c,
+            Err(StreamError::Cut | StreamError::Io(_)) => {
+                break (Outcome::Failed, Some("Interrupted input".into()));
+            }
+            _ => break (Outcome::Refused, Some("Invalid call or sequence".into())),
+        };
+        next += 1;
+        let refuse = |s: &str| (Outcome::Refused, Some(s.to_string()));
+        match c.kind() {
+            CallKind::Stop => break (Outcome::Stopped, Some("Stop requested".into())),
+            CallKind::Report => {
+                send(Message::Heartbeat(Heartbeat {
+                    attempt: a.attempt,
+                    sequence: Some(seq),
+                    used: worker.used(),
+                }))?;
+                seq += 1;
+            }
+            CallKind::Unload => {
+                worker.unload();
+                loaded = None;
+            }
+            CallKind::Load => {
+                if loaded.is_some() {
+                    break refuse("AlreadyLoaded");
+                }
+                let Ok(bytes) = blob(dir, &a, c.artifact()) else {
+                    break refuse("Input unavailable or changed");
+                };
+                let names = match worker.load(&bytes) {
+                    Ok(n) => n,
+                    Err(s) => break refuse(&s),
+                };
+                let unique: BTreeSet<_> = names.iter().cloned().collect();
+                if unique.len() != names.len() {
+                    break refuse("Repeated input name");
+                }
+                loaded = Some((c.artifact.clone(), unique));
+            }
+            CallKind::Run => {
+                let Some((design, names)) = &loaded else {
+                    break refuse("NotLoaded");
+                };
+                if c.repeats() == 0
+                    || c.inputs
+                        .iter()
+                        .map(|v| v.name().to_owned())
+                        .collect::<BTreeSet<_>>()
+                        != *names
+                {
+                    break refuse("Invalid inputs or repeat count");
+                }
+                for repeat in 0..c.repeats() {
+                    let mut capture = Capture {
+                        attempt: a.attempt,
+                        sequence: Some(seq),
+                        design: design.clone(),
+                        case: Some(case),
+                        repeat: Some(repeat),
+                        seed: c.seed,
+                        nonfinite: Some(0),
+                        ..Default::default()
+                    };
+                    let mut blobs = vec![];
+                    match worker.run(&c, repeat) {
+                        Err(s) if s == "WrongArithmetic" => break 'calls refuse(&s),
+                        Err(s) => capture.refusal = Some(s),
+                        Ok(answer) => {
+                            capture.outputs = answer.outputs;
+                            capture.state = answer.state;
+                            capture.nonfinite = Some(answer.nonfinite);
+                            blobs = answer.blobs;
+                        }
+                    }
+                    match send(Message::Capture(capture)) {
+                        Err(StreamError::Refused(_)) => break 'calls refuse("OutputTooLarge"),
+                        other => other?,
+                    }
+                    seq += 1;
+                    for (name, bytes) in blobs {
+                        if outputs.len() >= mf_wire::MAX_OBJECTS
+                            || name.is_empty()
+                            || name.len() > mf_wire::MAX_TEXT
+                            || outputs.iter().any(|v| v.name() == name)
+                        {
+                            break 'calls refuse("Invalid output name or count");
+                        }
+                        let id = ObjectType::BLOB.id_of(&bytes);
+                        let path = dir.join(id.to_hex());
+                        if File::create_new(path)
+                            .and_then(|mut f| {
+                                f.write_all(&bytes)?;
+                                f.sync_all()
+                            })
+                            .is_err()
+                        {
+                            break 'calls (Outcome::Failed, Some("Could not stage output".into()));
+                        }
+                        let mut offset = 0;
+                        for part in bytes.chunks(mf_wire::MAX_PART_BYTES) {
+                            send(Message::Chunk(Chunk {
+                                attempt: a.attempt,
+                                sequence: Some(seq),
+                                name: Some(name.clone()),
+                                offset: Some(offset),
+                                data: Some(part.to_vec()),
+                            }))?;
+                            offset += part.len() as u64;
+                            seq += 1;
+                        }
+                        outputs.push(NamedObject {
+                            name: Some(name),
+                            object: Some(id.as_bytes().to_vec()),
+                            length: Some(bytes.len() as u64),
+                        });
+                    }
+                }
+                case += 1;
+            }
+            CallKind::Unspecified => break refuse("Unknown call"),
+        }
+    };
+    if outcome != Outcome::Complete {
+        outputs.clear()
+    }
+    send(Message::Final(Final {
+        attempt: a.attempt,
+        sequence: Some(seq),
+        outcome: Some(outcome as i32),
+        reason,
+        outputs,
+    }))
+}
+pub fn stdio(worker: &mut impl Worker) -> Result<(), StreamError> {
+    serve(
+        &mut io::stdin().lock(),
+        &mut io::stdout().lock(),
+        Path::new("."),
+        worker,
+    )
+}
