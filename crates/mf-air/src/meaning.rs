@@ -11,6 +11,7 @@ impl Op {
     /// Shorthand for the original built-in profile's default definition.
     pub fn builtin(name: &str, ty: Type, attr: u32) -> Self {
         let def = Definition {
+            external_outputs: None,
             name: name.into(),
             version: 1,
             rule: format!("air-core/1 type rule {name}"),
@@ -58,7 +59,8 @@ impl Definition {
     /// Compare against the original lock after resolving defaults under its
     /// schema. Never include these two policy fields in the meaning preimage.
     pub fn check_registration(&self, candidate: &Self) -> Result<(), Error> {
-        if self.meaning() != candidate.meaning()
+        if self.external_outputs != candidate.external_outputs
+            || self.meaning() != candidate.meaning()
             || self.numerics != candidate.numerics
             || self.commutative_operands != candidate.commutative_operands
         {

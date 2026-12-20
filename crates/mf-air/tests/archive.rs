@@ -25,6 +25,7 @@ fn params(b: &mut AirBuilder, n: u32) -> Vec<usize> {
 fn custom(b: &mut AirBuilder, x: usize) -> usize {
     let mut op = Op::new(
         Definition {
+            external_outputs: Some(1),
             name: "test.payload_observer".into(),
             version: 1,
             rule: "declared signature".into(),
@@ -113,6 +114,10 @@ fn case(name: &str) -> (AirBuilder, usize) {
             "sig_d32" => wide(32),
             _ => wide(64),
         };
+        if name == "tied_rev" {
+            b.op(Op::builtin("weight", ty.clone(), 0), &[]);
+            b.op(Op::builtin("input", t(), 9), &[]);
+        }
         let x = b.op(Op::builtin("input", ty.clone(), 0), &[]);
         let p = b.op(Op::builtin("param", ty.clone(), 0), &[]);
         if name.contains("tied") {
@@ -211,6 +216,7 @@ fn threshold_and_derivative_changes() {
         let out = word(&mut b, "where", 0, &[s, p[4], v]);
         let region = b.region(&vec![t(); 5], &[out, s]);
         let def = Definition {
+            external_outputs: Some(2),
             name: "snn.lif_step".into(),
             version: 1,
             rule: "(f32,f32,f32,f32,f32)->(f32,f32) elementwise".into(),
@@ -265,4 +271,22 @@ fn threshold_and_derivative_changes() {
             line
         );
     }
+}
+#[test]
+fn reject_external_projection_overrun() {
+    let mut b = AirBuilder::new();
+    let n = word(&mut b, "input", 0, &[]);
+    let x = custom(&mut b, n);
+    let mut row = b.rows()[x].clone();
+    let Kind::Op(op) = &mut row.kind else {
+        unreachable!()
+    };
+    op.ty = tuple();
+    let z = b.push(row);
+    let y = word(&mut b, "proj", 99, &[z]);
+    assert!(b.validate(y).is_err());
+}
+#[test]
+fn tied_perturbs_local_numbering() {
+    assert_ne!(case("tied").0, case("tied_rev").0)
 }

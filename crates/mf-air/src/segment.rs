@@ -122,6 +122,9 @@ impl Cursor<'_> {
         let original = *lock
             .get(&m)
             .ok_or(Error::Unsupported("unknown meaning, inspect only"))?;
+        if external != original.external_outputs.is_some() {
+            return Err(Error::Binding);
+        }
         let mut def = original.clone();
         def.numerics = match (self.get()?, self.num()?) {
             ([0], 0) => Numerics::Elementwise,

@@ -22,6 +22,7 @@ impl Type {
                 }
                 if let Type::Tensor(_, dims) = self {
                     let mut volume = 1usize;
+                    let mut ranges = HashMap::new();
                     for d in dims {
                         let mut pending = vec![d];
                         while let Some(part) = pending.pop() {
@@ -41,6 +42,18 @@ impl Type {
                                     return Err(Error::Invalid(
                                         "bind each product factor to a finite ordered range",
                                     ));
+                                }
+                                Dim::Product(a, b) => {
+                                    for v in [a, b] {
+                                        let range = ranges.entry(&v.name).or_insert((v.min, v.max));
+                                        range.0 = range.0.max(v.min);
+                                        range.1 = range.1.min(v.max);
+                                        if range.0 > range.1 {
+                                            return Err(Error::Invalid(
+                                                "dimension ranges have no common value",
+                                            ));
+                                        }
+                                    }
                                 }
                                 _ => (),
                             }
@@ -117,6 +130,50 @@ impl AirBuilder {
                 continue;
             };
             let d = &op.def;
+            let builtin = matches!(
+                d.name.as_str(),
+                "input"
+                    | "param"
+                    | "weight"
+                    | "const"
+                    | "state_in"
+                    | "state_out"
+                    | "add"
+                    | "mul"
+                    | "sub"
+                    | "div"
+                    | "neg"
+                    | "square"
+                    | "lt"
+                    | "ge"
+                    | "where"
+                    | "call"
+                    | "while"
+                    | "scan"
+                    | "cond"
+                    | "tuple"
+                    | "proj"
+                    | "bitcast"
+                    | "emit"
+                    | "fault"
+                    | "rng_split"
+                    | "fold_in"
+                    | "rng_bits"
+                    | "bernoulli"
+                    | "sample"
+            );
+            if op.external != d.external_outputs.is_some()
+                || op.external == builtin
+                || d.external_outputs == Some(0)
+            {
+                return Err(Error::Binding);
+            }
+            if d.commutative_operands
+                .iter()
+                .any(|&(a, b)| a == b || usize::from(a.max(b)) >= args.len())
+            {
+                return Err(Error::Invalid("select two distinct operand ports"));
+            }
             if d.name.is_empty() || d.rule.is_empty() || d.effect.is_empty() {
                 return Err(Error::Invalid(
                     "supply the operation name, type rule and effects",
@@ -135,8 +192,10 @@ impl AirBuilder {
             if op.control.is_none() && op.opaque.is_none() && !op.external {
                 let valid = match (d.name.as_str(), children) {
                     ("input" | "param" | "weight" | "const" | "state_in", []) => args.is_empty(),
-                    ("add" | "mul" | "sub" | "div", []) => args == [&op.ty, &op.ty],
-                    ("square" | "neg", []) => args == [&op.ty],
+                    ("add" | "mul" | "sub" | "div", []) => {
+                        args.len() == 2 && args.iter().all(|t| t.compatible(&op.ty))
+                    }
+                    ("square" | "neg", []) => args.len() == 1 && args[0].compatible(&op.ty),
                     ("lt" | "ge", []) => {
                         args.len() == 2
                             && args[0] == args[1]
@@ -184,7 +243,11 @@ impl AirBuilder {
                                     let body = producer.links[producer.regions - 1];
                                     self.signature(body)?.1.get(port) == Some(&&op.ty)
                                 } else {
-                                    matches!(&producer.kind,Kind::Op(def) if def.external)
+                                    // f32[u32::MAX] is only the legacy tuple marker.
+                                    // It carries no width. Recover that from its producer.
+                                    matches!(&producer.kind,Kind::Op(def) if
+                                        def.def.external_outputs.is_some_and(|n|port<n) ||
+                                        def.def.name=="tuple" && producer.links.get(port).is_some_and(|&l| self.value_type(l)==Ok(&op.ty)))
                                 }
                             }
                             _ => false,
@@ -265,6 +328,11 @@ impl AirBuilder {
         let mut terminals = vec![];
         let mut uses = HashMap::new();
         let mut consume = |j: usize, port: Option<u32>| -> Result<(), Error> {
+            if let (Some(i), Type::Tuple(ts)) = (port, self.value_type(j)?)
+                && ts.get(i as usize).is_some_and(|t| !t.linear())
+            {
+                return Ok(());
+            }
             if !self.value_type(j)?.linear() {
                 return Ok(());
             }

@@ -151,6 +151,7 @@ impl Dim {
         &self,
         bindings: &std::collections::BTreeMap<String, u32>,
     ) -> Result<Option<u64>, Error> {
+        self.depth_check(1)?;
         self.value(bindings)?
             .map(|v| {
                 u64::try_from(v)
@@ -183,5 +184,79 @@ impl Dim {
             Self::FloorDiv(v, d) => v.value(b)?.map(|x| x.div_euclid(i128::from(d.get()))),
             Self::Mod(v, d) => v.value(b)?.map(|x| x.rem_euclid(i128::from(d.get()))),
         })
+    }
+}
+
+/// Bound user-built type trees before any clone, hash, validation or accounting.
+/// The segment grammar itself only admits flat tensors.
+pub const MAX_TYPE_DEPTH: usize = 64;
+impl Dim {
+    pub(crate) fn depth_check(&self, depth: usize) -> Result<(), Error> {
+        let mut todo = vec![(self, depth)];
+        while let Some((d, n)) = todo.pop() {
+            if n > MAX_TYPE_DEPTH {
+                return Err(Error::Limit);
+            }
+            match d {
+                Self::Add(a, b) => todo.extend([(&**a, n + 1), (&**b, n + 1)]),
+                Self::Scale(_, x) | Self::Mod(x, _) | Self::FloorDiv(x, _) => todo.push((x, n + 1)),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+}
+impl Type {
+    pub(crate) fn depth_check(&self) -> Result<(), Error> {
+        let mut todo = vec![(self, 1)];
+        while let Some((ty, n)) = todo.pop() {
+            if n > MAX_TYPE_DEPTH {
+                return Err(Error::Limit);
+            }
+            match ty {
+                Self::Tuple(v) => todo.extend(v.iter().map(|t| (t, n + 1))),
+                Self::State(x) | Self::Set(x) | Self::Dist(x) => todo.push((x, n + 1)),
+                Self::Tensor(_, dims) => {
+                    for d in dims {
+                        d.depth_check(n + 1)?
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn compatible(&self, other: &Self) -> bool {
+        match (self,other){
+        (Self::Tensor(a,x),Self::Tensor(b,y)) if a==b && x.len()==y.len()=>x.iter().zip(y).all(|(l,r)|{
+            l==r || matches!((l.extent(&Default::default()),r.extent(&Default::default())),(Ok(Some(a)),Ok(Some(b))) if a==b)
+        }),
+        (Self::Tuple(x),Self::Tuple(y))=>x.len()==y.len() && x.iter().zip(y).all(|(l,r)|l.compatible(r)),
+        (Self::State(x),Self::State(y))=>x.compatible(y),
+        _=>self==other
+    }
+    }
+}
+
+impl Type {
+    // On a depth refusal do not let recursive drop walk the rejected tree.
+    pub(crate) fn discard(self) {
+        let mut types = vec![self];
+        let mut dims = vec![];
+        while let Some(t) = types.pop() {
+            match t {
+                Type::Tuple(v) => types.extend(v),
+                Type::Tensor(_, v) => dims.extend(v),
+                Type::State(v) | Type::Set(v) | Type::Dist(v) => types.push(*v),
+                _ => (),
+            }
+        }
+        while let Some(d) = dims.pop() {
+            match d {
+                Dim::Add(a, b) => dims.extend([*a, *b]),
+                Dim::Mod(a, _) | Dim::FloorDiv(a, _) | Dim::Scale(_, a) => dims.push(*a),
+                _ => (),
+            }
+        }
     }
 }

@@ -18,6 +18,8 @@ pub enum Numerics {
 /// any dialect qualification. No function pointers or executable code.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Definition {
+    /// None for a built-in. A custom definition fixes its result arity.
+    pub external_outputs: Option<usize>,
     pub name: String,
     pub version: u16,
     pub rule: String,
@@ -56,6 +58,7 @@ pub struct Op {
 impl Op {
     pub fn new(def: Definition, ty: Type, words: [u32; 2]) -> Self {
         Self {
+            external: def.external_outputs.is_some(),
             def,
             ty,
             words,
@@ -63,7 +66,6 @@ impl Op {
             interaction: crate::Interaction::FirstOrder,
             control: None,
             opaque: None,
-            external: false,
         }
     }
 }
@@ -85,12 +87,22 @@ pub struct Row {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AirBuilder {
     pub(crate) rows: Vec<Row>,
+    over_depth: bool,
 }
 impl AirBuilder {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn push(&mut self, row: Row) -> usize {
+        if let Kind::Op(op) = &row.kind
+            && op.ty.depth_check().is_err()
+        {
+            self.over_depth = true;
+            if let Kind::Op(op) = row.kind {
+                op.ty.discard()
+            }
+            return usize::MAX;
+        }
         let i = self.rows.len();
         self.rows.push(row);
         i
@@ -107,6 +119,10 @@ impl AirBuilder {
         })
     }
     pub fn region(&mut self, params: &[Type], yields: &[usize]) -> usize {
+        if params.iter().any(|t| t.depth_check().is_err()) {
+            self.over_depth = true;
+            return usize::MAX;
+        }
         self.push(Row {
             kind: Kind::Region(params.to_vec()),
             links: yields.to_vec(),
@@ -129,8 +145,35 @@ impl AirBuilder {
         &self.rows
     }
 
+    pub(crate) fn depth_check(&self) -> Result<(), Error> {
+        if self.over_depth {
+            return Err(Error::Limit);
+        }
+        for r in &self.rows {
+            match &r.kind {
+                Kind::Region(ts) => {
+                    for t in ts {
+                        t.depth_check()?
+                    }
+                }
+                Kind::Op(op) => {
+                    op.ty.depth_check()?;
+                    if let Some(o) = &op.opaque {
+                        for t in &o.inputs {
+                            t.depth_check()?
+                        }
+                    }
+                    if let Some(crate::Control::Scan { steps, .. }) = &op.control {
+                        steps.depth_check(1)?
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
+        self.depth_check()?;
         if self.rows.iter().any(|row| {
             matches!(&row.kind, Kind::Op(op) if op.interaction != crate::Interaction::FirstOrder)
         }) {
@@ -224,6 +267,7 @@ impl Reader {
     }
     pub(crate) fn graph(&self) -> AirBuilder {
         AirBuilder {
+            over_depth: false,
             rows: self
                 .0
                 .iter()
@@ -264,6 +308,7 @@ impl Arena {
             .ok_or(Error::Invalid("select an existing root"))
     }
     pub fn intern(&mut self, b: &AirBuilder, root: usize) -> Result<RootId, Error> {
+        b.depth_check()?;
         let _work = self.reserve(scratch(b.footprint()))?;
         let projected = b.project(root)?;
         projected.check_graph()?;
@@ -347,6 +392,7 @@ impl Arena {
         path: &[usize],
         new: (&AirBuilder, usize),
     ) -> Result<RootId, EditError> {
+        new.0.depth_check()?;
         let source = self.read(root)?;
         let _work = self.reserve(scratch(source.bytes().saturating_add(new.0.footprint())))?;
         let mut graph = source.graph();

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Immutable, first-order architecture graphs. Local handles are scoped to their arena.
 
+mod signature;
 mod types;
 pub use types::*;
 

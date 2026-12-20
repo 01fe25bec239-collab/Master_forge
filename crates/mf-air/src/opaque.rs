@@ -17,11 +17,20 @@ impl Op {
         inputs: Vec<Type>,
         output: Type,
     ) -> Self {
+        let boundary = signature::signature(&inputs, &output);
         let mut op = Op::new(
             Definition {
+                external_outputs: Some(control::outputs(&output).len()),
                 name: name.to_owned(),
                 version,
-                rule: format!("opaque ABI {}", MeaningDigest::from_bytes(abi)),
+                rule: boundary
+                    .map(|digest| {
+                        format!(
+                            "opaque ABI {} signature {digest}",
+                            MeaningDigest::from_bytes(abi)
+                        )
+                    })
+                    .unwrap_or_default(),
                 effect: "visible(foreign),nondeterministic,replay=none".into(),
                 respects_nan: false,
                 reference: implementation,

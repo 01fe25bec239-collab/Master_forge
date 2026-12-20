@@ -10,3 +10,6 @@ The final value is the subject. Emit each reachable node once in left-to-right
 postorder. For each subject emit u32 LE record count, then for each node u32 LE
 preimage byte count, full ordered preimage, 32 raw ordered digest bytes.
 No container bytes, process IDs or view digests. No shared state between subjects.
+2026-12-20 clarification of record order: visit operand 0 before operand 1
+after the odd-z swap. At k=2060000 constants from j=5,3,1 precede the input.
+This is postorder of the final expression, independent of construction order.
