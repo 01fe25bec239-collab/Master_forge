@@ -52,16 +52,13 @@ fn setup() -> (Dir, Broker) {
     let mut b = dir.open();
     b.grant(
         call(),
-        Permit::new(
-            [
-                Right::Read,
-                Right::Promote,
-                Right::WriteNew,
-                Right::Cancel,
-                Right::Execute,
-            ],
-            100,
-        ),
+        permit(&[
+            Right::Read,
+            Right::Promote,
+            Right::WriteNew,
+            Right::Cancel,
+            Right::Execute,
+        ]),
     )
     .unwrap();
     (dir, b)
@@ -97,4 +94,83 @@ fn one_effect() {
         Err(Error::Conflict)
     );
     assert_eq!(b.cell(call(), 1), Ok(result));
+}
+
+#[test]
+fn withdraw_before_effect_and_replay() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let a = b.review(c, &proposal(1, Cell::default(), 1)).unwrap();
+    let first = RequestId::from_raw(1);
+    let prior = b.decide(c, first, &a, Action::Accept).unwrap();
+    let p = b.review(c, &proposal(2, prior, 2)).unwrap();
+    let id = RequestId::from_raw(2);
+    assert_eq!(
+        b.decide(Call { now: 100, ..c }, id, &p, Action::Accept),
+        Err(Error::NotFound)
+    );
+    b.revoke(c.grant).unwrap();
+    assert_eq!(b.decide(c, id, &p, Action::Accept), Err(Error::NotFound));
+    assert_eq!(b.decide(c, first, &a, Action::Accept), Err(Error::NotFound));
+    let other = Call { grant: 8, ..c };
+    b.grant(other, permit(&[Right::Read])).unwrap();
+    assert_eq!(b.cell(other, 1), Ok(prior));
+}
+#[test]
+fn factors() {
+    let (_d, mut b) = setup();
+    for right in [
+        Right::Read,
+        Right::Execute,
+        Right::WriteNew,
+        Right::Transfer,
+        Right::Share,
+        Right::Provision,
+        Right::Promote,
+        Right::Cancel,
+        Right::PolicyAdmin,
+    ] {
+        for f in Factor::ALL {
+            let mut p = permit(&[right]);
+            p.policy.factors.remove(&f);
+            assert_eq!(
+                b.grant(Call { grant: 9, ..call() }, p),
+                Err(Error::NotFound)
+            );
+        }
+    }
+    let mut p = permit(&[Right::Read]);
+    p.policy.factors.insert(
+        Factor::Campaign,
+        Constraint::Inapplicable("no campaign".into()),
+    );
+    p.policy.campaign = true;
+    assert_eq!(
+        b.grant(Call { grant: 9, ..call() }, p),
+        Err(Error::NotFound)
+    );
+    p = permit(&[Right::PolicyAdmin]);
+    p.parent = Some(7);
+    assert_eq!(
+        b.grant(Call { grant: 9, ..call() }, p),
+        Err(Error::NotFound)
+    );
+}
+fn permit(rights: &[Right]) -> Permit {
+    let factors = Factor::ALL
+        .into_iter()
+        .map(|f| (f, Constraint::Rights(rights.iter().copied().collect())))
+        .collect();
+    Permit {
+        policy: Policy {
+            factors,
+            extension: false,
+            campaign: false,
+            revision: 1,
+        },
+        expires: 100,
+        parent: None,
+        objects: None,
+        quota: 4096,
+    }
 }

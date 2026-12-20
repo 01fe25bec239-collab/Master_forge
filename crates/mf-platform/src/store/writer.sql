@@ -4,7 +4,7 @@ CREATE TABLE writer_scope (
 ) STRICT;
 CREATE TABLE permission (
  id BLOB PRIMARY KEY, actor BLOB NOT NULL, rights INTEGER NOT NULL,
- expiry BLOB NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+ expiry BLOB NOT NULL, parent BLOB REFERENCES permission, quota BLOB NOT NULL, restricted INTEGER NOT NULL, revision INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE cell (
  id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, digest BLOB NOT NULL
@@ -22,4 +22,7 @@ CREATE TABLE decision (
 ) STRICT;
 CREATE TABLE delivery (
  seq INTEGER PRIMARY KEY REFERENCES decision
+) STRICT;
+CREATE TABLE grant_range (
+ grant_id BLOB REFERENCES permission, digest BLOB, start BLOB NOT NULL, end BLOB NOT NULL, PRIMARY KEY(grant_id,digest)
 ) STRICT;

@@ -108,7 +108,17 @@ impl Broker {
         Ok(Self { store, scope })
     }
     pub fn grant(&mut self, c: Call, permit: Permit) -> Result<()> {
-        permit.issue(&self.store.db, c)
+        let tx = self.store.db.transaction()?;
+        permit.issue(&tx, c)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn revoke(&mut self, id: u128) -> Result<()> {
+        let tx = self.store.db.transaction()?;
+        tx.execute("WITH RECURSIVE withdrawn(id) AS (SELECT ? UNION SELECT p.id FROM permission p JOIN withdrawn w ON p.parent=w.id) UPDATE permission SET revoked=1 WHERE id IN withdrawn",[id.to_le_bytes()])?;
+        tx.execute("UPDATE proposal SET status='Cancelled' WHERE status='Pending' AND grant_id IN (SELECT id FROM permission WHERE revoked=1)",[])?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn cell(&self, c: Call, id: u64) -> Result<Cell> {
         check(&self.store.db, c, Right::Read)?;
