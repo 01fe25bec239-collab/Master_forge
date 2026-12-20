@@ -89,6 +89,12 @@ impl AirBuilder {
                     if args.get(1) != Some(&inner.as_ref()) {
                         return Err(Error::Invalid("match the reset shape to the state"));
                     }
+                    if let Kind::Op(prev) = &self.rows[inputs[0]].kind
+                        && prev.def.name != "scan"
+                        && prev.role != op.role
+                    {
+                        return Err(Error::Invalid("state ports must share their state role"));
+                    }
                     args.len() == 2 && matches!(&op.role,Role::State(s) if !s.is_empty())
                 }
                 (Control::While { carry, .. }, [cond, body]) => {
@@ -120,6 +126,9 @@ impl AirBuilder {
                         return Err(Error::Invalid(
                             "supply scan carry, sequence and matching yields",
                         ));
+                    }
+                    for t in &params[..*carry] {
+                        t.check(true)?
                     }
                     let slice = |tensor: &Type, item: &Type| {
                         if let (Type::Tensor(p, d), Type::Tensor(q, s)) = (tensor, item) {
@@ -156,7 +165,8 @@ impl AirBuilder {
                         && ya.iter().copied().eq(results)
                 }
                 (Control::Random { stream }, []) => {
-                    !stream.is_empty()
+                    matches!(op.def.name.as_str(), "bernoulli" | "rng_bits" | "sample")
+                        && !stream.is_empty()
                         && matches!(args.first(), Some(Type::Key(..)))
                         && op.def.effect == "explicit-key"
                 }

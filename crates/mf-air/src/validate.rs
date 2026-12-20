@@ -4,7 +4,7 @@ use crate::*;
 use std::collections::{HashMap, HashSet};
 
 impl Type {
-    fn check(&self, require_floor: bool) -> Result<(), Error> {
+    pub(crate) fn check(&self, require_floor: bool) -> Result<(), Error> {
         match self {
             Type::Scalar(p) | Type::Tensor(p, _) => {
                 let selected = p.selected()?;
@@ -186,6 +186,7 @@ impl AirBuilder {
                 matches!(op.role, Role::State(_) | Role::Decay | Role::RuleState)
                     || matches!(d.numerics, Numerics::Reduction(_) | Numerics::Softmax),
             )?;
+            resources(op, &args)?;
             if d.name == "bitcast" && d.respects_nan {
                 return Err(Error::Invalid("bitcast observes payloads"));
             }
@@ -279,6 +280,9 @@ impl AirBuilder {
                     return Err(Error::Invalid("match the declared control operation"));
                 }
             }
+            if d.name == "emit" && !d.effect.starts_with("visible(") {
+                return Err(Error::Invalid("declare the visible effect channel"));
+            }
             if !matches!(d.name.as_str(), "input" | "param" | "tuple" | "proj") {
                 let mut incoming = vec![];
                 let mut outgoing = vec![];
@@ -288,6 +292,14 @@ impl AirBuilder {
                 op.ty.tokens(&mut outgoing);
                 incoming.sort_unstable();
                 outgoing.sort_unstable();
+                if let Some(effect) = d.effect.strip_prefix("visible(") {
+                    let (channel, _) = effect
+                        .split_once(')')
+                        .ok_or(Error::Invalid("name the visible channel"))?;
+                    if !incoming.contains(&channel) {
+                        return Err(Error::Invalid("thread the declared visible channel"));
+                    }
+                }
                 if incoming != outgoing
                     || incoming.windows(2).any(|w| w[0] == w[1])
                     || (!matches!(d.effect.as_str(), "pure" | "explicit-key")
@@ -382,9 +394,26 @@ impl AirBuilder {
                 work.push(j)
             }
         }
+        for i in seen {
+            let fields = control::outputs(self.value_type(i)?);
+            for (idx, t) in fields.iter().enumerate() {
+                let mut required = Vec::new();
+                t.tokens(&mut required);
+                if !required.is_empty()
+                    && !uses
+                        .get(&i)
+                        .is_some_and(|u| u.contains(&None) || u.contains(&Some(idx as u32)))
+                {
+                    return Err(Error::Invalid("a token successor was dropped"));
+                }
+            }
+        }
         for p in params {
             let mut tokens = vec![];
             p.tokens(&mut tokens);
+            if predicate && !tokens.is_empty() {
+                return Err(Error::Unsupported("while predicate token transfer"));
+            }
             channels.extend(tokens)
         }
         if channels.len() != terminals.len() || !terminals.into_iter().all(|t| channels.remove(t)) {
@@ -392,4 +421,64 @@ impl AirBuilder {
         }
         Ok(())
     }
+}
+
+impl Type {
+    fn contains_key(&self) -> bool {
+        match self {
+            Type::Key(..) => true,
+            Type::Tuple(v) => v.iter().any(Type::contains_key),
+            Type::State(t) | Type::Set(t) | Type::Dist(t) => t.contains_key(),
+            _ => false,
+        }
+    }
+    fn contains_state(&self) -> bool {
+        match self {
+            Type::State(_) => true,
+            Type::Tuple(v) => v.iter().any(Type::contains_state),
+            Type::Set(t) | Type::Dist(t) => t.contains_state(),
+            _ => false,
+        }
+    }
+}
+
+fn resources(op: &Op, args: &[&Type]) -> Result<(), Error> {
+    let name = op.def.name.as_str();
+    let has_key = op.ty.contains_key() || args.iter().any(|t| t.contains_key());
+    let structural = matches!(
+        name,
+        "input" | "param" | "tuple" | "proj" | "call" | "cond" | "while" | "scan"
+    );
+    let key_ok = match name {
+        "rng_split" => {
+            matches!(args, [Type::Key(..)])
+                && matches!(&op.ty,Type::Tuple(ts) if !ts.is_empty() && ts.len()==op.words[0] as usize && ts.iter().all(|t|t==args[0]))
+        }
+        "fold_in" => matches!(args,[Type::Key(..),data] if !data.linear() && args[0]==&op.ty),
+        "bernoulli" | "rng_bits" | "sample" => {
+            matches!(op.control, Some(Control::Random { .. }))
+                && matches!(args.first(), Some(Type::Key(..)))
+                && !op.ty.contains_key()
+                && !args[1..].iter().any(|t| t.contains_key())
+        }
+        _ => !has_key || structural,
+    };
+    if !key_ok {
+        return Err(Error::Invalid(
+            "thread a key of the same scheme and derive only by split or fold_in",
+        ));
+    }
+    if name == "state_in" {
+        if !matches!(&op.ty, Type::State(_)) || !matches!(&op.role,Role::State(s) if !s.is_empty())
+        {
+            return Err(Error::Invalid("state_in requires a named state port"));
+        }
+    } else if (op.ty.contains_state() || args.iter().any(|t| t.contains_state()))
+        && !matches!(name, "state_out" | "param" | "scan" | "proj" | "tuple")
+    {
+        return Err(Error::Invalid(
+            "pass state through state ports or invariant scan carries",
+        ));
+    }
+    Ok(())
 }

@@ -173,6 +173,13 @@ impl AirBuilder {
     }
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
+        self.project_edit(root, &Default::default())
+    }
+    fn project_edit(
+        &self,
+        root: usize,
+        superseded: &std::collections::HashSet<usize>,
+    ) -> Result<Self, Error> {
         self.depth_check()?;
         if self.rows.iter().any(|row| {
             matches!(&row.kind, Kind::Op(op) if op.interaction != crate::Interaction::FirstOrder)
@@ -212,8 +219,8 @@ impl AirBuilder {
                 state[i] = Some(out.push(copy));
             }
         }
-        if self.rows.iter().zip(state).any(|(row,visited)|{
-            visited.is_none() && matches!(&row.kind, Kind::Op(op) if !matches!(op.def.effect.as_str(),"pure"|"explicit-key"))
+        if self.rows.iter().zip(state).enumerate().any(|(i,(row,visited))|{
+            !superseded.contains(&i) && visited.is_none() && matches!(&row.kind, Kind::Op(op) if !matches!(op.def.effect.as_str(),"pure"|"explicit-key"))
         }){
             return Err(Error::Invalid("return the terminal dependency of each mandatory effect"))
         }
@@ -420,7 +427,16 @@ impl Arena {
         let insert = new.0.project(new.1)?;
         match (&graph.rows[at].kind, &insert.rows.last().unwrap().kind) {
             (Kind::Op(a), Kind::Op(b)) if a.ty == b.ty && a.role == b.role => (),
-            (Kind::Region(a), Kind::Region(b)) if a == b => (),
+            (Kind::Region(a), Kind::Region(b)) if a == b => {
+                let target = insert.rows.len() - 1;
+                if graph.signature(at)?.1 != insert.signature(target)?.1
+                    || graph.flow(at) != insert.flow(target)
+                {
+                    return Err(Error::Invalid(
+                        "match the region yields and information flow",
+                    ));
+                }
+            }
             _ => return Err(Error::Invalid("match the replacement port type and role")),
         }
         let offset = graph.rows.len();
@@ -430,12 +446,16 @@ impl Arena {
             }
             at = graph.push(r)
         }
+        // Only the old copies on the rewritten spine are superseded.
+        // Never exempt a removed operand or the edited occurrence itself.
+        let superseded = parents.iter().map(|(p, _)| *p).collect();
         for (p, e) in parents.into_iter().rev() {
             let mut r = graph.rows[p].clone();
             r.links[e] = at;
             at = graph.push(r);
         }
-        self.intern(&graph, at)
+        let edited = graph.project_edit(at, &superseded)?;
+        self.intern(&edited, edited.rows.len() - 1)
     }
 }
 
@@ -514,5 +534,41 @@ impl Reader {
             text.push('\n')
         }
         text
+    }
+}
+
+impl AirBuilder {
+    /// Conservative per-output dependencies for edits without a stronger
+    /// information-flow certificate.
+    fn flow(&self, region: usize) -> Vec<std::collections::HashSet<(Role, String, u32)>> {
+        self.rows[region]
+            .links
+            .iter()
+            .map(|&y| {
+                let mut summary = std::collections::HashSet::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut stack = vec![y];
+                while let Some(i) = stack.pop() {
+                    if !seen.insert(i) {
+                        continue;
+                    }
+                    let row = &self.rows[i];
+                    if let Kind::Op(op) = &row.kind {
+                        if matches!(op.def.name.as_str(), "input" | "param" | "weight") {
+                            summary.insert((op.role.clone(), op.def.name.clone(), op.words[0]));
+                        }
+                        if op.role != Role::Value
+                            || op.external
+                            || op.def.effect != "pure"
+                            || op.control.is_some()
+                        {
+                            summary.insert((op.role.clone(), op.def.meaning().to_hex(), 0));
+                        }
+                    }
+                    stack.extend(row.links.iter().copied())
+                }
+                summary
+            })
+            .collect()
     }
 }

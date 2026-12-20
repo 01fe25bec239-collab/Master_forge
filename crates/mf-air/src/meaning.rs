@@ -15,7 +15,10 @@ impl Op {
             name: name.into(),
             version: 1,
             rule: format!("air-core/1 type rule {name}"),
-            effect: if matches!(name, "rng_split" | "bernoulli") {
+            effect: if matches!(
+                name,
+                "rng_split" | "fold_in" | "bernoulli" | "rng_bits" | "sample"
+            ) {
                 "explicit-key"
             } else {
                 "pure"

@@ -3,7 +3,9 @@ use mf_air::*;
 fn explicit_delay_carry_and_reset() {
     let mut b = AirBuilder::new();
     let ty = Type::State(Box::new(Type::f32([Dim::Lit(4)])));
-    let old = b.op(Op::builtin("state_in", ty.clone(), 0), &[]);
+    let mut initial = Op::builtin("state_in", ty.clone(), 0);
+    initial.role = Role::State("cache".into());
+    let old = b.op(initial, &[]);
     let good = b.op(Op::builtin("input", Type::f32([Dim::Lit(4)]), 0), &[]);
     let bad = b.op(Op::builtin("input", Type::f32([]), 1), &[]);
     for (delay, links, valid) in [
