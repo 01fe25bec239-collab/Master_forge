@@ -650,3 +650,193 @@ fn no_e5m2_approval() {
         reject_float8(dtype);
     }
 }
+
+#[test]
+fn native_token_ids_and_disputed_snapshots_reach_the_fold() {
+    let p = Policy::new(
+        "native",
+        1,
+        vec![Output::Discrete(discrete("tokens", "exact"))],
+    )
+    .unwrap();
+    let x = [token(1 << 53)];
+    let y = [token((1 << 53) + 1)];
+    let same = check(&x, &x, &p, &work(), &ctx()).unwrap();
+    let next = check(&x, &y, &p, &work(), &ctx()).unwrap();
+    assert_eq!(consume(&same, same.required()).status(), "Pass");
+    assert_eq!(consume(&next, next.required()).status(), "Fail");
+    assert_eq!(next[0].view().witness(), Some("case"));
+    assert_ne!(
+        next[0].view().discrete_snapshot(),
+        same[0].view().discrete_snapshot()
+    );
+    let together = [same[0].clone(), next[0].clone()];
+    let disputed = consume(&together, same.required());
+    assert_eq!(disputed.status(), "Unknown");
+    assert_eq!(disputed.requirements()[0].reason(), "ConflictingReceipts");
+}
+
+fn masked(tensor: Tensor, value: u8) -> Observation {
+    Observation {
+        run: run(),
+        output: "a".into(),
+        data: Data::Native {
+            tensor,
+            mask: Some(Tensor::new("bool", vec![1], vec![value])),
+        },
+    }
+}
+
+#[test]
+fn seeded_native_word_mask_replay_and_radius_decoding() {
+    let mut seed = 0x7c51_3110_1157_117d_u64;
+    for (dtype, width, inf) in [
+        ("float16", 2, 0x7c00_u64),
+        ("bfloat16", 2, 0x7f80),
+        ("float32", 4, 0x7f80_0000),
+        ("float64", 8, 0x7ff0_0000_0000_0000),
+    ] {
+        let mut c = continuous(vec![
+            Check::ScheduleConformance {
+                schedule: "run".into(),
+            },
+            Check::WithinCertifiedBound,
+            Check::AccuracyTarget {
+                metric: Metric::AbsoluteL2,
+                threshold: 0.,
+                units: "u".into(),
+            },
+        ]);
+        c.bound_id = Some("zero".into());
+        c.reference_dtype = dtype.into();
+        c.candidate_dtype = dtype.into();
+        let p = Policy::new("native", 1, vec![Output::Continuous(c)]).unwrap();
+        let sign = 1_u64 << (8 * width - 1);
+        let native = |n: u64| Tensor::new(dtype, vec![1], n.to_le_bytes()[..width].to_vec());
+        let mut words = vec![
+            0,
+            sign,
+            1,
+            sign | 1,
+            inf - 1,
+            sign | (inf - 1),
+            inf,
+            sign | inf,
+            inf | 1,
+        ];
+        for _ in 0..32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            words.push(seed);
+        }
+        for bits in words {
+            let r = native(0);
+            let y = native(bits);
+            let mut e = Evidence::new(run(), "a");
+            e.schedule = Some(Replay {
+                id: "run".into(),
+                words: y.clone(),
+            });
+            e.witness = e.schedule.clone();
+            e.bound = Some(Bound {
+                id: "zero".into(),
+                hypotheses_checked: true,
+                radii: vec![0.],
+            });
+            let context = Context {
+                run: run(),
+                evidence: vec![e],
+            };
+            let compare = |r, y| check(&[r], &[y], &p, &work(), &context).unwrap();
+            let good = compare(masked(r.clone(), 1), masked(y.clone(), 1));
+            let magnitude = bits & (sign - 1);
+            if magnitude >= inf {
+                assert!(
+                    good.iter()
+                        .all(|x| x.view().reason() == "Structural(NonFiniteCandidate)")
+                );
+            } else {
+                assert_eq!(good[0].view().reason(), "ExactReplay");
+                assert_eq!(
+                    good[1].view().reason(),
+                    if magnitude == 0 {
+                        "WithinBound"
+                    } else {
+                        "BoundExceeded"
+                    }
+                );
+                assert_eq!(
+                    good[2].view().status(),
+                    if magnitude == 0 {
+                        "EmpiricallyValidated"
+                    } else {
+                        "Disproven"
+                    }
+                );
+            }
+            assert_eq!(
+                consume(&good, good.required()).status(),
+                if magnitude == 0 { "Pass" } else { "Fail" }
+            );
+            for (rm, ym, reason) in [
+                (0, 0, "NoObservations"),
+                (1, 0, "Structural(MaskMismatch)"),
+                (2, 1, "ReferenceInvalid"),
+                (0, 2, "Structural(MaskMismatch)"),
+            ] {
+                let g = compare(masked(r.clone(), rm), masked(y.clone(), ym));
+                assert!(g.iter().all(|x| x.view().reason() == reason));
+            }
+            let short = Tensor::new(dtype, vec![1], y.bytes[..width - 1].to_vec());
+            let g = compare(masked(r, 1), masked(short, 1));
+            assert_eq!(g[0].view().reason(), "Structural(ShapeMismatch)");
+        }
+    }
+}
+
+#[test]
+fn declared_nonfinite_classes_and_empty_finite_domain() {
+    let mut c = continuous(vec![Check::AccuracyTarget {
+        metric: Metric::AbsoluteL2,
+        threshold: 0.,
+        units: "u".into(),
+    }]);
+    c.expect_nonfinite = true;
+    for (reference, candidate, why) in [
+        (
+            f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            "TargetUndefined",
+        ),
+        (f64::INFINITY, f64::INFINITY, "TargetUndefined"),
+        (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            "Structural(NonFiniteMismatch)",
+        ),
+        (f64::NAN, 0., "Structural(NonFiniteMismatch)"),
+        (0., f64::INFINITY, "Structural(NonFiniteCandidate)"),
+    ] {
+        let g = one(c.clone(), reference, candidate, Evidence::new(run(), "a"));
+        assert_eq!(g[0].view().reason(), why);
+    }
+}
+
+#[test]
+fn huge_exact_ratio_is_defined_even_when_display_would_overflow() {
+    let c = continuous(vec![Check::AccuracyTarget {
+        metric: Metric::RelativeL2,
+        threshold: f64::MAX,
+        units: "ratio".into(),
+    }]);
+    let mut e = Evidence::new(run(), "a");
+    let candidate = 2_f64.powi(1000);
+    e.witness = Some(Replay {
+        id: "seen".into(),
+        words: tensor(candidate),
+    });
+    let g = one(c, 2_f64.powi(-1000), candidate, e);
+    assert_eq!(g[0].view().status(), "Disproven");
+    assert_eq!(g[0].view().witness(), Some("seen"));
+}
