@@ -3,6 +3,7 @@ mod catalog;
 mod commit;
 mod files;
 mod handles;
+mod migration;
 mod segment;
 pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head};

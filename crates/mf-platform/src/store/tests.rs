@@ -522,3 +522,95 @@ fn reject_domain_on_read() {
     assert!(store.read(object, 0..3, other).is_err());
     assert!(store.read(local, 0..3, Grant::fixed(DOMAIN)).is_err());
 }
+
+fn downgrade_fixture(root: &Fixture) {
+    let db = rusqlite::Connection::open(root.0.join("catalog.sqlite")).unwrap();
+    db.execute_batch("DROP INDEX receipt_event; PRAGMA user_version=1;")
+        .unwrap();
+}
+
+#[test]
+fn migrate_with_reader_and_refuse_unknown_version() {
+    let root = Fixture::new();
+    let mut store = seeded(&root);
+    let body = put(&mut store);
+    let old = store
+        .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    drop(store);
+    downgrade_fixture(&root);
+    let mut store = open(&root);
+    let current = store.commit(PROJECT, Some(old), change(body, 2)).unwrap();
+    assert_eq!(snapshot.head(PROJECT).unwrap(), old);
+    assert_eq!(store.snapshot().unwrap().head(PROJECT).unwrap(), current);
+    store.db.pragma_update(None, "user_version", 999).unwrap();
+    drop(store);
+    assert!(Store::open(&root.0, Grant::fixed(DOMAIN), config()).is_err());
+    assert_eq!(snapshot.head(PROJECT).unwrap(), old);
+}
+
+#[test]
+fn invalid_migration_preserves_old_version() {
+    let root = Fixture::new();
+    let mut store = seeded(&root);
+    let body = put(&mut store);
+    let head = store
+        .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+        .unwrap();
+    drop(store);
+    downgrade_fixture(&root);
+    let db = rusqlite::Connection::open(root.0.join("catalog.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO receipt SELECT project,x'01',revision,seq FROM receipt",
+        [],
+    )
+    .unwrap();
+    db.execute_batch("BEGIN; SELECT * FROM head;").unwrap();
+    assert!(Store::open(&root.0, Grant::fixed(DOMAIN), config()).is_err());
+    assert_eq!(
+        db.query_row("SELECT generation FROM head", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        head.generation as i64
+    );
+    db.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='receipt_event'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn migration_validation_rolls_back_invalid_references() {
+    let root = Fixture::new();
+    drop(seeded(&root));
+    downgrade_fixture(&root);
+    let db = rusqlite::Connection::open(root.0.join("catalog.sqlite")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO outbox VALUES(1,1);")
+        .unwrap();
+    assert!(Store::open(&root.0, Grant::fixed(DOMAIN), config()).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='receipt_event'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}

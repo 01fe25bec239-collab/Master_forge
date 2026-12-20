@@ -118,16 +118,7 @@ impl Store {
             ));
         }
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA trusted_schema=OFF;").map_err(sql)?;
-        if db
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
-            .map_err(sql)?
-            == 0
-        {
-            let tx = db.transaction().map_err(sql)?;
-            tx.execute_batch(include_str!("schema.sql")).map_err(sql)?;
-            tx.pragma_update(None, "user_version", 1).map_err(sql)?;
-            tx.commit().map_err(sql)?;
-        }
+        migration::upgrade(&mut db, &path)?;
         db.execute("INSERT INTO domain(id,scope,owner) VALUES(?,'private','local') ON CONFLICT(id) DO NOTHING",
             [files.domain.raw() as i64]).map_err(sql)?;
         Ok(Self {
