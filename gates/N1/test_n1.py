@@ -1,5 +1,7 @@
 """Untimed contract checks. Never build or launch a measured arm here."""
 
+import ast
+import sys
 import copy
 import io, json
 from unittest import mock
@@ -544,3 +546,238 @@ class Evidence(unittest.TestCase):
             self.assertEqual(n1.meter("fixture", "peak", traversal=3)["tree"], 4)
             with self.assertRaises(ValueError):
                 n1.meter("fixture", "peak", traversal=3)
+
+    def test_freeze_refusal_coverage(self):
+        # Discover guard sites from the source so adding one requires a fixture.
+        tree = ast.parse(pathlib.Path(n1.__file__).read_text())
+        functions = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
+        pending = ["freeze", "main", "run"]
+        visited = set()
+        required = set()
+        while pending:
+            name = pending.pop()
+            if name in visited:
+                continue
+            visited.add(name)
+            for call in ast.walk(functions[name]):
+                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+                    continue
+                callee = call.func.id
+                # Only the seal recheck belongs to this test inside run.
+                if name == "run" and not any(
+                    isinstance(arg, ast.Name) and arg.id == "seal" for arg in ast.walk(call)
+                ):
+                    continue
+                if callee == "require":
+                    required.add(call.lineno)
+                elif callee in functions and name != "run":
+                    pending.append(callee)
+
+        refused = set()
+
+        def trace(frame, event, arg):
+            if (
+                event == "call"
+                and frame.f_code is n1.require.__code__
+                and not frame.f_locals["condition"]
+            ):
+                refused.add(frame.f_back.f_lineno)
+            return None
+
+        previous = sys.gettrace()
+        try:
+            sys.settrace(trace)
+            self.freeze_refusals()
+        finally:
+            sys.settrace(previous)
+        self.assertFalse(required - refused, f"untested refusal lines: {sorted(required-refused)}")
+
+    @mock.patch.object(n1, "SEEDS", ())
+    def freeze_refusals(self):
+        root = self.root
+        plan = self.plan()
+        supervisor = root / "A/code"
+        plan["supervisor_sha256"] = n1.digest_file(supervisor)
+        path = root / "plan.json"
+        path.write_text(json.dumps(plan))
+        seal, _ = n1.freeze(root)
+
+        def reject(reason):
+            with self.assertRaisesRegex(ValueError, reason):
+                n1.freeze(root)
+
+        def invalid_file(file, data, reason):
+            valid = file.read_bytes()
+            try:
+                file.write_bytes(data)
+                reject(reason)
+            finally:
+                file.write_bytes(valid)
+
+        def invalid_plan(spec, reason):
+            invalid_file(path, json.dumps(spec).encode(), reason)
+
+        invalid_plan([], "invalid plan")
+        for field, value, reason in [
+            ("owners", "group", "owners"),
+            ("owners", [], "owners"),
+            ("owners", ["group", " "], "owners"),
+            ("scope", "unknown", "scope"),
+            ("scope", "coarser", "original_seal"),
+            ("original_seal", "bad", "original_seal"),
+            ("bodies", [], "pairs"),
+            ("bodies", [["", "code"]], "invalid frozen"),
+            ("bodies", [[str(supervisor), "code"]], "must be relative"),
+            ("bodies", [["../E/code", "code"]], "unconfined"),
+            ("binary", "../bin", "binary"),
+            ("compiler", " ", "compiler"),
+            ("features", ["x,y"], "features"),
+            ("supervisor_sha256", "F" * 64, "supervisor_sha256"),
+            ("controls", {}, "arm controls"),
+        ]:
+            with self.subTest(field=field, value=value):
+                invalid_plan(dict(plan, **{field: value}), reason)
+        invalid_file(root / "E/code", b"different", "different pure")
+        for attr, flag, reason in [
+            ("is_symlink", True, "symlink"),
+            ("is_file", False, "unexpected input"),
+        ]:
+            original = getattr(pathlib.Path, attr)
+            with mock.patch.object(
+                pathlib.Path, attr, lambda p: flag if p == path else original(p)
+            ):
+                reject(reason)
+
+        lock = '[[package]]\nname="unit"\nversion="1"\nsource="{}"\nchecksum="{}"'
+        for source, checksum, reason in [
+            ("git+x", "a" * 64, "registry"),
+            ("registry+x", "bad", "checksums"),
+            ("registry+x", "a" * 64, "locks differ"),
+        ]:
+            invalid_file(root / "E/Cargo.lock", lock.format(source, checksum).encode(), reason)
+        target = root / "A/target"
+        target.mkdir()
+        try:
+            reject("populated target")
+        finally:
+            target.rmdir()
+        base = root / "inputs/E"
+        for patch in ["leaf.diff", "public.diff"]:
+            invalid_file(base / patch, b"", "missing")
+        for filename, value, reason in [
+            ("graph", {}, "inventory"),
+            ("graph", {"sha256": 1}, "graph digest"),
+            ("owners", {"code": "other"}, "module owner"),
+            ("native", {"imports": [1]}, "native imports"),
+            ("cache", {"state": " "}, "cache state"),
+        ]:
+            invalid_file(base / (filename + ".json"), json.dumps(value).encode(), reason)
+        closures = base / "closures.json"
+        for phase, value, reason in [
+            ("noop", ["dirty"], "no-op"),
+            ("leaf", [], "did not rebuild"),
+            ("public", "target", "invalid closure"),
+            ("public", [""], "invalid closure"),
+        ]:
+            invalid_file(
+                closures, json.dumps(dict(n1.read(closures), **{phase: value})).encode(), reason
+            )
+        # Freeze uses one list as both arguments. Exercise the mismatch at the
+        # helper boundary with two independently valid closures.
+        with self.assertRaisesRegex(ValueError, "wrong invalidation"):
+            n1.invalidations("leaf", ["expected"], ["other"])
+
+        role = "positive"
+        name = next(iter(n1.POSITIVE))
+        for field, value, reason in [
+            ("sha256", "bad", "invalid trace digest"),
+            ("sha256", "a" * 64, "independent evidence"),
+            ("outcome", "refused", "independent evidence"),
+        ]:
+            bad = copy.deepcopy(plan)
+            bad["controls"]["E"][role][name][field] = value
+            invalid_plan(bad, reason)
+        bad = copy.deepcopy(plan)
+        del bad["controls"]["E"][role][name]
+        invalid_plan(bad, "missing controls")
+        bad["controls"]["E"][role][name] = plan["controls"]["A"][role][name]
+        invalid_plan(bad, "reused control")
+        for field, value in [
+            ("arm", "A"),
+            ("name", "unknown"),
+            ("outcome", "refused"),
+            ("observation", None),
+        ]:
+            with self.subTest(trace=field):
+                bad = copy.deepcopy(plan)
+                entry = bad["controls"]["E"][role][name]
+                file = root / entry["file"]
+                valid = file.read_bytes()
+                data = json.loads(valid)
+                if value is None:
+                    del data[field]
+                else:
+                    data[field] = value
+                try:
+                    file.write_text(json.dumps(data))
+                    entry["sha256"] = n1.digest_file(file)
+                    invalid_plan(bad, "wrong arm or control observation")
+                finally:
+                    file.write_bytes(valid)
+
+        with mock.patch.object(n1, "digest_tree", side_effect=[seal, "b" * 64]):
+            reject("changed during freeze")
+        with mock.patch.object(
+            sys,
+            "argv",
+            [
+                "n1",
+                "run",
+                str(root),
+                "--seal",
+                "b" * 64,
+                "--supervisor",
+                str(supervisor),
+                "--out",
+                str(root.parent),
+            ],
+        ), mock.patch.object(n1, "run", side_effect=AssertionError("started run")):
+            with self.assertRaisesRegex(ValueError, "reviewed seal"):
+                n1.main()
+        self.assertEqual(n1.freeze(root)[0], seal)
+        session = dict(
+            guest_enforced=True, deadline_enforced=True, drained=True, within_ceiling=True
+        )
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(
+            n1, "meter", return_value=session
+        ), mock.patch("subprocess.check_output", return_value=plan["compiler"]):
+            invalidated = base / "leaf.diff"
+            valid = invalidated.read_bytes()
+            try:
+                invalidated.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "frozen files changed"):
+                    n1.run(root, seal, plan, supervisor, pathlib.Path(out) / "results")
+            finally:
+                invalidated.write_bytes(valid)
+        self.oracle_refusals(invalid_file)
+
+    @mock.patch.object(n1, "SEEDS", (211,))
+    def oracle_refusals(self, invalid_file):
+        root = self.root
+        (root / "requests").mkdir()
+        (root / "answers").mkdir()
+        suffixes = [json.dumps([k, i, o, "ff"])[1:] for k, o, i in n1.workload()]
+        for i in range(13):
+            (root / f"requests/211-{i}.bin").write_bytes(b"request")
+            (root / f"answers/211-{i}.jsonl").write_text(
+                "".join(f"[211,{i},{row}\n" for row in suffixes)
+            )
+        n1.freeze(root)
+        answer = root / "answers/211-0.jsonl"
+        invalid_file(root / "requests/211-0.bin", b"", "missing")
+        invalid_file(answer, b"", "missing")
+        first, rest = answer.read_bytes().split(b"\n", 1)
+        invalid_file(answer, rest, "incomplete")
+        row = json.loads(first)
+        for bad in [[212, *row[1:]], [*row, "extra"], [*row[:5], ""]]:
+            invalid_file(answer, json.dumps(bad).encode() + b"\n" + rest, "invalid oracle")
