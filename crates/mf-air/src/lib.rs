@@ -44,6 +44,8 @@ pub use encoding::*;
 mod segment;
 pub use segment::*;
 mod control;
+mod flow;
+mod ports;
 pub use control::*;
 mod opaque;
 pub use opaque::*;

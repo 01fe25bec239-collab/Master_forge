@@ -1,6 +1,9 @@
-//! Rebuilt research relations only. This checks equality, never exchange bytes.
-//! Masks, bounded-state attributes and strict dependencies use test-only
-//! structural operations. There is no execution or historical wire claim.
+//! Structural projection of rebuilt research cases only. Pure f32 markers
+//! stand in for guards, state attributes and effect edges. Compare derivative
+//! assignments, not LR1 training digests. A separate research decoder checks
+//! those digests and all twelve malformed categories, including invalid UTF-8
+//! in the root name at byte 44 before translation. Local segments have no
+//! such name field. These fixtures provide no original exchange bytes.
 use super::*;
 use mf_types::ObjectType;
 

@@ -221,10 +221,18 @@ impl AirBuilder {
                 state[i] = Some(out.push(copy));
             }
         }
-        if self.rows.iter().zip(state).enumerate().any(|(i,(row,visited))|{
-            !superseded.contains(&i) && visited.is_none() && matches!(&row.kind, Kind::Op(op) if !matches!(op.def.effect.as_str(),"pure"|"explicit-key"))
-        }){
-            return Err(Error::Invalid("return the terminal dependency of each mandatory effect"))
+        for (i, (row, visited)) in self.rows.iter().zip(state).enumerate() {
+            if visited.is_some() || superseded.contains(&i) {
+                continue;
+            }
+            if let Kind::Op(op) = &row.kind
+                && (matches!(op.def.name.as_str(), "state_in" | "state_out")
+                    || !matches!(op.def.effect.as_str(), "pure" | "explicit-key"))
+            {
+                return Err(Error::Invalid(
+                    "return the terminal dependency of each mandatory effect",
+                ));
+            }
         }
         Ok(out)
     }
@@ -428,12 +436,10 @@ impl Arena {
         }
         let insert = new.0.project(new.1)?;
         match (&graph.rows[at].kind, &insert.rows.last().unwrap().kind) {
-            (Kind::Op(a), Kind::Op(b)) if a.ty == b.ty && a.role == b.role => (),
-            (Kind::Region(a), Kind::Region(b)) if a == b => {
+            (Kind::Op(a), Kind::Op(b)) if a.ty.compatible(&b.ty) && a.role == b.role => (),
+            (Kind::Region(a), Kind::Region(b)) if crate::ports::same(a, b) => {
                 let target = insert.rows.len() - 1;
-                if graph.signature(at)?.1 != insert.signature(target)?.1
-                    || graph.flow(at) != insert.flow(target)
-                {
+                if !crate::ports::same(graph.signature(at)?.1, insert.signature(target)?.1) {
                     return Err(Error::Invalid(
                         "match the region yields and information flow",
                     ));
@@ -441,6 +447,7 @@ impl Arena {
             }
             _ => return Err(Error::Invalid("match the replacement port type and role")),
         }
+        let before = graph.trace(true)?;
         let offset = graph.rows.len();
         for mut r in insert.rows {
             for l in &mut r.links {
@@ -457,6 +464,23 @@ impl Arena {
             at = graph.push(r);
         }
         let edited = graph.project_edit(at, &superseded)?;
+        edited.check_graph()?;
+        let after = edited.trace(true)?;
+        // Check every enclosing slot as well as the edited value. A region
+        // yield edit must preserve the same formal mapping as a whole-region edit.
+        let mut old = before.len() - 1;
+        let mut next = after.len() - 1;
+        for step in 0..=path.len() {
+            if before[old] != after[next] {
+                return Err(Error::Invalid(
+                    "preserve positional dependencies and slot contracts",
+                ));
+            }
+            if let Some(&edge) = path.get(step) {
+                old = graph.rows[old].links[edge];
+                next = edited.rows[next].links[edge];
+            }
+        }
         self.intern(&edited, edited.rows.len() - 1)
     }
 }
@@ -536,41 +560,5 @@ impl Reader {
             text.push('\n')
         }
         text
-    }
-}
-
-impl AirBuilder {
-    /// Conservative per-output dependencies for edits without a stronger
-    /// information-flow certificate.
-    fn flow(&self, region: usize) -> Vec<std::collections::HashSet<(Role, String, u32)>> {
-        self.rows[region]
-            .links
-            .iter()
-            .map(|&y| {
-                let mut summary = std::collections::HashSet::new();
-                let mut seen = std::collections::HashSet::new();
-                let mut stack = vec![y];
-                while let Some(i) = stack.pop() {
-                    if !seen.insert(i) {
-                        continue;
-                    }
-                    let row = &self.rows[i];
-                    if let Kind::Op(op) = &row.kind {
-                        if matches!(op.def.name.as_str(), "input" | "param" | "weight") {
-                            summary.insert((op.role.clone(), op.def.name.clone(), op.words[0]));
-                        }
-                        if op.role != Role::Value
-                            || op.external
-                            || op.def.effect != "pure"
-                            || op.control.is_some()
-                        {
-                            summary.insert((op.role.clone(), op.def.meaning().to_hex(), 0));
-                        }
-                    }
-                    stack.extend(row.links.iter().copied())
-                }
-                summary
-            })
-            .collect()
     }
 }

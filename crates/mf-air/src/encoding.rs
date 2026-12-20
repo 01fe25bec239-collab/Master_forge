@@ -251,8 +251,10 @@ impl Arena {
     /// The first matching primal. No occurrence or derivative permission follows.
     pub fn root(&self, digest: SemDigest) -> Result<Option<RootId>, Error> {
         for &id in self.roots.keys() {
-            if self.se_root(id)? == digest {
-                return Ok(Some(id));
+            match self.se_root(id) {
+                Ok(d) if d == digest => return Ok(Some(id)),
+                Ok(_) | Err(Error::Unsupported(_)) => continue,
+                Err(e) => return Err(e),
             }
         }
         Ok(None)

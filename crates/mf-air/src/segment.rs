@@ -234,6 +234,7 @@ pub fn decode(
     if input.pos != bytes.len() {
         return Err(input.error("trailing bytes"));
     }
+    // Recompute through check_graph, including the same signature table as validate.
     if b.ordered(n - 1)? != expected {
         return Err(input.error("ordered identity mismatch"));
     }

@@ -291,7 +291,15 @@ fn derive_and_return_successor() {
     );
     let draw = b.op(Op::builtin("proj", key(), 0), &[split]);
     let next = b.op(Op::builtin("proj", key(), 1), &[split]);
-    let mut sample = Op::builtin("rng_bits", f(), 0);
+    let mut sample = Op::builtin(
+        "rng_bits",
+        Type::Scalar(Precision {
+            requested: DType::U32,
+            floor: None,
+            unit: None,
+        }),
+        0,
+    );
     sample.control = Some(Control::Random {
         stream: "draw".into(),
     });
