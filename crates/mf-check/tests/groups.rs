@@ -2812,3 +2812,58 @@ fn ordered_topk_floor_ownership_across_ties() {
         }
     }
 }
+
+#[test]
+fn ordered_topk_raised_floor_closes_before_the_next_tie() {
+    // Reading from the last rank, the larger ID must strictly beat the
+    // outsider. Its interval reaches above that score, opening the floor.
+    for [outside, last, smaller, larger] in [
+        [2, 3, 0, 1],
+        [1, 3, 0, 2],
+        [0, 3, 1, 2],
+        [1, 2, 0, 3],
+        [0, 2, 1, 3],
+        [0, 1, 2, 3],
+    ] {
+        // The owner's higher lower endpoint closes the floor. A smaller
+        // ID can tie it, leaving ID 4 to fail at rank 0. A larger ID
+        // loses that tie at rank 1.
+        for (next, owner, expected) in [(smaller, larger, 0), (larger, smaller, 1)] {
+            for [base, last_score, raised, owner_radius, next_radius] in [
+                [0, 0, 1, 0, 0],
+                [0, 1, 2, 1, 0],
+                [1, 1, 3, 0, 1],
+                [1, 2, 2, 1, 1],
+            ] {
+                let mut scores = [0_u8; 5];
+                let mut radii = [0_u8; 5];
+                scores[outside] = base;
+                scores[last] = last_score;
+                radii[last] = 1;
+                scores[owner] = raised + owner_radius;
+                radii[owner] = owner_radius;
+                scores[next] = raised - next_radius;
+                radii[next] = next_radius;
+
+                let mut reference = [0_u8, 1, 2, 3, 4];
+                reference.sort_by_key(|&id| std::cmp::Reverse(scores[id as usize]));
+                let ids = [4, next as u8, owner as u8, last as u8];
+                let g = topk_group(
+                    &reference[..4],
+                    &ids,
+                    4,
+                    true,
+                    wire_tensor("uint8", &[1, 5], &scores),
+                    wire_tensor("uint8", &[5], &radii),
+                );
+                let view = g[0].view();
+                assert_eq!(view.reason(), "Discrete");
+                assert_eq!(
+                    view.witness_record().unwrap().output_index,
+                    Some(expected),
+                    "ids {ids:?}, scores {scores:?}, radii {radii:?}"
+                );
+            }
+        }
+    }
+}
