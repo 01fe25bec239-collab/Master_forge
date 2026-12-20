@@ -1,14 +1,31 @@
-//! The list of checks of a design, their keys and their states.
-
+//! Generate every local check before applying policy.
+mod air;
+pub use air::from_air;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use super::contracts::{Clause, Contract, Contracts, Subject};
+use super::policy::Preset;
+use mf_types::SemDigest;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Token,
+    Width { factor: u32 },
+    Reverse,
     Compose,
+    Cond,
+    Region,
+    Residual,
+    Scan { steps: u32, width: u32, start: u32 },
+    Call { partial: bool },
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rewrite {
+    Insert,
+    Elide,
 }
 
 #[derive(Clone, Debug)]
@@ -18,6 +35,8 @@ pub struct Node {
     pub input: u32,
     pub output: u32,
     pub children: Vec<Node>,
+    pub rewrites: Vec<Rewrite>,
+    air: Option<SemDigest>,
 }
 impl Node {
     pub fn new(id: &str, kind: Kind, input: u32, output: u32, children: Vec<Node>) -> Self {
@@ -27,7 +46,13 @@ impl Node {
             input,
             output,
             children,
+            rewrites: vec![],
+            air: None,
         }
+    }
+    pub fn subject(&self) -> Subject {
+        self.air
+            .map_or_else(|| Subject::Local(self.id.clone()), Subject::Air)
     }
 }
 
@@ -35,70 +60,249 @@ impl Node {
 pub enum Route {
     Finite,
     Kernel,
+    Solver,
+    Numbers,
+    Person,
+    Unresolved,
 }
-
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Structural,
+    Causality,
+    Equivalence,
+    Numerical,
+    SignOff,
+    Gradient,
+    Cost,
+}
+#[derive(Debug, Clone)]
 pub struct Obligation {
+    pub class: Class,
     pub route: Route,
     pub deps: Vec<String>,
     pub edge: Option<(u32, u32)>,
+    /// None denotes the local template.
+    pub baseline: Option<&'static str>,
+    pub diagnostic: Option<&'static str>,
+    pub failed_rule: bool,
 }
-#[derive(Default, Debug)]
+impl Obligation {
+    fn new(class: Class, route: Route, deps: &[String]) -> Self {
+        Self {
+            class,
+            route,
+            deps: deps.to_vec(),
+            edge: None,
+            baseline: None,
+            diagnostic: None,
+            failed_rule: false,
+        }
+    }
+}
+#[derive(Debug)]
 pub struct ObligationGraph {
     checks: BTreeMap<String, Obligation>,
+    preset: Preset,
+}
+struct Summary {
+    shape: String,
+    flow: Option<String>,
+    sufficient: bool,
 }
 impl ObligationGraph {
     pub fn checks(&self) -> &BTreeMap<String, Obligation> {
         &self.checks
     }
-    fn visit(&mut self, n: &Node) -> Result<(String, String), &'static str> {
-        let mut deps = vec![];
-        let mut flow = vec![];
-        for child in &n.children {
-            let (shape, causal) = self.visit(child)?;
-            deps.push(shape);
-            flow.push(causal);
+    fn add(&mut self, id: String, o: Obligation) -> Result<String, &'static str> {
+        if self.checks.insert(id.clone(), o).is_some() {
+            return Err("Give each obligation a unique name");
         }
-        let (shape, rule, edge) = match (n.kind, n.children.as_slice()) {
-            (Kind::Token, []) => ("shape", "causality", None),
-            (Kind::Compose, [a, b]) => (
-                "edge_width",
-                "flow_class_compose",
-                Some((a.output, b.input)),
-            ),
+        Ok(id)
+    }
+    fn visit(
+        &mut self,
+        n: &Node,
+        db: &Contracts,
+        children: Vec<Summary>,
+    ) -> Result<Summary, &'static str> {
+        let scan = matches!(n.kind, Kind::Scan { .. });
+        let (shape, edge) = match (n.kind, n.children.as_slice()) {
+            (Kind::Compose, [a, b]) => ("edge_width", Some((a.output, b.input))),
+            (Kind::Cond, [_, _]) => ("branch_widths", None),
+            (Kind::Residual, [_]) => ("residual_width", None),
+            (Kind::Scan { .. } | Kind::Region | Kind::Call { .. }, [_])
+            | (Kind::Token | Kind::Width { .. } | Kind::Reverse, []) => ("shape", None),
+            (Kind::Unknown, _) => ("ContractMissing", None),
             _ => return Err("Check the number of children"),
         };
-        let shape = format!("{}/{shape}", n.id);
-        let rule = format!("{}.out/{rule}", n.id);
-        if self
-            .checks
-            .insert(
-                shape.clone(),
-                Obligation {
-                    route: Route::Finite,
-                    deps,
-                    edge,
-                },
-            )
-            .is_some()
-        {
-            return Err("Give each occurrence a distinct name");
+        let contract = db
+            .applicability(&n.subject())
+            .and_then(|key| db.get(key).ok());
+        let clauses = contract.map(|c| &c.clauses);
+        let missing =
+            n.kind == Kind::Unknown || clauses.is_none_or(|cs| !cs.contains(&Clause::Shape));
+        let route = if missing {
+            Route::Unresolved
+        } else if self.preset == Preset::Strict {
+            Route::Kernel
+        } else {
+            Route::Finite
+        };
+        let mut signature = Obligation::new(Class::Structural, route, &[]);
+        signature.edge = edge;
+        signature.deps = children.iter().map(|c| c.shape.clone()).collect();
+        let shape = self.add(
+            format!(
+                "{}/{}",
+                n.id,
+                if missing { "ContractMissing" } else { shape }
+            ),
+            signature,
+        )?;
+        let mut local = vec![shape.clone()];
+        let extra = match n.kind {
+            Kind::Scan { .. } => Some(("termination_step", Route::Kernel)),
+            Kind::Call { partial: true } => Some(("termination_call", Route::Kernel)),
+            Kind::Cond => Some(("termination_test", Route::Kernel)),
+            Kind::Width { factor } if factor > 1 => Some(("tile_divisibility", Route::Solver)),
+            _ => None,
+        };
+        if let Some((name, route)) = extra {
+            local.push(self.add(
+                format!("{}/{name}", n.id),
+                Obligation::new(Class::Structural, route, &local),
+            )?);
         }
-        flow.insert(0, shape.clone());
-        self.checks.insert(
-            rule.clone(),
-            Obligation {
-                route: Route::Kernel,
-                deps: flow,
-                edge: None,
-            },
-        );
-        Ok((shape, rule))
+        let sufficient = !missing
+            && n.kind != Kind::Reverse
+            && children.iter().all(|c| c.sufficient && c.flow.is_some());
+        let mut flow = missing.then(|| shape.clone());
+        let mut carry = None;
+        for clause in clauses.into_iter().flatten() {
+            if *clause == Clause::Shape {
+                continue;
+            }
+            let (mut name, selector) = clause.parts();
+            let state_only = matches!(clause, Clause::Carry(_) | Clause::Reset(_));
+            let (port, problem) = match selector {
+                "out" if !state_only => ("out", None),
+                "state" if scan => ("state", None),
+                "*" if scan => ("*", Some("AmbiguousPort")),
+                "*" if !state_only => ("out", None),
+                p => (p, Some("MissingPort")),
+            };
+            let (class, route) = match clause {
+                Clause::Shape => unreachable!(),
+                Clause::Carry(_) | Clause::Reset(_) => (Class::Structural, Route::Kernel),
+                Clause::Causality(_) => (Class::Causality, Route::Kernel),
+                Clause::Numeric(_) => (Class::Numerical, Route::Numbers),
+                Clause::Gradient(_) => (Class::Gradient, Route::Kernel),
+                Clause::Cost(_) => (Class::Cost, Route::Solver),
+            };
+            let mut o = Obligation::new(class, route, &local);
+            if let Some(reason) = problem {
+                o.route = Route::Unresolved;
+                o.diagnostic = Some(reason);
+            } else if class == Class::Numerical {
+                o.baseline = Some("independent_reference");
+            } else if class == Class::Causality {
+                if n.kind == Kind::Compose {
+                    name = "flow_class_compose";
+                }
+                o.deps
+                    .extend(children.iter().filter_map(|c| c.flow.clone()));
+                o.failed_rule = !children.is_empty() && !sufficient;
+            } else if matches!(clause, Clause::Reset(_)) {
+                if let Some(id) = &carry {
+                    o.deps = vec![String::clone(id)]
+                } else {
+                    o.route = Route::Unresolved;
+                    o.diagnostic = Some("MissingCarry");
+                }
+            }
+            let fallback = o.failed_rule;
+            let mut id = self.add(format!("{}.{port}/{name}", n.id), o)?;
+            if fallback {
+                id = self.add(
+                    format!("{}.{port}/whole_causality", n.id),
+                    Obligation::new(Class::Causality, Route::Unresolved, &local),
+                )?;
+            }
+            if state_only {
+                if matches!(clause, Clause::Carry(_)) && problem.is_none() {
+                    carry = Some(id.clone());
+                }
+                local.push(id);
+            } else if class == Class::Causality && port == "out" {
+                flow = Some(id);
+            }
+        }
+        for r in &n.rewrites {
+            let (name, base) = match r {
+                Rewrite::Insert => ("insert_identity", "before.insert_identity"),
+                Rewrite::Elide => ("identity_elision", "before.identity_elision"),
+            };
+            let mut o = Obligation::new(Class::Equivalence, Route::Kernel, &local);
+            o.baseline = Some(base);
+            self.add(format!("{}.out/equivalence.{name}", n.id), o)?;
+        }
+        Ok(Summary {
+            shape,
+            flow,
+            sufficient,
+        })
     }
 }
 
-pub fn generate(root: &Node) -> Result<ObligationGraph, &'static str> {
-    let mut g = ObligationGraph::default();
-    g.visit(root)?;
+// Choice: bound nested owned trees so destruction is also stack-bounded.
+const MAX_DEPTH: usize = 128;
+pub fn obligations(
+    root: &Node,
+    contracts: &Contracts,
+    preset: Preset,
+) -> Result<ObligationGraph, &'static str> {
+    let mut g = ObligationGraph {
+        checks: BTreeMap::new(),
+        preset,
+    };
+    let mut seen = BTreeSet::new();
+    let mut work = vec![(root, false, 0)];
+    let mut results = BTreeMap::new();
+    while let Some((n, ready, depth)) = work.pop() {
+        if ready {
+            let children = n
+                .children
+                .iter()
+                .map(|c| results.remove(&c.id).expect("visited child"))
+                .collect();
+            results.insert(n.id.clone(), g.visit(n, contracts, children)?);
+        } else {
+            if depth > MAX_DEPTH {
+                return Err("Reduce design nesting");
+            }
+            if n.id.trim().is_empty() || n.id.contains(['.', '/']) || !seen.insert(&n.id) {
+                return Err("Give each node a distinct plain name");
+            }
+            work.push((n, true, depth));
+            work.extend(n.children.iter().rev().map(|c| (c, false, depth + 1)));
+        }
+    }
     Ok(g)
+}
+
+/// Use the standard shape and flow templates, including visible scan state.
+pub fn generate(root: &Node) -> Result<ObligationGraph, &'static str> {
+    let mut db = Contracts::default();
+    let mut work = vec![root];
+    while let Some(n) = work.pop() {
+        if n.kind != Kind::Unknown {
+            let id = db
+                .put_contract(Contract::standard(matches!(n.kind, Kind::Scan { .. })))
+                .map_err(|_| "Check standard clauses")?;
+            db.attach(n.subject(), id)
+                .map_err(|_| "Check subject attachment")?;
+        }
+        work.extend(&n.children);
+    }
+    obligations(root, &db, Preset::Balanced)
 }

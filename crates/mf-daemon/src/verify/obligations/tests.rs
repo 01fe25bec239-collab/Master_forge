@@ -52,3 +52,182 @@ fn both_edges_and_all_ten_claims() {
     assert_eq!(g.checks["a/edge_width"].edge, Some((4, 5)));
     assert_eq!(g.checks["r/edge_width"].edge, Some((5, 4)));
 }
+
+fn tree(lines: &mut std::str::Lines<'_>, db: &mut Contracts) -> Node {
+    let fields: Vec<_> = lines.next().unwrap().split_whitespace().collect();
+    let ["N", id, name, input, output, args, clauses, rewrites, count] = fields[..] else {
+        panic!()
+    };
+    let nums = || {
+        args.split(',')
+            .map(|n| n.parse::<u32>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let kind = match name {
+        "token" => Kind::Token,
+        "reverse" => Kind::Reverse,
+        "compose" => Kind::Compose,
+        "unknown" => Kind::Unknown,
+        "cond" => Kind::Cond,
+        "region" => Kind::Region,
+        "residual" => Kind::Residual,
+        "width" => Kind::Width { factor: nums()[0] },
+        "call" => Kind::Call {
+            partial: args == "True",
+        },
+        "scan" => {
+            let v = nums();
+            Kind::Scan {
+                steps: v[0],
+                width: v[1],
+                start: v[2],
+            }
+        }
+        _ => panic!(),
+    };
+    let children = (0..count.parse::<usize>().unwrap())
+        .map(|_| tree(lines, db))
+        .collect();
+    let mut n = Node::new(
+        id,
+        kind,
+        input.parse().unwrap(),
+        output.parse().unwrap(),
+        children,
+    );
+    for r in rewrites.split(',').filter(|r| *r != "-") {
+        n.rewrites.push(match r {
+            "identity_elision" => Rewrite::Elide,
+            "insert_identity" => Rewrite::Insert,
+            _ => panic!(),
+        });
+    }
+    if clauses != "-" {
+        let mut c = Contract::default();
+        for clause in clauses.split(',') {
+            let (k, p) = clause.split_once(':').unwrap();
+            c.clauses.insert(match k {
+                "shape" => Clause::Shape,
+                "carry" => Clause::Carry(p.into()),
+                "reset" => Clause::Reset(p.into()),
+                "causality" => Clause::Causality(p.into()),
+                "gradient" => Clause::Gradient(p.into()),
+                "cost" => Clause::Cost(p.into()),
+                "numeric" => Clause::Numeric(p.into()),
+                _ => panic!(),
+            });
+        }
+        let key = db.put_contract(c).unwrap();
+        db.attach(n.subject(), key).unwrap();
+    }
+    n
+}
+#[test]
+fn enumerated_designs() {
+    for case in include_str!("designs.txt").split("case ").skip(1) {
+        let mut lines = case.lines();
+        let seed = lines.next().unwrap();
+        let mut db = Contracts::default();
+        let root = tree(&mut lines, &mut db);
+        let g = obligations(&root, &db, Preset::Balanced).unwrap();
+        let mut expected = BTreeMap::new();
+        for line in lines {
+            let (id, rest) = line.split_once(' ').unwrap();
+            assert!(expected.insert(id, rest).is_none());
+        }
+        for (id, o) in g.checks() {
+            let mut deps = o.deps.clone();
+            deps.sort();
+            let route = match o.route {
+                Route::Finite => "finite_evaluator",
+                Route::Kernel => "kernel_proof",
+                Route::Solver => "solver",
+                Route::Numbers => "number_checker",
+                Route::Person => "person",
+                Route::Unresolved => "unresolved",
+            };
+            let state = if o.failed_rule {
+                "Inconclusive(SufficientConditionFailed)"
+            } else {
+                "-"
+            };
+            let detail = format!(
+                "{} {} {} {} {}",
+                route,
+                o.baseline.unwrap_or("-"),
+                o.diagnostic.unwrap_or("-"),
+                state,
+                if deps.is_empty() {
+                    "-".into()
+                } else {
+                    deps.join(",")
+                }
+            );
+            assert_eq!(
+                expected.remove(id.as_str()),
+                Some(detail.as_str()),
+                "case {seed}, {id}"
+            );
+        }
+        assert!(expected.is_empty(), "{seed}: {expected:?}");
+    }
+}
+#[test]
+fn read_ordered_design_and_decline_ambiguity() {
+    use mf_air::{AirBuilder, Arena, Op, Type};
+    for count in [1, 2] {
+        let mut b = AirBuilder::new();
+        let x = b.op(Op::builtin("const", Type::f32([]), 0), &[]);
+        let r = b.region(&[], &vec![x; count]);
+        let mut arena = Arena::default();
+        let root = arena.intern(&b, r).unwrap();
+        let n = from_air(&arena.read(root).unwrap()).unwrap();
+        assert_eq!(n.subject(), Subject::Air(b.ordered(r).unwrap()));
+        assert_eq!(
+            n.kind,
+            if count == 1 {
+                Kind::Region
+            } else {
+                Kind::Unknown
+            }
+        );
+        if count == 2 {
+            assert!(
+                generate(&n)
+                    .unwrap()
+                    .checks
+                    .contains_key(&format!("{}/ContractMissing", n.id))
+            );
+        }
+    }
+}
+
+#[test]
+fn bad_selectors_are_independent_and_subset_is_intentional() {
+    let n = Node::new(
+        "s",
+        Kind::Scan {
+            steps: 3,
+            width: 4,
+            start: 0,
+        },
+        4,
+        4,
+        vec![Node::new("b", Kind::Token, 4, 4, vec![])],
+    );
+    let mut db = Contracts::default();
+    let mut c = Contract::standard(true);
+    c.clauses.remove(&Clause::Causality("state".into()));
+    for p in ["out", "cache", "*"] {
+        c.clauses.insert(Clause::Numeric(p.into()));
+    }
+    let k = db.put_contract(c).unwrap();
+    db.attach(n.subject(), k).unwrap();
+    let g = obligations(&n, &db, Preset::Balanced).unwrap();
+    assert_eq!(g.checks["s.cache/numeric"].diagnostic, Some("MissingPort"));
+    assert_eq!(g.checks["s.*/numeric"].diagnostic, Some("AmbiguousPort"));
+    assert_eq!(g.checks["s.out/numeric"].route, Route::Numbers);
+    assert!(!g.checks.contains_key("s.state/causality"));
+    assert!(g.checks["s.out/causality"].failed_rule);
+    assert_eq!(g.checks["s.out/whole_causality"].route, Route::Unresolved);
+}
