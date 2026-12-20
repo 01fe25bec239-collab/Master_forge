@@ -14,3 +14,36 @@ pub fn block([x, y]: [u32; 2], i: u64) -> [u32; 2] {
     }
     [a, b]
 }
+
+use super::Error;
+
+/// Record the path itself for replay, even if two final keys agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathStep {
+    Split(u64, u32),
+    FoldIn(u32),
+}
+pub fn derive(mut root: [u32; 2], path: &[PathStep]) -> Result<[u32; 2], Error> {
+    for &step in path {
+        let index = match step {
+            PathStep::Split(n, i) if n <= 1 << 32 && u64::from(i) < n => i,
+            PathStep::Split(..) => return Err(Error::SettingInvalid),
+            PathStep::FoldIn(d) => d,
+        };
+        root = block(root, index.into());
+    }
+    Ok(root)
+}
+
+/// Raw words only. No sampler is registered.
+pub fn blocks(
+    key: [u32; 2],
+    start: u128,
+    count: u128,
+) -> Result<impl Iterator<Item = [u32; 2]>, Error> {
+    let end = start
+        .checked_add(count)
+        .filter(|v| *v <= 1 << 64)
+        .ok_or(Error::SettingInvalid)?;
+    Ok((start..end).map(move |i| block(key, i as u64)))
+}

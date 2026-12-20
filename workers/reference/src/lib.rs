@@ -17,7 +17,7 @@ mod random;
 mod run;
 pub use mf_wire::record::ElementType as Element;
 pub use numbers::{arithmetic, exp};
-pub use random::block;
+pub use random::{PathStep, block, blocks, derive};
 pub use run::reference;
 use std::{
     collections::BTreeMap,
