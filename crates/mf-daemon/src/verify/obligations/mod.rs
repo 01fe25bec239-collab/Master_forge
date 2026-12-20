@@ -1,6 +1,8 @@
 //! Generate every local check before applying policy.
 mod air;
+mod receipt;
 mod state;
+pub use receipt::{Evidence, Receipt};
 pub use state::{Assessment, Condition, Reason, State, conjunction};
 mod keys;
 pub use air::from_air;
@@ -88,6 +90,7 @@ pub struct Obligation {
     pub baseline: Option<&'static str>,
     pub diagnostic: Option<&'static str>,
     state: State,
+    receipts: Vec<Receipt>,
 }
 impl Obligation {
     pub fn failed_rule(&self) -> bool {
@@ -102,6 +105,7 @@ impl Obligation {
             baseline: None,
             diagnostic: None,
             state: State::Unverified,
+            receipts: vec![],
         }
     }
 }
@@ -321,6 +325,13 @@ pub fn obligations(
                     .map(|(edge, c)| (c, false, depth + 1, keys::path(context, n, edge))),
             );
         }
+    }
+    if preset == Preset::Frontier {
+        g.add(
+            results[&root.id].subject,
+            format!("{}/sign_off", root.id),
+            Obligation::new(Class::SignOff, Route::Person, &[]),
+        )?;
     }
     Ok(g)
 }
