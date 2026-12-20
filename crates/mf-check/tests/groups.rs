@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[path = "topk/helpers.rs"]
+mod helpers;
+
+use helpers::{field, first_infeasible, frame, wire_shape, wire_tensor};
 use mf_check::*;
 
 fn run() -> Run {
@@ -484,14 +488,6 @@ fn calibrated_regimes_keep_endpoint_slack_and_whole_populations() {
     assert_eq!(scope_check(&w, Oracle::Magnitude), Ok(Regime::ScanBand));
     w.device = "gpu".into();
     assert!(scope_check(&w, Oracle::Magnitude).is_err());
-}
-
-fn frame(tag: u8, bytes: &[u8]) -> Vec<u8> {
-    [&[tag][..], &(bytes.len() as u64).to_be_bytes(), bytes].concat()
-}
-
-fn field(name: &str, value: Vec<u8>) -> Vec<u8> {
-    [frame(b's', name.as_bytes()), value].concat()
 }
 
 fn declaration(dtype: &str) -> Vec<u8> {
@@ -2099,28 +2095,6 @@ fn structural_shape_and_type_failures_have_no_element() {
     }
 }
 
-fn wire_shape(dims: &[u8]) -> Vec<u8> {
-    frame(
-        b'l',
-        &dims
-            .iter()
-            .flat_map(|d| frame(b'i', &[*d]))
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn wire_tensor(dtype: &str, dims: &[u8], bytes: &[u8]) -> Vec<u8> {
-    frame(
-        b't',
-        &[
-            frame(b's', dtype.as_bytes()),
-            wire_shape(dims),
-            frame(b'y', bytes),
-        ]
-        .concat(),
-    )
-}
-
 fn ids_group(
     check_name: &str,
     dims: &[u8],
@@ -2457,42 +2431,6 @@ fn topk_skips_permitted_changes_inside_the_failing_row() {
     }
 }
 
-// Check all pairs on the required paths instead of propagating a floor.
-// A single descending ID on a path forbids a tie between its endpoints.
-fn first_infeasible(ids: &[u8], ordered: bool, scores: &[u8], radii: &[u8]) -> Option<usize> {
-    let lower = |id: u8| i16::from(scores[id as usize]) - i16::from(radii[id as usize]);
-    let mut failed = vec![false; ids.len()];
-    for (rank, &id) in ids.iter().enumerate() {
-        let upper = i16::from(scores[id as usize]) + i16::from(radii[id as usize]);
-        let mut strict = false;
-        let mut last = id;
-        if ordered {
-            for &next in &ids[rank + 1..] {
-                strict |= last > next;
-                if upper < lower(next) || (strict && upper == lower(next)) {
-                    failed[rank] = true;
-                    break;
-                }
-                last = next;
-            }
-        }
-        for outside in 0..scores.len() as u8 {
-            if !ids.contains(&outside)
-                && (upper < lower(outside)
-                    || (upper == lower(outside) && (strict || last > outside)))
-            {
-                failed[rank] = true;
-                break;
-            }
-        }
-    }
-    if ordered {
-        failed.iter().rposition(|&bad| bad)
-    } else {
-        failed.iter().position(|&bad| bad)
-    }
-}
-
 #[test]
 fn topk_witness_matches_pairwise_interval_constraints() {
     let scores = [6, 5, 4, 3];
@@ -2612,6 +2550,24 @@ fn topk_witness_keeps_native_precision_and_signed_logits() {
         assert_eq!(g[0].view().reason(), "Discrete");
         assert_position(g[0].view(), Some(1));
     }
+}
+
+#[test]
+fn ordered_topk_equal_lower_endpoint_keeps_an_open_floor() {
+    // ID 3 must beat outsider 2 strictly. ID 1 can tie 3, but its
+    // equal lower endpoint cannot let ID 0 tie the outsider at zero.
+    let g = topk_group(
+        &[1, 0, 2, 3],
+        &[4, 0, 1, 3],
+        4,
+        true,
+        wire_tensor("uint8", &[1, 5], &[0, 1, 0, 0, 0]),
+        wire_tensor("uint8", &[5], &[0, 1, 0, 1, 0]),
+    );
+    let v = g[0].view();
+    assert_eq!(v.status(), "Fail");
+    assert_eq!(v.reason(), "Discrete");
+    assert_position(v, Some(1));
 }
 
 #[test]
