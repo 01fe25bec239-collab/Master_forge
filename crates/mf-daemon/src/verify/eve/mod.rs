@@ -13,6 +13,7 @@ pub struct Key {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fault {
     Metadata,
+    Terminal(Side, End),
     InvalidPlan,
     ForgedGroup,
     RepeatedMember,
@@ -88,7 +89,22 @@ pub struct Capture {
     pub key: Key,
     pub values: Vec<Observation>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Complete,
+    Crash,
+    Timeout,
+    NoFinal,
+    Stopped,
+    Refused(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Reference,
+    Candidate,
+}
 pub struct Finished {
+    pub end: End,
     pub program: String,
     pub captures: Vec<Capture>,
 }
@@ -131,14 +147,17 @@ pub struct Report {
 fn index(
     side: Finished,
     plan: &Plan,
-    candidate: bool,
+    role: Side,
 ) -> Result<BTreeMap<Key, Vec<Observation>>, Fault> {
+    if side.end != End::Complete {
+        return Err(Fault::Terminal(role, side.end));
+    }
     let mut data = BTreeMap::new();
     for c in side.captures {
         let case = plan.cases.get(&c.key).ok_or(Fault::ForgedGroup)?;
         let run = &case.context.run;
         if side.program
-            != if candidate {
+            != if role == Side::Candidate {
                 &run.subject
             } else {
                 &run.reference
@@ -189,8 +208,8 @@ pub fn probe(
             return Err(Fault::RepeatedMember);
         }
     }
-    let candidates = index(candidate, plan, true)?;
-    let references = index(reference, plan, false)?;
+    let candidates = index(candidate, plan, Side::Candidate)?;
+    let references = index(reference, plan, Side::Reference)?;
     let mut report = Report {
         seed: plan.seed,
         version: plan.version,

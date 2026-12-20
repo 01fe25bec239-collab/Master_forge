@@ -63,6 +63,7 @@ fn fixture() -> (Plan, Finished, Finished, Published) {
         mf_check::check(&values, &values, &plan.policy, &case.work, &case.context).unwrap();
     let published = Published::from_checked(key, &trusted);
     let side = |name: &str| Finished {
+        end: End::Complete,
         program: name.into(),
         captures: vec![Capture {
             key,
@@ -133,4 +134,58 @@ fn metadata_required() {
             Err(Fault::Metadata)
         ));
     }
+}
+
+#[test]
+fn terminal_failure_and_missing_state_are_distinct() {
+    for reason in [
+        End::Crash,
+        End::Timeout,
+        End::NoFinal,
+        End::Stopped,
+        End::Refused("Budget".into()),
+    ] {
+        let (p, mut c, r, commit) = fixture();
+        c.end = reason.clone();
+        assert_eq!(
+            probe(c, r, &p, &[commit]).unwrap_err(),
+            Fault::Terminal(Side::Candidate, reason)
+        );
+    }
+    let (p, c, mut r, commit) = fixture();
+    r.end = End::Crash;
+    assert_eq!(
+        probe(c, r, &p, &[commit]).unwrap_err(),
+        Fault::Terminal(Side::Reference, End::Crash)
+    );
+    let (p, mut c, r, commit) = fixture();
+    c.captures[0].values.pop();
+    assert_eq!(
+        probe(c, r, &p, &[commit]).unwrap_err(),
+        Fault::MissingOutput("state.h".into())
+    );
+}
+
+#[test]
+fn stale_capture_and_first_difference() {
+    let (p, mut c, r, commit) = fixture();
+    c.captures[0].values[0].run.epoch += 1;
+    assert_eq!(probe(c, r, &p, &[commit]).unwrap_err(), Fault::ForgedGroup);
+    let (p, mut c, r, _) = fixture();
+    c.captures[0].values[0].data = mf_check::Data::Native {
+        tensor: Tensor::new("float64", vec![1], f64::INFINITY.to_le_bytes().to_vec()),
+        mask: None,
+    };
+    let key = c.captures[0].key;
+    let case = &p.cases[&key];
+    let checked = mf_check::check(
+        &r.captures[0].values,
+        &c.captures[0].values,
+        &p.policy,
+        &case.work,
+        &case.context,
+    )
+    .unwrap();
+    let report = probe(c, r, &p, &[Published::from_checked(key, &checked)]).unwrap();
+    assert_eq!(report.first_difference, Some((key, "out.0".into())));
 }
