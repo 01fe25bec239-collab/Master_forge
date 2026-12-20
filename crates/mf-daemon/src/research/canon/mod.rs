@@ -106,9 +106,18 @@ fn checked_mapping(a: &Design, b: &Design, map: Vec<usize>) -> Comparison {
     }
 }
 
+// Tests observe the verifier at its boundary without changing its result.
+// Each test thread measures only the calls it made.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static MAPPING_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Check the proposed bijection directly against the original labels and edge
 /// multiset. This check needs no canonical form, refinement or search state.
 pub fn verify_mapping(a: &Design, b: &Design, map: &[usize]) -> bool {
+    #[cfg(test)]
+    MAPPING_CHECKS.set(MAPPING_CHECKS.get() + 1);
     let n = a.labels.len();
     if b.labels.len() != n || map.len() != n || a.edges.len() != b.edges.len() {
         return false;

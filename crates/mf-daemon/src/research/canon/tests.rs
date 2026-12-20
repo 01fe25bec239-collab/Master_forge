@@ -238,3 +238,15 @@ fn every_renumbering() {
     }
     assert_eq!((forward.len(), reverse.len()), (26_412, 26_412));
 }
+
+#[test]
+fn comparison_runs_the_independent_check() {
+    let a = Design::new(vec![0, 1, 2], vec![(0, 1), (0, 1), (1, 2)]).unwrap();
+    let b = Design::new(vec![2, 0, 1], vec![(1, 2), (2, 0), (1, 2)]).unwrap();
+    let before = MAPPING_CHECKS.get();
+    assert_eq!(same(&a, &b), Comparison::Mapping(vec![1, 2, 0]));
+    assert!(
+        MAPPING_CHECKS.get() > before,
+        "mapping returned without verification"
+    );
+}
