@@ -1,6 +1,17 @@
 //! The budget tree, the control record and the four facts after a stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
+    Opened,
+    Posted,
+    Closed,
+    Held,
+    Replay,
+    Invalid,
+    Refused,
+    OpConflict,
+    SettlementConflict,
+    CancelRequested,
+    Released,
     Admitted,
     Waits,
     Stopped,
@@ -46,5 +57,388 @@ pub fn assess(
         Answer::Waits
     } else {
         Answer::Admitted
+    }
+}
+use Answer::*;
+use mf_wire::record::Meter;
+use std::collections::BTreeMap;
+
+pub type Amounts = BTreeMap<Meter, u64>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    pub lease: u64,
+    pub generation: u64,
+    pub operation: u64,
+    pub attempt: u32,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub key: Key,
+    pub upper: Amounts,
+    pub covered_by: Option<u64>,
+    pub deadline: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Posting {
+    pub measurement: u64,
+    pub delta: Amounts,
+    pub sequence: u64,
+    pub unit_version: u32,
+    pub scale: u64,
+    pub final_packet: bool,
+    pub reconciled: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Open,
+    Closed,
+    Uncertain,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    pub phase: Phase,
+    pub stopped: bool,
+    pub frozen: bool,
+    pub waiting: Vec<Key>,
+    pub ops: BTreeMap<Key, Answer>,
+    pub meters: BTreeMap<Meter, Balance>,
+}
+#[derive(Clone)]
+struct Operation {
+    request: Request,
+    posts: BTreeMap<u64, Posting>,
+    dispute: bool,
+    close: Option<u64>,
+}
+#[derive(Clone)]
+struct Node {
+    parent: Option<u64>,
+    limit: Amounts,
+    state: State,
+    records: BTreeMap<Key, Operation>,
+}
+impl Node {
+    fn new(parent: Option<u64>, limit: Amounts) -> Self {
+        let meters = limit.keys().map(|&m| (m, Balance::default())).collect();
+        Self {
+            parent,
+            limit,
+            records: BTreeMap::new(),
+            state: State {
+                phase: Phase::Open,
+                stopped: false,
+                frozen: false,
+                waiting: vec![],
+                ops: BTreeMap::new(),
+                meters,
+            },
+        }
+    }
+    fn status(&mut self, k: Key, answer: Answer) {
+        self.state.ops.insert(k, answer);
+        if answer != Waits {
+            self.state.waiting.retain(|&w| w != k);
+        }
+    }
+}
+/// Trusted event model. Exclusive mutation serializes registration, charging and rechecks.
+#[derive(Clone)]
+pub struct Ledger {
+    nodes: BTreeMap<u64, Node>,
+    order: Vec<u64>,
+    now: u64,
+}
+impl Ledger {
+    pub fn new(root: u64, limit: Amounts) -> Result<Self, Answer> {
+        if limit.is_empty() || limit.contains_key(&Meter::Unspecified) {
+            return Err(Invalid);
+        }
+        Ok(Self {
+            nodes: [(root, Node::new(None, limit))].into(),
+            order: vec![root],
+            now: 0,
+        })
+    }
+    pub fn state(&self, n: u64) -> Option<&State> {
+        self.nodes.get(&n).map(|node| &node.state)
+    }
+    pub fn balance(&self, n: u64, m: Meter) -> Balance {
+        self.state(n)
+            .and_then(|s| s.meters.get(&m))
+            .copied()
+            .unwrap_or_default()
+    }
+    fn path(&self, n: u64) -> impl Iterator<Item = u64> + '_ {
+        std::iter::successors(Some(n), |id| self.nodes.get(id)?.parent)
+    }
+    fn live(&self, n: u64) -> bool {
+        self.path(n).all(|id| {
+            self.state(id)
+                .is_some_and(|s| s.phase == Phase::Open && !s.frozen && !s.stopped)
+        })
+    }
+    fn refresh(&mut self) {
+        // Fold child edges once, leaves first. A resident posting uses at least
+        // one byte, so even usize::MAX u64 deltas fit in a u128 on these targets.
+        for &id in self.order.iter().rev() {
+            let node = &self.nodes[&id];
+            let mut frozen = node.state.phase == Phase::Uncertain;
+            let mut totals = BTreeMap::new();
+            for (&m, &limit) in &node.limit {
+                let mut b = Balance::default();
+                for (k, op) in &node.records {
+                    if !matches!(node.state.ops[k], Admitted | CancelRequested | Released) {
+                        continue;
+                    }
+                    let upper = op.request.upper.get(&m).copied().unwrap_or(0) as u128;
+                    if m == Meter::Fuel {
+                        b.spent += upper.max(1);
+                        continue;
+                    }
+                    let actual = op
+                        .posts
+                        .values()
+                        .map(|p| p.delta.get(&m).copied().unwrap_or(0) as u128)
+                        .sum::<u128>();
+                    b.spent += actual;
+                    if op.close.is_none() || op.dispute {
+                        b.reserved += upper.saturating_sub(actual)
+                    }
+                    frozen |= op.dispute;
+                }
+                for child in self.nodes.values().filter(|ch| ch.parent == Some(id)) {
+                    let limit = child.limit[&m] as u128;
+                    let cb = child.state.meters[&m];
+                    if m == Meter::Fuel {
+                        b.spent += limit
+                    } else if child.state.phase == Phase::Closed {
+                        b.spent += cb.spent;
+                        b.reserved += cb.reserved;
+                        frozen |= cb.reserved > 0;
+                    } else {
+                        b.held += limit;
+                        b.excess += cb.exposure().saturating_sub(limit);
+                        b.inclusive += cb.inclusive
+                    }
+                }
+                b.inclusive += b.spent;
+                frozen |= b.exposure() > limit as u128;
+                totals.insert(m, b);
+            }
+            let state = &mut self.nodes.get_mut(&id).unwrap().state;
+            state.meters = totals;
+            state.frozen = frozen;
+        }
+    }
+    pub fn open(&mut self, parent: u64, n: u64, limit: Amounts) -> Answer {
+        if !self.live(parent) || self.nodes.contains_key(&n) {
+            return Refused;
+        }
+        let p = &self.nodes[&parent];
+        if p.limit.keys().ne(limit.keys()) {
+            return Invalid;
+        }
+        for (&m, &amount) in &limit {
+            if assess(p.state.meters[&m], p.limit[&m], amount, 0, false, false) != Admitted {
+                return Refused;
+            }
+        }
+        self.nodes.insert(n, Node::new(Some(parent), limit));
+        self.order.push(n);
+        self.refresh();
+        Opened
+    }
+    pub fn admit_op(&mut self, n: u64, request: Request) -> Answer {
+        let k = request.key;
+        let Some(node) = self.nodes.get_mut(&n) else {
+            return Refused;
+        };
+        if let Some(old) = node.records.get(&k) {
+            return if old.request == request {
+                node.state.ops[&k]
+            } else {
+                OpConflict
+            };
+        }
+        if request.upper.keys().any(|m| !node.limit.contains_key(m)) {
+            return Invalid;
+        }
+        node.records.insert(
+            k,
+            Operation {
+                request,
+                posts: BTreeMap::new(),
+                dispute: false,
+                close: None,
+            },
+        );
+        node.state.waiting.push(k);
+        self.evaluate(n, k, false)
+    }
+    fn evaluate(&mut self, n: u64, k: Key, retry: bool) -> Answer {
+        let node = &self.nodes[&n];
+        let req = &node.records[&k].request;
+        let mut answer = Admitted;
+        if req.deadline <= self.now {
+            answer = DeadlinePassed
+        } else if !self.live(n) {
+            answer = if retry { Waits } else { Refused }
+        } else {
+            for (&m, &limit) in &node.limit {
+                let upper = req
+                    .upper
+                    .get(&m)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(u64::from(m == Meter::Fuel));
+                match assess(node.state.meters[&m], limit, upper, 0, false, false) {
+                    Overflow => {
+                        answer = Overflow;
+                        break;
+                    }
+                    Stopped => answer = Stopped,
+                    Waits if answer == Admitted => answer = Waits,
+                    _ => (),
+                }
+            }
+        }
+        self.nodes.get_mut(&n).unwrap().status(k, answer);
+        if answer == Stopped {
+            self.stop(n);
+        } else if answer == Admitted {
+            self.refresh();
+        }
+        answer
+    }
+    pub fn stop(&mut self, n: u64) -> Answer {
+        if !self.nodes.contains_key(&n) {
+            return Refused;
+        }
+        let ids: Vec<_> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|&id| self.path(id).any(|p| p == n))
+            .collect();
+        for id in ids {
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.state.stopped |= id == n;
+            node.state.waiting.clear();
+            for status in node.state.ops.values_mut() {
+                *status = match *status {
+                    Waits => Stopped,
+                    Admitted => CancelRequested,
+                    other => other,
+                }
+            }
+        }
+        Stopped
+    }
+    pub fn settle(&mut self, n: u64, k: Key, p: Posting) -> Answer {
+        let Some(node) = self.nodes.get_mut(&n) else {
+            return Refused;
+        };
+        if !matches!(
+            node.state.ops.get(&k),
+            Some(Admitted | CancelRequested | Released)
+        ) {
+            return Refused;
+        }
+        if p.unit_version != 1
+            || p.scale != 1
+            || p.sequence == 0
+            || p.delta
+                .iter()
+                .any(|(m, &x)| !node.limit.contains_key(m) || (*m == Meter::Fuel && x > 0))
+        {
+            return Invalid;
+        }
+        let op = node.records.get_mut(&k).unwrap();
+        if op.posts.get(&p.measurement) == Some(&p) {
+            return Replay;
+        }
+        let conflict = op.posts.contains_key(&p.measurement)
+            || (op.close.is_some() && !p.reconciled)
+            || op.posts.values().any(|v| {
+                v.sequence == p.sequence
+                    || (!p.reconciled
+                        && ((v.final_packet && p.sequence > v.sequence)
+                            || (p.final_packet && v.sequence > p.sequence)))
+            });
+        if conflict {
+            op.dispute = true;
+        } else {
+            op.posts.insert(p.measurement, p);
+        }
+        self.refresh();
+        if conflict { SettlementConflict } else { Posted }
+    }
+    /// Watermark from a trusted verifier, separate from the packet's final flag.
+    pub fn release(&mut self, n: u64, k: Key, watermark: u64) -> Answer {
+        let Some(node) = self.nodes.get_mut(&n) else {
+            return Refused;
+        };
+        if !matches!(
+            node.state.ops.get(&k),
+            Some(Admitted | CancelRequested | Released)
+        ) {
+            return Refused;
+        }
+        let op = node.records.get_mut(&k).unwrap();
+        if op.dispute {
+            return Held;
+        }
+        if let Some(w) = op.close {
+            if watermark == w {
+                return Replay;
+            }
+            op.dispute = true;
+            self.refresh();
+            return SettlementConflict;
+        }
+        if op.posts.len() as u64 != watermark
+            || op
+                .posts
+                .values()
+                .any(|p| p.sequence > watermark || (p.final_packet && p.sequence != watermark))
+        {
+            return Held;
+        }
+        op.close = Some(watermark);
+        node.status(k, Released);
+        self.refresh();
+        Released
+    }
+    pub fn mark_uncertain(&mut self, n: u64) -> Answer {
+        let Some(node) = self.nodes.get_mut(&n) else {
+            return Refused;
+        };
+        if node.state.phase == Phase::Closed {
+            return Refused;
+        }
+        node.state.phase = Phase::Uncertain;
+        self.refresh();
+        Held
+    }
+    pub fn close(&mut self, n: u64) -> Answer {
+        let Some(s) = self.state(n) else {
+            return Refused;
+        };
+        if s.phase == Phase::Closed {
+            return Replay;
+        }
+        if s.ops
+            .values()
+            .any(|a| matches!(a, Admitted | CancelRequested | Waits))
+            || self
+                .nodes
+                .values()
+                .any(|ch| ch.parent == Some(n) && ch.state.phase != Phase::Closed)
+        {
+            return Refused;
+        }
+        self.nodes.get_mut(&n).unwrap().state.phase = Phase::Closed;
+        self.refresh();
+        Closed
     }
 }
