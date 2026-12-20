@@ -41,6 +41,7 @@ files in INPUT, without symlinks.
   coarser), `original_seal` for a second comparison, `compiler` (exact
   `rustc -vV` output), `supervisor_sha256`, `binary`, shared Cargo `features`,
   `bodies` as pairs of arm-relative pure source files and `controls` by arm.
+  All SHA-256 digests are strings of 64 lowercase hexadecimal characters.
   Check that the body pairs cover all pure algorithms, the same process
   topology and native dependencies, with no alternate implementation.
 - `A/` and `E/` are clean locked workspaces. The external lock entries must
@@ -67,10 +68,14 @@ files in INPUT, without symlinks.
 
 ## Two integration points
 
-The controller writes `ready` and a newline, then accepts a little-endian
-eight-byte request length and exactly that many bytes each traversal. It
-binds every operation to seed, traversal and ordinal. It emits a JSON header
-line with seed, traversal, internal elapsed nanoseconds for edit, view and p,
+The controller writes `ready` and a newline. For each traversal the harness
+sends a JSON line with `arm`, `run_id`, `seed`, `phase` (traverse), `profile`
+(release), `traversal` and a fresh `traversal_id`. A little-endian eight-byte
+request length and exactly that many bytes follow. Bind operations to seed,
+traversal and ordinal. The controller header and supervisor peak must both
+echo every field with its original type. Keep this context separate from
+canonical answers. The JSON header line also contains elapsed nanoseconds
+for edit, view and p,
 per-workload copies and ipc bytes, and the invocation counts checked in
 `check_calls`. Then it emits the records in `workload` order. Time the actual
 operations before emitting results. Stop on input EOF.

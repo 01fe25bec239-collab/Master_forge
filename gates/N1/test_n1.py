@@ -194,7 +194,7 @@ class Harness(unittest.TestCase):
             for arm in "AE":
                 (root / arm).mkdir()
                 (root / arm / "Cargo.lock").write_text(
-                    f'[[package]]\nname="unit"\nversion="1"\nsource="registry+x"\nchecksum="{arm}"'
+                    f'[[package]]\nname="unit"\nversion="1"\nsource="registry+x"\nchecksum="{arm.lower()*64}"'
                 )
             with self.assertRaisesRegex(ValueError, "locks differ"):
                 n1.check_locks(root)
@@ -221,9 +221,18 @@ class Evidence(unittest.TestCase):
             ),
         )
 
-    def test_freeze_validates_both_arms(self):
+    def plan(self):
         r = self.root
-        plan = dict(owners=["group"], scope="original", bodies=[["code", "code"]], controls={})
+        plan = dict(
+            owners=["group"],
+            scope="original",
+            bodies=[["code", "code"]],
+            controls={},
+            binary="bin",
+            compiler="rustc fixture",
+            features=[],
+            supervisor_sha256="a" * 64,
+        )
         for arm in "AE":
             (r / arm).mkdir()
             for name in ["Cargo.toml", "code"]:
@@ -254,6 +263,70 @@ class Evidence(unittest.TestCase):
                         file=str(path.relative_to(r)), sha256=n1.digest_file(path), outcome=outcome
                     )
         n1.save(r / "plan.json", plan)
+        return plan
+
+    @mock.patch.object(n1, "SEEDS", ())
+    def test_freeze_plan_fields(self):
+        plan = self.plan()
+        path = self.root / "plan.json"
+        n1.freeze(self.root)
+        for key in plan:
+            path.write_text(json.dumps({k: v for k, v in plan.items() if k != key}))
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, key):
+                n1.freeze(self.root)
+        for key, values in dict(
+            binary=["", ".", "..", "../bin", "a\\b", 1],
+            compiler=[None, "  "],
+            features=["f", [1], [" "], ["a,b"]],
+            bodies=[["cc"], ["code"]],
+            controls=[[]],
+        ).items():
+            for value in values:
+                path.write_text(json.dumps(dict(plan, **{key: value})))
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    n1.freeze(self.root)
+
+    @mock.patch.object(n1, "SEEDS", ())
+    def test_freeze_digest_types(self):
+        plan = self.plan()
+        for digest in [int("1" * 64), "AB" * 32, "a" * 63, "x" * 64, "ab " * 32, None]:
+            for key in ["supervisor_sha256", "original_seal"]:
+                spec = dict(plan, scope="coarser", original_seal="b" * 64)
+                spec[key] = digest
+                (self.root / "plan.json").write_text(json.dumps(spec))
+                with self.subTest(key=key, digest=digest), self.assertRaises(ValueError):
+                    n1.freeze(self.root)
+
+    @mock.patch.object(n1, "SEEDS", ())
+    def test_trace_checksum(self):
+        plan = self.plan()
+        trace = next(iter(plan["controls"]["E"]["positive"].values()))
+        trace["sha256"] = "f" * 64
+        (self.root / "plan.json").write_text(json.dumps(plan))
+        with self.assertRaisesRegex(ValueError, "independent evidence"):
+            n1.freeze(self.root)
+
+    @mock.patch.object(n1, "SEEDS", ())
+    def test_inventory_fields(self):
+        self.plan()
+        for name, bad in dict(
+            graph=[{"sha256": x} for x in (int("1" * 64), "A" * 64, "a" * 63, "z" * 64)],
+            owners=[{"code": "other"}, {" ": "group"}],
+            cache=[{"state": " "}, {"state": 1}],
+            native=[{"imports": [None]}, {"imports": "lib"}, {"imports": [" "]}],
+        ).items():
+            for arm in "AE":
+                path = self.root / "inputs" / arm / (name + ".json")
+                valid = path.read_bytes()
+                for data in bad:
+                    path.write_text(json.dumps(data))
+                    with self.subTest(arm=arm, name=name, data=data), self.assertRaises(ValueError):
+                        n1.freeze(self.root)
+                path.write_bytes(valid)
+
+    def test_freeze_validates_both_arms(self):
+        r = self.root
+        plan = self.plan()
         with mock.patch.object(n1, "SEEDS", ()):
             n1.freeze(r)
             for name in ["graph", "cache", "native", "owners"]:
@@ -311,26 +384,97 @@ class Evidence(unittest.TestCase):
                 )
             spawn.assert_not_called()
 
-    def test_invocations_in_traverse(self):
-        (self.root / "requests").mkdir()
-        (self.root / "requests/211-0.bin").write_bytes(b"request")
-        header = dict(seed=211, traversal=0, calls={})
-        with mock.patch("subprocess.Popen") as popen, mock.patch.object(
-            n1, "oracle", return_value=[b"x"] * 12050
-        ), mock.patch("time.monotonic_ns", side_effect=[1, 2]):
-            child = popen.return_value.__enter__.return_value
-            child.stdout = io.BytesIO(
-                b"ready\n" + json.dumps(header).encode() + b"\n" + b"x\n" * 12050
-            )
-            with self.assertRaisesRegex(ValueError, "wrong path counts"):
-                n1.traverse(
-                    self.root / "bin",
+    def test_supervisor_denial(self):
+        decision = dict(demand=[1, 1, 1, 1], available=10, slots=2, admitted=False)
+        with mock.patch.object(n1, "meter", return_value=decision), mock.patch(
+            "subprocess.run", side_effect=AssertionError("spawned")
+        ) as spawn:
+            with self.assertRaisesRegex(ValueError, "denied"):
+                n1.build(
                     self.root,
-                    211,
+                    self.root,
+                    "dev",
+                    dict(binary="bin", features=[]),
                     self.root,
                     "fixture",
                     dict(run_id=1, seed=211, arm="A"),
                 )
+            spawn.assert_not_called()
+
+    def controller(self, change=None, wrong_answer=False):
+        context = dict(arm="E", run_id="new", seed=211)
+        requests = self.root / "requests"
+        requests.mkdir(exist_ok=True)
+        out = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+        counts = dict(
+            edit=10000, view=1024, batches=16, p=1024, gate=1, pin=2, dispatch=1, invalid_dispatch=0
+        )
+        intervals = dict(edit=3, view=4, p=5)
+        stream = io.BytesIO(b"ready\n")
+        stream.seek(0, 2)
+        expected = []
+        for i in range(13):
+            (requests / f"211-{i}.bin").write_bytes(b"input")
+            envelope = dict(
+                context, phase="traverse", profile="release", traversal=i, traversal_id=f"{i:032x}"
+            )
+            expected.append(envelope)
+            header = dict(envelope, calls=counts, copies=intervals, ipc=intervals, **intervals)
+            if change and i == 5:
+                header.update(change)
+            stream.write(json.dumps(header).encode() + b"\n")
+            stream.write((b"y\n" if wrong_answer and i == 5 else b"x\n") + b"x\n" * 12049)
+        stream.seek(0)
+        with mock.patch("subprocess.Popen") as popen, mock.patch.object(
+            n1, "oracle", return_value=[b"x"] * 12050
+        ), mock.patch("time.monotonic_ns", side_effect=[1, 2]), mock.patch.object(
+            n1.uuid, "uuid4", side_effect=[mock.Mock(hex=e["traversal_id"]) for e in expected]
+        ), mock.patch.object(
+            n1, "meter", return_value={"tree": 6}
+        ) as meter:
+            child = popen.return_value.__enter__.return_value
+            child.stdout = stream
+            child.wait.return_value = 0
+            _, observations = n1.traverse(
+                self.root / "bin", self.root, 211, out, "fixture", context
+            )
+            return (
+                expected,
+                child.stdin.write.call_args_list,
+                meter.call_args_list,
+                n1.warm(observations),
+            )
+
+    def test_controller_context(self):
+        for key, value in dict(
+            arm="A",
+            run_id="old",
+            profile="dev",
+            seed=212,
+            traversal=5.0,
+            traversal_id=f"{4:032x}",
+            phase="dev",
+        ).items():
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "stale traversal"):
+                self.controller({key: value})
+
+    def test_peak_per_traversal(self):
+        expected, writes, peaks, warm = self.controller()
+        self.assertEqual(warm, dict(edit=3, view=4, p=5, tree=6))
+        self.assertEqual(peaks, [mock.call("fixture", "peak", **e) for e in expected])
+        sent = io.BytesIO(b"".join(call.args[0] for call in writes))
+        for envelope in expected:
+            self.assertEqual(json.loads(sent.readline()), envelope)
+            self.assertEqual(sent.read(13), (5).to_bytes(8, "little") + b"input")
+        self.assertFalse(sent.read())
+
+    def test_ordered_comparison_in_traverse(self):
+        with self.assertRaisesRegex(ValueError, "ordered record 0 differs"):
+            self.controller(wrong_answer=True)
+
+    def test_invocations_in_traverse(self):
+        with self.assertRaisesRegex(ValueError, "wrong path counts"):
+            self.controller({"calls": {}})
 
     def test_meter_rejects_replay_of_identical_request(self):
         replies = []

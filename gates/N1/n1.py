@@ -145,6 +145,10 @@ def costs(data):
     return report
 
 
+def valid_digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+
 def digest_file(path):
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -166,6 +170,7 @@ def digest_tree(root):
 
 
 def member(root, relative):
+    require(isinstance(relative, str) and relative.strip(), "invalid frozen file name")
     require(not Path(relative).is_absolute(), "frozen file names must be relative")
     path = (root / relative).resolve()
     require(
@@ -186,7 +191,8 @@ def check_locks(root):
         for package in packages:
             if "source" in package:
                 require(
-                    package["source"].startswith("registry+") and package.get("checksum"),
+                    package["source"].startswith("registry+")
+                    and valid_digest(package.get("checksum")),
                     "only registry sources with checksums are supported",
                 )
         return sorted(
@@ -203,12 +209,18 @@ def evidence(directory, spec, arm, seen):
         ("positive", POSITIVE, "observed"),
     ]:
         for name in names:
-            item = spec[role][name]
-            trace = member(directory, item["file"])
+            entries = spec.get(role)
+            require(
+                isinstance(entries, dict) and isinstance(entries.get(name), dict),
+                f"missing controls for {name}",
+            )
+            item = entries[name]
+            require(valid_digest(item.get("sha256")), f"invalid trace digest for {name}")
+            trace = member(directory, item.get("file"))
             require(item["sha256"] not in seen, f"reused control trace for {name}")
             seen.add(item["sha256"])
             require(
-                item["sha256"] == digest_file(trace) and item["outcome"] == outcome,
+                item["sha256"] == digest_file(trace) and item.get("outcome") == outcome,
                 f"missing independent evidence for {name}",
             )
 
@@ -229,9 +241,7 @@ def inventory(base, owners):
         data = read(base / (name + ".json"))
         require(isinstance(data, dict) and data, f"invalid {name} inventory")
         if name == "graph":
-            require(
-                re.fullmatch("[0-9a-f]{64}", str(data.get("sha256", ""))), "invalid graph digest"
-            )
+            require(valid_digest(data.get("sha256")), "invalid graph digest")
         elif name == "owners":
             require(
                 all(k.strip() and v in owners for k, v in data.items()), "unreviewed module owner"
@@ -266,24 +276,55 @@ def oracle(path, seed, traversal):
 def freeze(root):
     seal = digest_tree(root)
     spec = read(member(root, "plan.json"))
+    require(isinstance(spec, dict), "invalid plan")
+    owners = spec.get("owners")
     require(
-        spec["owners"]
-        and isinstance(spec["owners"], list)
-        and all(isinstance(o, str) and o.strip() for o in spec["owners"]),
-        "freeze the owner list",
+        isinstance(owners, list)
+        and owners
+        and all(isinstance(o, str) and o.strip() for o in owners),
+        "freeze the owners list",
     )
-    require(spec["scope"] in ("original", "coarser"), "unknown grouping")
-    if spec["scope"] == "coarser":
+    require(spec.get("scope") in ("original", "coarser"), "unknown scope")
+    if spec["scope"] == "coarser" or "original_seal" in spec:
         require(
-            len(bytes.fromhex(spec["original_seal"])) == 32 and spec["original_seal"] != seal,
-            "a second comparison needs a distinct original",
+            valid_digest(spec.get("original_seal")) and spec["original_seal"] != seal,
+            "a second comparison needs a distinct original_seal",
         )
-    require(spec["bodies"], "no pure bodies")
+    bodies = spec.get("bodies")
+    require(
+        isinstance(bodies, list)
+        and bodies
+        and all(isinstance(pair, list) and len(pair) == 2 for pair in bodies),
+        "expected pairs of pure bodies",
+    )
     for a, e in spec["bodies"]:
         require(
             member(root / "A", a).read_bytes() == member(root / "E", e).read_bytes(),
             f"different pure source bodies {a}, {e}",
         )
+    binary = spec.get("binary")
+    require(
+        isinstance(binary, str)
+        and re.fullmatch(r"[^/\\\s\x00]+", binary)
+        and binary not in (".", ".."),
+        "invalid binary name",
+    )
+    require(
+        isinstance(spec.get("compiler"), str) and spec["compiler"].strip(),
+        "missing compiler identity",
+    )
+    features = spec.get("features")
+    require(
+        isinstance(features, list)
+        and all(isinstance(f, str) and re.fullmatch(r"[^,\s\x00]+", f) for f in features),
+        "invalid features",
+    )
+    require(valid_digest(spec.get("supervisor_sha256")), "invalid supervisor_sha256")
+    controls = spec.get("controls")
+    require(
+        isinstance(controls, dict) and all(isinstance(controls.get(arm), dict) for arm in "AE"),
+        "missing arm controls",
+    )
     check_locks(root)
     seen = set()
     for arm in "AE":
@@ -324,6 +365,12 @@ def save(path, data):
         out.write("\n")
 
 
+def echoes(record, request):
+    return isinstance(record, dict) and all(
+        k in record and type(record[k]) is type(v) and record[k] == v for k, v in request.items()
+    )
+
+
 # JOIN: independent guest supervisor supplies admission, simultaneous tree peak,
 # disk high-water, native inspection and containment. Missing observations fail.
 def meter(program, operation, **request):
@@ -335,7 +382,7 @@ def meter(program, operation, **request):
     require(
         record.get("operation") == operation
         and record.get("resolved") is True
-        and all(type(record.get(k)) is type(v) and record[k] == v for k, v in request.items()),
+        and echoes(record, request),
         f"unresolved {operation} evidence",
     )
     return record
@@ -447,11 +494,19 @@ def traverse(binary, root, seed, out, supervisor, context):
             require(child.stdout.readline() == b"ready\n", "missing controller readiness")
             launch = integer(time.monotonic_ns() - start)
             for i in range(13):
+                envelope = dict(
+                    context,
+                    phase="traverse",
+                    profile="release",
+                    traversal=i,
+                    traversal_id=uuid.uuid4().hex,
+                )
                 payload = (root / f"requests/{seed}-{i}.bin").read_bytes()
+                child.stdin.write(json.dumps(envelope).encode() + b"\n")
                 child.stdin.write(len(payload).to_bytes(8, "little") + payload)
                 child.stdin.flush()
                 header = json.loads(child.stdout.readline())
-                require((header["seed"], header["traversal"]) == (seed, i), "stale traversal")
+                require(echoes(header, envelope), "stale traversal")
                 rows = [child.stdout.readline().removesuffix(b"\n") for _ in range(12050)]
                 (out / f"{i}.jsonl").write_bytes(b"\n".join(rows) + b"\n")
                 compare(oracle(root / f"answers/{seed}-{i}.jsonl", seed, i), rows)
@@ -460,9 +515,7 @@ def traverse(binary, root, seed, out, supervisor, context):
                     integer(header[key])
                     integer(header["copies"][key], 0)
                     integer(header["ipc"][key], 0)
-                peak = meter(
-                    supervisor, "peak", **context, phase="traverse", profile="release", traversal=i
-                )
+                peak = meter(supervisor, "peak", **envelope)
                 header["tree"] = integer(peak["tree"])
                 observations.append(header)
                 save(out / f"{i}.json", header)
@@ -562,7 +615,6 @@ def arm_run(root, seed, arm, plan, out, supervisor):
 def run(root, seal, spec, supervisor, out):
     require(digest_file(supervisor) == spec["supervisor_sha256"], "unreviewed supervisor")
     require(not out.is_relative_to(root), "use a fresh output root outside the freeze")
-    require(Path(spec["binary"]).name == spec["binary"], "invalid binary name")
     require(
         subprocess.check_output(["rustc", "-vV"], text=True) == spec["compiler"], "compiler changed"
     )
