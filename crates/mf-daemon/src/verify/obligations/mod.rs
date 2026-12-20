@@ -1,12 +1,13 @@
 //! Generate every local check before applying policy.
 mod air;
+mod keys;
 pub use air::from_air;
 #[cfg(test)]
 mod tests;
 
 use super::contracts::{Clause, Contract, Contracts, Subject};
 use super::policy::Preset;
-use mf_types::SemDigest;
+use mf_types::{ObjectId, ObjectType, SemDigest};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,9 +103,12 @@ impl Obligation {
 #[derive(Debug)]
 pub struct ObligationGraph {
     checks: BTreeMap<String, Obligation>,
+    keys: BTreeMap<String, ObjectId>,
+    contracts: Contracts,
     preset: Preset,
 }
 struct Summary {
+    subject: ObjectId,
     shape: String,
     flow: Option<String>,
     sufficient: bool,
@@ -113,7 +117,17 @@ impl ObligationGraph {
     pub fn checks(&self) -> &BTreeMap<String, Obligation> {
         &self.checks
     }
-    fn add(&mut self, id: String, o: Obligation) -> Result<String, &'static str> {
+    pub fn key(&self, id: &str) -> Option<ObjectId> {
+        self.keys.get(id).copied()
+    }
+    fn add(
+        &mut self,
+        subject: ObjectId,
+        id: String,
+        o: Obligation,
+    ) -> Result<String, &'static str> {
+        self.keys
+            .insert(id.clone(), keys::claim(subject, &id, &o, &self.keys));
         if self.checks.insert(id.clone(), o).is_some() {
             return Err("Give each obligation a unique name");
         }
@@ -124,7 +138,9 @@ impl ObligationGraph {
         n: &Node,
         db: &Contracts,
         children: Vec<Summary>,
+        context: ObjectId,
     ) -> Result<Summary, &'static str> {
+        let subject = keys::subject(n, context, db.applicability(&n.subject()), &children);
         let scan = matches!(n.kind, Kind::Scan { .. });
         let (shape, edge) = match (n.kind, n.children.as_slice()) {
             (Kind::Compose, [a, b]) => ("edge_width", Some((a.output, b.input))),
@@ -152,6 +168,7 @@ impl ObligationGraph {
         signature.edge = edge;
         signature.deps = children.iter().map(|c| c.shape.clone()).collect();
         let shape = self.add(
+            subject,
             format!(
                 "{}/{}",
                 n.id,
@@ -169,6 +186,7 @@ impl ObligationGraph {
         };
         if let Some((name, route)) = extra {
             local.push(self.add(
+                subject,
                 format!("{}/{name}", n.id),
                 Obligation::new(Class::Structural, route, &local),
             )?);
@@ -221,9 +239,10 @@ impl ObligationGraph {
                 }
             }
             let fallback = o.failed_rule;
-            let mut id = self.add(format!("{}.{port}/{name}", n.id), o)?;
+            let mut id = self.add(subject, format!("{}.{port}/{name}", n.id), o)?;
             if fallback {
                 id = self.add(
+                    subject,
                     format!("{}.{port}/whole_causality", n.id),
                     Obligation::new(Class::Causality, Route::Unresolved, &local),
                 )?;
@@ -244,9 +263,10 @@ impl ObligationGraph {
             };
             let mut o = Obligation::new(Class::Equivalence, Route::Kernel, &local);
             o.baseline = Some(base);
-            self.add(format!("{}.out/equivalence.{name}", n.id), o)?;
+            self.add(subject, format!("{}.out/equivalence.{name}", n.id), o)?;
         }
         Ok(Summary {
+            subject,
             shape,
             flow,
             sufficient,
@@ -263,19 +283,21 @@ pub fn obligations(
 ) -> Result<ObligationGraph, &'static str> {
     let mut g = ObligationGraph {
         checks: BTreeMap::new(),
+        keys: BTreeMap::new(),
+        contracts: contracts.clone(),
         preset,
     };
     let mut seen = BTreeSet::new();
-    let mut work = vec![(root, false, 0)];
+    let mut work = vec![(root, false, 0, ObjectType::BLOB.id_of(b"root-context/1"))];
     let mut results = BTreeMap::new();
-    while let Some((n, ready, depth)) = work.pop() {
+    while let Some((n, ready, depth, context)) = work.pop() {
         if ready {
             let children = n
                 .children
                 .iter()
                 .map(|c| results.remove(&c.id).expect("visited child"))
                 .collect();
-            results.insert(n.id.clone(), g.visit(n, contracts, children)?);
+            results.insert(n.id.clone(), g.visit(n, contracts, children, context)?);
         } else {
             if depth > MAX_DEPTH {
                 return Err("Reduce design nesting");
@@ -283,8 +305,14 @@ pub fn obligations(
             if n.id.trim().is_empty() || n.id.contains(['.', '/']) || !seen.insert(&n.id) {
                 return Err("Give each node a distinct plain name");
             }
-            work.push((n, true, depth));
-            work.extend(n.children.iter().rev().map(|c| (c, false, depth + 1)));
+            work.push((n, true, depth, context));
+            work.extend(
+                n.children
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(edge, c)| (c, false, depth + 1, keys::path(context, n, edge))),
+            );
         }
     }
     Ok(g)
@@ -305,4 +333,8 @@ pub fn generate(root: &Node) -> Result<ObligationGraph, &'static str> {
         work.extend(&n.children);
     }
     obligations(root, &db, Preset::Balanced)
+}
+
+pub fn reverify(prev: &ObligationGraph, new_root: &Node) -> Result<ObligationGraph, &'static str> {
+    obligations(new_root, &prev.contracts, prev.preset)
 }

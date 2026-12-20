@@ -231,3 +231,33 @@ fn bad_selectors_are_independent_and_subset_is_intentional() {
     assert!(g.checks["s.out/causality"].failed_rule);
     assert_eq!(g.checks["s.out/whole_causality"].route, Route::Unresolved);
 }
+
+#[test]
+fn only_dependent_keys_change() {
+    let before = generate(&width5(5)).unwrap();
+    let after = reverify(&before, &width5(4)).unwrap();
+    let stale: BTreeSet<_> = before
+        .checks
+        .keys()
+        .filter(|id| before.key(id) != after.key(id))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        stale,
+        BTreeSet::from([
+            "y/shape",
+            "y.out/causality",
+            "a/edge_width",
+            "a.out/flow_class_compose",
+            "r/edge_width",
+            "r.out/flow_class_compose"
+        ])
+    );
+    let mut swapped = width5(4);
+    swapped.children[0].children.swap(0, 1);
+    let other = reverify(&after, &swapped).unwrap();
+    assert_ne!(after.key("a/edge_width"), other.key("a/edge_width"));
+    assert_ne!(after.key("x/shape"), other.key("x/shape"));
+    assert_eq!(after.key("z/shape"), other.key("z/shape"));
+    assert_ne!(after.key("x/shape"), after.key("x.out/causality"));
+}
