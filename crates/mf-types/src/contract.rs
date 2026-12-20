@@ -30,6 +30,8 @@ pub enum Reason {
     ExpiredCursor,
     Disconnected,
     UnknownEnum,
+    ProposalTooLarge,
+    Surplus,
 }
 
 impl Reason {
@@ -61,6 +63,8 @@ impl fmt::Display for Reason {
             Self::ExpiredCursor => "reload the snapshot and resume from its watermark",
             Self::Disconnected => "reconnect and check the last confirmed sequence",
             Self::UnknownEnum => "use a known variant",
+            Self::ProposalTooLarge => "split the design, one proposal holds at most 65,536 nodes",
+            Self::Surplus => "leave out fields and repeats that this kind of record does not use",
         };
         write!(f, "MF{}: request refused, {why}", self.code().get())
     }

@@ -1,0 +1,150 @@
+//! Records whose fields are the generated ones. The schema check in `scan`
+//! has already proved presence, known values, counts and digest lengths, so the
+//! generated getters never fall back to a default for a required field.
+//!
+//! Here stand the rules that hold between fields. They say nothing about rights:
+//! a record names a grant, and the receiver looks the grant up.
+use crate::Message;
+pub use crate::pb::{
+    Admission, Assignment, Call, CallKind, Capture, Certainty, Charge, CheckClass, CheckState,
+    Chunk, Closed, Context, Contract, Control, Definition, Dimension, DimensionKind, ElementType,
+    Evidence, Fact, FactKind, Final, Flow, FlowKind, Grant, Heartbeat, Learning, Lease, Meter,
+    NamedObject, Node, NumericClass, Obligation, Outcome, Part, PartGroup, Pin, Proposal,
+    ProposalAnswer, Region, Reservation, Right, Role, RoleKind, Route, Scope, Setting, Signal,
+    SignalKind, Update, Value, ValueKind, ValueType,
+};
+use mf_types::Reason;
+
+impl ElementType {
+    /// Bytes of one element in [Value::words].
+    pub fn width(self) -> usize {
+        use ElementType::*;
+        match self {
+            Unspecified => 0,
+            Bool | U8 | I8 | F8e4m3 | F8e5m2 => 1,
+            U16 | I16 | F16 | Bf16 => 2,
+            U32 | I32 | F32 => 4,
+            U64 | I64 | F64 => 8,
+        }
+    }
+}
+
+fn unique<T: PartialEq>(items: &[T]) -> Result<(), Reason> {
+    for (i, item) in items.iter().enumerate() {
+        if items[..i].contains(item) {
+            return Err(Reason::Duplicate);
+        }
+    }
+    Ok(())
+}
+fn charges(list: &[Charge]) -> Result<(), Reason> {
+    unique(&list.iter().map(|c| c.meter).collect::<Vec<_>>())
+}
+fn named<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Reason> {
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if name.is_empty() {
+            return Err(Reason::Missing);
+        }
+        if !seen.insert(name) {
+            return Err(Reason::Duplicate);
+        }
+    }
+    Ok(())
+}
+fn values(list: &[Value]) -> Result<(), Reason> {
+    named(list.iter().map(Value::name))?;
+    for v in list {
+        let size = v
+            .shape
+            .iter()
+            .try_fold(v.element().width(), |n, &d| n.checked_mul(d as usize));
+        if size != Some(v.words().len()) {
+            return Err(Reason::Malformed);
+        }
+        if v.element() == ElementType::Bool && v.words().iter().any(|&b| b > 1) {
+            return Err(Reason::Malformed);
+        }
+    }
+    Ok(())
+}
+/// A field that belongs to some kinds only: there it must stand, elsewhere not.
+fn only(present: bool, belongs: bool) -> Result<(), Reason> {
+    match (present, belongs) {
+        (true, false) => Err(Reason::Surplus),
+        (false, true) => Err(Reason::Missing),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn check(body: &Message) -> Result<(), Reason> {
+    match body {
+        Message::Grant(g) => unique(&g.rights),
+        Message::Reservation(r) => {
+            charges(&r.upper)?;
+            let open = matches!(r.answer(), Admission::Pending | Admission::Denied);
+            only(r.reason.is_some(), open)
+        }
+        Message::Assignment(a) => {
+            named(a.inputs.iter().map(NamedObject::name))?;
+            named(a.settings.iter().map(Setting::name))?;
+            charges(&a.limits)?;
+            unique(&a.needs)
+        }
+        Message::Call(c) => {
+            let run = c.kind() == CallKind::Run;
+            only(c.artifact.is_some(), c.kind() == CallKind::Load)?;
+            only(c.seed.is_some(), run)?;
+            only(c.repeats.is_some(), run)?;
+            if !run && !c.inputs.is_empty() {
+                return Err(Reason::Surplus);
+            }
+            values(&c.inputs)
+        }
+        Message::Heartbeat(h) => charges(&h.used),
+        Message::Final(f) => {
+            named(f.outputs.iter().map(NamedObject::name))?;
+            only(f.reason.is_some(), f.outcome() != Outcome::Complete)
+        }
+        Message::Capture(c) => {
+            if c.refusal.is_some() && !(c.outputs.is_empty() && c.state.is_empty()) {
+                return Err(Reason::Surplus);
+            }
+            values(&c.outputs)?;
+            values(&c.state)
+        }
+        Message::Fact(f) => {
+            let confirmed = f.certainty() == Certainty::Confirmed;
+            charges(&f.used)?;
+            only(
+                f.object.is_some(),
+                confirmed && f.kind() == FactKind::CaptureReady,
+            )?;
+            only(
+                !f.used.is_empty(),
+                confirmed && f.kind() == FactKind::BillFinal,
+            )
+        }
+        Message::Obligation(o) => {
+            unique(&o.needs)?;
+            only(
+                !o.conditions.is_empty(),
+                o.state() == CheckState::ConditionallyProven,
+            )?;
+            // Without a reason these two would look like a plain answer.
+            let told = matches!(
+                o.state(),
+                CheckState::Inconclusive | CheckState::NotApplicable
+            );
+            if told && o.reason().is_empty() {
+                return Err(Reason::Missing);
+            }
+            Ok(())
+        }
+        Message::ProposalAnswer(a) => {
+            // Exactly one of the two: a root, or the reason why there is none.
+            only(a.note.is_some(), a.test_root.is_none())
+        }
+        _ => Ok(()),
+    }
+}

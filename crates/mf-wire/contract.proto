@@ -19,6 +19,22 @@ message Frame {
     Worker worker = 11;
     Site site = 12;
     Failure failure = 13;
+    Grant grant = 14;
+    Lease lease = 15;
+    Reservation reservation = 16;
+    Pin pin = 17;
+    Assignment assignment = 18;
+    Call call = 19;
+    Heartbeat heartbeat = 20;
+    Chunk chunk = 21;
+    Final final = 22;
+    Capture capture = 23;
+    Fact fact = 24;
+    Obligation obligation = 25;
+    Contract contract = 26;
+    Evidence evidence = 27;
+    Proposal proposal = 28;
+    ProposalAnswer proposal_answer = 29;
   }
 }
 message ClientHello { repeated uint32 offered = 1; repeated uint32 required = 2; }
@@ -39,3 +55,467 @@ message Summary { repeated bytes objects = 1; optional uint64 watermark = 2; }
 message Worker { optional uint64 attempt = 1; optional bytes input_object = 2; }
 message Site { optional uint64 attempt = 1; optional uint64 sequence = 2; optional bytes output_object = 3; }
 message Failure { optional uint32 code = 1; optional string detail = 2; }
+
+// Everything below is checked against this schema before it is decoded: an
+// `optional` scalar or a single message must be present, an enum must name a
+// known value other than 0, and a list, a text and a digest have a fixed limit.
+// The few fields that may be missing are listed in scan.rs. A message reports
+// something or names a grant. It never carries a right by itself: the receiver
+// looks the grant up before any effect.
+
+// 9 separate rights. No value stands for several of them.
+enum Right {
+  RIGHT_UNSPECIFIED = 0;
+  RIGHT_READ = 1;
+  RIGHT_EXECUTE = 2;
+  RIGHT_WRITE_NEW = 3;
+  RIGHT_TRANSFER = 4;
+  RIGHT_SHARE = 5;
+  RIGHT_PROVISION = 6;
+  RIGHT_PROMOTE = 7;
+  RIGHT_CANCEL = 8;
+  RIGHT_POLICY_ADMIN = 9;
+}
+// Whole numbers in the smallest unit of the meter.
+enum Meter {
+  METER_UNSPECIFIED = 0;
+  METER_FUEL = 1;            // guarded steps
+  METER_CPU_NANOSECONDS = 2;
+  METER_WALL_NANOSECONDS = 3;
+  METER_MEMORY_BYTES = 4;
+  METER_DISK_BYTES = 5;
+  METER_OUTPUT_BYTES = 6;
+  METER_PROCESSES = 7;
+  METER_TOKENS = 8;
+  METER_MICROJOULES = 9;
+  METER_MONEY = 10;          // smallest unit of the ledger's one currency
+}
+message Charge { optional Meter meter = 1; optional uint64 amount = 2; }
+
+// Report of one grant. `objects` empty means: no single object is named.
+message Grant {
+  optional bytes grant = 1;       // 16 bytes
+  optional bytes parent = 2;      // 16 bytes, may be missing
+  optional uint64 project = 3;
+  repeated Right rights = 4;
+  repeated bytes objects = 5;     // 32 bytes each
+  optional uint64 expires_ms = 6;
+  optional uint64 generation = 7; // revocation generation
+  optional uint64 byte_quota = 8;
+}
+message Lease {
+  optional uint64 lease = 1;
+  optional uint64 node = 2;       // budget node
+  optional uint64 epoch = 3;
+  optional bytes grant = 4;
+  optional uint64 expires_ms = 5;
+}
+enum Admission {
+  ADMISSION_UNSPECIFIED = 0;
+  ADMISSION_ADMITTED = 1;
+  ADMISSION_DUPLICATE = 2;
+  ADMISSION_PENDING = 3;
+  ADMISSION_DENIED = 4;
+}
+message Reservation {
+  optional uint64 lease = 1;
+  optional uint64 operation = 2;
+  optional uint32 attempt = 3;
+  repeated Charge upper = 4;
+  optional Admission answer = 5;
+  optional string reason = 6;     // exactly with PENDING or DENIED
+}
+// A campaign pin. An invalid pin stops new work under it.
+message Pin {
+  optional bytes campaign = 1;    // 16 bytes
+  optional bytes content = 2;     // 32 bytes
+  optional uint64 generation = 3;
+  optional bool valid = 4;
+}
+
+// Worker protocol, over standard input and output. Every frame is preceded by
+// its length as u32 little-endian. Supervisor to worker: Assignment, then Call.
+// Worker to supervisor: Heartbeat, Chunk, Capture and at last one Final.
+message NamedObject { optional string name = 1; optional bytes object = 2; optional uint64 length = 3; }
+message Setting { optional string name = 1; optional string value = 2; }
+enum Control {
+  CONTROL_UNSPECIFIED = 0;
+  CONTROL_TREE_STOP = 1;       // every descendant can be found and stopped
+  CONTROL_HARD_MEMORY = 2;
+  CONTROL_WALL_TIME = 3;
+  CONTROL_CPU_TIME = 4;
+  CONTROL_PROCESS_COUNT = 5;
+  CONTROL_DISK = 6;
+  CONTROL_OUTPUT_SIZE = 7;
+  CONTROL_NO_NETWORK = 8;
+  CONTROL_FILE_SCOPE = 9;
+  CONTROL_HANDLE_SCOPE = 10;
+  CONTROL_EMPTY_ENVIRONMENT = 11;
+}
+message Assignment {
+  optional uint64 attempt = 1;
+  optional uint64 epoch = 2;
+  optional uint64 lease = 3;
+  optional bytes grant = 4;       // 16 bytes
+  optional bytes program = 5;     // 32 bytes, digest of the program file
+  repeated NamedObject inputs = 6;
+  repeated Charge limits = 7;
+  repeated Control needs = 8;
+  repeated Setting settings = 9;  // never a secret
+  optional uint64 deadline_ms = 10;
+}
+enum CallKind {
+  CALL_KIND_UNSPECIFIED = 0;
+  CALL_KIND_LOAD = 1;             // artifact
+  CALL_KIND_RUN = 2;              // inputs, seed, repeats
+  CALL_KIND_UNLOAD = 3;
+  CALL_KIND_REPORT = 4;
+  CALL_KIND_STOP = 5;             // finish the current step, then send Final
+}
+message Call {
+  optional uint64 attempt = 1;
+  optional uint64 sequence = 2;
+  optional CallKind kind = 3;
+  optional bytes artifact = 4;    // 32 bytes, exactly with LOAD
+  repeated Value inputs = 5;
+  optional uint64 seed = 6;       // exactly with RUN
+  optional uint32 repeats = 7;    // exactly with RUN
+}
+// One array. `words` holds the elements in row-major order, little-endian, in
+// the width of the element type. A bool is one byte.
+message Value {
+  optional string name = 1;
+  optional ElementType element = 2;
+  repeated uint32 shape = 3;
+  optional bytes words = 4;
+}
+message Heartbeat { optional uint64 attempt = 1; optional uint64 sequence = 2; repeated Charge used = 3; }
+message Chunk {
+  optional uint64 attempt = 1;
+  optional uint64 sequence = 2;
+  optional string name = 3;
+  optional uint64 offset = 4;
+  optional bytes data = 5;
+}
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_COMPLETE = 1;
+  OUTCOME_REFUSED = 2;
+  OUTCOME_FAILED = 3;
+  OUTCOME_STOPPED = 4;
+}
+message Final {
+  optional uint64 attempt = 1;
+  optional uint64 sequence = 2;
+  optional Outcome outcome = 3;
+  repeated NamedObject outputs = 4;
+  optional string reason = 5;     // exactly without COMPLETE
+}
+// The result of one case of one program. Incomplete until its Final.
+message Capture {
+  optional uint64 attempt = 1;
+  optional uint64 sequence = 2;
+  optional bytes design = 3;      // 32 bytes
+  optional uint64 case = 4;
+  optional uint32 repeat = 5;
+  optional uint64 seed = 6;
+  repeated Value outputs = 7;
+  repeated Value state = 8;
+  optional uint64 nonfinite = 9;
+  optional string refusal = 10;   // may be missing: name of the error instead of outputs
+}
+
+// Separate facts after a stop. None of them says that something is free.
+enum FactKind {
+  FACT_KIND_UNSPECIFIED = 0;
+  FACT_KIND_STOP_ASKED = 1;
+  FACT_KIND_TREE_GONE = 2;
+  FACT_KIND_MOUNT_RELEASED = 3;
+  FACT_KIND_DEVICE_QUIET = 4;
+  FACT_KIND_BILL_FINAL = 5;
+  FACT_KIND_CAPTURE_READY = 6;
+}
+enum Certainty {
+  CERTAINTY_UNSPECIFIED = 0;
+  CERTAINTY_CONFIRMED = 1;
+  CERTAINTY_NOT_CONFIRMED = 2;    // looked for and not the case
+  CERTAINTY_UNKNOWN = 3;          // could not be found out
+}
+message Fact {
+  optional uint64 attempt = 1;
+  optional uint64 epoch = 2;
+  optional uint64 sequence = 3;
+  optional FactKind kind = 4;
+  optional Certainty certainty = 5;
+  optional uint64 at_ms = 6;
+  repeated Charge used = 7;       // final usage, exactly with a confirmed BILL_FINAL
+  optional bytes object = 8;      // 32 bytes, exactly with a confirmed CAPTURE_READY
+}
+
+enum CheckClass {
+  CHECK_CLASS_UNSPECIFIED = 0;
+  CHECK_CLASS_STRUCTURAL = 1;
+  CHECK_CLASS_SHAPE = 2;
+  CHECK_CLASS_CARRY = 3;
+  CHECK_CLASS_RESET = 4;
+  CHECK_CLASS_CAUSALITY = 5;
+  CHECK_CLASS_GRADIENT = 6;
+  CHECK_CLASS_NUMERICAL = 7;
+  CHECK_CLASS_COST = 8;
+  CHECK_CLASS_EQUIVALENCE = 9;
+  CHECK_CLASS_SIGN_OFF = 10;
+}
+enum Route {
+  ROUTE_UNSPECIFIED = 0;
+  ROUTE_EVALUATOR = 1;
+  ROUTE_SOLVER = 2;
+  ROUTE_KERNEL = 3;
+  ROUTE_NUMBERS = 4;
+  ROUTE_PERSON = 5;
+  ROUTE_UNRESOLVED = 6;
+}
+enum CheckState {
+  CHECK_STATE_UNSPECIFIED = 0;
+  CHECK_STATE_PROVEN = 1;
+  CHECK_STATE_CONDITIONALLY_PROVEN = 2;
+  CHECK_STATE_EMPIRICALLY_VALIDATED = 3;
+  CHECK_STATE_INCONCLUSIVE = 4;
+  CHECK_STATE_UNVERIFIED = 5;
+  CHECK_STATE_DISPROVEN = 6;
+  CHECK_STATE_NOT_APPLICABLE = 7;
+}
+// A reported state. It raises nothing: only a checked receipt does.
+message Obligation {
+  optional bytes key = 1;         // 32 bytes
+  optional bytes subject = 2;     // 32 bytes
+  optional CheckClass class = 3;
+  optional Route route = 4;
+  repeated bytes needs = 5;       // keys of other checks, 32 bytes each
+  optional CheckState state = 6;
+  repeated string conditions = 7; // exactly with CONDITIONALLY_PROVEN
+  optional string reason = 8;     // needed with INCONCLUSIVE and NOT_APPLICABLE
+}
+message Contract {
+  optional bytes contract = 1;    // 32 bytes, digest of `body`
+  optional bytes subject = 2;     // 32 bytes
+  optional CheckClass class = 3;
+  optional bytes body = 4;        // canonical bytes of the owner of contracts
+}
+// What a receipt binds. One changed field makes it unusable.
+message Evidence {
+  optional bytes obligation = 1;  // all digests 32 bytes
+  optional bytes subject = 2;
+  optional bytes domain = 3;
+  optional bytes observer = 4;
+  optional bytes versions = 5;
+  optional bytes policy = 6;
+  optional Route kind = 7;
+  optional bytes receipt = 8;     // object with the checked receipt
+}
+
+// Design proposals. The tables point to each other by position, starting at 0.
+// A node points only to earlier nodes. No part of it is a root or a right.
+enum ElementType {
+  ELEMENT_TYPE_UNSPECIFIED = 0;
+  ELEMENT_TYPE_BOOL = 1;
+  ELEMENT_TYPE_U8 = 2;
+  ELEMENT_TYPE_U16 = 3;
+  ELEMENT_TYPE_U32 = 4;
+  ELEMENT_TYPE_U64 = 5;
+  ELEMENT_TYPE_I8 = 6;
+  ELEMENT_TYPE_I16 = 7;
+  ELEMENT_TYPE_I32 = 8;
+  ELEMENT_TYPE_I64 = 9;
+  ELEMENT_TYPE_F8E4M3 = 10;
+  ELEMENT_TYPE_F8E5M2 = 11;
+  ELEMENT_TYPE_F16 = 12;
+  ELEMENT_TYPE_BF16 = 13;
+  ELEMENT_TYPE_F32 = 14;
+  ELEMENT_TYPE_F64 = 15;
+}
+enum DimensionKind {
+  DIMENSION_KIND_UNSPECIFIED = 0;
+  DIMENSION_KIND_VARIABLE = 1;    // name
+  DIMENSION_KIND_LITERAL = 2;     // number
+  DIMENSION_KIND_ADD = 3;         // left, right
+  DIMENSION_KIND_SCALE = 4;       // number, left
+  DIMENSION_KIND_FLOOR_DIV = 5;   // left, number
+  DIMENSION_KIND_MODULO = 6;      // left, number
+  DIMENSION_KIND_RANGE = 7;       // name, least, most. Only below a product
+  DIMENSION_KIND_PRODUCT = 8;     // left, right, both ranges
+}
+message Dimension {
+  optional DimensionKind kind = 1;
+  optional string name = 2;
+  optional sint64 number = 3;
+  optional uint32 left = 4;
+  optional uint32 right = 5;
+  optional uint32 least = 6;
+  optional uint32 most = 7;
+}
+enum ValueKind {
+  VALUE_KIND_UNSPECIFIED = 0;
+  VALUE_KIND_TENSOR = 1;          // element, floor, unit, dimensions
+  VALUE_KIND_SCALAR = 2;          // element, floor, unit
+  VALUE_KIND_KEY = 3;             // name, version
+  VALUE_KIND_TOKEN = 4;           // name
+  VALUE_KIND_STATE = 5;           // one part
+  VALUE_KIND_TUPLE = 6;           // parts
+  VALUE_KIND_TERM = 7;            // name
+  VALUE_KIND_SET = 8;             // one part
+  VALUE_KIND_CLOSED = 9;          // name, schema
+  VALUE_KIND_DISTRIBUTION = 10;   // one part
+}
+message ValueType {
+  optional ValueKind kind = 1;
+  optional ElementType element = 2;
+  optional ElementType floor = 3;
+  optional string unit = 4;
+  repeated uint32 dimensions = 5;
+  repeated uint32 parts = 6;
+  optional string name = 7;
+  optional uint32 version = 8;
+  optional bytes schema = 9;      // 32 bytes
+}
+enum NumericClass {
+  NUMERIC_CLASS_UNSPECIFIED = 0;
+  NUMERIC_CLASS_ELEMENTWISE = 1;
+  NUMERIC_CLASS_REDUCTION = 2;
+  NUMERIC_CLASS_RECURRENCE = 3;
+  NUMERIC_CLASS_SOFTMAX = 4;
+  NUMERIC_CLASS_CLOSED = 5;
+}
+// A definition that is not in the registry, written out in full.
+message Definition {
+  optional string name = 1;
+  optional uint32 version = 2;
+  optional string rule = 3;
+  optional string effect = 4;
+  optional bool respects_nan = 5;
+  optional bytes reference = 6;   // 32 bytes
+  optional NumericClass numerics = 7;
+  optional uint32 length = 8;     // only with REDUCTION
+  repeated uint32 commutative = 9; // pairs of operand numbers
+  optional uint32 outputs = 10;
+}
+// The boundary of a part that cannot be looked into.
+message Closed {
+  optional string name = 1;
+  optional uint32 version = 2;
+  optional bytes implementation = 3; // 32 bytes
+  optional bytes abi = 4;            // 32 bytes
+  repeated uint32 inputs = 5;        // types
+}
+enum RoleKind {
+  ROLE_KIND_UNSPECIFIED = 0;
+  ROLE_KIND_VALUE = 1;
+  ROLE_KIND_INPUT = 2;
+  ROLE_KIND_OUTPUT = 3;
+  ROLE_KIND_PARAMETER = 4;        // slot, instance
+  ROLE_KIND_STATE = 5;            // name
+  ROLE_KIND_DECAY = 6;
+  ROLE_KIND_RULE_STATE = 7;
+  ROLE_KIND_MECHANISM = 8;        // name
+  ROLE_KIND_BUFFER = 9;
+  ROLE_KIND_OBJECTIVE = 10;
+  ROLE_KIND_METRIC = 11;
+}
+message Role {
+  optional RoleKind kind = 1;
+  optional uint32 slot = 2;
+  optional uint32 instance = 3;
+  optional string name = 4;
+}
+enum FlowKind {
+  FLOW_KIND_UNSPECIFIED = 0;
+  FLOW_KIND_STATE = 1;            // delay
+  FLOW_KIND_WHILE = 2;            // maximum, carry
+  FLOW_KIND_SCAN = 3;             // steps, axis, reverse, carry
+  FLOW_KIND_COND = 4;
+  FLOW_KIND_RANDOM = 5;           // stream
+}
+message Flow {
+  optional FlowKind kind = 1;
+  optional uint32 delay = 2;
+  optional uint64 maximum = 3;
+  optional uint32 carry = 4;
+  optional uint32 steps = 5;      // a dimension
+  optional uint32 axis = 6;
+  optional bool reverse = 7;
+  optional string stream = 8;
+}
+message Node {
+  optional string operation = 1;  // missing with definition or closed
+  optional uint32 version = 2;    // missing with definition or closed
+  optional uint32 type = 3;
+  optional uint64 setting = 4;    // the first word is the low half
+  repeated uint32 regions = 5;
+  repeated uint32 operands = 6;
+  optional bytes derivative = 7;  // 32 bytes, may be missing
+  Role role = 8;                  // missing means VALUE
+  Flow flow = 9;                  // may be missing
+  optional uint32 definition = 10;
+  optional uint32 closed = 11;
+}
+message Region { repeated uint32 parameters = 1; repeated uint32 results = 2; }
+enum SignalKind {
+  SIGNAL_KIND_UNSPECIFIED = 0;
+  SIGNAL_KIND_GRADIENT = 1;
+  SIGNAL_KIND_TAP = 2;
+  SIGNAL_KIND_PERTURB = 3;
+  SIGNAL_KIND_LOCAL = 4;
+  SIGNAL_KIND_NONE = 5;
+}
+message Signal {
+  optional SignalKind kind = 1;
+  optional uint32 node = 2;
+  optional uint32 port = 3;
+  optional uint32 type = 4;
+}
+enum PartGroup {
+  PART_GROUP_UNSPECIFIED = 0;
+  PART_GROUP_GRADIENT = 1;
+  PART_GROUP_LOCAL = 2;
+  PART_GROUP_AVERAGE = 3;
+  PART_GROUP_FROZEN = 4;
+}
+message Part { optional uint32 slot = 1; optional uint32 instance = 2; optional PartGroup group = 3; }
+enum Scope {
+  SCOPE_UNSPECIFIED = 0;
+  SCOPE_MODEL = 1;
+  SCOPE_OBJECTIVE = 2;
+  SCOPE_RULE = 3;
+}
+message Context { optional string name = 1; optional Scope scope = 2; optional uint32 type = 3; }
+// One update in the declared order. `writes` are positions in `parts`.
+message Update {
+  optional uint32 rule = 1;       // a region
+  repeated uint32 signals = 2;
+  repeated uint32 writes = 3;
+  repeated uint32 contexts = 4;
+  optional uint32 after = 5;      // earlier update, may be missing
+}
+message Learning {
+  optional uint32 model = 1;      // a region
+  optional uint32 objective = 2;  // a region, may be missing
+  repeated Signal signals = 3;
+  repeated Part parts = 4;
+  repeated Context contexts = 5;
+  repeated Update updates = 6;
+}
+message Proposal {
+  repeated Dimension dimensions = 1;
+  repeated ValueType types = 2;
+  repeated Definition definitions = 3;
+  repeated Closed closed = 4;
+  repeated Node nodes = 5;
+  repeated Region regions = 6;
+  optional uint32 root = 7;       // a region
+  Learning learning = 8;          // may be missing
+}
+// Answer of the test transport. These are test values and never a stored root.
+message ProposalAnswer {
+  optional bytes test_object = 1; // 32 bytes, sealed segment
+  optional bytes test_root = 2;   // 32 bytes, missing if the profile has no encoding
+  optional string note = 3;       // why there is no root, exactly without a root
+}

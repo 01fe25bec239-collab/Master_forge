@@ -7,6 +7,7 @@ use mf_types::{
     Amount, ErrorCode, Intent, ObjectId, ProjectId, Reason, Receipt, RequestId, RevisionId, VERSION,
 };
 use prost::Message as _;
+pub mod record;
 mod scan;
 mod pb {
     include!("../generated/forge.v1.rs");
@@ -17,14 +18,32 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_FEATURES: usize = 64;
 pub const MAX_OBJECTS: usize = 1024;
+/// Entries of one table of a design proposal (choice).
+pub const MAX_NODES: usize = 65_536;
+/// Operands, parts or parameters of one entry (choice).
+pub const MAX_LINKS: usize = 4096;
+/// Bytes of one text field (choice).
+pub const MAX_TEXT: usize = 4096;
+/// Bytes of one piece of output or of one contract (choice).
+pub const MAX_PART_BYTES: usize = 1024 * 1024;
 pub const SUBMIT: u32 = 1;
 pub const WATCH: u32 = 2;
 pub const VIEW: u32 = 3;
 pub const WORKER: u32 = 4;
 pub const SITE: u32 = 5;
-pub const ALL: &[u32] = &[SUBMIT, WATCH, VIEW, WORKER, SITE];
+/// Grants, leases, reservations and campaign pins.
+pub const LEDGER: u32 = 6;
+/// The worker protocol and the facts after a stop.
+pub const JOBS: u32 = 7;
+/// Obligations, contracts and evidence.
+pub const CHECKS: u32 = 8;
+/// Design proposals and the answers of the test transport.
+pub const DESIGNS: u32 = 9;
+pub const ALL: &[u32] = &[
+    SUBMIT, WATCH, VIEW, WORKER, SITE, LEDGER, JOBS, CHECKS, DESIGNS,
+];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     pub request: RequestId,
     pub body: Message,
@@ -43,7 +62,7 @@ impl WriterRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Negotiate(ClientHello),
     Features(Vec<u32>),
@@ -82,6 +101,22 @@ pub enum Message {
         code: ErrorCode,
         detail: String,
     },
+    Grant(record::Grant),
+    Lease(record::Lease),
+    Reservation(record::Reservation),
+    Pin(record::Pin),
+    Assignment(record::Assignment),
+    Call(record::Call),
+    Heartbeat(record::Heartbeat),
+    Chunk(record::Chunk),
+    Final(record::Final),
+    Capture(record::Capture),
+    Fact(record::Fact),
+    Obligation(record::Obligation),
+    Contract(record::Contract),
+    Evidence(record::Evidence),
+    Proposal(record::Proposal),
+    ProposalAnswer(record::ProposalAnswer),
 }
 
 #[derive(Debug)]
@@ -180,6 +215,12 @@ impl Codec {
             Worker { .. } => (Some(WORKER), 2),
             Site { .. } => (Some(SITE), 2),
             Failure { .. } => (None, 2),
+            Grant(_) | Lease(_) | Reservation(_) | Pin(_) => (Some(LEDGER), 4),
+            Assignment(_) | Call(_) | Heartbeat(_) | Chunk(_) | Final(_) | Capture(_) | Fact(_) => {
+                (Some(JOBS), 4)
+            }
+            Obligation(_) | Contract(_) | Evidence(_) => (Some(CHECKS), 4),
+            Proposal(_) | ProposalAnswer(_) => (Some(DESIGNS), 4),
         };
         if depth > self.depth {
             return Err(Reason::Depth);
@@ -187,7 +228,7 @@ impl Codec {
         if feature.is_some_and(|n| !self.features.contains(&n)) {
             return Err(Reason::Required);
         }
-        Ok(())
+        record::check(&frame.body)
     }
     pub fn encode(&self, frame: Frame) -> Result<Vec<u8>, Reason> {
         self.validate(&frame)?;
@@ -197,7 +238,10 @@ impl Codec {
             body: Some(frame.body.into()),
         };
         self.check_length(raw.encoded_len())?;
-        Ok(raw.encode_to_vec())
+        let bytes = raw.encode_to_vec();
+        // The same limits hold in both directions.
+        scan::check(&bytes, self.depth)?;
+        Ok(bytes)
     }
     pub fn decode(&self, bytes: &[u8]) -> Result<Frame, Reason> {
         self.check_length(bytes.len())?;
@@ -300,6 +344,22 @@ impl From<Message> for Body {
                 code: Some(code.get()),
                 detail: Some(detail),
             }),
+            Grant(r) => Self::Grant(r),
+            Lease(r) => Self::Lease(r),
+            Reservation(r) => Self::Reservation(r),
+            Pin(r) => Self::Pin(r),
+            Assignment(r) => Self::Assignment(r),
+            Call(r) => Self::Call(r),
+            Heartbeat(r) => Self::Heartbeat(r),
+            Chunk(r) => Self::Chunk(r),
+            Final(r) => Self::Final(r),
+            Capture(r) => Self::Capture(r),
+            Fact(r) => Self::Fact(r),
+            Obligation(r) => Self::Obligation(r),
+            Contract(r) => Self::Contract(r),
+            Evidence(r) => Self::Evidence(r),
+            Proposal(r) => Self::Proposal(r),
+            ProposalAnswer(r) => Self::ProposalAnswer(r),
         }
     }
 }
@@ -382,5 +442,21 @@ fn unpack(body: Body, request: RequestId) -> Result<Message, Reason> {
             code: ErrorCode::from_number(need(f.code)?).ok_or(Reason::UnknownEnum)?,
             detail: need(f.detail)?,
         },
+        Body::Grant(r) => Grant(r),
+        Body::Lease(r) => Lease(r),
+        Body::Reservation(r) => Reservation(r),
+        Body::Pin(r) => Pin(r),
+        Body::Assignment(r) => Assignment(r),
+        Body::Call(r) => Call(r),
+        Body::Heartbeat(r) => Heartbeat(r),
+        Body::Chunk(r) => Chunk(r),
+        Body::Final(r) => Final(r),
+        Body::Capture(r) => Capture(r),
+        Body::Fact(r) => Fact(r),
+        Body::Obligation(r) => Obligation(r),
+        Body::Contract(r) => Contract(r),
+        Body::Evidence(r) => Evidence(r),
+        Body::Proposal(r) => Proposal(r),
+        Body::ProposalAnswer(r) => ProposalAnswer(r),
     })
 }

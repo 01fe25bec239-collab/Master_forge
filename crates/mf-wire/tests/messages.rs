@@ -34,8 +34,9 @@ fn canonical_hello() {
     assert_eq!(c.decode(&bad), Err(Reason::Required));
     let extra = |suffix: &[u8]| c.decode(&[bytes.as_slice(), suffix].concat());
     assert_eq!(extra(&[8, 1]), Err(Reason::Duplicate));
-    assert_eq!(extra(&[123, 124]), Err(Reason::Malformed));
-    assert_eq!(extra(&[120, 1]), Ok(hello));
+    // Tag 100 is unknown: a group is refused, a plain field is skipped.
+    assert_eq!(extra(&[163, 6, 164, 6]), Err(Reason::Malformed));
+    assert_eq!(extra(&[160, 6, 1]), Ok(hello));
 }
 
 fn submit() -> Frame {

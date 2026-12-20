@@ -1,0 +1,481 @@
+# Operation inventory, version 1. Frozen.
+#
+# One table per operation. A changed sentence in `meaning` needs a new operation
+# version, and a new operation needs a new inventory version.
+#
+# Form: one key on each line, text in double quotes without any escape, so that a
+# small reader of the standard library can read the file. A test keeps this form.
+#
+# Operations with since = "air-core/1" keep the definition and the digest they
+# already have. This file only writes down what they compute.
+#
+# Every other operation is defined here. Its `reference` digest is BLAKE3 in
+# derive-key mode with the context "mf-inventory/1 op reference". The input is,
+# for each of name, version as decimal text, and `meaning`: the length in bytes
+# as u64 little-endian, then the bytes.
+#
+# The setting word is the first of the two u32 words of a node. The second is 0.
+# A setting outside its stated range or with unused bits set is refused with
+# SettingInvalid. reduction(0) means: the length is the one of the reduced axes.
+
+version = 1
+
+[numbers]
+hold = "The reference holds floats as f64. An f32, f16 or bf16 input is widened exactly."
+rounding = "Every single + - * / sqrt exp is rounded once to nearest, ties to even. A product is rounded before it is added. Very small numbers are kept."
+order = "Sums run exactly in the written order, never pairwise and never in parallel."
+nan = "A NaN in an arithmetic input gives NaN. Only the fact counts, not the bits inside."
+zero = "+0 and -0 stay different, as IEEE 754 says."
+integers = "add, sub, mul, neg and square on integers are checked. A result that does not fit is the error IntegerOverflow. Integer div has no reference."
+shapes = "Shapes fit exactly. Nothing is stretched silently. ShapeMismatch otherwise."
+narrow = "f8e4m3 and f8e5m2 may be described. The reference answers Unsupported."
+unlisted = "Every operation that is not listed here answers Unsupported with its name."
+block = "Block function: Threefry2x32 with 20 rounds. B((x, y), i) starts with the high and low word of i."
+
+[[op]]
+name = "input"
+since = "air-core/1"
+ports = "() -> y"
+setting = "input slot"
+meaning = "y is the given value of the slot."
+derivative = "identity"
+reference = true
+
+[[op]]
+name = "param"
+since = "air-core/1"
+ports = "() -> y"
+setting = "parameter position in the enclosing region"
+meaning = "y is the value passed on this position."
+derivative = "identity"
+reference = true
+
+[[op]]
+name = "const"
+since = "air-core/1"
+ports = "() -> y"
+setting = "bits of the literal in the type of y"
+meaning = "Every element of y is the exact value of the stored bits."
+derivative = "none"
+reference = true
+
+[[op]]
+name = "weight"
+since = "air-core/1"
+ports = "() -> y"
+setting = "weight slot"
+meaning = "y is the given value of the slot."
+derivative = "identity"
+reference = true
+
+[[op]]
+name = "tuple"
+since = "air-core/1"
+ports = "(x0, ..., xn) -> t"
+setting = "0"
+meaning = "t holds the operands in order."
+derivative = "pass-through"
+reference = true
+
+[[op]]
+name = "proj"
+since = "air-core/1"
+ports = "(t) -> y"
+setting = "part number i"
+meaning = "y is part i of t."
+derivative = "pass-through"
+reference = true
+
+[[op]]
+name = "add"
+since = "air-core/1"
+ports = "(a, b) -> y"
+setting = "0"
+meaning = "y[i] = a[i] + b[i], rounded once. Integers are checked."
+derivative = "yes"
+reference = true
+
+[[op]]
+name = "sub"
+since = "air-core/1"
+ports = "(a, b) -> y"
+setting = "0"
+meaning = "y[i] = a[i] - b[i], rounded once. Integers are checked."
+derivative = "yes"
+reference = true
+
+[[op]]
+name = "mul"
+since = "air-core/1"
+ports = "(a, b) -> y"
+setting = "0"
+meaning = "y[i] = a[i] * b[i], rounded once. Integers are checked."
+derivative = "yes"
+reference = true
+
+[[op]]
+name = "div"
+since = "air-core/1"
+ports = "(a, b) -> y"
+setting = "0"
+meaning = "y[i] = a[i] / b[i], rounded once. Division by zero follows IEEE 754. Integer operands have no reference."
+derivative = "yes for b != 0"
+reference = true
+
+[[op]]
+name = "neg"
+since = "air-core/1"
+ports = "(a) -> y"
+setting = "0"
+meaning = "y[i] = -a[i]. A float only changes its sign. Integers are checked."
+derivative = "yes"
+reference = true
+
+[[op]]
+name = "square"
+since = "air-core/1"
+ports = "(a) -> y"
+setting = "0"
+meaning = "y[i] = a[i] * a[i], rounded once. Integers are checked."
+derivative = "yes"
+reference = true
+
+[[op]]
+name = "lt"
+since = "air-core/1"
+ports = "(a, b) -> y"
+setting = "0"
+meaning = "y[i] = a[i] < b[i]. With a NaN the answer is false. In a float result true is 1 and false is 0."
+derivative = "none"
+reference = true
+
+[[op]]
+name = "ge"
+since = "air-core/1"
+ports = "(a, b) -> y"
+setting = "0"
+meaning = "y[i] = a[i] >= b[i]. With a NaN the answer is false. In a float result true is 1 and false is 0."
+derivative = "none"
+reference = true
+
+[[op]]
+name = "where"
+since = "air-core/1"
+ports = "(c, a, b) -> y"
+setting = "0"
+meaning = "y[i] = a[i] if c[i] is true, else b[i]. A float condition is true if it is not zero. One scalar condition counts for every element."
+derivative = "yes for a and b, none for c"
+reference = true
+
+[[op]]
+name = "call"
+since = "air-core/1"
+ports = "region (args) -> results"
+setting = "instance number"
+meaning = "Run the region once on the operands."
+derivative = "read from the region"
+reference = true
+
+[[op]]
+name = "cond"
+since = "air-core/1"
+ports = "regions then, else (c, args) -> results"
+setting = "0"
+meaning = "Run only the chosen region: the first if c is true, else the second."
+derivative = "read from the region"
+reference = true
+
+[[op]]
+name = "while"
+since = "air-core/1"
+ports = "regions test, body (carry, args) -> carry"
+setting = "0"
+meaning = "While the test answers true run the body on the carry. One more round than the declared bound is the error LoopBoundExceeded."
+derivative = "read from the region"
+reference = true
+
+[[op]]
+name = "scan"
+since = "air-core/1"
+ports = "region (carry, xs, args) -> (carry, ys)"
+setting = "instance number"
+meaning = "Run the body for the steps 0, 1, ..., T-1 in this order, or from T-1 down to 0 if reverse is declared. T = 0 gives the start carry and empty ys."
+derivative = "read from the region"
+reference = true
+
+[[op]]
+name = "state_in"
+since = "air-core/1"
+ports = "() -> s"
+setting = "0"
+meaning = "s is the stored state before the step."
+derivative = "read from the region"
+reference = true
+
+[[op]]
+name = "state_out"
+since = "air-core/1"
+ports = "(s, value) -> s"
+setting = "0"
+meaning = "The stored state after the step is value."
+derivative = "read from the region"
+reference = true
+
+[[op]]
+name = "rng_split"
+since = "air-core/1"
+ports = "(key) -> (k0, ..., kn)"
+setting = "number of children n"
+meaning = "Child i is the block function on (key, i)."
+derivative = "none"
+reference = true
+
+[[op]]
+name = "fold_in"
+since = "air-core/1"
+ports = "(key, d) -> key"
+setting = "0"
+meaning = "The result is the block function on (key, d)."
+derivative = "none"
+reference = true
+
+[[op]]
+name = "rng_bits"
+since = "air-core/1"
+ports = "(key) -> y"
+setting = "0"
+meaning = "No registered map from bits to values."
+derivative = "none"
+reference = false
+
+[[op]]
+name = "bernoulli"
+since = "air-core/1"
+ports = "(key) -> y"
+setting = "0"
+meaning = "No registered map from bits to values."
+derivative = "none"
+reference = false
+
+[[op]]
+name = "sample"
+since = "air-core/1"
+ports = "(key, args) -> y"
+setting = "0"
+meaning = "No registered map from bits to values."
+derivative = "none"
+reference = false
+
+[[op]]
+name = "bitcast"
+since = "air-core/1"
+ports = "(x) -> y"
+setting = "0"
+meaning = "y looks at the raw bits of x. The reference holds f64 and cannot show them."
+derivative = "none"
+reference = false
+
+[[op]]
+name = "emit"
+since = "air-core/1"
+ports = "(token, x) -> token"
+setting = "0"
+meaning = "Visible effect."
+derivative = "none"
+reference = false
+
+[[op]]
+name = "fault"
+since = "air-core/1"
+ports = "(token, x) -> token"
+setting = "0"
+meaning = "Visible effect."
+derivative = "none"
+reference = false
+
+[[op]]
+name = "roll"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "bits 0..7 axis, bits 8..31 shift k as a signed 24-bit number"
+meaning = "y has the shape of x. Along the axis y[i] = x[(i + k) mod n] with the result of mod in 0..n-1. Setting word: bits 0 to 7 are the axis, bits 8 to 31 are k in two's complement."
+derivative = "yes"
+reference = true
+rule = "mf-inventory/1 type rule roll"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "global, or tokenwise if a time axis is named and not touched"
+errors = ["AxisMissing", "EmptyAxis"]
+
+[[op]]
+name = "matmul"
+since = "mf-inventory/1"
+version = 1
+ports = "(A[m,k], B[k,n], start[m,n]) -> y[m,n]"
+setting = "0"
+meaning = "For each i and j: r = start[i,j], then for q = 0, 1, ..., k-1 in this order r = r + (A[i,q] * B[q,j]). The product is rounded, then the sum is rounded. y[i,j] = r. k = 0 gives start. Setting word: 0."
+derivative = "yes"
+reference = true
+rule = "mf-inventory/1 type rule matmul"
+effect = "pure"
+respects_nan = true
+numerics = "reduction(0)"
+commutative_operands = []
+info_flow = "global, or tokenwise if a time axis is named and not touched"
+errors = ["ShapeMismatch"]
+
+[[op]]
+name = "reduce_sum"
+since = "mf-inventory/1"
+version = 1
+ports = "(x, start) -> y"
+setting = "bit i is set if axis i is reduced"
+meaning = "The reduced axes are left out of the shape of y, the other axes keep their order. start has the shape of y. For each element of y: r = start, then r = r + x[...] over the reduced axes in row-major order, one rounding each. Reduced length 0 gives start. Setting word: bit i is set if axis i is reduced."
+derivative = "yes"
+reference = true
+rule = "mf-inventory/1 type rule reduce_sum"
+effect = "pure"
+respects_nan = true
+numerics = "reduction(0)"
+commutative_operands = []
+info_flow = "global, or tokenwise if a time axis is named and not touched"
+errors = ["AxisMissing", "AxisRepeated", "ShapeMismatch"]
+
+[[op]]
+name = "reduce_max"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "bit i is set if axis i is reduced"
+meaning = "The reduced axes are left out of the shape of y, the other axes keep their order. For each element of y take the first element in row-major order of the reduced axes, then keep the larger one. Any NaN gives NaN. +0 is larger than -0. Setting word: bit i is set if axis i is reduced."
+derivative = "none"
+reference = true
+rule = "mf-inventory/1 type rule reduce_max"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "global, or tokenwise if a time axis is named and not touched"
+errors = ["AxisMissing", "AxisRepeated", "EmptyAxis"]
+
+[[op]]
+name = "broadcast"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "bits 0..15 new axes of y, bits 16..31 stretched axes of y"
+meaning = "y has the declared shape. Bit i of the setting word is set if axis i of y is new. Bit 16 + i is set if axis i of y stretches an axis of x that has length 1. Without the new axes the axes of y are the axes of x in order. Every axis that is not marked has the same length in both. Each element is a copy."
+derivative = "yes"
+reference = true
+rule = "mf-inventory/1 type rule broadcast"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "tokenwise"
+errors = ["ShapeMismatch"]
+
+[[op]]
+name = "reshape"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "0"
+meaning = "y has the declared shape and the same elements in row-major order. Setting word: 0."
+derivative = "yes"
+reference = true
+rule = "mf-inventory/1 type rule reshape"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "global, or tokenwise if a time axis is named and not touched"
+errors = ["ElementCount"]
+
+[[op]]
+name = "transpose"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "four bits for each axis of y, axis 0 lowest"
+meaning = "Axis i of y is axis p(i) of x. Setting word: bits 4i to 4i+3 hold p(i), unused bits are 0. At most 8 axes."
+derivative = "yes"
+reference = true
+rule = "mf-inventory/1 type rule transpose"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "global, or tokenwise if a time axis is named and not touched"
+errors = ["NotPermutation"]
+
+[[op]]
+name = "convert"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "0"
+meaning = "The element type changes from the type of x to the type of y. Float to float: round to nearest, ties to even, in the format of y. Float to integer, integer to float and integer to integer: only if the value is exactly representable, else the error NotExact. Setting word: 0."
+derivative = "yes for float to float, else none"
+reference = true
+rule = "mf-inventory/1 type rule convert"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "tokenwise"
+errors = ["NotExact", "Unsupported"]
+
+[[op]]
+name = "sqrt"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "0"
+meaning = "y[i] is the correctly rounded square root of x[i]. sqrt(-0) = -0. A negative number gives NaN. Setting word: 0."
+derivative = "yes for x > 0"
+reference = true
+rule = "mf-inventory/1 type rule sqrt"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "tokenwise"
+errors = []
+
+[[op]]
+name = "exp"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "0"
+meaning = "y[i] is the f64 value nearest to the true e^x[i], ties to even. exp(-inf) = +0, exp(+inf) = +inf, NaN gives NaN. Setting word: 0."
+derivative = "yes"
+reference = true
+rule = "mf-inventory/1 type rule exp"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "tokenwise"
+errors = []
+
+[[op]]
+name = "stop_gradient"
+since = "mf-inventory/1"
+version = 1
+ports = "(x) -> y"
+setting = "0"
+meaning = "y = x. Setting word: 0."
+derivative = "zero"
+reference = true
+rule = "mf-inventory/1 type rule stop_gradient"
+effect = "pure"
+respects_nan = true
+numerics = "elementwise"
+commutative_operands = []
+info_flow = "tokenwise"
+errors = []
