@@ -11,6 +11,7 @@ fn seal_request(request: RequestId) -> SealRequest<'static> {
 
 #[test]
 fn released_replay_after_gc() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = open(&root);
     let handle = store.seal(seal_request(R1)).unwrap();
@@ -27,6 +28,7 @@ fn released_replay_after_gc() {
 
 #[test]
 fn smaller_limit_preserves_pinned_read() {
+    require_local_store!();
     let root = Fixture::new();
     let handle = open(&root).seal(seal_request(R1)).unwrap();
     let mut cfg = config();
@@ -38,6 +40,7 @@ fn smaller_limit_preserves_pinned_read() {
 
 #[test]
 fn rollback_only_new_publication() {
+    require_local_store!();
     for prior in [false, true] {
         let root = Fixture::new();
         let mut store = open(&root);
@@ -57,6 +60,7 @@ fn rollback_only_new_publication() {
 
 #[test]
 fn damaged_during_reseal() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = open(&root);
     let handle = store.seal(seal_request(R1)).unwrap();

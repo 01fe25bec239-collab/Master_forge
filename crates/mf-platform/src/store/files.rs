@@ -3,6 +3,7 @@ use mf_types::ObjectIdHasher;
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
 
 /// Only the broker chooses the root. Hold its writer lock through publication
@@ -43,7 +44,10 @@ fn local(root: &Path) -> Result<()> {
             )
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let ok = false;
+    let ok = {
+        let _ = root;
+        false
+    };
     if ok {
         Ok(())
     } else {
@@ -119,6 +123,12 @@ fn stream(mut input: impl Read, mut output: impl Write, spec: ObjectSpec) -> Res
 
 impl Files {
     pub(super) fn open(root: &Path, grant: Grant) -> Result<Self> {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(error(
+                15,
+                "Durable publication is unsupported on this platform. Use a supported local volume on macOS or Linux.",
+            ));
+        }
         if grant.scope.is_some() {
             return Err(error(
                 14,

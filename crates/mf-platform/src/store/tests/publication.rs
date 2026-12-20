@@ -22,6 +22,7 @@ fn assert_order(bucket: &Path, start: usize, end: &str) {
 
 #[test]
 fn bucket_sync_after_rename() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = seeded(&root);
     let obj = put(&mut store);
@@ -38,6 +39,7 @@ fn bucket_sync_after_rename() {
 
 #[test]
 fn reused_after_interrupted_rename() {
+    require_local_store!();
     for pin in [false, true] {
         let root = Fixture::new();
         let mut store = seeded(&root);
@@ -64,6 +66,7 @@ fn reused_after_interrupted_rename() {
 
 #[test]
 fn upload_directories_are_unique() {
+    require_local_store!();
     let root = Fixture::new();
     let incoming = root.0.join("domains/1/incoming");
     let mut names = std::collections::HashSet::new();

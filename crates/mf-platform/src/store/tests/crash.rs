@@ -75,6 +75,7 @@ pub(super) fn child(root: &Path, action: &str) {
 
 #[test]
 fn scope_writes() {
+    require_local_store!();
     for (action, table) in [("open", "domain"), ("project", "project")] {
         for point in sides(&[table]) {
             let root = Fixture::new();
@@ -169,6 +170,7 @@ fn tables(db: &Connection) -> BTreeSet<String> {
 
 #[test]
 fn schema_cut_inventory() {
+    require_local_store!();
     let reference = Fixture::new();
     let store = open(&reference);
     let mut inventory: BTreeSet<_> = REVISION
@@ -244,6 +246,7 @@ fn first(root: &Fixture) {
 
 #[test]
 fn migration_publication() {
+    require_local_store!();
     for point in [
         "migration begin",
         "after version 2",
@@ -317,6 +320,7 @@ fn advance(store: &mut Store) -> Head {
 
 #[test]
 fn revision_writes() {
+    require_local_store!();
     let mut points = sides(REVISION);
     points.extend(sides(&["begin", "commit"]));
     points.extend(["after guard".to_owned(), "before reply".to_owned()]);
@@ -350,6 +354,7 @@ fn revision_writes() {
 
 #[test]
 fn related_metadata_writes() {
+    require_local_store!();
     let mut points = sides(&["commit"]);
     for &(name, _) in METADATA {
         points.extend(sides(&[name]));
@@ -387,6 +392,7 @@ fn request() -> SealRequest<'static> {
 
 #[test]
 fn pins_and_releases() {
+    require_local_store!();
     for (action, steps) in [
         ("seal", &["object", "pin", "segment_request", "commit"][..]),
         (
@@ -432,6 +438,7 @@ fn pins_and_releases() {
 
 #[test]
 fn orphan_collection() {
+    require_local_store!();
     for point in sides(&["unregister", "tombstone"]) {
         let root = Fixture::new();
         kill_at(&root.0, "gc", &point);
@@ -453,6 +460,7 @@ fn orphan_collection() {
 
 #[test]
 fn interrupted_stream_never_publishes_a_prefix() {
+    require_local_store!();
     let root = Fixture::new();
     kill_at(&root.0, "stream", "partial stream");
     let stage = fs::read_dir(root.0.join("domains/1/incoming"))

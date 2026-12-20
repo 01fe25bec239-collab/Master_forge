@@ -1,8 +1,8 @@
 use super::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::cell::RefCell;
+
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +36,11 @@ pub(super) fn sql(_: rusqlite::Error) -> Diagnostic {
     )
 }
 
-type Clock = Rc<dyn Fn() -> Instant>;
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+// Readers may outlive their writer. Keep only weak entries, scoped by canonical
+// catalog path, so a replacement writer can release abandoned WAL positions.
+static READERS: Mutex<Vec<Weak<Reader>>> = Mutex::new(Vec::new());
 
 /// One catalog writer. A reader sees the committed state as of snapshot creation.
 pub struct Store {
@@ -45,11 +49,11 @@ pub struct Store {
     path: PathBuf,
     pub(super) config: Config,
     pub(super) clock: Clock,
-    readers: Vec<Weak<Reader>>,
 }
 
 struct Reader {
-    db: RefCell<Option<Connection>>,
+    path: PathBuf,
+    db: Mutex<Option<Connection>>,
     started: Instant,
     age: Duration,
     clock: Clock,
@@ -59,14 +63,14 @@ struct Reader {
 impl Reader {
     fn live(&self) -> bool {
         if (self.clock)().duration_since(self.started) > self.age {
-            self.db.borrow_mut().take();
+            self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
             return false;
         }
         true
     }
 }
 
-pub struct Snapshot(Rc<Reader>);
+pub struct Snapshot(Arc<Reader>);
 
 impl Snapshot {
     pub(super) fn query<T>(&self, f: impl FnOnce(&Connection, i64) -> Result<T>) -> Result<T> {
@@ -75,7 +79,12 @@ impl Snapshot {
             return Err(expired());
         }
         let value = f(
-            self.0.db.borrow().as_ref().ok_or_else(expired)?,
+            self.0
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .ok_or_else(expired)?,
             self.0.domain,
         )?;
         if !self.0.live() {
@@ -130,8 +139,7 @@ impl Store {
             files,
             path,
             config,
-            clock: Rc::new(Instant::now),
-            readers: Vec::new(),
+            clock: Arc::new(Instant::now),
         })
     }
 
@@ -141,8 +149,13 @@ impl Store {
 
     // Even an abandoned reader must release its WAL position as writes continue.
     pub(super) fn reap(&mut self) {
-        self.readers
-            .retain(|weak| weak.upgrade().is_some_and(|r| r.live()));
+        READERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|weak| {
+                weak.upgrade()
+                    .is_some_and(|r| r.path != self.path || r.live())
+            });
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
@@ -151,14 +164,18 @@ impl Store {
         let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; BEGIN; SELECT id FROM domain LIMIT 1;").map_err(sql)?;
-        let reader = Rc::new(Reader {
-            db: RefCell::new(Some(db)),
+        let reader = Arc::new(Reader {
+            path: self.path.clone(),
+            db: Mutex::new(Some(db)),
             started,
             age: self.config.reader_age,
             clock: self.clock.clone(),
             domain: self.domain(),
         });
-        self.readers.push(Rc::downgrade(&reader));
+        READERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&reader));
         Ok(Snapshot(reader))
     }
 

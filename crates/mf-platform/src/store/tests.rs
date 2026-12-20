@@ -1,3 +1,19 @@
+// Every platform runs the refusal check when durable file publication
+// is unavailable. A refused store cannot establish a durability result.
+macro_rules! require_local_store {
+    () => {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            let root = Fixture::new();
+            let error = Store::open(&root.0, Grant::fixed(DOMAIN), config())
+                .err()
+                .unwrap();
+            assert_eq!(error.code.get(), 6015);
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+            eprintln!("Durability not checked: {error}");
+            return;
+        }
+    };
+}
 mod crash;
 use super::*;
 use std::fs;
@@ -40,6 +56,7 @@ fn blob() -> ObjectSpec {
 
 #[test]
 fn recorded_object_vector() {
+    require_local_store!();
     let mut preimage = ObjectType::BLOB.header(3);
     preimage.extend_from_slice(b"abc");
     let hex: String = preimage.iter().map(|b| format!("{b:02x}")).collect();
@@ -57,6 +74,7 @@ fn recorded_object_vector() {
 fn kill_at(root: &Path, action: &str, point: &str) {
     static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "store::tests::killed_file", "--nocapture"])
@@ -77,11 +95,13 @@ fn kill_at(root: &Path, action: &str, point: &str) {
     }
     let status = child.wait().unwrap();
     assert!(reached, "writer missed {action}/{point}: {status}");
+    #[cfg(unix)]
     assert_eq!(status.signal(), Some(9));
 }
 
 #[test]
 fn killed_file() {
+    require_local_store!();
     if let Ok(action) = std::env::var("MF_TEST_ACTION") {
         let root = std::env::current_dir().unwrap();
         assert_eq!(
@@ -120,6 +140,7 @@ fn killed_file() {
 
 #[test]
 fn typed_stream_limits_and_domain_isolation() {
+    require_local_store!();
     let root = Fixture::new();
     let grant = Grant::fixed(DOMAIN);
     let mut files = Files::open(&root.0, grant).unwrap();
@@ -154,6 +175,7 @@ fn typed_stream_limits_and_domain_isolation() {
 
 #[test]
 fn publication_boundaries() {
+    require_local_store!();
     let cuts = [
         "before stage",
         "after stage",
@@ -202,6 +224,7 @@ const PROJECT: ProjectId = ProjectId::from_raw(10);
 
 #[test]
 fn catalog_and_snapshot() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = open(&root);
     assert!(Store::open(&root.0, Grant::fixed(DOMAIN), config()).is_err());
@@ -233,6 +256,7 @@ fn catalog_and_snapshot() {
 
 #[test]
 fn reader_age_is_required_and_enforced() {
+    require_local_store!();
     for age in [
         None,
         Some(0.),
@@ -244,13 +268,13 @@ fn reader_age_is_required_and_enforced() {
     }
     let root = Fixture::new();
     let mut store = open(&root);
-    let now = std::rc::Rc::new(std::cell::Cell::new(std::time::Instant::now()));
+    let now = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let control = now.clone();
-    store.clock = std::rc::Rc::new(move || control.get());
+    store.clock = std::sync::Arc::new(move || *control.lock().unwrap());
     let old = store.snapshot().unwrap();
-    now.set(now.get() + std::time::Duration::from_secs(2));
+    *now.lock().unwrap() += std::time::Duration::from_secs(2);
     assert!(!old.has_project(PROJECT).unwrap());
-    now.set(now.get() + std::time::Duration::from_nanos(1));
+    *now.lock().unwrap() += std::time::Duration::from_nanos(1);
     assert!(old.has_project(PROJECT).is_err());
     assert!(store.snapshot().unwrap().has_project(PROJECT).is_ok());
 }
@@ -275,6 +299,7 @@ fn seeded(root: &Fixture) -> Store {
 
 #[test]
 fn expected_head_and_replay() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = seeded(&root);
     let body = put(&mut store);
@@ -302,6 +327,7 @@ fn expected_head_and_replay() {
 
 #[test]
 fn reject_non_durable() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = seeded(&root);
     let body = put(&mut store);
@@ -320,6 +346,7 @@ fn reject_non_durable() {
 
 #[test]
 fn reject_foreign_and_mistyped() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = seeded(&root);
     let body = put(&mut store);
@@ -343,6 +370,7 @@ fn reject_foreign_and_mistyped() {
 
 #[test]
 fn killed_before_commit_leaves_orphan() {
+    require_local_store!();
     let root = Fixture::new();
     drop(seeded(&root));
     kill_at(&root.0, "commit", "before commit");
@@ -370,6 +398,7 @@ fn killed_before_commit_leaves_orphan() {
 
 #[test]
 fn segment_contract() {
+    require_local_store!();
     use mf_types::segment::{SealRequest, SegmentError::*, SegmentStore, examples::*};
     let root = Fixture::new();
     let mut store = open(&root);
@@ -442,6 +471,7 @@ fn segment_contract() {
 
 #[test]
 fn read_ranges_grants_and_corruption() {
+    require_local_store!();
     use std::io::Read;
     let root = Fixture::new();
     let mut store = open(&root);
@@ -475,6 +505,7 @@ fn read_ranges_grants_and_corruption() {
 
 #[test]
 fn segment_damage_and_foreign_handle() {
+    require_local_store!();
     use mf_types::segment::{
         SealRequest, SegmentError::*, SegmentHandle, SegmentStore, examples::*,
     };
@@ -511,6 +542,7 @@ fn segment_damage_and_foreign_handle() {
 
 #[test]
 fn reject_type_on_read() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = open(&root);
     let mut body = put(&mut store);
@@ -520,6 +552,7 @@ fn reject_type_on_read() {
 
 #[test]
 fn reject_domain_on_read() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = open(&root);
     let object = put(&mut store);
@@ -543,27 +576,46 @@ fn downgrade_fixture(root: &Fixture) {
 
 #[test]
 fn migrate_with_reader_and_refuse_unknown_version() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = seeded(&root);
     let body = put(&mut store);
     let old = store
         .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
         .unwrap();
-    let snapshot = store.snapshot().unwrap();
     drop(store);
     downgrade_fixture(&root);
+    let reader = rusqlite::Connection::open_with_flags(
+        root.0.join("catalog.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let old_head = || {
+        assert_eq!(
+            reader
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        reader
+            .query_row("SELECT generation FROM head", [], |r| r.get::<_, i64>(0))
+            .unwrap() as u64
+    };
+    assert_eq!(old_head(), old.generation);
     let mut store = open(&root);
     let current = store.commit(PROJECT, Some(old), change(body, 2)).unwrap();
-    assert_eq!(snapshot.head(PROJECT).unwrap(), old);
+    assert_eq!(old_head(), old.generation);
     assert_eq!(store.snapshot().unwrap().head(PROJECT).unwrap(), current);
     store.db.pragma_update(None, "user_version", 999).unwrap();
     drop(store);
     assert!(Store::open(&root.0, Grant::fixed(DOMAIN), config()).is_err());
-    assert_eq!(snapshot.head(PROJECT).unwrap(), old);
+    assert_eq!(old_head(), old.generation);
 }
 
 #[test]
 fn invalid_migration_preserves_old_version() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = seeded(&root);
     let body = put(&mut store);
@@ -604,6 +656,7 @@ fn invalid_migration_preserves_old_version() {
 
 #[test]
 fn migration_validation_rolls_back_invalid_references() {
+    require_local_store!();
     let root = Fixture::new();
     drop(seeded(&root));
     downgrade_fixture(&root);
@@ -629,6 +682,7 @@ fn migration_validation_rolls_back_invalid_references() {
 
 #[test]
 fn bounded_discovery_and_lineage() {
+    require_local_store!();
     let root = Fixture::new();
     let mut store = seeded(&root);
     let body = put(&mut store);
@@ -699,5 +753,6 @@ fn bounded_discovery_and_lineage() {
     }
 }
 
+mod guards;
 pub(super) mod publication;
 mod segments;
