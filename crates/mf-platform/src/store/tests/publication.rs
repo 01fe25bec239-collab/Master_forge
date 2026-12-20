@@ -3,11 +3,50 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 thread_local! {
+    static READ_ONLY_AT: RefCell<Option<(&'static str, PathBuf)>> = const { RefCell::new(None) };
     static EVENTS: RefCell<Vec<PathBuf>> = const {RefCell::new(Vec::new())};
 }
 
 pub(in crate::store) fn record(path: &Path) {
+    READ_ONLY_AT.with_borrow_mut(|slot| {
+        if slot
+            .as_ref()
+            .is_some_and(|(point, _)| path == Path::new(point))
+        {
+            let (_, bucket) = slot.take().unwrap();
+            let mut permissions = fs::metadata(&bucket).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(bucket, permissions).unwrap();
+        }
+    });
     EVENTS.with_borrow_mut(|events| events.push(path.to_owned()));
+}
+
+// Deny changes only at the requested step, and restore the fixture even
+// if the operation panics while the bucket is read-only.
+pub(super) fn with_read_only_bucket<T>(
+    bucket: &Path,
+    point: &'static str,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Restore<'a>(&'a Path, fs::Permissions);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            READ_ONLY_AT.take();
+            fs::set_permissions(self.0, self.1.clone()).unwrap();
+        }
+    }
+
+    fs::create_dir_all(bucket).unwrap();
+    let _restore = Restore(bucket, fs::metadata(bucket).unwrap().permissions());
+    assert!(
+        READ_ONLY_AT
+            .replace(Some((point, bucket.to_owned())))
+            .is_none()
+    );
+    let result = operation();
+    assert!(READ_ONLY_AT.take().is_none(), "never reached {point}");
+    result
 }
 
 fn assert_order(bucket: &Path, start: usize, end: &str) {
@@ -102,6 +141,8 @@ fn upload_directories_are_unique() {
 }
 
 thread_local! {
+    #[cfg(unix)]
+    static UPLOAD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static FAIL_SYNC: RefCell<VecDeque<(PathBuf,usize)>> = const { RefCell::new(VecDeque::new()) };
 }
 
@@ -121,14 +162,25 @@ pub(super) fn fail_nth_sync(path: &Path, n: usize) {
 #[cfg(unix)]
 pub(in crate::store) fn sync_target(file: fs::File, path: &Path) -> fs::File {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    // Remember the exact upload even when its own sync fails. Check its
+    // absence at the parent sync, before later cleanup could hide a mistake.
+    let upload = path.parent().is_some_and(|dir| dir.ends_with("incoming"));
+    if upload {
+        UPLOAD.set(Some(path.to_owned()));
+    } else if path.ends_with("incoming")
+        && let Some(folder) = UPLOAD.take()
+    {
+        assert_eq!(folder.parent(), Some(path));
+        assert!(
+            !folder.try_exists().unwrap(),
+            "upload still present at incoming sync: {folder:?}"
+        );
+    }
     FAIL_SYNC.with_borrow_mut(|target| {
         let Some((p, left)) = target.front_mut() else {
             return file;
         };
-        // The generated UUID is the directory immediately under incoming.
-        let upload = p == Path::new("current upload")
-            && path.parent().is_some_and(|dir| dir.ends_with("incoming"));
-        if upload || path.ends_with(&*p) {
+        if (upload && p == Path::new("current upload")) || path.ends_with(&*p) {
             *left -= 1;
             if *left > 0 {
                 return file;

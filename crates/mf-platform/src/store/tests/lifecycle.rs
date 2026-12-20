@@ -51,11 +51,21 @@ fn sequence(mut seed: u64) -> Vec<Op> {
             _ => ops.push(Seal(0)),
         }
         ops.push(FailPutCleanup);
-        ops.extend(faults::all().map(Fail));
+        ops.extend(faults::common().map(Fail));
         if seed == 17 {
             ops.extend([FailPutStage, FailPutBucket, Reopen, FailPutBucket, Collect]);
         }
         ops.push(Reopen);
+    }
+    // Retry the same request after checking recovery and collecting any
+    // file left by a failed rollback.
+    if matches!(seed, 20 | 21) {
+        let fault = if seed == 20 {
+            Fault::Rename
+        } else {
+            Fault::RollbackDelete
+        };
+        ops.extend([Fail(fault), Reopen, Collect, Seal(0)]);
     }
     ops.extend((0..64).map(|_| {
         seed ^= seed << 13;
@@ -502,10 +512,15 @@ fn exercise(ops: &[Op], coverage: &mut Coverage) {
                 }
             }
             Fail(fault) | FailRollback(fault) => {
+                let slot = if matches!(fault, Fault::Rename | Fault::RollbackDelete) {
+                    0
+                } else {
+                    4
+                };
                 fault.exercise(
                     &mut store,
-                    &model,
-                    request(4),
+                    &mut model,
+                    request(slot),
                     matches!(op, FailRollback(_)),
                     coverage,
                 );
@@ -645,7 +660,7 @@ fn lifecycle_sequences() {
     let mut coverage = Coverage::default();
     // Seeds that register architecture before the first ordinary pin
     // exercise both ways of pinning a body with a non-null identity.
-    let seeds = (1..=19).chain([36, 39, 59, 156]);
+    let seeds = (1..=21).chain([36, 39, 59, 156]);
     let mut steps = 0;
     let mut count = 0;
     for seed in seeds {

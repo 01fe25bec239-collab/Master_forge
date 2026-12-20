@@ -1,9 +1,11 @@
-//! Real sync and SQLite failures during seal. Failures are counted only
+//! Real file and SQLite failures during seal. Failures are counted only
 //! after the expected boundary was observed and the error was checked.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Fault {
+    Rename,
+    RollbackDelete,
     Stage,
     Objects,
     Bucket,
@@ -39,7 +41,7 @@ pub(super) const AFTER_RENAME: &[Fault] = &[
     Commit,
 ];
 
-pub(super) fn all() -> impl Iterator<Item = Fault> {
+pub(super) fn common() -> impl Iterator<Item = Fault> {
     [Stage, Objects]
         .into_iter()
         .chain(AFTER_RENAME.iter().copied())
@@ -49,11 +51,28 @@ impl Coverage {
     pub(super) fn verify_faults(&self) {
         use Publication::*;
         eprintln!("confirmed seal failures {:?}", self.faults);
-        for point in all() {
-            for state in [Fresh, Unregistered, Registered, FailedRollbackSync] {
-                if state == FailedRollbackSync && matches!(point, Stage | Objects) {
-                    continue;
-                }
+        // Keep requirements independent of the generator. Removing a
+        // scheduled operation must leave its coverage requirement intact.
+        let fresh_only: &[Publication] = &[Fresh];
+        let all_files = &[Fresh, Unregistered, Registered];
+        let rollback = &[Fresh, Unregistered, Registered, FailedRollbackSync];
+        for (point, states) in [
+            (Rename, fresh_only),
+            (RollbackDelete, fresh_only),
+            (Stage, all_files),
+            (Objects, all_files),
+            (Bucket, rollback),
+            (Upload, rollback),
+            (Incoming, rollback),
+            (BothCleanup, rollback),
+            (ReadOnly, rollback),
+            (Insert("object"), rollback),
+            (Insert("identity_decision"), rollback),
+            (Insert("pin"), rollback),
+            (Insert("segment_request"), rollback),
+            (Commit, rollback),
+        ] {
+            for &state in states {
                 assert!(
                     self.faults.get(&(point, state)).is_some_and(|&n| n > 0),
                     "never reached {point:?} for {state:?}"
@@ -84,7 +103,7 @@ impl Fault {
     pub(super) fn exercise(
         self,
         store: &mut Store,
-        model: &Model,
+        model: &mut Model,
         request: SealRequest<'_>,
         fail_rollback: bool,
         coverage: &mut Coverage,
@@ -103,6 +122,7 @@ impl Fault {
         let reused = model.bytes == Some(SEGMENT);
         publication::reset_events();
         match self {
+            Rename => {}
             Stage => publication::fail_sync(Path::new("pending")),
             Objects => publication::fail_sync(&store.files.objects),
             Bucket => publication::fail_sync(bucket),
@@ -112,7 +132,7 @@ impl Fault {
                 publication::fail_sync(upload);
                 publication::then_fail_sync(&incoming);
             }
-            ReadOnly => store.db.execute_batch("PRAGMA query_only=ON").unwrap(),
+            ReadOnly | RollbackDelete => store.db.execute_batch("PRAGMA query_only=ON").unwrap(),
             Insert(table) => abort_insert(store, table, model.registered),
             Commit => {
                 // Insert all rows successfully, then force COMMIT itself
@@ -135,13 +155,24 @@ impl Fault {
                 publication::then_fail_sync(bucket);
             }
         }
-        let result = store.seal(request);
+        let result = match self {
+            Rename | RollbackDelete => {
+                assert!(model.bytes.is_none() && !model.registered && !fail_rollback);
+                let point = if self == Rename {
+                    "before rename"
+                } else {
+                    "before object"
+                };
+                publication::with_read_only_bucket(bucket, point, || store.seal(request))
+            }
+            _ => store.seal(request),
+        };
         assert!(
             store.db.is_autocommit(),
             "transaction left open after {self:?}"
         );
         match self {
-            ReadOnly => store.db.execute_batch("PRAGMA query_only=OFF").unwrap(),
+            ReadOnly | RollbackDelete => store.db.execute_batch("PRAGMA query_only=OFF").unwrap(),
             Insert(_) => store
                 .db
                 .execute_batch("DROP TRIGGER temp.refuse_seal")
@@ -175,6 +206,12 @@ impl Fault {
         };
         assert!(why.contains(code), "{self:?}: {why}");
         match self {
+            Rename => publication::assert_aborted_at("rename"),
+            RollbackDelete => {
+                publication::assert_aborted_at("object");
+                // The failed deletion leaves the complete, unregistered file.
+                model.bytes = Some(SEGMENT);
+            }
             ReadOnly => publication::assert_aborted_at("object"),
             Insert(table) => publication::assert_aborted_at(table),
             Commit => publication::assert_aborted_at("commit"),
@@ -187,8 +224,9 @@ impl Fault {
             &incoming,
             usize::from(!matches!(self, Incoming | BothCleanup)),
         );
-        let published = !matches!(self, Stage | Objects | Bucket);
-        let rolled_back = !reused && !matches!(self, Stage | Objects) && !fail_rollback;
+        let renamed = !reused && !matches!(self, Stage | Objects | Rename);
+        let published = !matches!(self, Stage | Objects | Rename | Bucket);
+        let rolled_back = renamed && self != RollbackDelete && !fail_rollback;
         publication::assert_sync_count(bucket, usize::from(published) + usize::from(rolled_back));
         let state = if fail_rollback {
             Publication::FailedRollbackSync
