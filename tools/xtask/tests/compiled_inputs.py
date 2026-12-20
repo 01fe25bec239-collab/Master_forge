@@ -43,6 +43,9 @@ class CompiledInputs(unittest.TestCase):
                 stderr=subprocess.STDOUT,
                 text=True,
             )
+            if reason is None:
+                self.assertEqual(result.returncode, 0, result.stdout)
+                return
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(reason, result.stdout)
         finally:
@@ -110,6 +113,106 @@ class CompiledInputs(unittest.TestCase):
             },
             "mf_research",
         )
+
+    def test_daemon_targets(self):
+        daemon = "crates/mf-daemon/"
+        self.plant({daemon + "src/main.rs": "fn main() {}"}, None)
+        for target in (
+            "src/main.rs",
+            "src/bin/tool.rs",
+            "tests/tool.rs",
+            "examples/tool.rs",
+            "benches/tool.rs",
+        ):
+            with self.subTest(target=target):
+                self.plant(
+                    {
+                        daemon
+                        + target: "pub mod compiler { pub use mf_platform::store; } fn main() {}"
+                    },
+                    "compiler",
+                )
+
+    def test_daemon_module_inputs(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        bad = "pub use mf_platform::store;"
+        self.plant(
+            {
+                base + "lib.rs": lib + 'pub mod compiler; include!("extra.inc");',
+                base + "compiler.rs": "pub fn checked() {}",
+                base + "extra.inc": 'pub const TEXT: &str = r#"// mod compiler { }"#;',
+                base + "main.rs": "fn main() { mf_daemon::compiler::checked(); }",
+            },
+            None,
+        )
+        for label, extra, files, reason in [
+            (
+                "included",
+                'include!("generated.rs");',
+                {"generated.rs": "pub mod compiler {" + bad + "}"},
+                "compiler",
+            ),
+            (
+                "nested",
+                "pub mod outer;",
+                {"outer.rs": "pub mod compiler;", "outer/compiler.rs": bad},
+                "compiler",
+            ),
+            (
+                "path",
+                "pub mod outer;",
+                {"outer.rs": '#[path="compiler.rs"] pub mod helper;', "compiler.rs": bad},
+                "compiler",
+            ),
+            (
+                "relocated",
+                "pub mod outer;",
+                {
+                    "outer.rs": '#[path="other/compiler.rs"] pub mod helper;',
+                    "other/compiler.rs": bad,
+                },
+                "compiler",
+            ),
+            (
+                "raw",
+                'include!("extra.inc");',
+                {"extra.inc": "pub mod /* label */ r#compiler {" + bad + "}"},
+                "compiler",
+            ),
+            (
+                "verify",
+                "pub mod outer;",
+                {"outer.rs": "pub mod mf_verify {" + bad + "}"},
+                "mf_verify",
+            ),
+            (
+                "research",
+                "pub mod outer;",
+                {"outer.rs": "pub mod mf_research {" + bad + "}"},
+                "mf_research",
+            ),
+        ]:
+            with self.subTest(label=label):
+                self.plant(
+                    {base + "lib.rs": lib + extra, **{base + k: v for k, v in files.items()}},
+                    reason,
+                )
+
+    def test_alternate_module_inputs(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        for directory in ("research", "verify"):
+            with self.subTest(directory=directory):
+                self.plant(
+                    {
+                        base
+                        + "lib.rs": lib
+                        + f'pub mod extra {{ include!("{directory}/hidden.inc"); }}',
+                        base + directory + "/hidden.inc": "pub use mf_platform::store;",
+                    },
+                    "mf_" + directory,
+                )
 
     def test_release_lint(self):
         self.plant(

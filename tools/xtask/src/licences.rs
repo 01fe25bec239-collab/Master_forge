@@ -80,16 +80,43 @@ fn inventory(text: &str) -> Vec<String> {
     reasons
 }
 
+// Only document names qualify. A source such as LICENSE.rs still needs a licence.
+fn notice_document(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_uppercase();
+    let stem = [".TXT", ".MD", ".RST"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(&name);
+    ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE"]
+        .iter()
+        .any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.is_empty()
+                    || suffix.strip_prefix(['-', '_']).is_some_and(|label| {
+                        !label.is_empty()
+                            && label.split('.').skip(1).all(|part| {
+                                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
+            })
+        })
+}
+
 fn notices(dir: &Path) -> bool {
     fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
-            let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
-            ["LICENSE", "LICENCE", "COPYING", "UNLICENSE"]
-                .iter()
-                .any(|p| name.starts_with(p))
-                && fs::read(entry.path()).is_ok_and(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
+            notice_document(&entry.path())
+                && fs::read_to_string(entry.path())
+                    .is_ok_and(|s| !s.trim_matches(preamble).is_empty())
         })
     })
+}
+
+fn preamble(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
 }
 
 // Scan only the product tree. An external component declaration can never
@@ -101,6 +128,7 @@ fn scan(
     reasons: &mut Vec<String>,
 ) -> std::io::Result<()> {
     let role = match dir.file_name().and_then(|n| n.to_str()) {
+        _ if matches!(inherited, "template" | "output") => inherited,
         Some("template" | "templates") => "template",
         Some("outputs" | "output") => "output",
         Some("vendor" | "third_party" | "third-party") => "library",
@@ -131,6 +159,7 @@ fn scan(
             }
             continue;
         };
+        let text = text.trim_start_matches(preamble);
         if name == "Cargo.toml" {
             if !members.contains(&path.as_path()) {
                 let licence = toml::from_str::<toml::Table>(text).ok().and_then(|doc| {
@@ -148,7 +177,9 @@ fn scan(
             licences.push(licence.unwrap_or_default());
         }
         for line in text.lines() {
-            let line = line.trim_start_matches([' ', '\t', '/', '#', '*', ';', '<', '!', '-']);
+            let line = line.trim_start_matches(|c| {
+                preamble(c) || matches!(c, '/' | '#' | '*' | ';' | '<' | '!' | '-')
+            });
             let upper = line.to_ascii_uppercase();
             if upper.starts_with("SPDX-LICENSE-IDENTIFIER:") {
                 let l = &line["SPDX-LICENSE-IDENTIFIER:".len()..];
@@ -171,7 +202,7 @@ fn scan(
                 licences.push("GPL".into());
             }
         }
-        if role != "source" && licences.is_empty() {
+        if role != "source" && licences.is_empty() && !notice_document(&path) {
             licences.push(String::new());
         }
         for l in licences {
@@ -348,4 +379,91 @@ fn filesystem_notices() {
     }
     fs::remove_dir_all(root).unwrap();
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn licence_preambles() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("preambles-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut missed = Vec::new();
+    for title in [
+        "GNU GENERAL PUBLIC LICENSE",
+        "GNU AFFERO GENERAL PUBLIC LICENSE",
+        "GNU LESSER GENERAL PUBLIC LICENSE",
+        "GNU LIBRARY GENERAL PUBLIC LICENSE",
+        "// SPDX-License-Identifier: GPL-3.0-only",
+        "/* SPDX-License-Identifier: AGPL-3.0-only */",
+    ] {
+        for prefix in ["\u{feff}", "\u{feff}  \t", "  \u{feff}\u{2002}"] {
+            let body = format!("{prefix}{}", title.to_ascii_lowercase());
+            fs::write(dir.join("LICENSE"), &body).unwrap();
+            let mut errors = Vec::new();
+            scan(&dir, "source", &[], &mut errors).unwrap();
+            if !errors.iter().any(|e| e.contains("share-alike")) {
+                missed.push(body);
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn vendor_notices_and_copied_outputs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("vendor-{}", std::process::id()));
+    let mut failed = Vec::new();
+    for folder in [
+        "vendor",
+        "templates/vendor",
+        "outputs/vendor",
+        "template/nested/third-party",
+        "output/nested/third_party",
+    ] {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        for notice in ["LICENSE", "COPYING", "NOTICE", "License-MIT.txt"] {
+            fs::write(
+                dir.join(notice),
+                fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../LICENSE-MIT")).unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join("file.rs"), "// SPDX-License-Identifier: MIT").unwrap();
+            let mut errors = Vec::new();
+            scan(&root, "source", &[], &mut errors).unwrap();
+            if folder == "vendor" && !errors.is_empty()
+                || folder != "vendor"
+                    && !errors
+                        .iter()
+                        .any(|e| e.contains("file.rs") && e.contains("0BSD"))
+            {
+                failed.push((folder, notice, errors));
+            }
+            fs::remove_file(dir.join(notice)).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn notice_names_do_not_exempt_source() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("notice-check-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("LICENSE"), "GNU GENERAL PUBLIC LICENSE").unwrap();
+    fs::write(root.join("NOTICE.rs"), "fn main(){}").unwrap();
+    let mut errors = Vec::new();
+    scan(&root, "library", &[], &mut errors).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(errors.iter().any(|e| e.contains("share-alike")));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("NOTICE.rs") && e.contains("declare"))
+    );
 }
