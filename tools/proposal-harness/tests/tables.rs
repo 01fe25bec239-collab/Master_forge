@@ -1,9 +1,10 @@
 //! The harness reads the tables of a proposal strictly and answers the same
 //! for the same design.
+use mf_air::registry;
 use mf_types::ErrorCode;
 use mf_wire::Message;
 use mf_wire::record::*;
-use proposal_harness::{GRAPH, LEARNING, TABLES, UNKNOWN_OPERATION, answer, check, registry};
+use proposal_harness::{GRAPH, LEARNING, TABLES, UNKNOWN_OPERATION, answer, check};
 
 fn dim(kind: DimensionKind) -> Dimension {
     Dimension {

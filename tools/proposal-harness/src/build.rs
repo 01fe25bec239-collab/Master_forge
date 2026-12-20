@@ -1,8 +1,10 @@
 //! From the flat tables of a proposal to one graph for each named region.
 //! Rows stand in dependency order from the result, so the order of the tables
 //! does not matter. Every entry must be used, and every index must fit.
-use crate::{GRAPH, Refusal, TABLES, UNKNOWN_OPERATION, refuse, registry};
-use mf_air::{AirBuilder, BoundedDim, Control, DType, Dim, Kind, Op, Precision, Row, Type};
+use crate::{GRAPH, Refusal, TABLES, UNKNOWN_OPERATION, refuse};
+use mf_air::{
+    AirBuilder, BoundedDim, Control, DType, Dim, Kind, Op, Precision, Row, Type, registry,
+};
 use mf_wire::record::*;
 use std::collections::{BTreeMap, btree_map::Entry};
 

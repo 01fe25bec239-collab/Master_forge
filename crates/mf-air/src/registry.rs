@@ -1,6 +1,6 @@
-//! Operations by name and version, read from the frozen inventory. The
-//! registry of `mf-air` takes this place when it exists.
-use mf_air::{Definition, Numerics, Op, Type};
+//! Operations by name and version, read from the frozen inventory.
+use crate::meaning::derive;
+use crate::{Definition, Numerics, Op, Type};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 const INVENTORY: &str = include_str!("../../../schemas/inventory/v1.toml");
@@ -13,6 +13,10 @@ pub fn lookup(name: &str, version: u32) -> Option<&'static Definition> {
 }
 pub fn names() -> impl Iterator<Item = &'static str> {
     TABLE.keys().map(String::as_str)
+}
+/// Every definition, for opening a sealed design.
+pub fn lock() -> Vec<Definition> {
+    TABLE.values().cloned().collect()
 }
 
 /// The inventory keeps one key on each line and no escapes in its text.
@@ -39,11 +43,7 @@ fn read(text: &str) -> Option<BTreeMap<String, Definition>> {
 
 fn new(name: &str, fields: &BTreeMap<&str, &str>) -> Option<Definition> {
     let version = *fields.get("version")?;
-    let mut reference = blake3::Hasher::new_derive_key("mf-inventory/1 op reference");
-    for part in [name, version, fields.get("meaning")?] {
-        reference.update(&(part.len() as u64).to_le_bytes());
-        reference.update(part.as_bytes());
-    }
+    let meaning = fields.get("meaning")?.as_bytes();
     Some(Definition {
         external_outputs: None,
         name: name.into(),
@@ -51,7 +51,10 @@ fn new(name: &str, fields: &BTreeMap<&str, &str>) -> Option<Definition> {
         rule: (*fields.get("rule")?).into(),
         effect: (*fields.get("effect")?).into(),
         respects_nan: fields.get("respects_nan")?.parse().ok()?,
-        reference: *reference.finalize().as_bytes(),
+        reference: derive(
+            "mf-inventory/1 op reference",
+            &[name.as_bytes(), version.as_bytes(), meaning],
+        ),
         numerics: match *fields.get("numerics")? {
             "elementwise" => Numerics::Elementwise,
             "reduction(0)" => Numerics::Reduction(0),

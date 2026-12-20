@@ -40,6 +40,7 @@ pub use graph::*;
 pub use mf_types::{MeaningDigest, RootId, SemDigest};
 mod encoding;
 mod meaning;
+pub mod registry;
 pub use encoding::*;
 mod segment;
 pub use segment::*;
@@ -55,6 +56,7 @@ mod validate;
 
 /// Inspection surface for consumers that never execute or lower an operation.
 pub mod inspection {
+    pub use crate::registry::lock;
     use crate::{Arena, SemDigest};
     pub use crate::{Definition, Error, Kind, Limits, Reader, View, inspect};
     use mf_types::ObjectId;

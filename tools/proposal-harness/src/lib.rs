@@ -9,7 +9,6 @@
 //! for a design that the present encoding cannot express.
 mod build;
 mod learning;
-pub mod registry;
 
 pub use build::{Design, Part};
 use mf_types::{Area, ErrorCode};
