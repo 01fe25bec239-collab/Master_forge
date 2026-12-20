@@ -9,6 +9,7 @@
 
 mod compile;
 mod edges;
+mod licences;
 mod wire;
 
 use std::path::{Path, PathBuf};
@@ -25,8 +26,9 @@ fn main() -> ExitCode {
             .map_err(|e| vec![e.to_string()]),
         Some("ci") => ci(&root),
         Some("edges") => edges_step(&root),
+        Some("licences") => metadata(&root).and_then(|(_,meta)|licences::check(&root,&meta)),
         _ => Err(vec![
-            "usage: cargo xtask ci | cargo xtask edges | cargo xtask wire [--write]".to_string(),
+            "usage: cargo xtask ci | cargo xtask edges | cargo xtask licences | cargo xtask wire [--write]".to_string(),
         ]),
     };
     match result {
@@ -100,7 +102,7 @@ fn host_target() -> Result<String, Vec<String>> {
         .ok_or_else(|| vec!["rustc -vV named no host target".to_string()])
 }
 
-fn edges_step(root: &Path) -> Result<(), Vec<String>> {
+fn metadata(root: &Path) -> Result<(String, serde_json::Value), Vec<String>> {
     // The graph is checked for the target that is built here. Each further release
     // target is added as its own run when it exists.
     let target = host_target()?;
@@ -128,6 +130,10 @@ fn edges_step(root: &Path) -> Result<(), Vec<String>> {
     }
     let meta: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| vec![format!("cargo metadata gave unreadable output: {e}")])?;
+    Ok((target, meta))
+}
+fn edges_step(root: &Path) -> Result<(), Vec<String>> {
+    let (target, meta) = metadata(root)?;
     let table_path = root.join("tools/xtask/edges.toml");
     let text = std::fs::read_to_string(&table_path)
         .map_err(|e| vec![format!("cannot read {}: {e}", table_path.display())])?;
