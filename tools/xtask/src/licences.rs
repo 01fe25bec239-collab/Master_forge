@@ -281,80 +281,19 @@ fn matching_notice(dir: &Path, root: &Path, licence: &str) -> bool {
         })
 }
 
-// An explicit identifier is matched verbatim. A GNU heading may give
-// only the family, or a version without an SPDX -only/-or-later suffix.
 enum Declaration {
-    Explicit(String),
-    Heading(&'static str, String),
+    Spdx(String),
+    Heading(&'static str),
+    Other(String),
 }
 
 impl Declaration {
     fn id(&self) -> &str {
         match self {
-            Self::Explicit(id) => id,
-            Self::Heading(family, _) => family,
+            Self::Spdx(id) | Self::Other(id) => id,
+            Self::Heading(family) => family,
         }
     }
-
-    fn matches(&self, option: &str) -> bool {
-        let Self::Heading(family, suffix) = self else {
-            return normalize(self.id()) == option;
-        };
-        let Some(number) = option
-            .strip_prefix(family)
-            .and_then(|s| s.strip_prefix('-'))
-        else {
-            return false;
-        };
-        let number = number
-            .strip_suffix("-ONLY")
-            .or_else(|| number.strip_suffix("-OR-LATER"))
-            .unwrap_or(number);
-        number
-            .split('.')
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            && heading_matches(suffix, number)
-    }
-}
-
-// Only a bare title is version-neutral. Unknown suffixes or conflicting
-// version text must never justify removing a notice.
-fn heading_matches(suffix: &str, number: &str) -> bool {
-    if suffix.is_empty() {
-        return true;
-    }
-    let mut text = suffix
-        .strip_prefix([',', '-', '–', '—'])
-        .unwrap_or(suffix)
-        .trim_start();
-    if let Some(inner) = text.strip_prefix('(') {
-        let Some(inner) = inner.strip_suffix(')') else {
-            return false;
-        };
-        text = inner.trim();
-    }
-    let Some(version) = text.strip_prefix("VERSION ") else {
-        return false;
-    };
-    // GNU headings can end in a publication date, e.g. June 1991 or 29 June 2007.
-    let version = if let Some((v, date)) = version.split_once(',') {
-        let parts = date.split_whitespace().collect::<Vec<_>>();
-        let numeric = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-        let (month, year) = match parts.as_slice() {
-            [month, year] => (month, year),
-            [day, month, year] if day.len() <= 2 && numeric(day) => (month, year),
-            _ => return false,
-        };
-        let months =
-            "JANUARY FEBRUARY MARCH APRIL MAY JUNE JULY AUGUST SEPTEMBER OCTOBER NOVEMBER DECEMBER";
-        if year.len() != 4 || !numeric(year) || !months.split_whitespace().any(|m| m == *month) {
-            return false;
-        }
-        v.trim_end()
-    } else {
-        version
-    };
-    version.strip_suffix(".0").unwrap_or(version) == number.strip_suffix(".0").unwrap_or(number)
 }
 
 fn declarations(text: &str) -> Vec<Declaration> {
@@ -372,56 +311,44 @@ fn declarations(text: &str) -> Vec<Declaration> {
                 .trim_end()
                 .eq_ignore_ascii_case("SPDX-License-Identifier")
         {
-            let expression = if expression.trim().is_empty() {
-                lines.clone().next().unwrap_or_default()
+            // A value on the next line still needs a policy check, but
+            // only an identifier on the label line can justify removal.
+            let inline = !expression.trim().is_empty();
+            let value = if inline {
+                expression
             } else {
-                expression
+                lines.clone().next().unwrap_or_default()
             };
-            licences.push(Declaration::Explicit(
-                expression
-                    .trim_end_matches("*/")
-                    .trim_end_matches("-->")
-                    .trim()
-                    .to_owned(),
-            ));
+            let id = value
+                .trim_end_matches("*/")
+                .trim_end_matches("-->")
+                .trim()
+                .to_owned();
+            licences.push(if inline {
+                Declaration::Spdx(id)
+            } else {
+                Declaration::Other(id)
+            });
         }
         if !line.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("GNU")) {
             continue;
         }
-        // A wrapped title may have up to five words. Keep the whole
-        // version line so a second version cannot be lost to truncation.
-        let mut upper = normalize(line);
-        let mut following = lines.clone();
-        while !upper.contains("LICENSE") && upper.split_whitespace().count() < 5 {
-            let Some(next) = following.next() else { break };
-            upper.push(' ');
-            upper.push_str(&normalize(next));
-        }
+        // Recognize the family even when the title wraps across lines.
+        let upper = std::iter::once(line)
+            .chain(lines.clone())
+            .flat_map(str::split_whitespace)
+            .take(5)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
         for (title, family) in [
             ("GNU GENERAL PUBLIC LICENSE", "GPL"),
             ("GNU AFFERO GENERAL PUBLIC LICENSE", "AGPL"),
             ("GNU LESSER GENERAL PUBLIC LICENSE", "LGPL"),
             ("GNU LIBRARY GENERAL PUBLIC LICENSE", "LGPL"),
         ] {
-            if let Some(rest) = upper.strip_prefix(title) {
-                let mut suffix = rest.trim().to_owned();
-                for next in following.take(2) {
-                    // A second version line makes the heading ambiguous.
-                    if !matches!(
-                        suffix.as_str(),
-                        "" | "," | "-" | "–" | "—" | "(" | "VERSION"
-                    ) && !next
-                        .get(..7)
-                        .is_some_and(|word| word.eq_ignore_ascii_case("version"))
-                    {
-                        break;
-                    }
-                    if !suffix.is_empty() {
-                        suffix.push(' ');
-                    }
-                    suffix.push_str(&normalize(next));
-                }
-                licences.push(Declaration::Heading(family, suffix));
+            if upper.starts_with(title) {
+                licences.push(Declaration::Heading(family));
                 break;
             }
         }
@@ -429,15 +356,22 @@ fn declarations(text: &str) -> Vec<Declaration> {
     licences
 }
 
-// Give removal advice only when one complete alternative accounts for
-// every declaration in the file, including any version in its heading.
-fn notice_is_alternative(expression: &str, declarations: &[Declaration]) -> bool {
+// The refused SPDX identifier must name one complete alternative.
+// Conflicting identifiers require review. Headings only establish refusal.
+fn notice_is_alternative(expression: &str, refused: &str, declarations: &[Declaration]) -> bool {
     let expression = normalize(&expression.replace('/', " OR "));
-    expression.contains(" OR ")
-        && expression.split(" OR ").any(|option| {
-            declarations
-                .iter()
-                .all(|declaration| declaration.matches(option))
+    let id = normalize(refused);
+    !id.is_empty()
+        && expression.contains(" OR ")
+        && expression
+            .split(" OR ")
+            .filter(|option| *option == id)
+            .count()
+            == 1
+        && declarations.iter().all(|declaration| match declaration {
+            Declaration::Spdx(other) => normalize(other) == id,
+            Declaration::Heading(_) => true,
+            Declaration::Other(_) => false,
         })
 }
 
@@ -511,31 +445,35 @@ fn scan_component(
             && MANIFESTS.contains(&name)
             && !members.contains(&path.as_path())
         {
-            licences.push(Declaration::Explicit(
+            licences.push(Declaration::Other(
                 manifest_licence(name, text).unwrap_or_default(),
             ));
         }
         licences.extend(declarations(text));
         if role != "source" && licences.is_empty() && !notice_document(&path) {
-            licences.push(Declaration::Explicit(
+            licences.push(Declaration::Other(
                 component.map_or("", |(_, licence)| licence).to_owned(),
             ));
         }
         let root = component.map_or(dir, |(root, _)| root);
         let notice = notice_document(&path);
         let mut errors = Vec::new();
+        let mut refused_spdx = None;
         for declaration in &licences {
             let l = declaration.id();
             if let Err(e) = component_policy(role, l, |id| notice || matching_notice(dir, root, id))
             {
+                if let Declaration::Spdx(id) = declaration {
+                    refused_spdx = Some(id);
+                }
                 errors.push(format!("({l}): {e}"));
             }
         }
         if !errors.is_empty() {
             let mut reason = format!("{} {}", path.display(), errors.join(", "));
             if notice {
-                if let Some((_, expression)) = component
-                    && notice_is_alternative(expression, &licences)
+                if let (Some(id), Some((_, expression))) = (refused_spdx, component)
+                    && notice_is_alternative(expression, id, &licences)
                 {
                     reason.push_str(&format!(
                         " (component {expression}): remove the unused alternative's licence text"
@@ -1168,19 +1106,28 @@ fn unused_alternative_notice() {
     let mut errors = Vec::new();
     scan(&root, "library", &[], &mut errors).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
-    for text in [
-        "SPDX-License-Identifier: GPL-3.0-only",
-        "GNU GENERAL PUBLIC LICENSE",
+    for (text, remove) in [
+        ("SPDX-License-Identifier: GPL-3.0-only", true),
+        ("GNU GENERAL PUBLIC LICENSE", false),
     ] {
         fs::write(root.join("LICENSE-GPL"), text).unwrap();
         errors.clear();
         scan(&root, "library", &[], &mut errors).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = &errors[0];
         assert!(
-            errors.iter().any(|error| error.contains("LICENSE-GPL")
-                && error.contains(expression)
-                && error.contains("remove the unused alternative's licence text")),
-            "{errors:?}"
+            error.contains("LICENSE-GPL") && error.contains("share-alike"),
+            "{error}"
         );
+        assert_eq!(
+            error.contains("remove the unused alternative's licence text"),
+            remove,
+            "{error}"
+        );
+        assert_eq!(error.contains("review it"), !remove, "{error}");
+        if remove {
+            assert!(error.contains(expression), "{error}");
+        }
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -1241,18 +1188,18 @@ fn notice_advice_by_version_and_alternative() {
         ("MIT OR GPL-3.0-only", comma, false),
         ("MIT OR GPL-3.0-only", dash, false),
         ("MIT OR GPL-3.0-only", paren, false),
-        ("MIT OR GPL-2.0-only", comma, true),
-        ("MIT OR GPL-2.0-only", dash, true),
-        ("MIT OR GPL-2.0-only", paren, true),
+        ("MIT OR GPL-2.0-only", comma, false),
+        ("MIT OR GPL-2.0-only", dash, false),
+        ("MIT OR GPL-2.0-only", paren, false),
         (
             "MIT OR GPL-2.0-only",
             "GNU GENERAL PUBLIC LICENSE (Version 2)",
-            true,
+            false,
         ),
         (
             "MIT OR LGPL-2.1-only",
             "GNU LESSER GENERAL PUBLIC LICENSE — Version 2.1, February 1999",
-            true,
+            false,
         ),
         (
             "MIT OR GPL-3.0-only",
@@ -1280,16 +1227,16 @@ fn notice_advice_by_version_and_alternative() {
             false,
         ),
         ("MIT OR GPL-3.0-only", gpl2, false),
-        ("MIT OR GPL-2.0-only", gpl2, true),
+        ("MIT OR GPL-2.0-only", gpl2, false),
         (
             "MIT OR GPL-2.0-only OR GPL-3.0-only",
             "SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991",
-            false,
+            true,
         ),
         (
             "MIT OR LGPL-2.1-or-later",
             "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999",
-            true,
+            false,
         ),
         (
             "MIT OR GPL-3.0-only",
@@ -1299,13 +1246,35 @@ fn notice_advice_by_version_and_alternative() {
         (
             "MIT OR GPL-3.0-only",
             "SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991",
-            false,
+            true,
         ),
-        ("MIT OR GPL-3.0-only", gpl3, true),
+        ("MIT OR GPL-3.0-only", gpl3, false),
         (
             "MIT OR GPL-3.0-only",
             "SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
             true,
+        ),
+        ("MIT OR GPL-3.0-only", id, true),
+        (
+            "MIT OR GPL-3.0-only AND MPL-2.0",
+            "SPDX-License-Identifier: GPL-3.0-only  AND   MPL-2.0",
+            true,
+        ),
+        ("MIT OR GPL-3.0-only OR GPL-3.0-only", id, false),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier:\nGPL-3.0-only",
+            false,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier: MIT\nGNU GENERAL PUBLIC LICENSE",
+            false,
+        ),
+        (
+            "MIT OR GPL-3.0-only",
+            "SPDX-License-Identifier: GPL-3.0-only\nSPDX-License-Identifier: GPL-2.0-only",
+            false,
         ),
         ("MIT / GPL-3.0-only", id, true),
         ("MIT/GPL-3.0-only", id, true),
@@ -1325,7 +1294,10 @@ fn notice_advice_by_version_and_alternative() {
         let mut errors = Vec::new();
         scan(&root, "library", &[], &mut errors).unwrap();
         let advice = errors.join("\n");
-        if advice.matches("remove the unused").count() != usize::from(remove)
+        if errors.len() != 1
+            || !advice.contains("LICENSE-GPL")
+            || !advice.contains("share-alike")
+            || advice.matches("remove the unused").count() != usize::from(remove)
             || advice.matches("review it").count() != usize::from(!remove)
         {
             failed.push((expr, notice, advice));
@@ -1333,4 +1305,48 @@ fn notice_advice_by_version_and_alternative() {
     }
     fs::remove_dir_all(root).unwrap();
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn wrapped_notice_headings() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("wrapped-notice-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"license":"MIT OR GPL-3.0-only"}"#,
+    )
+    .unwrap();
+    fs::write(root.join("LICENSE-MIT"), "MIT License").unwrap();
+    let mut failures = Vec::new();
+    for (start, end) in [
+        (", Version 3", "or Version 2"),
+        (", Version 3", "or later"),
+        (" - Version 3", "or (at your option) any later version"),
+        (" (Version 3)", "(Version 2, June 1991)"),
+        (", Version 3", "— Version 2"),
+        (", Version 3", "Version 2"),
+    ] {
+        for separator in [" ", "\n"] {
+            let text = format!("GNU GENERAL PUBLIC LICENSE{start}{separator}{end}");
+            fs::write(root.join("LICENSE-GPL"), &text).unwrap();
+            let mut errors = Vec::new();
+            scan(&root, "library", &[], &mut errors).unwrap();
+            let advice = errors.join("\n");
+            if errors.len() != 1
+                || !advice.contains("LICENSE-GPL")
+                || !advice.contains("share-alike")
+                || advice
+                    .matches("licence notice not allowed in this component: review it")
+                    .count()
+                    != 1
+                || advice.contains("remove the unused")
+            {
+                failures.push((text, advice));
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
 }
