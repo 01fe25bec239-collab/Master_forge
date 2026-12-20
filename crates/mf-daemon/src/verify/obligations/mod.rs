@@ -1,8 +1,10 @@
 //! Generate every local check before applying policy.
 mod air;
 mod receipt;
+mod schedule;
 mod state;
 pub use receipt::{Binding, Evidence, Receipt, Scope};
+pub use schedule::{Attempt, Schedule, verify};
 pub use state::{Assessment, Condition, Reason, State, conjunction};
 mod keys;
 pub use air::from_air;
@@ -112,6 +114,7 @@ impl Obligation {
 #[derive(Debug)]
 pub struct ObligationGraph {
     checks: BTreeMap<String, Obligation>,
+    order: Vec<String>,
     keys: BTreeMap<String, ObjectId>,
     subjects: BTreeMap<String, ObjectId>,
     scope: Scope,
@@ -137,6 +140,7 @@ impl ObligationGraph {
         id: String,
         o: Obligation,
     ) -> Result<String, &'static str> {
+        self.order.push(id.clone());
         self.subjects.insert(id.clone(), subject);
         self.keys
             .insert(id.clone(), keys::claim(subject, &id, &o, &self.keys));
@@ -297,6 +301,7 @@ pub fn obligations(
 ) -> Result<ObligationGraph, &'static str> {
     let mut g = ObligationGraph {
         checks: BTreeMap::new(),
+        order: vec![],
         keys: BTreeMap::new(),
         subjects: BTreeMap::new(),
         scope: Scope::default(),

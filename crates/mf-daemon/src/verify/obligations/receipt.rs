@@ -109,6 +109,12 @@ impl ObligationGraph {
         next.scope = scope;
         for (id, o) in &self.checks {
             if self.binding(id) == next.binding(id) {
+                if let State::Inconclusive(reason) = o.state {
+                    next.checks
+                        .get_mut(id)
+                        .expect("exact match")
+                        .interrupted(reason);
+                }
                 for r in o.receipts() {
                     next.record(id, r.clone())?;
                 }
@@ -154,6 +160,9 @@ impl Receipt {
             evidence,
             test_only: true,
         }
+    }
+    pub fn binding(&self) -> Binding {
+        self.binding
     }
     pub fn state(&self) -> &State {
         &self.state

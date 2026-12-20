@@ -320,3 +320,50 @@ fn failed_flow_is_only_inconclusive() {
     assert_eq!(g.status("r.out/whole_causality"), Some(&State::Unverified));
     assert_eq!(g.status("absent"), None);
 }
+
+#[test]
+fn budget_preserves_results_and_stops_dispatch() {
+    let mut g = generate(&width5(4)).unwrap();
+    let done = Receipt::test(&g, "x/shape", State::Proven, Evidence::Replay);
+    let mut calls = vec![];
+    let report = verify(&mut g, |id, _, _| {
+        calls.push(id.to_owned());
+        match id {
+            "x/shape" => Attempt::Finished(Box::new(done.clone())),
+            "x.out/causality" => Attempt::EngineError,
+            "y/shape" => Attempt::Interrupted,
+            _ => panic!("dispatched after exhaustion"),
+        }
+    });
+    assert_eq!(calls.len(), 3);
+    assert_eq!(g.status("x/shape"), Some(&State::Proven));
+    assert_eq!(
+        g.status("x.out/causality"),
+        Some(&State::Inconclusive(Reason::EngineError))
+    );
+    assert_eq!(
+        g.status("y/shape"),
+        Some(&State::Inconclusive(Reason::Budget))
+    );
+    assert_eq!(g.status("z/shape"), Some(&State::Unverified));
+    assert_eq!(report["z/shape"], Schedule::NotStartedBudget);
+    let next = reverify(&g, &width5(4)).unwrap();
+    assert_eq!(next.status("y/shape"), g.status("y/shape"));
+    verify(&mut g, |_, _, _| Attempt::Exhausted);
+    assert_eq!(g.status("x/shape"), Some(&State::Proven));
+    assert_eq!(
+        g.status("y/shape"),
+        Some(&State::Inconclusive(Reason::Budget))
+    );
+}
+#[test]
+fn no_engine_is_not_an_attempt() {
+    let mut g = generate(&width5(4)).unwrap();
+    let report = verify(&mut g, |_, _, _| Attempt::Unavailable);
+    assert!(report.values().all(|s| *s == Schedule::NoRoute));
+    assert!(
+        g.checks
+            .keys()
+            .all(|id| g.status(id) == Some(&State::Unverified))
+    );
+}
