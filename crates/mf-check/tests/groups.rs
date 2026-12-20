@@ -2269,3 +2269,128 @@ fn ordered_topk_identifies_the_first_changed_rank() {
     assert_eq!(g[0].view().reason(), "Discrete");
     assert_position(g[0].view(), Some(4));
 }
+
+#[test]
+fn discrete_policy_refuses_reserved_scope_at_construction() {
+    for kind in ["tokens", "argmax", "topk"] {
+        for scopes in [vec!["none"], vec!["none", "exact"], vec!["exact", "none"]] {
+            let mut d = discrete(kind, "exact");
+            d.accepted_scopes = scopes.into_iter().map(String::from).collect();
+            assert!(Policy::new("d", 1, vec![Output::Discrete(d)]).is_err());
+        }
+    }
+}
+
+#[test]
+fn mask_witness_uses_exact_bytes() {
+    for i in 0..8 {
+        for byte in [2, 255] {
+            let mut mask = [1; 8];
+            mask[i] = byte;
+            let g = cube_group(
+                cube_observation(cube([1.; 8]), None),
+                cube_observation(cube([1.; 8]), Some(mask)),
+                false,
+            );
+            for r in g.iter() {
+                assert_eq!(r.view().reason(), "Structural(MaskMismatch)");
+                assert_position(r.view(), Some(i));
+            }
+        }
+    }
+}
+
+#[test]
+fn token_positions_keep_every_native_byte() {
+    for (dtype, width) in [
+        ("int8", 1),
+        ("uint8", 1),
+        ("int16", 2),
+        ("uint16", 2),
+        ("int32", 4),
+        ("uint32", 4),
+        ("int64", 8),
+        ("uint64", 8),
+    ] {
+        let mut d = discrete("tokens", "exact");
+        let dims = [2, 2];
+        d.declaration = frame(
+            b'm',
+            &[
+                field("dtype", frame(b's', dtype.as_bytes())),
+                field("shape", wire_shape(&dims)),
+            ]
+            .concat(),
+        );
+        let p = Policy::new("wide", 1, vec![Output::Discrete(d)]).unwrap();
+        let observation = |bytes: &[u8]| Observation {
+            run: run(),
+            output: "a".into(),
+            data: Data::Document(wire_tensor(dtype, &dims, bytes)),
+        };
+        let reference = vec![0; 4 * width];
+        for i in 0..4 {
+            let mut candidate = reference.clone();
+            candidate[(i + 1) * width - 1] = 1;
+            let g = check(
+                &[observation(&reference)],
+                &[observation(&candidate)],
+                &p,
+                &work(),
+                &ctx(),
+            )
+            .unwrap();
+            assert_eq!(g[0].view().reason(), "exact");
+            assert_position(g[0].view(), Some(i));
+        }
+    }
+}
+
+#[test]
+fn topk_domain_precedes_other_defects_within_a_row() {
+    for (row, index) in [
+        ([3, 1, 5], 2),
+        ([3, 3, 5], 2),
+        ([3, 9, 5], 1),
+        ([9, 3, 9], 0),
+    ] {
+        let g = ids_group(
+            "topk",
+            &[2, 3],
+            &[0, 1, 2, 0, 1, 2],
+            &[0, 1, 2, row[0], row[1], row[2]],
+            vec![
+                field("k", frame(b'i', &[3])),
+                field(
+                    "ref_logits",
+                    wire_tensor("uint8", &[2, 5], &[9, 7, 5, 3, 1].repeat(2)),
+                ),
+                field("allow", frame(b'i', &[0])),
+            ],
+        );
+        assert_eq!(g[0].view().reason(), "Structural(IndexDomain)");
+        assert_position(g[0].view(), Some(3 + index));
+    }
+}
+
+#[test]
+fn invalid_discrete_layout_marks_the_whole_output() {
+    let p = Policy::new(
+        "tokens",
+        1,
+        vec![Output::Discrete(discrete("tokens", "exact"))],
+    )
+    .unwrap();
+    for malformed in [
+        vec![],
+        vec![0xff],
+        wire_tensor("uint8", &[1], &[1]),
+        wire_tensor("int64", &[2], &[0; 16]),
+    ] {
+        let mut y = token(1);
+        y.data = Data::Document(malformed);
+        let g = check(&[token(1)], &[y], &p, &work(), &ctx()).unwrap();
+        assert_eq!(g[0].view().reason(), "Structural(DTypeShapeMismatch)");
+        assert_position(g[0].view(), None);
+    }
+}
