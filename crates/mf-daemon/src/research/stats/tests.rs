@@ -477,3 +477,22 @@ fn impossible_superiority_fails_without_rounding() {
         Decision::Fail
     );
 }
+
+#[test]
+fn mean_rounds_up_for_division_remainder() {
+    let upper = 0x0020_0000_0000_0001;
+    let rows = [
+        (val(f64::from_bits(upper)), 2),
+        (val(f64::from_bits(upper - 1)), 1),
+    ];
+    assert_eq!(pooled_mean(&rows).unwrap().0.amount.to_bits(), upper);
+}
+
+#[test]
+fn mean_rounds_up_for_discarded_bits() {
+    let rows = [1., 1. + 2f64.powi(-51), f64::from_bits(4), 2.].map(|x| (val(x), 1));
+    assert_eq!(
+        pooled_mean(&rows).unwrap().0.amount.to_bits(),
+        0x3ff0_0000_0000_0001
+    );
+}
