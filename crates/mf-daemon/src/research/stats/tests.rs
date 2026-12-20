@@ -449,3 +449,31 @@ fn empty_sequential_chunk() {
     assert!(matches!(state.advance(&[]), Decision::Stop(_)));
     assert!(state.evidence().is_none());
 }
+
+#[test]
+fn impossible_superiority_fails_without_rounding() {
+    let blocks = records(&[-1., 0.]);
+    let mut plan = registration(2);
+    plan.alpha = 1f64.next_down();
+    for direction in [Direction::Gain, Direction::Harm] {
+        plan.direction = direction;
+        for d in [1., 2.] {
+            plan.margin = if direction == Direction::Gain { d } else { -d };
+            let mut state = Sequential::new(&plan, &blocks).unwrap();
+            assert_eq!(state.advance(&blocks), Decision::Fail);
+            assert_eq!(state.evidence(), Some(p(1, 1)));
+            let mut prefix = Sequential::new(&plan, &blocks).unwrap();
+            assert_eq!(prefix.advance(&blocks[..1]), Decision::Fail);
+        }
+    }
+    plan.direction = Direction::Gain;
+    plan.margin = -1.;
+    let mut state = Sequential::new(&plan, &blocks).unwrap();
+    assert_eq!(state.advance(&blocks[..1]), Decision::Continue);
+    assert_eq!(state.advance(&blocks[1..]), Decision::Pass);
+    let flat = records(&[-1., -1.]);
+    assert_eq!(
+        sequential_test(&flat, &Sequential::new(&plan, &flat).unwrap()),
+        Decision::Fail
+    );
+}

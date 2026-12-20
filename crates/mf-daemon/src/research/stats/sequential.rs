@@ -34,7 +34,8 @@ pub struct Plan {
 pub enum Decision {
     Continue,
     Pass,
-    /// The plan ended without rejection. This implies neither harm nor equality.
+    /// The plan ended without rejection or superiority is impossible under
+    /// the registered bounds. Neither result implies harm or equality.
     Fail,
     Stop(&'static str),
 }
@@ -143,7 +144,7 @@ impl Wealth {
     fn decide(&self, alpha: f64, finished: bool) -> Decision {
         if self.p_upper() <= alpha {
             Decision::Pass
-        } else if (1. / self.peak_high).next_down() <= alpha {
+        } else if self.peak_high > 1. && (1. / self.peak_high).next_down() <= alpha {
             Decision::Stop("Unresolved numerical boundary. Withhold the decision.")
         } else if finished {
             Decision::Fail
@@ -228,9 +229,14 @@ impl<'a> Sequential<'a> {
             };
             self.wealth.observe(x, d, a, b)?;
             self.seen += 1;
-            decision = self
-                .wealth
-                .decide(plan.alpha, self.seen == plan.order.len());
+            // No legal continuation can exceed the upper bound. This
+            // exact exclusion needs no reciprocal or threshold rounding.
+            decision = if d >= b {
+                Decision::Fail
+            } else {
+                self.wealth
+                    .decide(plan.alpha, self.seen == plan.order.len())
+            };
             if let Decision::Stop(reason) = decision {
                 return Err(reason);
             }
