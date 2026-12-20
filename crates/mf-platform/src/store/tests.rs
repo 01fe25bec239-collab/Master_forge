@@ -257,6 +257,7 @@ fn change(object: VerifiedObject, n: u128) -> Change<'static> {
         body: object,
         dependencies: &[],
         air: None,
+        discovery: None,
     }
 }
 fn seeded(root: &Fixture) -> Store {
@@ -525,8 +526,12 @@ fn reject_domain_on_read() {
 
 fn downgrade_fixture(root: &Fixture) {
     let db = rusqlite::Connection::open(root.0.join("catalog.sqlite")).unwrap();
-    db.execute_batch("DROP INDEX receipt_event; PRAGMA user_version=1;")
-        .unwrap();
+    db.execute_batch(
+        "DROP TABLE execution_index;
+        DROP INDEX by_digest; DROP INDEX descend; DROP INDEX runs_by_arch;
+        DROP INDEX tagged; DROP INDEX ranges; DROP INDEX receipt_event; PRAGMA user_version=1;",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -613,4 +618,76 @@ fn migration_validation_rolls_back_invalid_references() {
         .unwrap(),
         0
     );
+}
+
+#[test]
+fn bounded_discovery_and_lineage() {
+    let root = Fixture::new();
+    let mut store = seeded(&root);
+    let body = put(&mut store);
+    let identity = AirIdentity {
+        ordered_root: SemDigest::from_bytes([9; 32]),
+    };
+    let keys = Discovery {
+        execution: [7; 32],
+        subject: [8; 32],
+        workload: [9; 32],
+    };
+    let mut head = Head::EMPTY;
+    for i in 1..=3 {
+        let mut request = change(body, i);
+        request.air = Some(identity);
+        request.discovery = Some(keys);
+        head = store.commit(PROJECT, Some(head), request).unwrap();
+    }
+    let view = store.snapshot().unwrap();
+    let one = RevisionId::from_raw(1);
+    let two = RevisionId::from_raw(2);
+    let three = RevisionId::from_raw(3);
+    assert_eq!(view.revision(PROJECT, one).unwrap(), (body, Some(identity)));
+    assert_eq!(view.children(PROJECT, one, None, 1).unwrap(), vec![two]);
+    assert!(view.children(PROJECT, one, None, 0).is_err());
+    for filter in [
+        Filter::Execution(keys.execution),
+        Filter::Subject(keys.subject),
+        Filter::Workload(keys.workload),
+    ] {
+        assert_eq!(
+            view.discover(PROJECT, filter, None, 2).unwrap(),
+            vec![one, two]
+        );
+        assert_eq!(
+            view.discover(PROJECT, filter, Some(two), 2).unwrap(),
+            vec![three]
+        );
+        assert!(view.discover(PROJECT, filter, None, 0).is_err());
+    }
+    assert!(
+        view.discover(PROJECT, Filter::Subject([0; 32]), None, 1)
+            .unwrap()
+            .is_empty()
+    );
+    let mut req = change(body, 4);
+    req.air = Some(AirIdentity {
+        ordered_root: SemDigest::from_bytes([1; 32]),
+    });
+    assert!(store.commit(PROJECT, Some(head), req).is_err());
+    assert_eq!(store.snapshot().unwrap().head(PROJECT).unwrap(), head);
+    assert_eq!(store.gc(3).unwrap(), 0);
+    for (query, index) in [
+        (
+            "SELECT child FROM edge WHERE project=1 AND parent=1 ORDER BY child LIMIT 1",
+            "descend",
+        ),
+        (
+            "SELECT revision FROM execution_index WHERE project=1 AND subject=x'00' ORDER BY revision LIMIT 2",
+            "by_subject",
+        ),
+    ] {
+        let plan: String = store
+            .db
+            .query_row(&format!("EXPLAIN QUERY PLAN {query}"), [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains(index), "{plan}");
+    }
 }

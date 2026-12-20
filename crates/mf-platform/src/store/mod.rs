@@ -2,6 +2,8 @@
 mod catalog;
 mod commit;
 mod files;
+mod queries;
+pub use queries::{Discovery, Filter};
 mod handles;
 mod migration;
 mod segment;

@@ -24,7 +24,7 @@ impl Head {
 }
 
 /// Validated by the AIR caller. Object identity and semantic identity are distinct.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AirIdentity {
     pub ordered_root: SemDigest,
 }
@@ -35,9 +35,10 @@ pub struct Change<'a> {
     pub body: VerifiedObject,
     pub dependencies: &'a [VerifiedObject],
     pub air: Option<AirIdentity>,
+    pub discovery: Option<Discovery>,
 }
 
-fn project(db: &Connection, domain: i64, id: ProjectId) -> Result<i64> {
+pub(super) fn project(db: &Connection, domain: i64, id: ProjectId) -> Result<i64> {
     project_key(db, domain, id)?
         .ok_or_else(|| error(20, "Project unavailable. Open a project in this domain."))
 }
@@ -138,6 +139,13 @@ impl Store {
             self.files.verified(object)?;
             payload.extend(object.id().as_bytes());
         }
+        if let Some(keys) = change.discovery {
+            // The extra discriminator distinguishes this suffix from three more object IDs.
+            payload.push(1);
+            payload.extend(keys.execution);
+            payload.extend(keys.subject);
+            payload.extend(keys.workload);
+        }
         let envelope = blake3::hash(&payload);
         self.reap();
         cut("before begin");
@@ -211,6 +219,14 @@ impl Store {
                 body.as_bytes()
             ],
         )?;
+        if let Some(keys) = change.discovery {
+            write(
+                &tx,
+                "execution_index",
+                "INSERT INTO execution_index VALUES(?,?,?,?,?)",
+                params![key, next, keys.execution, keys.subject, keys.workload],
+            )?;
+        }
         for (i, dep) in change.dependencies.iter().enumerate() {
             write(
                 &tx,

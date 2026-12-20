@@ -7,6 +7,7 @@ use std::path::Path;
 pub(super) const STEPS: &[&str] = &[
     include_str!("schema.sql"),
     "CREATE UNIQUE INDEX receipt_event ON receipt(project,seq);",
+    include_str!("indexes.sql"),
 ];
 
 fn definitions(script: &str) -> impl Iterator<Item = String> {
