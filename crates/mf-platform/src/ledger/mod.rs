@@ -562,3 +562,90 @@ impl Ledger {
             .collect()
     }
 }
+mod storage;
+
+impl Ledger {
+    pub(crate) fn fence(&mut self, n: u64, k: Key) {
+        if let Some(node) = self.nodes.get_mut(&n) {
+            match node.state.ops.get(&k) {
+                Some(Admitted) => node.status(k, CancelRequested),
+                Some(Waits) => node.status(k, Refused),
+                _ => (),
+            }
+        }
+    }
+    pub(crate) fn dispute(&mut self, n: u64, k: Key) {
+        if let Some(op) = self
+            .nodes
+            .get_mut(&n)
+            .and_then(|node| node.records.get_mut(&k))
+        {
+            op.dispute = true;
+        }
+        self.refresh()
+    }
+    pub(crate) fn remaining(&self, n: u64, k: Key, m: Meter) -> u64 {
+        let op = &self.nodes[&n].records[&k];
+        if op.close.is_some() && !op.dispute {
+            return 0;
+        }
+        op.posts
+            .values()
+            .fold(op.request.upper.get(&m).copied().unwrap_or(0), |v, p| {
+                v.saturating_sub(p.delta.get(&m).copied().unwrap_or(0))
+            })
+    }
+    pub(crate) fn bill(&mut self, n: u64, k: Key, total: Amounts) -> Answer {
+        let op = &self.nodes[&n].records[&k];
+        if op.dispute
+            || op.close.is_some()
+            || op
+                .request
+                .upper
+                .iter()
+                .any(|(&m, &x)| m != Meter::Fuel && x != 0 && !total.contains_key(&m))
+        {
+            return Held;
+        }
+        let mut delta = total;
+        for p in op.posts.values() {
+            for (&m, &amount) in &p.delta {
+                if amount == 0 {
+                    continue;
+                }
+                let Some(left) = delta.get_mut(&m) else {
+                    return Held;
+                };
+                let Some(value) = left.checked_sub(amount) else {
+                    return Held;
+                };
+                *left = value;
+            }
+        }
+        let seq = op.posts.len() as u64 + 1;
+        let Some(measurement) = (0..=op.posts.len() as u64).find(|v| !op.posts.contains_key(v))
+        else {
+            return Held;
+        };
+        if op
+            .posts
+            .values()
+            .any(|p| p.sequence >= seq || p.final_packet)
+        {
+            return Held;
+        }
+        let posting = Posting {
+            measurement,
+            delta,
+            sequence: seq,
+            unit_version: 1,
+            scale: 1,
+            final_packet: true,
+            reconciled: false,
+        };
+        if self.settle(n, k, posting) != Posted {
+            return Held;
+        }
+        self.release(n, k, seq)
+    }
+}

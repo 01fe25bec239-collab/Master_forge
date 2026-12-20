@@ -271,3 +271,121 @@ fn invalidation_preserves_running_pin() {
     assert!(!b.campaign(c, 11).unwrap().valid());
     assert_eq!(b.pin_campaign(c, 11, 1, head), Err(Error::Conflict));
 }
+
+use mf_platform::ledger::{Amounts, Answer, Key, Request};
+use mf_wire::{
+    Codec, Message,
+    record::{Certainty, Fact, FactKind, Meter},
+};
+fn key() -> Key {
+    Key {
+        lease: 4,
+        operation: 7,
+        generation: 3,
+        attempt: 41,
+    }
+}
+fn budget(n: u64) -> Amounts {
+    [
+        (Meter::Money, n),
+        (Meter::WallNanoseconds, 3_000_000_000),
+        (Meter::Fuel, 5),
+    ]
+    .into()
+}
+fn running() -> (Dir, Broker) {
+    let (d, mut b) = setup();
+    b.fund(call(), budget(10)).unwrap();
+    let req = Request {
+        key: key(),
+        upper: budget(8),
+        deadline: 80,
+        covered_by: None,
+    };
+    let hold = Occupancy {
+        cpu: 1,
+        plain: 200,
+        shared: 80,
+    };
+    assert_eq!(
+        b.reserve(call(), 0, req.clone(), hold),
+        Ok(Answer::Admitted)
+    );
+    assert_eq!(b.reserve(call(), 0, req, hold), Ok(Answer::Replay));
+    (d, b)
+}
+// JOIN: recorded supervisor reports, synthetic callers.
+fn fact(bytes: &[u8]) -> Fact {
+    let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL).unwrap();
+    let Message::Fact(f) = codec.receive(&mut &bytes[..]).unwrap().unwrap().body else {
+        panic!()
+    };
+    f
+}
+const GONE: &[u8] = include_bytes!("../../../schemas/recorded/tree-gone.bin");
+const QUIET: &[u8] = include_bytes!("../../../schemas/recorded/device-quiet.bin");
+const BILL: &[u8] = include_bytes!("../../../schemas/recorded/bill-final.bin");
+const UNKNOWN: &[u8] = include_bytes!("../../../schemas/recorded/tree-not-confirmed.bin");
+#[test]
+fn late_bill() {
+    let (d, mut b) = running();
+    let c = call();
+    let stop = Fact {
+        kind: Some(FactKind::StopAsked as i32),
+        ..fact(GONE)
+    };
+    b.ack_quiesced(c, stop).unwrap();
+    let late = Call { now: 99, ..c };
+    let held = b.resolve(late, key()).unwrap();
+    assert_eq!(
+        (held.occupancy.plain, held.occupancy.shared, held.money),
+        (200, 80, 8)
+    );
+    let idle = b.ack_quiesced(late, fact(GONE)).unwrap();
+    assert_eq!(
+        (
+            idle.occupancy.cpu,
+            idle.occupancy.plain,
+            idle.occupancy.shared,
+            idle.money
+        ),
+        (0, 0, 80, 8)
+    );
+    drop(b);
+    let mut b = d.open();
+    let quiet = b.ack_quiesced(late, fact(QUIET)).unwrap();
+    assert_eq!((quiet.occupancy.shared, quiet.money), (0, 8));
+    let done = b.ack_quiesced(late, fact(BILL)).unwrap();
+    assert_eq!(done.money, 0);
+    assert_eq!(b.ack_quiesced(late, fact(BILL)), Ok(done));
+    assert_eq!(
+        b.budget_state(late, 0).unwrap().meters[&Meter::Money].spent,
+        2
+    );
+}
+#[test]
+fn uncertain_and_changed_bills() {
+    for first in [
+        fact(UNKNOWN),
+        Fact {
+            certainty: Some(Certainty::Unknown as i32),
+            ..fact(GONE)
+        },
+    ] {
+        let (_d, mut b) = running();
+        assert!(b.ack_quiesced(call(), first).unwrap().quarantined);
+        let held = b.ack_quiesced(call(), fact(GONE)).unwrap();
+        assert_eq!((held.occupancy.plain, held.money), (200, 8));
+    }
+    let (_d, mut b) = running();
+    let mut bill = fact(BILL);
+    let done = b.ack_quiesced(call(), bill.clone()).unwrap();
+    assert_eq!(done.occupancy.shared, 80);
+    bill.used
+        .iter_mut()
+        .find(|v| v.meter() == Meter::Money)
+        .unwrap()
+        .amount = Some(3);
+    assert!(b.ack_quiesced(call(), bill).unwrap().quarantined);
+    assert!(b.budget_state(call(), 0).unwrap().frozen);
+}

@@ -38,3 +38,28 @@ CREATE TABLE campaign (
 CREATE TABLE campaign_work (
  work INTEGER PRIMARY KEY, campaign BLOB NOT NULL REFERENCES campaign
 ) STRICT;
+CREATE TABLE ledger_node (
+ node INTEGER PRIMARY KEY, ordinal INTEGER UNIQUE NOT NULL, parent INTEGER, phase TEXT NOT NULL, stopped INTEGER NOT NULL, clock INTEGER NOT NULL
+) STRICT;
+CREATE TABLE ledger_op (
+ node INTEGER, lease INTEGER, generation INTEGER, operation INTEGER, attempt INTEGER,
+ deadline INTEGER NOT NULL, covered INTEGER, status TEXT NOT NULL, waiting INTEGER, disputed INTEGER NOT NULL, watermark INTEGER,
+ PRIMARY KEY(node,lease,generation,operation,attempt)
+) STRICT;
+CREATE TABLE ledger_post (
+ op INTEGER, measurement INTEGER, sequence INTEGER NOT NULL, final INTEGER NOT NULL, reconciled INTEGER NOT NULL,
+ PRIMARY KEY(op,measurement)
+) STRICT;
+CREATE TABLE ledger_amount (
+ kind TEXT, owner INTEGER, meter INTEGER, ticks INTEGER NOT NULL,
+ PRIMARY KEY(kind,owner,meter)
+) STRICT;
+CREATE TABLE assignment (
+ attempt INTEGER, epoch INTEGER, node INTEGER NOT NULL, lease INTEGER NOT NULL, operation INTEGER NOT NULL, grant_id BLOB NOT NULL,
+ cpu INTEGER NOT NULL, plain INTEGER NOT NULL, shared INTEGER NOT NULL,
+ quarantined INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(attempt,epoch), UNIQUE(lease,operation,attempt)
+) STRICT;
+CREATE TABLE supervisor_fact (
+ attempt INTEGER, epoch INTEGER, kind INTEGER, seq INTEGER, body BLOB NOT NULL,
+ PRIMARY KEY(attempt,epoch,kind,seq)
+) STRICT;

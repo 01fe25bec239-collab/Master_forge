@@ -1,0 +1,246 @@
+use super::*;
+use crate::ledger::{Amounts, Answer, Key, Ledger, Posting, Request, State};
+use mf_wire::{
+    Codec, Frame, Message,
+    record::{Certainty, Fact, FactKind, Meter},
+};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Occupancy {
+    pub cpu: u64,
+    pub plain: u64,
+    pub shared: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Holds {
+    pub occupancy: Occupancy,
+    pub money: u64,
+    pub quarantined: bool,
+    pub stopped: bool,
+    pub billed: bool,
+}
+fn assignment(
+    db: &Connection,
+    attempt: u32,
+    epoch: u64,
+) -> Result<(u64, Key, Occupancy, bool, u128)> {
+    db.query_row("SELECT node,lease,operation,cpu,plain,shared,quarantined,grant_id FROM assignment WHERE attempt=? AND epoch=?",params![attempt,epoch as i64],|r|{
+ let value=|i|r.get::<_,i64>(i).map(|v|v as u64);
+ Ok((value(0)?,Key{lease:value(1)?,generation:epoch,operation:value(2)?,attempt},Occupancy{cpu:value(3)?,plain:value(4)?,shared:value(5)?},r.get(6)?,u128::from_le_bytes(r.get(7)?)))
+ }).optional()?.ok_or(Error::NotFound)
+}
+pub(super) fn live_ledger(db: &Connection, now: u64) -> Result<Ledger> {
+    let mut ledger = Ledger::load(db)?;
+    let mut stmt=db.prepare("SELECT node,lease,epoch,operation,attempt FROM assignment a JOIN permission p ON p.id=a.grant_id WHERE p.revoked OR p.expiry<=? OR p.revision!=(SELECT policy FROM writer_scope)")?;
+    let mut rows = stmt.query([now.to_be_bytes()])?;
+    while let Some(r) = rows.next()? {
+        ledger.fence(
+            r.get::<_, i64>(0)? as u64,
+            Key {
+                lease: r.get::<_, i64>(1)? as u64,
+                generation: r.get::<_, i64>(2)? as u64,
+                operation: r.get::<_, i64>(3)? as u64,
+                attempt: r.get(4)?,
+            },
+        );
+    }
+    ledger.advance(now);
+    Ok(ledger)
+}
+pub(super) fn has(db: &Connection, k: Key, kind: FactKind) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_fact WHERE attempt=? AND epoch=? AND kind=?)",
+        params![k.attempt, k.generation as i64, kind as i32],
+        |r| r.get(0),
+    )?)
+}
+pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
+    let (n, found, mut occupancy, quarantined, _) = assignment(db, k.attempt, k.generation)?;
+    if found != k {
+        return Err(Error::NotFound);
+    }
+    let status = l
+        .state(n)
+        .and_then(|s| s.ops.get(&k))
+        .ok_or(Error::NotFound)?;
+    if !matches!(
+        status,
+        Answer::Admitted | Answer::Released | Answer::CancelRequested
+    ) {
+        return Err(Error::Conflict);
+    }
+    let stopped = has(db, k, FactKind::StopAsked)? || *status == Answer::CancelRequested;
+    if !quarantined {
+        if has(db, k, FactKind::TreeGone)? {
+            occupancy.cpu = 0;
+            occupancy.plain = 0;
+        }
+        if has(db, k, FactKind::DeviceQuiet)? {
+            occupancy.shared = 0;
+        }
+    }
+    Ok(Holds {
+        occupancy,
+        money: l.remaining(n, k, Meter::Money),
+        quarantined,
+        stopped,
+        billed: !quarantined && *status == Answer::Released,
+    })
+}
+impl Broker {
+    pub fn fund(&mut self, c: Call, limit: Amounts) -> Result<()> {
+        self.write(c, Right::Execute, b"fund", |db| {
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM ledger_node)", [], |r| {
+                r.get::<_, bool>(0)
+            })? || !limit.contains_key(&Meter::Fuel)
+            {
+                return Err(Error::Conflict);
+            }
+            Ledger::new(0, limit).map_err(|_| Error::Conflict)?.save(db)
+        })
+    }
+    pub fn delegate(&mut self, c: Call, parent: u64, n: u64, limit: Amounts) -> Result<Answer> {
+        self.write(c, Right::Execute, b"delegate", |db| {
+            let mut l = live_ledger(db, c.now)?;
+            let answer = l.open(parent, n, limit);
+            l.save(db)?;
+            Ok(answer)
+        })
+    }
+    pub fn reserve(
+        &mut self,
+        c: Call,
+        node: u64,
+        request: Request,
+        hold: Occupancy,
+    ) -> Result<Answer> {
+        let k = request.key;
+        self.write(c,Right::Execute,b"reserve",|db|{
+ let mut l=live_ledger(db,c.now)?;
+ let fresh=db.execute("INSERT OR IGNORE INTO assignment(attempt,epoch,node,lease,operation,grant_id,cpu,plain,shared) VALUES(?,?,?,?,?,?,?,?,?)",params![k.attempt,k.generation as i64,node as i64,k.lease as i64,k.operation as i64,c.grant.to_le_bytes(),hold.cpu as i64,hold.plain as i64,hold.shared as i64])?==1;
+ let(n,found,prior,_,owner)=assignment(db,k.attempt,k.generation)?;
+ if owner!=c.grant{return Err(Error::NotFound)}
+ if (node,k,hold)!=(n,found,prior){return Ok(Answer::OpConflict)}
+ let answer=l.admit_op(node,request);
+ if !l.state(node).is_some_and(|s|s.ops.contains_key(&k)){return Err(Error::Conflict)}
+ l.save(db)?;
+ Ok(if !fresh&&answer==Answer::Admitted{Answer::Replay}else{answer})
+ })
+    }
+    pub fn settle(&mut self, c: Call, k: Key, p: Posting) -> Result<Answer> {
+        self.write(c, Right::Execute, b"settle", |db| {
+            let mut l = live_ledger(db, c.now)?;
+            let (n, found, _, _, _) = assignment(db, k.attempt, k.generation)?;
+            if found != k {
+                return Err(Error::NotFound);
+            }
+            let answer = l.settle(n, k, p);
+            l.save(db)?;
+            Ok(answer)
+        })
+    }
+    pub fn budget_state(&mut self, c: Call, n: u64) -> Result<State> {
+        self.write(c, Right::Read, b"budget", |db| {
+            let l = live_ledger(db, c.now)?;
+            l.save(db)?;
+            l.state(n).cloned().ok_or(Error::NotFound)
+        })
+    }
+    pub fn close_budget(&mut self, c: Call, n: u64, verified: bool) -> Result<Answer> {
+        self.write(c, Right::Execute, b"close", |db| {
+            let mut l = live_ledger(db, c.now)?;
+            let result = if verified {
+                l.close(n)
+            } else {
+                l.mark_uncertain(n)
+            };
+            l.save(db)?;
+            Ok(result)
+        })
+    }
+    pub fn resolve(&self, c: Call, k: Key) -> Result<Holds> {
+        self.ready()?;
+        let db = &self.store.db;
+        self.logged(
+            c,
+            "holds",
+            check(db, c, Right::Read).and_then(|_| holds(db, &Ledger::load(db)?, k)),
+        )
+    }
+    /// JOIN: the trusted supervisor supplies a validated report, never a release command.
+    pub fn ack_quiesced(&mut self, c: Call, f: Fact) -> Result<Holds> {
+        let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL)
+            .map_err(|_| Error::Unavailable)?;
+        let body = codec
+            .encode(Frame {
+                request: RequestId::from_raw(0),
+                body: Message::Fact(f.clone()),
+            })
+            .map_err(|_| Error::Conflict)?;
+        let attempt = u32::try_from(f.attempt()).map_err(|_| Error::NotFound)?;
+        let right = if f.kind() == FactKind::StopAsked {
+            Right::Cancel
+        } else {
+            Right::Execute
+        };
+        self.write(c, right, &body, |db| {
+            let mut ledger = live_ledger(db, c.now)?;
+            let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
+            let _ = holds(db, &ledger, k)?;
+            let mut prior = db.prepare(
+                "SELECT body FROM supervisor_fact WHERE attempt=? AND epoch=? AND kind=?",
+            )?;
+            let mut conflict = quarantined || f.certainty() != Certainty::Confirmed;
+            let mut duplicate = false;
+            for row in prior
+                .query_map(params![attempt, f.epoch() as i64, f.kind() as i32], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })?
+            {
+                let old = row?;
+                if old == body {
+                    duplicate = true;
+                    continue;
+                }
+                let Message::Fact(v) = codec.decode(&old).map_err(|_| Error::RecoveryOnly)?.body
+                else {
+                    return Err(Error::RecoveryOnly);
+                };
+                conflict |= v.sequence() == f.sequence()
+                    || v.certainty() != f.certainty()
+                    || v.object != f.object
+                    || charges(&v) != charges(&f);
+                duplicate = true;
+            }
+            if !duplicate {
+                db.execute(
+                    "INSERT INTO supervisor_fact VALUES(?,?,?,?,?)",
+                    params![
+                        attempt,
+                        f.epoch() as i64,
+                        f.kind() as i32,
+                        f.sequence() as i64,
+                        body
+                    ],
+                )?;
+                if f.kind() == FactKind::StopAsked {
+                    ledger.fence(n, k)
+                }
+                if !conflict && f.kind() == FactKind::BillFinal {
+                    conflict = ledger.bill(n, k, charges(&f)) != Answer::Released;
+                }
+            }
+            if conflict {
+                db.execute(
+                    "UPDATE assignment SET quarantined=1 WHERE attempt=? AND epoch=?",
+                    params![attempt, f.epoch() as i64],
+                )?;
+                ledger.dispute(n, k);
+            }
+            ledger.save(db)?;
+            holds(db, &ledger, k)
+        })
+    }
+}
+fn charges(f: &Fact) -> Amounts {
+    f.used.iter().map(|x| (x.meter(), x.amount())).collect()
+}
