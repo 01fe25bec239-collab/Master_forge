@@ -6,12 +6,9 @@ use mf_wire::{
     Codec, Frame, Message,
     record::{Assignment, Grant, Lease, Right, Setting},
 };
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::{self, Result},
-    path::Path,
-};
+use std::io::{self, Result};
+#[cfg(target_os = "macos")]
+use std::{collections::BTreeMap, fs::File, path::Path};
 
 /// JOIN: the writer supplies a current lookup for this dispatch, never a
 /// worker-supplied grant. Settings are exact public pairs approved for the pin.
@@ -75,6 +72,7 @@ impl Permit {
     }
     /// Copy into a fresh private directory before spawning. The broker keeps
     /// its backing pin through the copy. Failed directories must be discarded.
+    #[cfg(target_os = "macos")]
     pub(crate) fn stage(&self, a: &Assignment, inputs: Vec<Input>, dir: &Path) -> Result<()> {
         let mut files = BTreeMap::new();
         let denied = io::ErrorKind::PermissionDenied;
@@ -161,6 +159,11 @@ mod tests {
         assert!(permit.validate(&a, 0).is_ok());
         assert!(permit.validate(&a, 130000).is_err());
         assert!(permit.stage(&a, vec![], &dir).is_err());
+        assert!(permit.stage(&a, vec![handle(), handle()], &dir).is_err());
+        std::fs::write(&path, b"xyz").unwrap();
+        assert!(permit.stage(&a, vec![handle()], &dir).is_err());
+        std::fs::remove_file(dir.join(id.to_hex())).unwrap();
+        std::fs::write(&path, b"abc").unwrap();
         permit.stage(&a, vec![handle()], &dir).unwrap();
         assert_eq!(std::fs::read(dir.join(id.to_hex())).unwrap(), b"abc");
         std::fs::remove_dir_all(dir).unwrap();
