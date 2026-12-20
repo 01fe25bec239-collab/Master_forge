@@ -65,7 +65,7 @@ pub enum Reason {
     RungLimit,
     /// Retry when the lease has capacity.
     Budget,
-    /// Retry when the family reaches the front of the protected queue.
+    /// Protected pilot deferred. Retry in queue order when capacity returns.
     FamilyQueue,
 }
 impl Reason {
@@ -295,8 +295,13 @@ fn select_with_limit(
             served.push(family);
             slots -= 1;
         } else {
-            // A control shortfall leaves no ordinary promotions. Keep
-            // unfunded families at the front for the next allocation.
+            // With no slot left, the protected candidate was deferred
+            // for resources even if it already has a measured score.
+            if slots == 0
+                && let Some(c) = candidate
+            {
+                reasons.insert(c.id, Reason::FamilyQueue);
+            }
             remaining.push(family);
         }
     }

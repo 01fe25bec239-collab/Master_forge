@@ -436,3 +436,29 @@ fn duplicate_candidate_id() {
     rows[8].id = 9;
     assert!(select(&rows, &lease()).is_err());
 }
+
+#[test]
+fn measured_pilot_defers_until_capacity_returns() {
+    let mut rows = candidates();
+    rows.truncate(3);
+    rows[2].family = 2;
+    let mut plan = lease();
+    plan.chosen = vec![0];
+    plan.confirm.clear();
+    plan.slots = 2;
+    plan.seed = 2;
+    plan.new_families = vec![2];
+    for _ in 0..2 {
+        let result = select(&rows, &plan).unwrap();
+        assert_eq!(result.decisions[0].reason, Reason::Chosen);
+        assert_eq!(result.decisions[1].reason, Reason::Control);
+        assert_eq!(result.decisions[2].reason, Reason::FamilyQueue);
+        assert_eq!(result.next_families, [2]);
+        plan.new_families = result.next_families;
+    }
+    plan.slots += 1;
+    assert_eq!(
+        select(&rows, &plan).unwrap().decisions[2].reason,
+        Reason::Pilot
+    );
+}
