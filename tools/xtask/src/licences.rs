@@ -416,7 +416,16 @@ fn scan_component(
             if let Err(e) = component_policy(role, &l, |id| {
                 notice_document(&path) || matching_notice(dir, root, id)
             }) {
-                reasons.push(format!("{} ({l}): {e}", path.display()));
+                let mut reason = format!("{} ({l}): {e}", path.display());
+                if notice_document(&path)
+                    && let Some((_, expression)) = component
+                    && (expression.contains('/') || normalize(expression).contains(" OR "))
+                {
+                    reason.push_str(&format!(
+                        " (component {expression}): remove the unused alternative's licence text"
+                    ));
+                }
+                reasons.push(reason);
             }
         }
     }
@@ -1022,4 +1031,38 @@ fn component_expressions() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn unused_alternative_notice() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("unused-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let expression = "MIT OR GPL-3.0-only";
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nlicense='{expression}'"),
+    )
+    .unwrap();
+    fs::write(root.join("LICENSE-MIT"), "MIT License").unwrap();
+    fs::write(root.join("lib.rs"), "pub fn item(){}").unwrap();
+    let mut errors = Vec::new();
+    scan(&root, "library", &[], &mut errors).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    for text in [
+        "SPDX-License-Identifier: GPL-3.0-only",
+        "GNU GENERAL PUBLIC LICENSE",
+    ] {
+        fs::write(root.join("LICENSE-GPL"), text).unwrap();
+        errors.clear();
+        scan(&root, "library", &[], &mut errors).unwrap();
+        assert!(
+            errors.iter().any(|error| error.contains("LICENSE-GPL")
+                && error.contains(expression)
+                && error.contains("remove the unused alternative's licence text")),
+            "{errors:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
 }

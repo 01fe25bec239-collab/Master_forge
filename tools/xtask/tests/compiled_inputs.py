@@ -331,7 +331,6 @@ class CompiledInputs(unittest.TestCase):
             use super::*;
             use super::super::canon::MAPPING_CHECKS;
             use super::super::{A as First, B as Second};
-            use crate::module::*;
         }}
         """
         self.plant({base + "lib.rs": lib + allowed}, None)
@@ -467,10 +466,10 @@ class CompiledInputs(unittest.TestCase):
         for code in [
             "pub use std::fs::write; pub use std::fmt::format;",
             "std::thread_local! { static A: u8 = 1; } pub fn f() { ::core::assert!(true); }",
-            "pub mod x { pub fn join(){} pub fn format(){} } pub use self::x::join; use self::x::format; pub fn f(){join();format();}",
+            "pub mod x { pub fn join(){} pub fn format(){} } pub fn f(){x::join();x::format();}",
             "pub mod x { pub fn render(){} } pub use x::render;",
             "pub fn r#use() {} pub fn f(){ r#use(); }",
-            "pub mod inner { pub fn f(){} } use self::inner::*;",
+            "pub mod inner { pub fn f(){} } use self::inner::f;",
             "#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Hash,Default)] pub struct Example;",
         ]:
             with self.subTest(code=code):
@@ -531,6 +530,119 @@ class CompiledInputs(unittest.TestCase):
         self.plant(
             {
                 "crates/mf-daemon/src/main.rs": '#[cfg(any())] include!("../../../Cargo.lock"); fn main(){}'
+            },
+            "Cargo.lock",
+        )
+
+    def test_daemon_restricted_bindings(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        air = "crates/mf-air/src/lib.rs"
+        original = (self.root / air).read_text()
+        paste = "pub use std::include as paste;"
+        draw = "#[macro_export] macro_rules! join { () => { pub mod compiler {pub use mf_platform::store;} } }"
+        for cfg in ["", "#[cfg(any())]"]:
+            with self.subTest(cfg=cfg):
+                self.plant(
+                    {
+                        air: original + paste,
+                        base
+                        + "lib.rs": lib
+                        + "pub mod x {pub use mf_air::paste;"
+                        + cfg
+                        + 'pub fn paste(){}} pub use self::x::paste as join; join!("piece.rs");',
+                        base + "piece.rs": "pub mod compiler {pub use mf_platform::store;}",
+                    },
+                    "import under another name",
+                )
+        self.plant(
+            {
+                air: original + draw,
+                base
+                + "lib.rs": lib
+                + "#[cfg(any())] pub mod air {} use mf_air as air; use self::air::*; join!();",
+            },
+            "glob",
+        )
+        for item in ["pub mod format {}", "pub union format {pub n:u32}", "pub fn format() {}"]:
+            with self.subTest(item=item):
+                self.plant(
+                    {base + "lib.rs": lib + f"pub mod x {{ {item} }} pub use self::x::format;"},
+                    "import under another name",
+                )
+        self.plant(
+            {
+                base
+                + "lib.rs": lib
+                + "mod x {pub fn join(){}} use self::x::join as join_paths; pub fn f(){join_paths()}"
+            },
+            None,
+        )
+        self.plant({base + "lib.rs": lib + "pub mod x {} use crate::x::*;"}, "glob")
+
+    def test_workspace_file_roles(self):
+        base = "crates/mf-daemon/src/"
+        lib = (self.root / base / "lib.rs").read_text()
+        conflict = "file used as both Rust and data"
+        for order in ["mod one; mod two;", "mod two; mod one;"]:
+            with self.subTest(order=order):
+                self.plant(
+                    {
+                        base + "lib.rs": lib + order,
+                        base + "one.rs": 'pub const DATA:&str=include_str!("both.rs");',
+                        base + "two.rs": '#[cfg(any())] include!("both.rs");',
+                        base + "both.rs": "/*",
+                    },
+                    conflict,
+                )
+        self.plant(
+            {
+                base
+                + "lib.rs": lib
+                + '#[cfg(any())] pub mod unused; pub const DATA:&str=include_str!("unused/both.rs");',
+                base + "unused.rs": "pub mod both;",
+                base + "unused/both.rs": "/*",
+            },
+            conflict,
+        )
+        air = "crates/mf-air/src/"
+        for cfg in ["", "#[cfg(any())]"]:
+            with self.subTest(cfg=cfg):
+                self.plant(
+                    {
+                        air
+                        + "lib.rs": cfg
+                        + 'pub mod both; pub const DATA:&str=include_str!("both.rs");',
+                        air + "both.rs": "pub fn f(){}",
+                    },
+                    conflict,
+                )
+        self.plant(
+            {
+                air + "lib.rs": '#[cfg(any())] #[path="source.inc"] mod foo;',
+                air + "source.inc": 'include!("both.inc");',
+                air + "both.inc": "pub fn f(){}",
+                base
+                + "lib.rs": lib
+                + 'pub const DATA:&[u8]=include_bytes!("../../mf-air/src/both.inc");',
+            },
+            conflict,
+        )
+        for owner in ["mf-air", "mf-client"]:
+            with self.subTest(owner=owner):
+                self.plant(
+                    {
+                        f"crates/{owner}/src/lib.rs": '#[cfg(any())] include!("../../../Cargo.lock");'
+                    },
+                    "Cargo.lock",
+                )
+        self.plant(
+            {air + "lib.rs": '#[cfg(any())] include!(concat!("a", "b"));'}, "plain string literal"
+        )
+        self.plant(
+            {
+                base + "lib.rs": lib + "#[cfg(any())] mod outer;",
+                base + "outer.rs": 'include!("../../../Cargo.lock");',
             },
             "Cargo.lock",
         )
