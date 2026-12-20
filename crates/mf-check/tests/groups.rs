@@ -1160,3 +1160,100 @@ fn document_bytes_bind_each_side_even_when_structure_is_invalid() {
         );
     }
 }
+
+fn attention_group(schedule: bool) -> Group {
+    let w = Workload {
+        op: "attention".into(),
+        implementation: "impls.attn_online".into(),
+        dtype: "float32".into(),
+        t: if schedule { 32 } else { 64 },
+        d: if schedule { 16 } else { 8 },
+        c: 8,
+        population: [
+            ("sigma".into(), Population::Number(1.)),
+            ("dist".into(), Population::Categories(vec!["normal".into()])),
+        ]
+        .into(),
+        ..work()
+    };
+    let mut c = continuous(vec![
+        Check::ScheduleConformance {
+            schedule: "s".into(),
+        },
+        Check::EmpiricalScreen {
+            calibration: calibrated(&w, 0.),
+            joint: true,
+        },
+    ]);
+    c.candidate_dtype = w.dtype.clone();
+    let p = Policy::new("attention", 1, vec![Output::Continuous(c)]).unwrap();
+    let y = if schedule { 2f32 } else { 1f32 };
+    let words = Tensor::new("float32", vec![1], y.to_le_bytes().to_vec());
+    let mut e = Evidence::new(run(), "a");
+    if schedule {
+        e.schedule = Some(Replay {
+            id: "s".into(),
+            words: words.clone(),
+        });
+        e.witness = Some(Replay {
+            id: "observed".into(),
+            words: words.clone(),
+        });
+    }
+    e.tier_p_attested = Some(true);
+    e.magnitude = Some(Magnitudes {
+        n: 1,
+        values: vec![1.],
+        in_scope: true,
+    });
+    check(
+        &[obs("a", 1.)],
+        &[Observation::native(run(), "a", words)],
+        &p,
+        &w,
+        &Context {
+            run: run(),
+            evidence: vec![e],
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn required_checks_are_independent_of_emitted_checks() {
+    let schedule = [("a", "ScheduleConformance")];
+    let screen = [("a", "EmpiricalScreen")];
+    let f4a = attention_group(false);
+    assert_eq!(f4a.len(), 2);
+    assert_eq!(f4a[0].view().reason(), "ScheduleNotIdentified");
+    assert_eq!(
+        consume(&f4a, &f4a.required().select(&screen).unwrap()).status(),
+        "Pass"
+    );
+    let n1 = attention_group(true);
+    assert_eq!(n1[0].view().reason(), "ExactReplay");
+    assert_eq!(n1[1].view().reason(), "ThresholdExceeded");
+    let only_replay = n1.required().select(&schedule).unwrap();
+    assert_eq!(consume(&n1, &only_replay).status(), "Pass");
+    assert_eq!(
+        consume(&n1, &n1.required().select(&screen).unwrap()).status(),
+        "Fail"
+    );
+    assert_eq!(consume(&n1[1..], &only_replay).status(), "Unknown");
+    assert_eq!(
+        consume(&n1, &n1.required().select(&[]).unwrap()).status(),
+        "Unknown"
+    );
+    assert!(
+        n1.required()
+            .select(&[("bogus", "EmpiricalScreen")])
+            .is_err()
+    );
+    assert!(n1.required().select(&[("a", "coupled-replay")]).is_err());
+    assert!(n1.required().select(&[schedule[0], schedule[0]]).is_err());
+    let p = Policy::new("v", 1, vec![target("a"), target("b")]).unwrap();
+    let x = [obs("a", 1.), obs("b", 1.)];
+    let g = check(&x, &x, &p, &work(), &ctx()).unwrap();
+    let partial = g.required().select(&[("a", "AccuracyTarget")]).unwrap();
+    assert_eq!(consume(&g, &partial).status(), "Unknown");
+}

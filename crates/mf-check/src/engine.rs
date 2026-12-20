@@ -165,6 +165,36 @@ pub struct Requirements {
     outputs: Vec<(String, String)>,
 }
 
+impl Requirements {
+    /// Select the pathway's required (output, check) pairs before delivery.
+    /// Preserve policy order, accepted scopes, commitments and all declared
+    /// outputs. The fold still returns Unknown for missing output coverage.
+    pub fn select(&self, required: &[(&str, &str)]) -> Result<Self, Diagnostic> {
+        let mut pending = std::collections::BTreeSet::new();
+        for &pair in required {
+            if !pending.insert(pair) {
+                return Err(refusal(16, "Request each output and check pair only once."));
+            }
+        }
+        let items = self
+            .items
+            .iter()
+            .filter(|q| pending.remove(&(q.o.as_str(), q.check.as_str())))
+            .cloned()
+            .collect();
+        if !pending.is_empty() {
+            return Err(refusal(
+                17,
+                "Select only checks declared for the named output.",
+            ));
+        }
+        Ok(Self {
+            items,
+            outputs: self.outputs.clone(),
+        })
+    }
+}
+
 /// Individual requirement result, in policy order. Members retain duplicates.
 #[derive(Debug)]
 pub struct RequirementDecision<'a>(gate::Decision<'a>);
