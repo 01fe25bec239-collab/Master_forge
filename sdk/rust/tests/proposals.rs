@@ -60,3 +60,70 @@ fn exact_counts_and_inactive_refusals() {
         assert!(frame.is_empty());
     }
 }
+
+#[test]
+fn annotations_number_operands_before_bodies_and_signals_after_results() {
+    let mut b = Builder::default();
+    let t = b.tensor(ElementType::F32, None, &[]);
+    let outer = b.param(t, 0);
+    let second = b.region(&[t], &[outer]);
+    let inner = b.param(t, 0);
+    let first = b.region(&[t], &[inner]);
+    let x = b.input(t, 0);
+    let y = b.call(t, first, 0, &[x]);
+    let z = b.call(t, second, 0, &[y]);
+    let again = b.call(t, first, 1, &[x]);
+    let model = b.region(&[], &[z, again, x]);
+    let last = b.input(t, 2);
+    let tap = b.input(t, 1);
+    b.learning(model, None);
+    for node in [tap, x, last] {
+        b.signal(SignalKind::Tap, node, 0, t);
+    }
+    for (port, name) in [
+        (outer, "outer"),
+        (inner, "inner"),
+        (x, "shared"),
+        (again, "again"),
+        (tap, "tap"),
+        (last, "last"),
+    ] {
+        b.annotate(port, name, "", "");
+    }
+    let names: Vec<_> = b
+        .annotations()
+        .into_iter()
+        .map(|(key, a)| (key, a.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ((0, 2, 0), "shared"),
+            ((0, 3, 0), "again"),
+            ((0, 4, 0), "tap"),
+            ((0, 5, 0), "last"),
+            ((1, 0, 0), "inner"),
+            ((2, 0, 0), "outer"),
+        ]
+    );
+}
+
+#[test]
+fn scratch_labels_survive_reopen_and_rejoin_the_design() {
+    let mut b = Builder::default();
+    let t = b.tensor(ElementType::F32, None, &[]);
+    let scratch = b.input(t, 1);
+    let live = b.input(t, 0);
+    b.region(&[], &[live]);
+    let before = b.clone();
+    b.annotate(scratch, "scratch", "", "");
+    assert_eq!(before.clone().finish(), b.clone().finish());
+    assert!(!before.diff(&b).editorial);
+    for lang in [Lang::Rust, Lang::Python] {
+        let mut reopened = regenerate(&b, lang).unwrap().reopen().unwrap();
+        assert!(reopened.annotations().is_empty());
+        reopened.region(&[], &[live, scratch]);
+        assert_eq!(reopened.annotations()[&(0, 1, 0)].name, "scratch");
+        assert!(b.diff(&reopened).editorial);
+    }
+}

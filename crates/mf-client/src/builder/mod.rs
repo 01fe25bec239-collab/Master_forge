@@ -7,6 +7,8 @@ use serde_json::Value;
 mod args;
 mod library;
 pub use library::{Mechanism, library};
+mod occurrence;
+pub use occurrence::Position;
 mod reachable;
 mod source;
 pub use args::{Block, Dim, Field, Param, Port, State, Ty, hex, unhex};
@@ -22,7 +24,9 @@ pub struct Builder {
     withdrawn: bool,
     pending: Pending,
     origins: Vec<Mechanism>,
-    annotations: std::collections::BTreeMap<u32, Annotation>,
+    // Draft handles survive root edits and source replay. Bind labels to
+    // positions only once the caller selects the current roots.
+    source_labels: std::collections::BTreeMap<u32, Annotation>,
 }
 
 // Cloning a draft never duplicates an outstanding request.
@@ -133,7 +137,7 @@ calls! {
     fn annotate(self, port:Port, name:String, comment:String, layout:String) -> () {
         if self.proposal.nodes.get(port.0 as usize).is_none(){self.error=Some("unknown annotation port");return}
         if [name,comment,layout].iter().any(|s|s.len()>mf_wire::MAX_TEXT){self.error=Some("annotation too long");return}
-        self.annotations.insert(port.0,Annotation{name:name.into(),comment:comment.into(),layout:layout.into()});
+        self.source_labels.insert(port.0,Annotation{name:name.into(),comment:comment.into(),layout:layout.into()});
     }
     fn mechanism(self,name:String,reference:[u8;32],licence:String) -> Block {
         let Some(entry)=library().find(|e|e.name==name && e.reference==reference && e.licence==licence) else {

@@ -12,7 +12,14 @@ fn schema() -> &'static Value {
     static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     SCHEMA.get_or_init(|| {
         let mut schema = call_results();
-        for name in ["source", "submit", "answer", "diff", "library"] {
+        for name in [
+            "source",
+            "submit",
+            "answer",
+            "diff",
+            "library",
+            "annotations",
+        ] {
             schema[name] = Value::from(name);
         }
         schema["diff_submit"] = Value::from("diff_submit");
@@ -77,6 +84,29 @@ fn check(kind: &str, v: &Value) -> Option<()> {
             v.get("semantic")?.as_bool()?;
             v.get("editorial")?.as_bool()?;
             v.get("floors")?.as_array()?.is_empty().then_some(())
+        }
+        "annotations" => {
+            let mut previous = None;
+            for row in v.as_array()? {
+                let [region, definition, result, name, comment, layout] =
+                    row.as_array()?.as_slice()
+                else {
+                    return None;
+                };
+                let position = (
+                    u32::read(region)?,
+                    u32::read(definition)?,
+                    u32::read(result)?,
+                );
+                if position.2 != 0 || previous.is_some_and(|p| p >= position) {
+                    return None;
+                }
+                previous = Some(position);
+                for field in [name, comment, layout] {
+                    String::read(field)?;
+                }
+            }
+            Some(())
         }
         "library" => (v == &library_reply()).then_some(()),
         "source" => v.as_str().map(|_| ()),
@@ -162,6 +192,25 @@ fn execute(
             let mut other = baseline.take().ok_or("no comparison pending")?;
             other.answer(&unhex(data).ok_or("invalid frame")?)?;
             Ok(difference(&other, b))
+        }
+        [Value::String(s)] if s == "annotations" => {
+            let mut rows = Vec::new();
+            let mut remaining = MAX_BYTES;
+            for ((region, definition, result), label) in b.annotations() {
+                let row = json!([
+                    u32::write(region),
+                    u32::write(definition),
+                    u32::write(result),
+                    label.name,
+                    label.comment,
+                    label.layout
+                ]);
+                remaining = remaining
+                    .checked_sub(row.to_string().len())
+                    .ok_or("oversized response")?;
+                rows.push(row);
+            }
+            Ok(Value::Array(rows))
         }
         [Value::String(s)] if s == "library" => Ok(library_reply()),
         [Value::String(s)] if s == "describe" => Ok(schema().clone()),

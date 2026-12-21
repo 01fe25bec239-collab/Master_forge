@@ -95,6 +95,27 @@ class Cases(unittest.TestCase):
             with self.assertRaises(Refused):
                 b.diff("invalid source")
 
+    def test_input_labels_follow_operand_positions(self):
+        def build(b, reverse, moved):
+            t = b.tensor("f32", None, [])
+            inputs = {i: b.input(t, i) for i in ((1, 0) if reverse else (0, 1))}
+            b.annotate(inputs[int(moved)], "image", "source", "5,1")
+            b.region([], [b.op("add", t, 0, [inputs[0], inputs[1]])])
+            b.validate()
+
+        with Builder() as original:
+            build(original, False, False)
+            for moved in (False, True):
+                with self.subTest(moved=moved), Builder() as b:
+                    build(b, True, moved)
+                    self.assertEqual(b.annotations(), {
+                        (0, 2 if moved else 1, 0): {"name": "image", "comment": "source", "layout": "5,1"}
+                    })
+                    for lang in ("rust", "python"):
+                        self.assertEqual(b.diff(original.regenerate(lang), lang), {
+                            "semantic": False, "editorial": moved, "floors": []
+                        })
+
     def test_diff_uses_the_ordered_root(self):
         with Builder() as b:
             t = b.tensor("f32", None, [])
@@ -331,6 +352,9 @@ class Cases(unittest.TestCase):
         damaged = (24).to_bytes(4, "little") + frame[4:26] + b"\x01\x00"
         for call, value in [
             (lambda b: b.submit(), damaged.hex()),
+            (lambda b: b.annotations(), [["0", "01", "0", "x", "", ""]]),
+            (lambda b: b.annotations(), [["0", "1", "0", "x", "", ""]] * 2),
+            (lambda b: b.annotations(), [["0", "1", "0", "x", None, ""]]),
             (lambda b: b.answer(b""), {"form": "0"*64, "root": None, "note": "z"*4097}),
             (lambda b: b.answer(b""), {"form": "0"*64, "root": None, "note": "\ud800"}),
             (lambda b: b._send(["diff", "python", ""]), {"semantic": True, "editorial": False, "floors": [["0", "999999999", "14"]]}),

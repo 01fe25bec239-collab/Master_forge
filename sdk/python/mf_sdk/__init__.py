@@ -182,6 +182,18 @@ class Builder:
     def reopen(self, source, lang="python"):
         self._send(["reopen", lang, source])
 
+    def annotations(self):
+        """Map (region, definition, result) to the current design's labels.
+
+        Scratch labels stay in regenerated source until their nodes become reachable.
+        """
+        return {
+            (int(region), int(definition), int(result)): {
+                "name": name, "comment": comment, "layout": layout,
+            }
+            for region, definition, result, name, comment, layout in self._send(["annotations"])
+        }
+
     def diff(self, source, lang="python", harness=None):
         """Compare with a checked source. Validate the current draft first.
 
