@@ -51,6 +51,7 @@ mod ports;
 mod tensor;
 pub use ports::InfoFlow;
 mod edit;
+mod writing;
 pub use control::*;
 mod opaque;
 pub use opaque::*;

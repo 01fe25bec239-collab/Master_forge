@@ -921,8 +921,18 @@ mod classes {
     // One slot over xs: f32[T,3]. The scan runs over the given axis, inside
     // the slot's body or one call deeper, or it fills the slot itself.
     fn writer(place: usize, axis: usize, reverse: bool, slot: Role) -> (AirBuilder, usize) {
+        writer_over(place, axis, reverse, slot, Dim::Lit(3))
+    }
+
+    fn writer_over(
+        place: usize,
+        axis: usize,
+        reverse: bool,
+        slot: Role,
+        feature: Dim,
+    ) -> (AirBuilder, usize) {
         let mut b = AirBuilder::new();
-        let dims = [Dim::Var("T".into()), Dim::Lit(3)];
+        let dims = [Dim::Var("T".into()), feature];
         let xs = Type::f32(dims.clone());
         let item = Type::f32([dims[1 - axis].clone()]);
         let carried = op(&mut b, "param", word(), 0, &[]);
@@ -1005,6 +1015,161 @@ mod classes {
         let (b, y) = writer(1, 1, false, slot(1, 0, true));
         assert!(replace(&a, x, &[], &a, x).is_ok());
         assert!(replace(&a, x, &[], &b, y).is_err());
+    }
+
+    fn writing(class: InfoFlow, port: usize, axis: usize, backward: bool) -> Role {
+        Role::Mechanism(Slot {
+            kind: "memory".into(),
+            class,
+            writing: Some(Writing {
+                port,
+                axis,
+                backward,
+            }),
+        })
+    }
+
+    #[test]
+    fn equal_lengths_do_not_name_the_writing_axis() {
+        let refused = Err(Error::Invalid(
+            "run each scan over the writing axis in the writing direction",
+        ));
+        for feature in [Dim::Var("T".into()), Dim::Lit(3)] {
+            for place in 0..3 {
+                for (axis, at) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    for (reverse, backward) in
+                        [(false, false), (false, true), (true, false), (true, true)]
+                    {
+                        let role = writing(InfoFlow::ScanState, 1, at, backward);
+                        let (b, y) = writer_over(place, axis, reverse, role, feature.clone());
+                        let want = if axis == at && reverse != backward {
+                            refused.clone()
+                        } else {
+                            Ok(())
+                        };
+                        assert_eq!(b.validate(y), want, "{place} {axis} {at} {reverse}");
+                    }
+                }
+            }
+        }
+    }
+
+    // The slot adds a leading axis to f32[T,T], carries the value through a
+    // loop beside a constant of the same type, and only then scans backward.
+    #[test]
+    fn the_writing_axis_follows_carries_and_new_axes() {
+        let t = || Dim::Var("T".into());
+        let square = Type::f32([t(), t()]);
+        let cube = Type::f32([t(), t(), t()]);
+        for swap in [false, true] {
+            for axis in 0..3 {
+                for reverse in [false, true] {
+                    let mut b = AirBuilder::new();
+                    let (f, g) = (
+                        op(&mut b, "param", cube.clone(), 0, &[]),
+                        op(&mut b, "param", cube.clone(), 1, &[]),
+                    );
+                    let sum = op(&mut b, "add", cube.clone(), 0, &[f, g]);
+                    let flag = op(&mut b, "const", Type::boolean(), 0, &[]);
+                    let test = b.region(&[cube.clone(), cube.clone()], &[flag]);
+                    // The first field takes the second only in a later round.
+                    let body = b.region(&[cube.clone(), cube.clone()], &[g, sum]);
+                    let pair = Type::Tuple(vec![cube.clone(), cube.clone()]);
+                    let mut round = Op::builtin("while", pair, 0);
+                    round.control = Some(Control::While {
+                        maximum: 2,
+                        carry: 2,
+                    });
+                    let x = op(&mut b, "param", square.clone(), 0, &[]);
+                    let other = op(&mut b, "param", square.clone(), 1, &[]);
+                    let start = op(&mut b, "param", word(), 2, &[]);
+                    let wide = listed(&mut b, "broadcast", cube.clone(), 1, &[x]);
+                    let plain = listed(&mut b, "broadcast", cube.clone(), 1, &[other]);
+                    let operands = if swap { [plain, wide] } else { [wide, plain] };
+                    let looped = b.apply(round, &[test, body], &operands);
+                    let first = op(&mut b, "proj", cube.clone(), 0, &[looped]);
+                    let carried = op(&mut b, "param", word(), 0, &[]);
+                    let step = b.region(&[word(), square.clone()], &[carried]);
+                    let mut scan = Op::builtin("scan", word(), 0);
+                    scan.control = Some(Control::Scan {
+                        steps: t(),
+                        axis,
+                        carry: 1,
+                        reverse,
+                    });
+                    let y = b.apply(scan, &[step], &[start, first]);
+                    let r = b.region(&[square.clone(), square.clone(), word()], &[y]);
+                    let mut slot = Op::builtin("call", word(), 0);
+                    slot.role = writing(InfoFlow::ScanState, 0, 1, false);
+                    let args = [
+                        op(&mut b, "input", square.clone(), 0, &[]),
+                        op(&mut b, "input", square.clone(), 1, &[]),
+                        op(&mut b, "input", word(), 2, &[]),
+                    ];
+                    let y = b.apply(slot, &[r], &args);
+                    // Axis 1 of the operand is axis 2 behind the new one.
+                    assert_eq!(
+                        b.validate(y).is_ok(),
+                        !(axis == 2 && reverse),
+                        "{swap} {axis} {reverse}"
+                    );
+                }
+            }
+        }
+    }
+
+    // An operation with its definition from the inventory.
+    fn listed(b: &mut AirBuilder, name: &str, ty: Type, word: u32, args: &[usize]) -> usize {
+        let definition = registry::lookup(name, 1).unwrap().clone();
+        b.apply(Op::new(definition, ty, [word, 0]), &[], args)
+    }
+
+    // A global mixer in the slot, or in a slot of its body.
+    fn mixer(outer: Role, inner: Option<Role>, name: &str) -> (AirBuilder, usize) {
+        let mut b = AirBuilder::new();
+        let xs = Type::f32([Dim::Var("T".into())]);
+        let x = op(&mut b, "param", xs.clone(), 0, &[]);
+        let word = u32::from(name == "roll") * (1 << 8);
+        let mut y = listed(&mut b, name, xs.clone(), word, &[x]);
+        if let Some(role) = inner {
+            let r = b.region(&[xs.clone()], &[y]);
+            let mut call = Op::builtin("call", xs.clone(), 0);
+            call.role = role;
+            y = b.apply(call, &[r], &[x]);
+        }
+        let r = b.region(&[xs.clone()], &[y]);
+        let mut call = Op::builtin("call", xs.clone(), 0);
+        call.role = outer;
+        let x = op(&mut b, "input", xs, 0, &[]);
+        let y = b.apply(call, &[r], &[x]);
+        (b, y)
+    }
+
+    #[test]
+    fn an_autoregressive_slot_admits_no_global_mixer() {
+        use InfoFlow::*;
+        for class in [Tokenwise, CausalMix, ScanState, Global, Opaque, Stochastic] {
+            let narrow = matches!(class, Tokenwise | CausalMix | ScanState);
+            for backward in [false, true] {
+                let outer = || writing(class, 0, 0, backward);
+                let ok = |inner, name| {
+                    let (b, y) = mixer(outer(), inner, name);
+                    b.validate(y).is_ok()
+                };
+                // The declared class cannot widen the autoregressive part.
+                assert_eq!(ok(None, "neg"), narrow, "{class:?}");
+                assert!(!ok(None, "roll"), "{class:?}");
+                // Neither can the class of a mixer inside it.
+                for nested in [Global, Opaque, Stochastic] {
+                    for name in ["neg", "roll"] {
+                        assert!(!ok(Some(Role::mechanism("attention", nested)), name));
+                    }
+                }
+            }
+            // Without a writing axis the declared class is the only limit.
+            let (b, y) = mixer(Role::mechanism("memory", class), None, "roll");
+            assert_eq!(b.validate(y).is_ok(), !narrow, "{class:?}");
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ impl Field {
     }
 }
 impl Type {
-    fn fields<'a>(&'a self, out: &mut Vec<&'a Type>) {
+    pub(crate) fn fields<'a>(&'a self, out: &mut Vec<&'a Type>) {
         if let Type::Tuple(ts) = self {
             for t in ts {
                 t.fields(out)
@@ -88,7 +88,7 @@ impl Type {
             out.push(self)
         }
     }
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         match self {
             Type::Tuple(ts) => ts.iter().map(Type::width).sum(),
             _ => 1,

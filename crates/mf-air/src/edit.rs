@@ -20,17 +20,22 @@ const CHANNELS: Error = Error::Invalid("use only effect channels available at th
 
 const UNDECLARED: Error =
     Error::Invalid("declare the information-flow class of the mechanism slot");
-const WRITING: Error = Error::Invalid("name the writing axis at a slot port");
-const DIRECTION: Error =
-    Error::Invalid("run each scan over the writing axis in the writing direction");
+const AUTOREGRESSIVE: Error =
+    Error::Invalid("keep an autoregressive slot tokenwise, causal-mix or scan/state");
 
-/// The ceiling of a slot comes from its declared class alone.
+/// The ceiling of a slot comes from its declared class alone. A writing axis
+/// makes the slot autoregressive, and no declared class widens that.
 fn declared(role: &Role) -> Result<Option<u8>, Error> {
     match role {
         Role::Mechanism(Slot {
             class: InfoFlow::DerivedFromRegions,
             ..
         }) => Err(UNDECLARED),
+        Role::Mechanism(slot)
+            if slot.writing.is_some() && slot.class.level() > InfoFlow::ScanState.level() =>
+        {
+            Err(AUTOREGRESSIVE)
+        }
         Role::Mechanism(slot) => Ok(Some(slot.class.level())),
         _ => Ok(None),
     }
@@ -53,6 +58,13 @@ enum Port<'a> {
 }
 
 impl Op {
+    pub(crate) fn writing(&self) -> Option<&Writing> {
+        match &self.role {
+            Role::Mechanism(slot) => slot.writing.as_ref(),
+            _ => None,
+        }
+    }
+
     // Param annotations belong to a call signature, never to the local
     // expression boundary of a control arm.
     fn boundary_role(&self) -> &Role {
@@ -156,69 +168,6 @@ impl AirBuilder {
     pub(crate) fn check_classes(&self) -> Result<(), Error> {
         self.facts()?;
         self.check_writing()
-    }
-
-    // An autoregressive part refuses a scan that reads later positions first.
-    // The axis is found by its length expression, since a port type carries
-    // no axis role.
-    // ponytail: a second axis with an equal length counts as the writing axis.
-    // The refusal is safe. A named length (T) avoids it, axis roles would end it.
-    fn check_writing(&self) -> Result<(), Error> {
-        let mut parts: HashMap<(&Dim, bool), Vec<usize>> = HashMap::new();
-        for (i, row) in self.rows.iter().enumerate() {
-            let Kind::Op(op) = &row.kind else { continue };
-            let Role::Mechanism(Slot {
-                writing: Some(w), ..
-            }) = &op.role
-            else {
-                continue;
-            };
-            let port = row.links[row.regions..].get(w.port).ok_or(WRITING)?;
-            let Type::Tensor(_, dims) = self.value_type(*port)? else {
-                return Err(WRITING);
-            };
-            let length = dims.get(w.axis).ok_or(WRITING)?;
-            self.check_direction(i, length, w.backward)?;
-            parts
-                .entry((length, w.backward))
-                .or_default()
-                .extend(&row.links[..row.regions]);
-        }
-        for ((length, backward), mut todo) in parts {
-            let mut seen = HashSet::new();
-            while let Some(i) = todo.pop() {
-                if seen.insert(i) {
-                    self.check_direction(i, length, backward)?;
-                    todo.extend_from_slice(&self.rows[i].links);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn check_direction(&self, i: usize, length: &Dim, backward: bool) -> Result<(), Error> {
-        let row = &self.rows[i];
-        let Kind::Op(op) = &row.kind else {
-            return Ok(());
-        };
-        if op.def.name != "scan" {
-            return Ok(());
-        }
-        let (steps, reverse) = match &op.control {
-            Some(Control::Scan { steps, reverse, .. }) => (steps, *reverse),
-            // The original form runs forward over the vector after its carries.
-            _ => {
-                let carries = self.signature(row.links[0])?.1.len();
-                match self.value_type(row.links[row.regions + carries])? {
-                    Type::Tensor(_, dims) => (&dims[0], false),
-                    _ => return Err(Error::Binding),
-                }
-            }
-        };
-        if reverse != backward && steps.equivalent(length) {
-            return Err(DIRECTION);
-        }
-        Ok(())
     }
 
     // A formal is identified by its argument number within its own call.
