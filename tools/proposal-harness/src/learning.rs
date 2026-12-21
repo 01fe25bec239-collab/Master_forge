@@ -30,6 +30,7 @@ pub(crate) fn check(r: &wire::Learning, d: &Design) -> Result<String, Refusal> {
         contexts: vec![],
         updates: vec![],
     };
+    // Preserve declaration order for AIR to check (§53.7, lines 3676–3677, 3688).
     for s in &r.signals {
         use wire::SignalKind as K;
         let mode = match s.kind() {
@@ -79,6 +80,7 @@ pub(crate) fn check(r: &wire::Learning, d: &Design) -> Result<String, Refusal> {
         });
     }
     let ids = |list: &[u32]| list.iter().map(|&i| i as usize).collect();
+    // Keep rule state and step in their declared rule contexts (line 3549).
     for u in &r.updates {
         l.updates.push(Update {
             body: body(u.rule)?,

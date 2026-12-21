@@ -31,6 +31,7 @@ enum Task {
 
 #[derive(Default)]
 struct Summary {
+    region: usize,
     inputs: BTreeSet<Port>,
     callers: BTreeSet<Caller>,
 }
@@ -38,6 +39,7 @@ struct Summary {
 impl Body<'_> {
     pub(super) fn gradients(
         self,
+        map: &Occurrences,
         roots: &[Port],
         form: &mut Text,
     ) -> Result<BTreeSet<Port>, Error> {
@@ -50,7 +52,10 @@ impl Body<'_> {
         let rows = self.graph.rows();
         let mut visited = BTreeSet::new();
         let mut queries = BTreeMap::new();
-        let mut summaries = vec![Summary::default()];
+        let mut summaries = vec![Summary {
+            region: self.root,
+            ..Summary::default()
+        }];
         while let Some(task) = work.pop() {
             let (query, (i, mut path)) = match task {
                 Visit(query, port) => (query, port),
@@ -104,6 +109,7 @@ impl Body<'_> {
                     let id = summaries.len();
                     queries.insert(key, id);
                     summaries.push(Summary {
+                        region: child,
                         callers: BTreeSet::from([caller]),
                         ..Summary::default()
                     });
@@ -227,8 +233,9 @@ impl Body<'_> {
                             return Err(DERIVATIVE);
                         }
                     } else {
+                        let local = map.regions[&summaries[query].region][&i];
                         form.append(format_args!(
-                            " unresolved derivative at {i}: {}",
+                            " unresolved derivative at {name} {local}: {}",
                             entry.derivative
                         ))?;
                     }

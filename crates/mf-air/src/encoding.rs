@@ -65,10 +65,14 @@ struct Computed {
     respects: bool,
 }
 
-fn compute(row: &Row, prior: &[Computed], want_view: bool) -> Result<Computed, Error> {
+fn compute<'a>(
+    row: &Row,
+    prior: impl Fn(usize) -> &'a Computed,
+    want_view: bool,
+) -> Result<Computed, Error> {
     let (children, args) = row.links.split_at(row.regions);
-    if children.iter().any(|&i| !prior[i].record.region)
-        || args.iter().any(|&i| prior[i].record.region)
+    if children.iter().any(|&i| !prior(i).record.region)
+        || args.iter().any(|&i| prior(i).record.region)
     {
         return Err(Error::Invalid("separate child regions from value ports"));
     }
@@ -99,7 +103,7 @@ fn compute(row: &Row, prior: &[Computed], want_view: bool) -> Result<Computed, E
             let respect = if children.is_empty() {
                 op.def.respects_nan
             } else {
-                children.iter().all(|&i| prior[i].respects)
+                children.iter().all(|&i| prior(i).respects)
             };
             head.extend(op.def.meaning().as_bytes());
             field(&mut head, &type_bytes(&op.ty)?);
@@ -111,9 +115,9 @@ fn compute(row: &Row, prior: &[Computed], want_view: bool) -> Result<Computed, E
                 let use_view = is_view && (respect || !matches!(name, "scan" | "while"));
                 let child = |i: usize| {
                     if use_view {
-                        prior[i].view
+                        prior(i).view
                     } else {
-                        prior[i].ordered
+                        prior(i).ordered
                     }
                 };
                 match (name, children) {
@@ -160,7 +164,7 @@ fn compute(row: &Row, prior: &[Computed], want_view: bool) -> Result<Computed, E
     };
     count(&mut head, args.len())?;
     for &arg in args {
-        head.extend(prior[arg].ordered)
+        head.extend(prior(arg).ordered)
     }
     let record = Preimage {
         region,
@@ -173,9 +177,9 @@ fn compute(row: &Row, prior: &[Computed], want_view: bool) -> Result<Computed, E
             .iter()
             .map(|&i| {
                 if respects {
-                    prior[i].view
+                    prior(i).view
                 } else {
-                    prior[i].ordered
+                    prior(i).ordered
                 }
             })
             .collect();
@@ -193,17 +197,43 @@ fn compute(row: &Row, prior: &[Computed], want_view: bool) -> Result<Computed, E
         record,
         ordered,
         view,
-        respects: respects && args.iter().all(|&i| prior[i].respects),
+        respects: respects && args.iter().all(|&i| prior(i).respects),
     })
 }
 
 impl AirBuilder {
+    // Validated learning graph, dependencies first. An unsupported sibling
+    // must not hide an encodable tap-only node (§53.7, line 3726).
+    pub(crate) fn ordered_sites(
+        &self,
+        order: &[usize],
+    ) -> Result<std::collections::BTreeMap<usize, SemDigest>, Error> {
+        let mut prior = std::collections::BTreeMap::new();
+        for &i in order {
+            let row = &self.rows[i];
+            if prior.contains_key(&i) || row.links.iter().any(|j| !prior.contains_key(j)) {
+                continue;
+            }
+            match compute(row, |j| &prior[&j], false) {
+                Ok(value) => {
+                    prior.insert(i, value);
+                }
+                Err(Error::Unsupported(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(prior
+            .into_iter()
+            .map(|(i, v)| (i, SemDigest::from_bytes(v.ordered)))
+            .collect())
+    }
+
     fn compute_all(&self, root: usize, view: bool) -> Result<Vec<Computed>, Error> {
         let p = self.project(root)?;
         p.check_graph()?;
         let mut result = Vec::new();
         for row in &p.rows {
-            result.push(compute(row, &result, view)?);
+            result.push(compute(row, |i| &result[i], view)?);
         }
         Ok(result)
     }

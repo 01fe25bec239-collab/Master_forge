@@ -564,6 +564,7 @@ impl Builder {
         self.pending.0 = Some((request, covers_design));
         Ok(())
     }
+    /// The reply’s `test_form` is test only, until air-se/3. Never store it or use it as an identity.
     pub fn answer(&mut self, mut bytes: &[u8]) -> Result<mf_wire::record::ProposalAnswer, String> {
         if self.withdrawn {
             return Err("draft canceled".into());

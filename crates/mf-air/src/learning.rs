@@ -2,6 +2,8 @@
 //! persisted training identity or evidence of derivative correctness.
 use crate::{AirBuilder, Error, Kind, Role, Type, control::outputs, registry};
 mod gradient;
+mod occurrence;
+use occurrence::Occurrences;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -12,7 +14,8 @@ pub enum Group {
     Average,
     Frozen,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Signal order in §53.7, line 3676. Preserve declaration order within each kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
     Gradient,
     Tap,
@@ -72,41 +75,19 @@ impl<'a> Body<'a> {
         }
         self.graph.signature(self.root)
     }
-    // DFS numbers the first encounter of each logical definition. Never
-    // hash-cons distinct evaluations. Child bodies get their own local table.
-    fn order(self) -> Result<BTreeMap<usize, usize>, Error> {
-        let mut order = BTreeMap::new();
-        let mut stack = self
-            .graph
-            .rows()
-            .get(self.root)
-            .ok_or(WIRING)?
-            .links
-            .clone();
-        stack.reverse();
-        while let Some(i) = stack.pop() {
-            let next = order.len();
-            if let std::collections::btree_map::Entry::Vacant(slot) = order.entry(i) {
-                slot.insert(next);
-                let row = &self.graph.rows()[i];
-                stack.extend(row.links[row.regions..].iter().rev());
-            }
-        }
-        Ok(order)
-    }
-    fn normal(self) -> Result<String, Error> {
-        let projected = self.graph.project(self.root)?;
-        let graph = &projected;
+    fn normal(self, map: &Occurrences) -> Result<String, Error> {
+        let graph = self.graph;
         let mut bodies = BTreeMap::new();
         let mut table = Text::default();
         let mut unique = BTreeMap::new();
-        for (i, row) in graph.rows().iter().enumerate() {
+        for &i in &map.postorder {
+            let row = &graph.rows()[i];
             let Kind::Region(params) = &row.kind else {
                 continue;
             };
-            let order = Body { root: i, graph }.order()?;
+            let order = &map.regions[&i];
             let mut sites = vec![0; order.len()];
-            for (&at, &local) in &order {
+            for (&at, &local) in order {
                 sites[local] = at;
             }
             let mut body = Text::default();
@@ -138,7 +119,7 @@ impl<'a> Body<'a> {
         }
         table.append(format_args!(
             " root={}",
-            bodies.get(&(graph.rows().len() - 1)).ok_or(WIRING)?
+            bodies.get(&self.root).ok_or(WIRING)?
         ))?;
         Ok(table.0)
     }
@@ -148,68 +129,58 @@ fn floating(t: &Type) -> bool {
 }
 
 impl<'a> Body<'a> {
-    // A row can be reused as a formal in several lexical regions. Visit
-    // each binding, even when the storage for the row is shared.
-    fn scoped_rows(self) -> Result<BTreeSet<(usize, usize)>, Error> {
-        let mut stack = vec![(self.root, self.root)];
-        let mut seen = BTreeSet::new();
-        while let Some((owner, i)) = stack.pop() {
-            if !seen.insert((owner, i)) {
-                continue;
-            }
-            let row = self.graph.rows().get(i).ok_or(WIRING)?;
-            let (children, args) = row.links.split_at_checked(row.regions).ok_or(WIRING)?;
-            stack.extend(children.iter().map(|&r| (r, r)));
-            stack.extend(args.iter().map(|&j| (owner, j)));
-        }
-        Ok(seen)
-    }
-
-    fn reads(self, scope: Scope, context_count: usize) -> Result<BTreeMap<Slot, &'a Type>, Error> {
+    fn reads(
+        self,
+        map: &Occurrences,
+        scope: Scope,
+        context_count: usize,
+    ) -> Result<BTreeMap<Slot, &'a Type>, Error> {
         self.graph.validate(self.root)?;
         let (params, _) = self.signature()?;
         let offset = params.len().checked_sub(context_count).ok_or(WIRING)?;
         let mut slots = BTreeMap::new();
-        for (owner, i) in self.scoped_rows()? {
-            let Kind::Op(op) = &self.graph.rows()[i].kind else {
-                continue;
-            };
-            let name = op.def.name.as_str();
-            if scope != Scope::Model && matches!(name, "weight" | "input" | "state_in") {
-                return Err(WRITER);
-            }
-            if op.role == Role::RuleState
-                && (scope != Scope::Rule
-                    || name != "param"
-                    || owner != self.root
-                    || (op.words[0] as usize) < offset)
-            {
-                return Err(WIRING);
-            }
-            if let Role::Parameter { slot, instance } = op.role {
-                if scope != Scope::Model
-                    || !matches!(name, "weight" | "input" | "param")
-                    || name == "weight" && op.words[0] != slot
-                    || slots
-                        .insert((slot, instance), &op.ty)
-                        .is_some_and(|t| t != &op.ty)
-                {
+        for (&owner, sites) in &map.regions {
+            for &i in sites.keys() {
+                let Kind::Op(op) = &self.graph.rows()[i].kind else {
+                    continue;
+                };
+                let name = op.def.name.as_str();
+                if scope != Scope::Model && matches!(name, "weight" | "input" | "state_in") {
                     return Err(WRITER);
                 }
-            } else if name == "weight" {
-                return Err(WRITER);
+                if op.role == Role::RuleState
+                    && (scope != Scope::Rule
+                        || name != "param"
+                        || owner != self.root
+                        || (op.words[0] as usize) < offset)
+                {
+                    return Err(WIRING);
+                }
+                if let Role::Parameter { slot, instance } = op.role {
+                    if scope != Scope::Model
+                        || !matches!(name, "weight" | "input" | "param")
+                        || name == "weight" && op.words[0] != slot
+                        || slots
+                            .insert((slot, instance), &op.ty)
+                            .is_some_and(|t| t != &op.ty)
+                    {
+                        return Err(WRITER);
+                    }
+                } else if name == "weight" {
+                    return Err(WRITER);
+                }
             }
         }
         Ok(slots)
     }
-    fn contexts(self, contexts: &[&Context<'_>]) -> Result<(), Error> {
+    fn contexts(self, map: &Occurrences, contexts: &[&Context<'_>]) -> Result<(), Error> {
         if contexts.is_empty() {
             return Ok(());
         }
         let (inputs, results) = self.signature()?;
         let offset = inputs.len().checked_sub(contexts.len()).ok_or(WIRING)?;
         let end = results.len().checked_sub(contexts.len()).ok_or(WIRING)?;
-        let order = self.order()?;
+        let order = &map.regions[&self.root];
         for (k, c) in contexts.iter().enumerate() {
             if !inputs[offset + k].compatible(c.ty) || !results[end + k].compatible(c.ty) {
                 return Err(WIRING);
@@ -257,10 +228,15 @@ impl Learning<'_> {
                 .collect::<Vec<_>>()
         };
         self.model.graph.validate(self.model.root)?;
-        self.model.contexts(&contexts(Scope::Model))?;
-        let primary = self.model.order()?;
+        if !self.signals.iter().map(|s| s.mode).is_sorted() {
+            return Err(WIRING);
+        }
+        let primal = self.model.occurrences()?;
+        self.model.contexts(&primal, &contexts(Scope::Model))?;
+        let primary = &primal.regions[&self.model.root];
+        let yields = self.model.graph.rows()[self.model.root].links.len();
         let mut extended;
-        let model = if self.signals.iter().any(|s| !primary.contains_key(&s.site)) {
+        let (model, map) = if self.signals.iter().any(|s| !primary.contains_key(&s.site)) {
             extended = self.model.graph.clone();
             let mut seen = BTreeSet::new();
             for signal in &self.signals {
@@ -275,25 +251,30 @@ impl Learning<'_> {
             // A model site can reuse closed operands from a child. Only
             // the selected child occurrence or a free child formal would
             // require choosing a call path before adding these roots.
-            let scoped = augmented.scoped_rows()?;
-            for &(region, i) in &scoped {
-                if region != augmented.root
-                    && scoped.contains(&(augmented.root, i))
-                    && !primary.contains_key(&i)
-                    && (seen.contains(&i)
-                        || matches!(&extended.rows[i].kind, Kind::Op(op) if op.def.name == "param"))
-                {
-                    return Err(Error::Unsupported(
-                        "child signal needs an explicit call path",
-                    ));
+            let scoped = augmented.occurrences()?;
+            let outer = &scoped.regions[&augmented.root];
+            for (&region, child) in &scoped.regions {
+                if region == augmented.root {
+                    continue;
+                }
+                for &i in child.keys() {
+                    if outer.contains_key(&i)
+                        && !primary.contains_key(&i)
+                        && (seen.contains(&i)
+                            || matches!(&extended.rows[i].kind, Kind::Op(op) if op.def.name == "param"))
+                    {
+                        return Err(Error::Unsupported(
+                            "child signal needs an explicit call path",
+                        ));
+                    }
                 }
             }
-            augmented
+            (augmented, scoped)
         } else {
-            self.model
+            (self.model, primal)
         };
-        let slots = model.reads(Scope::Model, contexts(Scope::Model).len())?;
-        let sites = model.order()?;
+        let slots = model.reads(&map, Scope::Model, contexts(Scope::Model).len())?;
+        let sites = &map.regions[&model.root];
         let mut gradients = false;
         let mut declared = BTreeSet::new();
         for (slot, _) in &self.parts {
@@ -307,10 +288,23 @@ impl Learning<'_> {
         let mut form = Text::default();
         form.append(format_args!(
             "model={} partition={:?} contexts={:?}",
-            model.normal()?,
+            // Use the original yields with the extended table. Signal roots
+            // have their own kind, local index and result port below.
+            self.model.normal(&map)?,
             self.parts,
             self.contexts
         ))?;
+        let extra = &model.graph.rows()[model.root].links[yields..];
+        if !extra.is_empty() {
+            let digests = model.graph.ordered_sites(&map.postorder)?;
+            for at in extra {
+                let local = sites[at];
+                match digests.get(at) {
+                    Some(digest) => form.append(format_args!(" site={local} ordered={digest}"))?,
+                    None => form.append(format_args!(" site={local} ordered=unsupported"))?,
+                }
+            }
+        }
         for s in &self.signals {
             let local = sites.get(&s.site).ok_or(WIRING)?;
             let ty = self.model.graph.value_type(s.site)?;
@@ -330,8 +324,9 @@ impl Learning<'_> {
         }
         let objective_contexts = contexts(Scope::Objective);
         if let Some(o) = self.objective {
-            o.reads(Scope::Objective, objective_contexts.len())?;
-            o.contexts(&objective_contexts)?;
+            let objective = o.occurrences()?;
+            o.reads(&objective, Scope::Objective, objective_contexts.len())?;
+            o.contexts(&objective, &objective_contexts)?;
             let (params, _) = o.signature()?;
             let (_, ys) = self.model.signature()?;
             let n = ys.len() - contexts(Scope::Model).len();
@@ -345,15 +340,15 @@ impl Learning<'_> {
                 if losses.len() != 1 {
                     return Err(Error::Invalid("gradient needs one objective loss"));
                 }
-                let required = o.gradients(&[(losses[0], Vec::new())], &mut form)?;
+                let required = o.gradients(&objective, &[(losses[0], Vec::new())], &mut form)?;
                 let outputs = &self.model.graph.rows()[self.model.root].links[..n];
                 let roots = required
                     .into_iter()
                     .filter_map(|(j, port)| outputs.get(j).map(|&i| (i, port)))
                     .collect::<Vec<_>>();
-                self.model.gradients(&roots, &mut form)?;
+                self.model.gradients(&map, &roots, &mut form)?;
             }
-            form.append(format_args!(" objective={}", o.normal()?))?;
+            form.append(format_args!(" objective={}", o.normal(&objective)?))?;
         } else if gradients || !objective_contexts.is_empty() {
             return Err(Error::Invalid("supply the objective region"));
         }
@@ -365,6 +360,9 @@ impl Learning<'_> {
             if u.after.is_some_and(|j| j >= i) || u.writes.is_empty() {
                 return Err(WRITER);
             }
+            // §53.7, lines 3676–3677 and 3549: prior writes, selected signals,
+            // then rule contexts (including rule state and step). Return
+            // successors of writes followed by successors of those contexts.
             let mut args = vec![];
             for &w in &u.writes {
                 let (slot, group) = self.parts.get(w).ok_or(WRITER)?;
@@ -386,11 +384,13 @@ impl Learning<'_> {
                 }
                 args.push(slots[slot]);
             }
+            let mut previous = None;
             for &j in &u.signals {
                 let s = self.signals.get(j).ok_or(WIRING)?;
-                if s.mode == Mode::None {
+                if s.mode == Mode::None || previous.is_some_and(|mode| mode > s.mode) {
                     return Err(WIRING);
                 }
+                previous = Some(s.mode);
                 args.push(s.ty)
             }
             let mut selected = vec![];
@@ -411,23 +411,24 @@ impl Learning<'_> {
                 u.body.root,
                 selected.len(),
             );
-            let rule = if let Some(&id) = rules.get(&key) {
-                id
-            } else {
-                u.body.reads(Scope::Rule, selected.len())?;
-                let text = u.body.normal()?;
-                let id = by_content.len();
-                let id = match by_content.entry(text) {
-                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        form.append(format_args!(" rule={id} {}", entry.key()))?;
-                        *entry.insert(id)
-                    }
-                };
-                rules.insert(key, id);
-                id
+            let (rule, assignments) = match rules.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let assignments = u.body.occurrences()?;
+                    u.body.reads(&assignments, Scope::Rule, selected.len())?;
+                    let text = u.body.normal(&assignments)?;
+                    let id = by_content.len();
+                    let id = match by_content.entry(text) {
+                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            form.append(format_args!(" rule={id} {}", entry.key()))?;
+                            *entry.insert(id)
+                        }
+                    };
+                    slot.insert((id, assignments))
+                }
             };
-            u.body.contexts(&selected)?;
+            u.body.contexts(assignments, &selected)?;
             let (p, y) = u.body.signature()?;
             if !crate::ports::same(p, args.iter().copied())
                 || y.len() != u.writes.len() + selected.len()

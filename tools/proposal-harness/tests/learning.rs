@@ -855,3 +855,79 @@ fn closed_child_site_is_distinct_from_a_model_use() {
     assert_eq!(e.code, LEARNING);
     assert!(e.detail.contains("call path"), "{e:?}");
 }
+
+#[test]
+fn tap_follows_the_declared_call_across_construction_orders() {
+    let make = |reverse: bool, selected: usize| {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, None, &[]);
+        let x = b.input(t, 0);
+        let p = b.param(t, 0);
+        let body = b.region(&[t], &[p]);
+        let mut calls = [(); 2].map(|_| b.call(t, body, 0, &[x]));
+        if reverse {
+            calls.reverse();
+        }
+        let difference = b.op("sub", t, 0, &calls);
+        let model = b.region(&[], &[difference]);
+        b.learning(model, None);
+        b.signal(SignalKind::Tap, calls[selected], 0, t);
+        b.finish().unwrap()
+    };
+    let second = make(false, 1);
+    let reordered = make(true, 1);
+    assert_ne!(second.learning, reordered.learning);
+    let answer = check(&second).unwrap();
+    assert_eq!(answer, check(&reordered).unwrap());
+    let first = check(&make(false, 0)).unwrap();
+    assert_eq!(answer.test_root, first.test_root);
+    assert_ne!(answer.test_form, first.test_form);
+}
+
+#[test]
+fn signal_kinds_follow_the_declared_learning_order() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let x = b.input(t, 0);
+    let model = b.region(&[], &[x]);
+    let loss = b.param(t, 0);
+    b.role(loss, RoleKind::Objective, "");
+    let objective = b.region(&[t], &[loss]);
+    b.learning(model, Some(objective));
+    use SignalKind::{Gradient, Local, Perturb, Tap};
+    for kind in [Gradient, Tap, Tap, Perturb, Local, SignalKind::None] {
+        b.signal(kind, x, 0, t);
+    }
+    let p = b.finish().unwrap();
+    check(&p).unwrap();
+    for i in [0, 2, 3, 4] {
+        let mut bad = p.clone();
+        bad.learning.as_mut().unwrap().signals.swap(i, i + 1);
+        assert_eq!(check(&bad).unwrap_err().code, LEARNING);
+    }
+}
+
+#[test]
+fn rule_inputs_keep_signal_kinds_in_order_before_rule_state() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let step = b.scalar(U32, None);
+    let weight = b.weight(t, 7, 0);
+    let model = b.region(&[], &[weight]);
+    let tap = b.param(t, 1);
+    let local = b.param(t, 2);
+    let state = b.param(step, 3);
+    b.role(state, RoleKind::RuleState, "");
+    let update = b.op("add", t, 0, &[tap, local]);
+    let rule = b.region(&[t, t, t, step], &[update, state]);
+    b.learning(model, None);
+    let a = b.signal(SignalKind::Tap, weight, 0, t);
+    let b_signal = b.signal(SignalKind::Local, weight, 0, t);
+    let part = b.part(7, 0, PartGroup::Local);
+    let counter = b.context("step", Scope::Rule, step);
+    b.update(rule, &[a, b_signal], &[part], &[counter], None);
+    let mut p = b.finish().unwrap();
+    check(&p).unwrap();
+    p.learning.as_mut().unwrap().updates[0].signals.reverse();
+    assert_eq!(check(&p).unwrap_err().code, LEARNING);
+}

@@ -161,6 +161,7 @@ class Builder:
         return self._send(["submit"])
 
     def answer(self, frame):
+        """Reply field form (test_form) is test only, until air-se/3. Never store it or use it as an identity."""
         return self._send(["answer", frame.hex()])
 
     @staticmethod
@@ -168,6 +169,7 @@ class Builder:
         return subprocess.run([harness], input=frame, capture_output=True, check=True).stdout
 
     def validate(self, harness=None):
+        """Return the same test-only form and ordered root as answer()."""
         return self.answer(self._exchange(harness or os.environ["MF_PROPOSAL_HARNESS"], self.submit()))
 
     def withdraw(self):
