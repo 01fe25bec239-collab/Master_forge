@@ -1,0 +1,785 @@
+case 0
+N n0 cond 12 12 - causality:out,cost:out,numeric:out,shape: - 2
+N n1 residual 12 12 - causality:out,numeric:out,shape: - 1
+N n2 residual 12 12 - causality:out,shape: - 1
+N n3 call 12 3 True causality:out,numeric:out,shape: - 1
+N n4 call 12 3 True causality:out,gradient:out,numeric:out,shape: - 1
+N n5 width 12 3 1 causality:out,shape: - 0
+N n6 residual 12 12 - causality:out,gradient:out,shape: - 1
+N n7 scan 12 12 1,12,0 carry:state,causality:out,causality:state,reset:state,shape: - 1
+N n8 token 12 12 - causality:out,cost:out,numeric:out,shape: - 0
+n0.out/causality kernel_proof - - - n0/branch_widths,n0/termination_test,n1.out/causality,n6.out/causality
+n0.out/cost solver - - - n0/branch_widths,n0/termination_test
+n0.out/numeric number_checker independent_reference - - n0/branch_widths,n0/termination_test
+n0/branch_widths finite_evaluator - - - n1/residual_width,n6/residual_width
+n0/termination_test kernel_proof - - - n0/branch_widths
+n1.out/causality kernel_proof - - - n1/residual_width,n2.out/causality
+n1.out/numeric number_checker independent_reference - - n1/residual_width
+n1/residual_width finite_evaluator - - - n2/residual_width
+n2.out/causality kernel_proof - - - n2/residual_width,n3.out/causality
+n2/residual_width finite_evaluator - - - n3/shape
+n3.out/causality kernel_proof - - - n3/shape,n3/termination_call,n4.out/causality
+n3.out/numeric number_checker independent_reference - - n3/shape,n3/termination_call
+n3/shape finite_evaluator - - - n4/shape
+n3/termination_call kernel_proof - - - n3/shape
+n4.out/causality kernel_proof - - - n4/shape,n4/termination_call,n5.out/causality
+n4.out/gradient kernel_proof - - - n4/shape,n4/termination_call
+n4.out/numeric number_checker independent_reference - - n4/shape,n4/termination_call
+n4/shape finite_evaluator - - - n5/shape
+n4/termination_call kernel_proof - - - n4/shape
+n5.out/causality kernel_proof - - - n5/shape
+n5/shape finite_evaluator - - - -
+n6.out/causality kernel_proof - - - n6/residual_width,n7.out/causality
+n6.out/gradient kernel_proof - - - n6/residual_width
+n6/residual_width finite_evaluator - - - n7/shape
+n7.out/causality kernel_proof - - - n7.state/carry,n7.state/reset,n7/shape,n7/termination_step,n8.out/causality
+n7.state/carry kernel_proof - - - n7/shape,n7/termination_step
+n7.state/causality kernel_proof - - - n7.state/carry,n7.state/reset,n7/shape,n7/termination_step,n8.out/causality
+n7.state/reset kernel_proof - - - n7.state/carry
+n7/shape finite_evaluator - - - n8/shape
+n7/termination_step kernel_proof - - - n7/shape
+n8.out/causality kernel_proof - - - n8/shape
+n8.out/cost solver - - - n8/shape
+n8.out/numeric number_checker independent_reference - - n8/shape
+n8/shape finite_evaluator - - - -
+case 1
+N n0 region 3 3 - causality:out,cost:out,gradient:out,shape: insert_identity 1
+N n1 residual 3 3 - causality:out,gradient:out,numeric:out,shape: - 1
+N n2 residual 3 3 - causality:out,cost:out,shape: - 1
+N n3 call 3 3 False causality:out,shape: - 1
+N n4 token 3 3 - causality:out,cost:out,shape: - 0
+n0.out/causality kernel_proof - - - n0/shape,n1.out/causality
+n0.out/cost solver - - - n0/shape
+n0.out/equivalence.insert_identity kernel_proof before.insert_identity - - n0/shape
+n0.out/gradient kernel_proof - - - n0/shape
+n0/shape finite_evaluator - - - n1/residual_width
+n1.out/causality kernel_proof - - - n1/residual_width,n2.out/causality
+n1.out/gradient kernel_proof - - - n1/residual_width
+n1.out/numeric number_checker independent_reference - - n1/residual_width
+n1/residual_width finite_evaluator - - - n2/residual_width
+n2.out/causality kernel_proof - - - n2/residual_width,n3.out/causality
+n2.out/cost solver - - - n2/residual_width
+n2/residual_width finite_evaluator - - - n3/shape
+n3.out/causality kernel_proof - - - n3/shape,n4.out/causality
+n3/shape finite_evaluator - - - n4/shape
+n4.out/causality kernel_proof - - - n4/shape
+n4.out/cost solver - - - n4/shape
+n4/shape finite_evaluator - - - -
+case 2
+N n0 cond 3 3 - causality:out,shape: - 2
+N n1 unknown 3 3 - - - 0
+N n2 unknown 3 3 - - - 0
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0/branch_widths,n0/termination_test,n1/ContractMissing,n2/ContractMissing
+n0.out/whole_causality unresolved - - - n0/branch_widths,n0/termination_test
+n0/branch_widths finite_evaluator - - - n1/ContractMissing,n2/ContractMissing
+n0/termination_test kernel_proof - - - n0/branch_widths
+n1/ContractMissing unresolved - - - -
+n2/ContractMissing unresolved - - - -
+case 3
+N n0 residual 4 4 - causality:out,gradient:out,shape: - 1
+N n1 compose 4 4 - causality:out,cost:out,shape: - 2
+N n2 scan 4 4 8,4,0 carry:state,causality:out,causality:state,reset:state,shape: - 1
+N n3 reverse 4 4 - causality:out,cost:out,gradient:out,shape: - 0
+N n4 call 4 4 False causality:out,cost:out,numeric:out,shape: - 1
+N n5 token 4 4 - causality:out,cost:out,shape: - 0
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0/residual_width,n1.out/whole_causality
+n0.out/gradient kernel_proof - - - n0/residual_width
+n0.out/whole_causality unresolved - - - n0/residual_width
+n0/residual_width finite_evaluator - - - n1/edge_width
+n1.out/cost solver - - - n1/edge_width
+n1.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n1/edge_width,n2.out/whole_causality,n4.out/causality
+n1.out/whole_causality unresolved - - - n1/edge_width
+n1/edge_width finite_evaluator - - - n2/shape,n4/shape
+n2.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n2.state/carry,n2.state/reset,n2/shape,n2/termination_step,n3.out/causality
+n2.out/whole_causality unresolved - - - n2.state/carry,n2.state/reset,n2/shape,n2/termination_step
+n2.state/carry kernel_proof - - - n2/shape,n2/termination_step
+n2.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n2.state/carry,n2.state/reset,n2/shape,n2/termination_step,n3.out/causality
+n2.state/reset kernel_proof - - - n2.state/carry
+n2.state/whole_causality unresolved - - - n2.state/carry,n2.state/reset,n2/shape,n2/termination_step
+n2/shape finite_evaluator - - - n3/shape
+n2/termination_step kernel_proof - - - n2/shape
+n3.out/causality kernel_proof - - - n3/shape
+n3.out/cost solver - - - n3/shape
+n3.out/gradient kernel_proof - - - n3/shape
+n3/shape finite_evaluator - - - -
+n4.out/causality kernel_proof - - - n4/shape,n5.out/causality
+n4.out/cost solver - - - n4/shape
+n4.out/numeric number_checker independent_reference - - n4/shape
+n4/shape finite_evaluator - - - n5/shape
+n5.out/causality kernel_proof - - - n5/shape
+n5.out/cost solver - - - n5/shape
+n5/shape finite_evaluator - - - -
+case 4
+N n0 cond 6 6 - causality:out,cost:out,gradient:out,shape: - 2
+N n1 compose 6 6 - causality:out,shape: - 2
+N n2 token 6 6 - causality:out,shape: identity_elision 0
+N n3 scan 6 6 5,6,0 carry:state,causality:out,causality:state,cost:out,numeric:out,numeric:cache,reset:state,shape: - 1
+N n4 width 6 16 1 causality:out,gradient:out,numeric:out,shape: insert_identity 0
+N n5 width 6 2 4 causality:out,shape: - 0
+n0.out/causality kernel_proof - - - n0/branch_widths,n0/termination_test,n1.out/flow_class_compose,n5.out/causality
+n0.out/cost solver - - - n0/branch_widths,n0/termination_test
+n0.out/gradient kernel_proof - - - n0/branch_widths,n0/termination_test
+n0/branch_widths finite_evaluator - - - n1/edge_width,n5/shape
+n0/termination_test kernel_proof - - - n0/branch_widths
+n1.out/flow_class_compose kernel_proof - - - n1/edge_width,n2.out/causality,n3.out/causality
+n1/edge_width finite_evaluator - - - n2/shape,n3/shape
+n2.out/causality kernel_proof - - - n2/shape
+n2.out/equivalence.identity_elision kernel_proof before.identity_elision - - n2/shape
+n2/shape finite_evaluator - - - -
+n3.cache/numeric unresolved - MissingPort - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3.out/causality kernel_proof - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/causality
+n3.out/cost solver - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3.out/numeric number_checker independent_reference - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3.state/carry kernel_proof - - - n3/shape,n3/termination_step
+n3.state/causality kernel_proof - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/causality
+n3.state/reset kernel_proof - - - n3.state/carry
+n3/shape finite_evaluator - - - n4/shape
+n3/termination_step kernel_proof - - - n3/shape
+n4.out/causality kernel_proof - - - n4/shape
+n4.out/equivalence.insert_identity kernel_proof before.insert_identity - - n4/shape
+n4.out/gradient kernel_proof - - - n4/shape
+n4.out/numeric number_checker independent_reference - - n4/shape
+n4/shape finite_evaluator - - - -
+n5.out/causality kernel_proof - - - n5/shape,n5/tile_divisibility
+n5/shape finite_evaluator - - - -
+n5/tile_divisibility solver - - - n5/shape
+case 5
+N n0 region 6 6 - causality:out,cost:out,shape: - 1
+N n1 call 6 6 True causality:out,shape: - 1
+N n2 compose 6 6 - causality:out,cost:out,shape: - 2
+N n3 scan 6 6 1,6,0 carry:state,causality:out,causality:state,cost:out,reset:state,shape: - 1
+N n4 width 6 16 1 causality:out,numeric:out,shape: - 0
+N n5 cond 6 6 - causality:out,shape: - 2
+N n6 region 6 6 - causality:out,cost:out,gradient:out,numeric:out,shape: - 1
+N n7 token 6 6 - causality:out,shape: - 0
+N n8 compose 6 5 - causality:out,numeric:out,shape: - 2
+N n9 width 6 4 1 causality:out,shape: - 0
+N n10 call 4 5 True causality:out,gradient:out,shape: - 1
+N n11 width 4 5 1 causality:out,numeric:out,shape: - 0
+n0.out/causality kernel_proof - - - n0/shape,n1.out/causality
+n0.out/cost solver - - - n0/shape
+n0/shape finite_evaluator - - - n1/shape
+n1.out/causality kernel_proof - - - n1/shape,n1/termination_call,n2.out/flow_class_compose
+n1/shape finite_evaluator - - - n2/edge_width
+n1/termination_call kernel_proof - - - n1/shape
+n10.out/causality kernel_proof - - - n10/shape,n10/termination_call,n11.out/causality
+n10.out/gradient kernel_proof - - - n10/shape,n10/termination_call
+n10/shape finite_evaluator - - - n11/shape
+n10/termination_call kernel_proof - - - n10/shape
+n11.out/causality kernel_proof - - - n11/shape
+n11.out/numeric number_checker independent_reference - - n11/shape
+n11/shape finite_evaluator - - - -
+n2.out/cost solver - - - n2/edge_width
+n2.out/flow_class_compose kernel_proof - - - n2/edge_width,n3.out/causality,n5.out/causality
+n2/edge_width finite_evaluator - - - n3/shape,n5/branch_widths
+n3.out/causality kernel_proof - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/causality
+n3.out/cost solver - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3.state/carry kernel_proof - - - n3/shape,n3/termination_step
+n3.state/causality kernel_proof - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/causality
+n3.state/reset kernel_proof - - - n3.state/carry
+n3/shape finite_evaluator - - - n4/shape
+n3/termination_step kernel_proof - - - n3/shape
+n4.out/causality kernel_proof - - - n4/shape
+n4.out/numeric number_checker independent_reference - - n4/shape
+n4/shape finite_evaluator - - - -
+n5.out/causality kernel_proof - - - n5/branch_widths,n5/termination_test,n6.out/causality,n8.out/flow_class_compose
+n5/branch_widths finite_evaluator - - - n6/shape,n8/edge_width
+n5/termination_test kernel_proof - - - n5/branch_widths
+n6.out/causality kernel_proof - - - n6/shape,n7.out/causality
+n6.out/cost solver - - - n6/shape
+n6.out/gradient kernel_proof - - - n6/shape
+n6.out/numeric number_checker independent_reference - - n6/shape
+n6/shape finite_evaluator - - - n7/shape
+n7.out/causality kernel_proof - - - n7/shape
+n7/shape finite_evaluator - - - -
+n8.out/flow_class_compose kernel_proof - - - n10.out/causality,n8/edge_width,n9.out/causality
+n8.out/numeric number_checker independent_reference - - n8/edge_width
+n8/edge_width finite_evaluator - - - n10/shape,n9/shape
+n9.out/causality kernel_proof - - - n9/shape
+n9/shape finite_evaluator - - - -
+case 6
+N n0 scan 3 3 4,3,0 carry:state,causality:out,causality:state,numeric:out,numeric:state,reset:state,shape: - 1
+N n1 compose 3 16 - causality:out,cost:out,numeric:out,shape: - 2
+N n2 scan 3 3 5,3,0 carry:state,causality:out,causality:state,reset:state,shape: - 1
+N n3 scan 3 3 2,3,0 carry:state,causality:out,causality:state,gradient:out,reset:state,shape: - 1
+N n4 token 3 3 - causality:out,numeric:out,shape: - 0
+N n5 scan 16 16 5,16,0 carry:state,causality:out,causality:state,numeric:out,numeric:*,reset:state,shape: - 1
+N n6 cond 16 16 - causality:out,gradient:out,shape: - 2
+N n7 residual 16 16 - causality:out,shape: - 1
+N n8 compose 16 16 - causality:out,numeric:out,shape: - 2
+N n9 token 16 16 - causality:out,gradient:out,numeric:out,shape: - 0
+N n10 token 16 16 - causality:out,shape: identity_elision 0
+N n11 width 16 6 1 causality:out,gradient:out,shape: - 0
+n0.out/causality kernel_proof - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/flow_class_compose
+n0.out/numeric number_checker independent_reference - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.state/carry kernel_proof - - - n0/shape,n0/termination_step
+n0.state/causality kernel_proof - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/flow_class_compose
+n0.state/numeric number_checker independent_reference - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.state/reset kernel_proof - - - n0.state/carry
+n0/shape finite_evaluator - - - n1/edge_width
+n0/termination_step kernel_proof - - - n0/shape
+n1.out/cost solver - - - n1/edge_width
+n1.out/flow_class_compose kernel_proof - - - n1/edge_width,n2.out/causality,n5.out/causality
+n1.out/numeric number_checker independent_reference - - n1/edge_width
+n1/edge_width finite_evaluator - - - n2/shape,n5/shape
+n10.out/causality kernel_proof - - - n10/shape
+n10.out/equivalence.identity_elision kernel_proof before.identity_elision - - n10/shape
+n10/shape finite_evaluator - - - -
+n11.out/causality kernel_proof - - - n11/shape
+n11.out/gradient kernel_proof - - - n11/shape
+n11/shape finite_evaluator - - - -
+n2.out/causality kernel_proof - - - n2.state/carry,n2.state/reset,n2/shape,n2/termination_step,n3.out/causality
+n2.state/carry kernel_proof - - - n2/shape,n2/termination_step
+n2.state/causality kernel_proof - - - n2.state/carry,n2.state/reset,n2/shape,n2/termination_step,n3.out/causality
+n2.state/reset kernel_proof - - - n2.state/carry
+n2/shape finite_evaluator - - - n3/shape
+n2/termination_step kernel_proof - - - n2/shape
+n3.out/causality kernel_proof - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/causality
+n3.out/gradient kernel_proof - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3.state/carry kernel_proof - - - n3/shape,n3/termination_step
+n3.state/causality kernel_proof - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/causality
+n3.state/reset kernel_proof - - - n3.state/carry
+n3/shape finite_evaluator - - - n4/shape
+n3/termination_step kernel_proof - - - n3/shape
+n4.out/causality kernel_proof - - - n4/shape
+n4.out/numeric number_checker independent_reference - - n4/shape
+n4/shape finite_evaluator - - - -
+n5.*/numeric unresolved - AmbiguousPort - n5.state/carry,n5.state/reset,n5/shape,n5/termination_step
+n5.out/causality kernel_proof - - - n5.state/carry,n5.state/reset,n5/shape,n5/termination_step,n6.out/causality
+n5.out/numeric number_checker independent_reference - - n5.state/carry,n5.state/reset,n5/shape,n5/termination_step
+n5.state/carry kernel_proof - - - n5/shape,n5/termination_step
+n5.state/causality kernel_proof - - - n5.state/carry,n5.state/reset,n5/shape,n5/termination_step,n6.out/causality
+n5.state/reset kernel_proof - - - n5.state/carry
+n5/shape finite_evaluator - - - n6/branch_widths
+n5/termination_step kernel_proof - - - n5/shape
+n6.out/causality kernel_proof - - - n11.out/causality,n6/branch_widths,n6/termination_test,n7.out/causality
+n6.out/gradient kernel_proof - - - n6/branch_widths,n6/termination_test
+n6/branch_widths finite_evaluator - - - n11/shape,n7/residual_width
+n6/termination_test kernel_proof - - - n6/branch_widths
+n7.out/causality kernel_proof - - - n7/residual_width,n8.out/flow_class_compose
+n7/residual_width finite_evaluator - - - n8/edge_width
+n8.out/flow_class_compose kernel_proof - - - n10.out/causality,n8/edge_width,n9.out/causality
+n8.out/numeric number_checker independent_reference - - n8/edge_width
+n8/edge_width finite_evaluator - - - n10/shape,n9/shape
+n9.out/causality kernel_proof - - - n9/shape
+n9.out/gradient kernel_proof - - - n9/shape
+n9.out/numeric number_checker independent_reference - - n9/shape
+n9/shape finite_evaluator - - - -
+case 7
+N n0 region 4 8 - causality:out,cost:out,shape: - 1
+N n1 compose 4 8 - causality:out,gradient:out,numeric:out,shape: - 2
+N n2 compose 4 2 - causality:out,shape: - 2
+N n3 token 4 4 - causality:out,numeric:out,shape: - 0
+N n4 width 8 2 4 causality:out,cost:out,gradient:out,shape: insert_identity 0
+N n5 compose 4 8 - causality:out,gradient:out,shape: - 2
+N n6 width 4 3 4 causality:out,gradient:out,shape: - 0
+N n7 reverse 8 8 - causality:out,cost:out,shape: - 0
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0/shape,n1.out/whole_causality
+n0.out/cost solver - - - n0/shape
+n0.out/whole_causality unresolved - - - n0/shape
+n0/shape finite_evaluator - - - n1/edge_width
+n1.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n1/edge_width,n2.out/flow_class_compose,n5.out/whole_causality
+n1.out/gradient kernel_proof - - - n1/edge_width
+n1.out/numeric number_checker independent_reference - - n1/edge_width
+n1.out/whole_causality unresolved - - - n1/edge_width
+n1/edge_width finite_evaluator - - - n2/edge_width,n5/edge_width
+n2.out/flow_class_compose kernel_proof - - - n2/edge_width,n3.out/causality,n4.out/causality
+n2/edge_width finite_evaluator - - - n3/shape,n4/shape
+n3.out/causality kernel_proof - - - n3/shape
+n3.out/numeric number_checker independent_reference - - n3/shape
+n3/shape finite_evaluator - - - -
+n4.out/causality kernel_proof - - - n4/shape,n4/tile_divisibility
+n4.out/cost solver - - - n4/shape,n4/tile_divisibility
+n4.out/equivalence.insert_identity kernel_proof before.insert_identity - - n4/shape,n4/tile_divisibility
+n4.out/gradient kernel_proof - - - n4/shape,n4/tile_divisibility
+n4/shape finite_evaluator - - - -
+n4/tile_divisibility solver - - - n4/shape
+n5.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n5/edge_width,n6.out/causality,n7.out/causality
+n5.out/gradient kernel_proof - - - n5/edge_width
+n5.out/whole_causality unresolved - - - n5/edge_width
+n5/edge_width finite_evaluator - - - n6/shape,n7/shape
+n6.out/causality kernel_proof - - - n6/shape,n6/tile_divisibility
+n6.out/gradient kernel_proof - - - n6/shape,n6/tile_divisibility
+n6/shape finite_evaluator - - - -
+n6/tile_divisibility solver - - - n6/shape
+n7.out/causality kernel_proof - - - n7/shape
+n7.out/cost solver - - - n7/shape
+n7/shape finite_evaluator - - - -
+case 8
+N n0 call 8 5 True causality:out,cost:out,gradient:out,shape: - 1
+N n1 compose 8 5 - causality:out,numeric:out,shape: - 2
+N n2 token 8 8 - causality:out,gradient:out,numeric:out,shape: - 0
+N n3 residual 5 5 - causality:out,shape: - 1
+N n4 residual 5 5 - causality:out,gradient:out,shape: - 1
+N n5 width 5 8 1 causality:out,cost:out,shape: - 0
+n0.out/causality kernel_proof - - - n0/shape,n0/termination_call,n1.out/flow_class_compose
+n0.out/cost solver - - - n0/shape,n0/termination_call
+n0.out/gradient kernel_proof - - - n0/shape,n0/termination_call
+n0/shape finite_evaluator - - - n1/edge_width
+n0/termination_call kernel_proof - - - n0/shape
+n1.out/flow_class_compose kernel_proof - - - n1/edge_width,n2.out/causality,n3.out/causality
+n1.out/numeric number_checker independent_reference - - n1/edge_width
+n1/edge_width finite_evaluator - - - n2/shape,n3/residual_width
+n2.out/causality kernel_proof - - - n2/shape
+n2.out/gradient kernel_proof - - - n2/shape
+n2.out/numeric number_checker independent_reference - - n2/shape
+n2/shape finite_evaluator - - - -
+n3.out/causality kernel_proof - - - n3/residual_width,n4.out/causality
+n3/residual_width finite_evaluator - - - n4/residual_width
+n4.out/causality kernel_proof - - - n4/residual_width,n5.out/causality
+n4.out/gradient kernel_proof - - - n4/residual_width
+n4/residual_width finite_evaluator - - - n5/shape
+n5.out/causality kernel_proof - - - n5/shape
+n5.out/cost solver - - - n5/shape
+n5/shape finite_evaluator - - - -
+case 9
+N n0 call 8 8 False causality:out,numeric:out,shape: - 1
+N n1 compose 8 8 - causality:out,cost:out,shape: - 2
+N n2 region 8 8 - causality:out,numeric:out,shape: - 1
+N n3 scan 8 8 7,8,0 carry:state,causality:out,causality:state,gradient:out,reset:state,shape: - 1
+N n4 reverse 8 8 - causality:out,numeric:out,shape: - 0
+N n5 compose 8 8 - causality:out,cost:out,numeric:out,shape: - 2
+N n6 reverse 8 8 - causality:out,cost:out,shape: - 0
+N n7 cond 8 8 - causality:out,gradient:out,shape: - 2
+N n8 unknown 8 8 - - - 0
+N n9 token 8 8 - causality:out,numeric:out,shape: - 0
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0/shape,n1.out/whole_causality
+n0.out/numeric number_checker independent_reference - - n0/shape
+n0.out/whole_causality unresolved - - - n0/shape
+n0/shape finite_evaluator - - - n1/edge_width
+n1.out/cost solver - - - n1/edge_width
+n1.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n1/edge_width,n2.out/whole_causality,n5.out/whole_causality
+n1.out/whole_causality unresolved - - - n1/edge_width
+n1/edge_width finite_evaluator - - - n2/shape,n5/edge_width
+n2.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n2/shape,n3.out/whole_causality
+n2.out/numeric number_checker independent_reference - - n2/shape
+n2.out/whole_causality unresolved - - - n2/shape
+n2/shape finite_evaluator - - - n3/shape
+n3.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/causality
+n3.out/gradient kernel_proof - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3.out/whole_causality unresolved - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3.state/carry kernel_proof - - - n3/shape,n3/termination_step
+n3.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/causality
+n3.state/reset kernel_proof - - - n3.state/carry
+n3.state/whole_causality unresolved - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3/shape finite_evaluator - - - n4/shape
+n3/termination_step kernel_proof - - - n3/shape
+n4.out/causality kernel_proof - - - n4/shape
+n4.out/numeric number_checker independent_reference - - n4/shape
+n4/shape finite_evaluator - - - -
+n5.out/cost solver - - - n5/edge_width
+n5.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n5/edge_width,n6.out/causality,n7.out/whole_causality
+n5.out/numeric number_checker independent_reference - - n5/edge_width
+n5.out/whole_causality unresolved - - - n5/edge_width
+n5/edge_width finite_evaluator - - - n6/shape,n7/branch_widths
+n6.out/causality kernel_proof - - - n6/shape
+n6.out/cost solver - - - n6/shape
+n6/shape finite_evaluator - - - -
+n7.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n7/branch_widths,n7/termination_test,n8/ContractMissing,n9.out/causality
+n7.out/gradient kernel_proof - - - n7/branch_widths,n7/termination_test
+n7.out/whole_causality unresolved - - - n7/branch_widths,n7/termination_test
+n7/branch_widths finite_evaluator - - - n8/ContractMissing,n9/shape
+n7/termination_test kernel_proof - - - n7/branch_widths
+n8/ContractMissing unresolved - - - -
+n9.out/causality kernel_proof - - - n9/shape
+n9.out/numeric number_checker independent_reference - - n9/shape
+n9/shape finite_evaluator - - - -
+case 10
+N n0 residual 2 2 - causality:out,shape: - 1
+N n1 compose 2 2 - causality:out,cost:out,gradient:out,shape: - 2
+N n2 scan 2 2 6,2,0 carry:state,causality:out,causality:state,gradient:out,reset:state,shape: - 1
+N n3 compose 2 2 - causality:out,gradient:out,shape: - 2
+N n4 scan 2 2 3,2,0 carry:state,causality:out,causality:state,cost:out,reset:state,shape: - 1
+N n5 compose 2 16 - causality:out,shape: - 2
+N n6 region 2 16 - causality:out,shape: - 1
+N n7 width 2 16 1 causality:out,shape: - 0
+N n8 unknown 16 16 - - - 0
+N n9 token 2 2 - causality:out,cost:out,numeric:out,shape: - 0
+N n10 residual 2 2 - causality:out,gradient:out,numeric:out,shape: - 1
+N n11 width 2 3 4 causality:out,shape: - 0
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0/residual_width,n1.out/whole_causality
+n0.out/whole_causality unresolved - - - n0/residual_width
+n0/residual_width finite_evaluator - - - n1/edge_width
+n1.out/cost solver - - - n1/edge_width
+n1.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n1/edge_width,n10.out/causality,n2.out/whole_causality
+n1.out/gradient kernel_proof - - - n1/edge_width
+n1.out/whole_causality unresolved - - - n1/edge_width
+n1/edge_width finite_evaluator - - - n10/residual_width,n2/shape
+n10.out/causality kernel_proof - - - n10/residual_width,n11.out/causality
+n10.out/gradient kernel_proof - - - n10/residual_width
+n10.out/numeric number_checker independent_reference - - n10/residual_width
+n10/residual_width finite_evaluator - - - n11/shape
+n11.out/causality kernel_proof - - - n11/shape,n11/tile_divisibility
+n11/shape finite_evaluator - - - -
+n11/tile_divisibility solver - - - n11/shape
+n2.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n2.state/carry,n2.state/reset,n2/shape,n2/termination_step,n3.out/whole_causality
+n2.out/gradient kernel_proof - - - n2.state/carry,n2.state/reset,n2/shape,n2/termination_step
+n2.out/whole_causality unresolved - - - n2.state/carry,n2.state/reset,n2/shape,n2/termination_step
+n2.state/carry kernel_proof - - - n2/shape,n2/termination_step
+n2.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n2.state/carry,n2.state/reset,n2/shape,n2/termination_step,n3.out/whole_causality
+n2.state/reset kernel_proof - - - n2.state/carry
+n2.state/whole_causality unresolved - - - n2.state/carry,n2.state/reset,n2/shape,n2/termination_step
+n2/shape finite_evaluator - - - n3/edge_width
+n2/termination_step kernel_proof - - - n2/shape
+n3.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n3/edge_width,n4.out/whole_causality,n9.out/causality
+n3.out/gradient kernel_proof - - - n3/edge_width
+n3.out/whole_causality unresolved - - - n3/edge_width
+n3/edge_width finite_evaluator - - - n4/shape,n9/shape
+n4.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n4.state/carry,n4.state/reset,n4/shape,n4/termination_step,n5.out/whole_causality
+n4.out/cost solver - - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step
+n4.out/whole_causality unresolved - - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step
+n4.state/carry kernel_proof - - - n4/shape,n4/termination_step
+n4.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n4.state/carry,n4.state/reset,n4/shape,n4/termination_step,n5.out/whole_causality
+n4.state/reset kernel_proof - - - n4.state/carry
+n4.state/whole_causality unresolved - - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step
+n4/shape finite_evaluator - - - n5/edge_width
+n4/termination_step kernel_proof - - - n4/shape
+n5.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n5/edge_width,n6.out/causality,n8/ContractMissing
+n5.out/whole_causality unresolved - - - n5/edge_width
+n5/edge_width finite_evaluator - - - n6/shape,n8/ContractMissing
+n6.out/causality kernel_proof - - - n6/shape,n7.out/causality
+n6/shape finite_evaluator - - - n7/shape
+n7.out/causality kernel_proof - - - n7/shape
+n7/shape finite_evaluator - - - -
+n8/ContractMissing unresolved - - - -
+n9.out/causality kernel_proof - - - n9/shape
+n9.out/cost solver - - - n9/shape
+n9.out/numeric number_checker independent_reference - - n9/shape
+n9/shape finite_evaluator - - - -
+case 11
+N n0 call 16 3 False causality:out,cost:out,gradient:out,numeric:out,shape: - 1
+N n1 cond 16 3 - causality:out,cost:out,numeric:out,shape: - 2
+N n2 compose 16 3 - causality:out,numeric:out,shape: - 2
+N n3 call 16 2 False causality:out,cost:out,shape: - 1
+N n4 compose 16 2 - causality:out,shape: - 2
+N n5 width 16 8 4 causality:out,numeric:out,shape: insert_identity 0
+N n6 token 2 2 - causality:out,cost:out,gradient:out,shape: identity_elision 0
+N n7 width 2 3 4 causality:out,gradient:out,shape: - 0
+N n8 scan 16 16 2,16,0 carry:state,causality:out,causality:state,cost:out,reset:state,shape: - 1
+N n9 width 16 12 1 causality:out,numeric:out,shape: insert_identity 0
+n0.out/causality kernel_proof - - - n0/shape,n1.out/causality
+n0.out/cost solver - - - n0/shape
+n0.out/gradient kernel_proof - - - n0/shape
+n0.out/numeric number_checker independent_reference - - n0/shape
+n0/shape finite_evaluator - - - n1/branch_widths
+n1.out/causality kernel_proof - - - n1/branch_widths,n1/termination_test,n2.out/flow_class_compose,n8.out/causality
+n1.out/cost solver - - - n1/branch_widths,n1/termination_test
+n1.out/numeric number_checker independent_reference - - n1/branch_widths,n1/termination_test
+n1/branch_widths finite_evaluator - - - n2/edge_width,n8/shape
+n1/termination_test kernel_proof - - - n1/branch_widths
+n2.out/flow_class_compose kernel_proof - - - n2/edge_width,n3.out/causality,n7.out/causality
+n2.out/numeric number_checker independent_reference - - n2/edge_width
+n2/edge_width finite_evaluator - - - n3/shape,n7/shape
+n3.out/causality kernel_proof - - - n3/shape,n4.out/flow_class_compose
+n3.out/cost solver - - - n3/shape
+n3/shape finite_evaluator - - - n4/edge_width
+n4.out/flow_class_compose kernel_proof - - - n4/edge_width,n5.out/causality,n6.out/causality
+n4/edge_width finite_evaluator - - - n5/shape,n6/shape
+n5.out/causality kernel_proof - - - n5/shape,n5/tile_divisibility
+n5.out/equivalence.insert_identity kernel_proof before.insert_identity - - n5/shape,n5/tile_divisibility
+n5.out/numeric number_checker independent_reference - - n5/shape,n5/tile_divisibility
+n5/shape finite_evaluator - - - -
+n5/tile_divisibility solver - - - n5/shape
+n6.out/causality kernel_proof - - - n6/shape
+n6.out/cost solver - - - n6/shape
+n6.out/equivalence.identity_elision kernel_proof before.identity_elision - - n6/shape
+n6.out/gradient kernel_proof - - - n6/shape
+n6/shape finite_evaluator - - - -
+n7.out/causality kernel_proof - - - n7/shape,n7/tile_divisibility
+n7.out/gradient kernel_proof - - - n7/shape,n7/tile_divisibility
+n7/shape finite_evaluator - - - -
+n7/tile_divisibility solver - - - n7/shape
+n8.out/causality kernel_proof - - - n8.state/carry,n8.state/reset,n8/shape,n8/termination_step,n9.out/causality
+n8.out/cost solver - - - n8.state/carry,n8.state/reset,n8/shape,n8/termination_step
+n8.state/carry kernel_proof - - - n8/shape,n8/termination_step
+n8.state/causality kernel_proof - - - n8.state/carry,n8.state/reset,n8/shape,n8/termination_step,n9.out/causality
+n8.state/reset kernel_proof - - - n8.state/carry
+n8/shape finite_evaluator - - - n9/shape
+n8/termination_step kernel_proof - - - n8/shape
+n9.out/causality kernel_proof - - - n9/shape
+n9.out/equivalence.insert_identity kernel_proof before.insert_identity - - n9/shape
+n9.out/numeric number_checker independent_reference - - n9/shape
+n9/shape finite_evaluator - - - -
+case 12
+N n0 call 6 6 True causality:out,cost:out,shape: - 1
+N n1 region 6 6 - causality:out,shape: - 1
+N n2 residual 6 6 - causality:out,shape: - 1
+N n3 residual 6 6 - causality:out,gradient:out,numeric:out,shape: - 1
+N n4 compose 6 6 - causality:out,cost:out,shape: - 2
+N n5 residual 6 6 - causality:out,gradient:out,shape: - 1
+N n6 width 6 3 2 causality:out,cost:out,gradient:out,shape: - 0
+N n7 region 6 6 - causality:out,gradient:out,shape: - 1
+N n8 region 6 6 - causality:out,numeric:out,shape: - 1
+N n9 token 6 6 - causality:out,numeric:out,shape: identity_elision 0
+n0.out/causality kernel_proof - - - n0/shape,n0/termination_call,n1.out/causality
+n0.out/cost solver - - - n0/shape,n0/termination_call
+n0/shape finite_evaluator - - - n1/shape
+n0/termination_call kernel_proof - - - n0/shape
+n1.out/causality kernel_proof - - - n1/shape,n2.out/causality
+n1/shape finite_evaluator - - - n2/residual_width
+n2.out/causality kernel_proof - - - n2/residual_width,n3.out/causality
+n2/residual_width finite_evaluator - - - n3/residual_width
+n3.out/causality kernel_proof - - - n3/residual_width,n4.out/flow_class_compose
+n3.out/gradient kernel_proof - - - n3/residual_width
+n3.out/numeric number_checker independent_reference - - n3/residual_width
+n3/residual_width finite_evaluator - - - n4/edge_width
+n4.out/cost solver - - - n4/edge_width
+n4.out/flow_class_compose kernel_proof - - - n4/edge_width,n5.out/causality,n7.out/causality
+n4/edge_width finite_evaluator - - - n5/residual_width,n7/shape
+n5.out/causality kernel_proof - - - n5/residual_width,n6.out/causality
+n5.out/gradient kernel_proof - - - n5/residual_width
+n5/residual_width finite_evaluator - - - n6/shape
+n6.out/causality kernel_proof - - - n6/shape,n6/tile_divisibility
+n6.out/cost solver - - - n6/shape,n6/tile_divisibility
+n6.out/gradient kernel_proof - - - n6/shape,n6/tile_divisibility
+n6/shape finite_evaluator - - - -
+n6/tile_divisibility solver - - - n6/shape
+n7.out/causality kernel_proof - - - n7/shape,n8.out/causality
+n7.out/gradient kernel_proof - - - n7/shape
+n7/shape finite_evaluator - - - n8/shape
+n8.out/causality kernel_proof - - - n8/shape,n9.out/causality
+n8.out/numeric number_checker independent_reference - - n8/shape
+n8/shape finite_evaluator - - - n9/shape
+n9.out/causality kernel_proof - - - n9/shape
+n9.out/equivalence.identity_elision kernel_proof before.identity_elision - - n9/shape
+n9.out/numeric number_checker independent_reference - - n9/shape
+n9/shape finite_evaluator - - - -
+case 13
+N n0 compose 6 16 - causality:out,cost:out,shape: - 2
+N n1 call 6 6 False causality:out,cost:out,gradient:out,shape: - 1
+N n2 unknown 6 6 - - - 0
+N n3 region 6 16 - causality:out,shape: - 1
+N n4 call 6 16 True causality:out,shape: - 1
+N n5 region 6 16 - causality:out,gradient:out,shape: - 1
+N n6 width 6 16 1 causality:out,gradient:out,shape: - 0
+n0.out/cost solver - - - n0/edge_width
+n0.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n0/edge_width,n1.out/whole_causality,n3.out/causality
+n0.out/whole_causality unresolved - - - n0/edge_width
+n0/edge_width finite_evaluator - - - n1/shape,n3/shape
+n1.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n1/shape,n2/ContractMissing
+n1.out/cost solver - - - n1/shape
+n1.out/gradient kernel_proof - - - n1/shape
+n1.out/whole_causality unresolved - - - n1/shape
+n1/shape finite_evaluator - - - n2/ContractMissing
+n2/ContractMissing unresolved - - - -
+n3.out/causality kernel_proof - - - n3/shape,n4.out/causality
+n3/shape finite_evaluator - - - n4/shape
+n4.out/causality kernel_proof - - - n4/shape,n4/termination_call,n5.out/causality
+n4/shape finite_evaluator - - - n5/shape
+n4/termination_call kernel_proof - - - n4/shape
+n5.out/causality kernel_proof - - - n5/shape,n6.out/causality
+n5.out/gradient kernel_proof - - - n5/shape
+n5/shape finite_evaluator - - - n6/shape
+n6.out/causality kernel_proof - - - n6/shape
+n6.out/gradient kernel_proof - - - n6/shape
+n6/shape finite_evaluator - - - -
+case 14
+N n0 scan 5 5 3,5,0 carry:state,causality:out,causality:state,reset:state,shape: - 1
+N n1 region 5 5 - causality:out,shape: - 1
+N n2 residual 5 5 - causality:out,gradient:out,shape: - 1
+N n3 width 5 6 4 causality:out,numeric:out,shape: - 0
+n0.out/causality kernel_proof - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/causality
+n0.state/carry kernel_proof - - - n0/shape,n0/termination_step
+n0.state/causality kernel_proof - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/causality
+n0.state/reset kernel_proof - - - n0.state/carry
+n0/shape finite_evaluator - - - n1/shape
+n0/termination_step kernel_proof - - - n0/shape
+n1.out/causality kernel_proof - - - n1/shape,n2.out/causality
+n1/shape finite_evaluator - - - n2/residual_width
+n2.out/causality kernel_proof - - - n2/residual_width,n3.out/causality
+n2.out/gradient kernel_proof - - - n2/residual_width
+n2/residual_width finite_evaluator - - - n3/shape
+n3.out/causality kernel_proof - - - n3/shape,n3/tile_divisibility
+n3.out/numeric number_checker independent_reference - - n3/shape,n3/tile_divisibility
+n3/shape finite_evaluator - - - -
+n3/tile_divisibility solver - - - n3/shape
+case 15
+N n0 compose 2 2 - causality:out,shape: - 2
+N n1 region 2 2 - causality:out,cost:out,gradient:out,shape: - 1
+N n2 token 2 2 - causality:out,cost:out,shape: - 0
+N n3 residual 2 2 - causality:out,numeric:out,shape: - 1
+N n4 scan 2 2 7,2,0 carry:state,causality:out,causality:state,gradient:out,reset:state,shape: - 1
+N n5 width 2 4 1 causality:out,numeric:out,shape: - 0
+n0.out/flow_class_compose kernel_proof - - - n0/edge_width,n1.out/causality,n3.out/causality
+n0/edge_width finite_evaluator - - - n1/shape,n3/residual_width
+n1.out/causality kernel_proof - - - n1/shape,n2.out/causality
+n1.out/cost solver - - - n1/shape
+n1.out/gradient kernel_proof - - - n1/shape
+n1/shape finite_evaluator - - - n2/shape
+n2.out/causality kernel_proof - - - n2/shape
+n2.out/cost solver - - - n2/shape
+n2/shape finite_evaluator - - - -
+n3.out/causality kernel_proof - - - n3/residual_width,n4.out/causality
+n3.out/numeric number_checker independent_reference - - n3/residual_width
+n3/residual_width finite_evaluator - - - n4/shape
+n4.out/causality kernel_proof - - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step,n5.out/causality
+n4.out/gradient kernel_proof - - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step
+n4.state/carry kernel_proof - - - n4/shape,n4/termination_step
+n4.state/causality kernel_proof - - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step,n5.out/causality
+n4.state/reset kernel_proof - - - n4.state/carry
+n4/shape finite_evaluator - - - n5/shape
+n4/termination_step kernel_proof - - - n4/shape
+n5.out/causality kernel_proof - - - n5/shape
+n5.out/numeric number_checker independent_reference - - n5/shape
+n5/shape finite_evaluator - - - -
+case 16
+N n0 scan 16 16 5,16,0 carry:state,causality:out,causality:state,cost:out,reset:state,shape: - 1
+N n1 call 16 16 True causality:out,numeric:out,shape: - 1
+N n2 region 16 16 - causality:out,cost:out,shape: - 1
+N n3 scan 16 16 4,16,0 carry:state,causality:out,causality:state,reset:state,shape: - 1
+N n4 compose 16 16 - causality:out,shape: - 2
+N n5 width 16 4 2 causality:out,cost:out,shape: - 0
+N n6 call 16 16 False causality:out,shape: - 1
+N n7 reverse 16 16 - causality:out,cost:out,numeric:out,shape: - 0
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/whole_causality
+n0.out/cost solver - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.out/whole_causality unresolved - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.state/carry kernel_proof - - - n0/shape,n0/termination_step
+n0.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/whole_causality
+n0.state/reset kernel_proof - - - n0.state/carry
+n0.state/whole_causality unresolved - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0/shape finite_evaluator - - - n1/shape
+n0/termination_step kernel_proof - - - n0/shape
+n1.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n1/shape,n1/termination_call,n2.out/whole_causality
+n1.out/numeric number_checker independent_reference - - n1/shape,n1/termination_call
+n1.out/whole_causality unresolved - - - n1/shape,n1/termination_call
+n1/shape finite_evaluator - - - n2/shape
+n1/termination_call kernel_proof - - - n1/shape
+n2.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n2/shape,n3.out/whole_causality
+n2.out/cost solver - - - n2/shape
+n2.out/whole_causality unresolved - - - n2/shape
+n2/shape finite_evaluator - - - n3/shape
+n3.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/whole_causality
+n3.out/whole_causality unresolved - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3.state/carry kernel_proof - - - n3/shape,n3/termination_step
+n3.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n3.state/carry,n3.state/reset,n3/shape,n3/termination_step,n4.out/whole_causality
+n3.state/reset kernel_proof - - - n3.state/carry
+n3.state/whole_causality unresolved - - - n3.state/carry,n3.state/reset,n3/shape,n3/termination_step
+n3/shape finite_evaluator - - - n4/edge_width
+n3/termination_step kernel_proof - - - n3/shape
+n4.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n4/edge_width,n5.out/causality,n6.out/whole_causality
+n4.out/whole_causality unresolved - - - n4/edge_width
+n4/edge_width finite_evaluator - - - n5/shape,n6/shape
+n5.out/causality kernel_proof - - - n5/shape,n5/tile_divisibility
+n5.out/cost solver - - - n5/shape,n5/tile_divisibility
+n5/shape finite_evaluator - - - -
+n5/tile_divisibility solver - - - n5/shape
+n6.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n6/shape,n7.out/causality
+n6.out/whole_causality unresolved - - - n6/shape
+n6/shape finite_evaluator - - - n7/shape
+n7.out/causality kernel_proof - - - n7/shape
+n7.out/cost solver - - - n7/shape
+n7.out/numeric number_checker independent_reference - - n7/shape
+n7/shape finite_evaluator - - - -
+case 17
+N n0 scan 12 12 4,12,0 carry:state,causality:out,causality:state,numeric:out,numeric:cache,reset:state,shape: - 1
+N n1 call 12 12 False causality:out,gradient:out,numeric:out,shape: - 1
+N n2 region 12 12 - causality:out,numeric:out,shape: - 1
+N n3 compose 12 12 - causality:out,cost:out,shape: - 2
+N n4 scan 12 12 2,12,0 carry:state,causality:out,causality:state,numeric:out,numeric:cache,reset:state,shape: - 1
+N n5 residual 12 12 - causality:out,cost:out,shape: - 1
+N n6 call 12 12 False causality:out,shape: - 1
+N n7 reverse 12 12 - causality:out,cost:out,gradient:out,numeric:out,shape: - 0
+N n8 cond 12 12 - causality:out,cost:out,shape: - 2
+N n9 unknown 12 12 - - - 0
+N n10 width 12 16 4 causality:out,cost:out,shape: - 0
+n0.cache/numeric unresolved - MissingPort - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/whole_causality
+n0.out/numeric number_checker independent_reference - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.out/whole_causality unresolved - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.state/carry kernel_proof - - - n0/shape,n0/termination_step
+n0.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/whole_causality
+n0.state/reset kernel_proof - - - n0.state/carry
+n0.state/whole_causality unresolved - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0/shape finite_evaluator - - - n1/shape
+n0/termination_step kernel_proof - - - n0/shape
+n1.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n1/shape,n2.out/whole_causality
+n1.out/gradient kernel_proof - - - n1/shape
+n1.out/numeric number_checker independent_reference - - n1/shape
+n1.out/whole_causality unresolved - - - n1/shape
+n1/shape finite_evaluator - - - n2/shape
+n10.out/causality kernel_proof - - - n10/shape,n10/tile_divisibility
+n10.out/cost solver - - - n10/shape,n10/tile_divisibility
+n10/shape finite_evaluator - - - -
+n10/tile_divisibility solver - - - n10/shape
+n2.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n2/shape,n3.out/whole_causality
+n2.out/numeric number_checker independent_reference - - n2/shape
+n2.out/whole_causality unresolved - - - n2/shape
+n2/shape finite_evaluator - - - n3/edge_width
+n3.out/cost solver - - - n3/edge_width
+n3.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n3/edge_width,n4.out/whole_causality,n8.out/whole_causality
+n3.out/whole_causality unresolved - - - n3/edge_width
+n3/edge_width finite_evaluator - - - n4/shape,n8/branch_widths
+n4.cache/numeric unresolved - MissingPort - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step
+n4.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n4.state/carry,n4.state/reset,n4/shape,n4/termination_step,n5.out/whole_causality
+n4.out/numeric number_checker independent_reference - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step
+n4.out/whole_causality unresolved - - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step
+n4.state/carry kernel_proof - - - n4/shape,n4/termination_step
+n4.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n4.state/carry,n4.state/reset,n4/shape,n4/termination_step,n5.out/whole_causality
+n4.state/reset kernel_proof - - - n4.state/carry
+n4.state/whole_causality unresolved - - - n4.state/carry,n4.state/reset,n4/shape,n4/termination_step
+n4/shape finite_evaluator - - - n5/residual_width
+n4/termination_step kernel_proof - - - n4/shape
+n5.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n5/residual_width,n6.out/whole_causality
+n5.out/cost solver - - - n5/residual_width
+n5.out/whole_causality unresolved - - - n5/residual_width
+n5/residual_width finite_evaluator - - - n6/shape
+n6.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n6/shape,n7.out/causality
+n6.out/whole_causality unresolved - - - n6/shape
+n6/shape finite_evaluator - - - n7/shape
+n7.out/causality kernel_proof - - - n7/shape
+n7.out/cost solver - - - n7/shape
+n7.out/gradient kernel_proof - - - n7/shape
+n7.out/numeric number_checker independent_reference - - n7/shape
+n7/shape finite_evaluator - - - -
+n8.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n10.out/causality,n8/branch_widths,n8/termination_test,n9/ContractMissing
+n8.out/cost solver - - - n8/branch_widths,n8/termination_test
+n8.out/whole_causality unresolved - - - n8/branch_widths,n8/termination_test
+n8/branch_widths finite_evaluator - - - n10/shape,n9/ContractMissing
+n8/termination_test kernel_proof - - - n8/branch_widths
+n9/ContractMissing unresolved - - - -
+case 18
+N n0 scan 3 3 6,3,0 carry:state,causality:out,causality:state,numeric:out,numeric:*,reset:state,shape: - 1
+N n1 compose 3 5 - causality:out,cost:out,gradient:out,numeric:out,shape: - 2
+N n2 residual 3 3 - causality:out,gradient:out,shape: - 1
+N n3 token 3 3 - causality:out,shape: - 0
+N n4 reverse 5 5 - causality:out,cost:out,numeric:out,shape: - 0
+n0.*/numeric unresolved - AmbiguousPort - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/whole_causality
+n0.out/numeric number_checker independent_reference - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.out/whole_causality unresolved - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0.state/carry kernel_proof - - - n0/shape,n0/termination_step
+n0.state/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0.state/carry,n0.state/reset,n0/shape,n0/termination_step,n1.out/whole_causality
+n0.state/reset kernel_proof - - - n0.state/carry
+n0.state/whole_causality unresolved - - - n0.state/carry,n0.state/reset,n0/shape,n0/termination_step
+n0/shape finite_evaluator - - - n1/edge_width
+n0/termination_step kernel_proof - - - n0/shape
+n1.out/cost solver - - - n1/edge_width
+n1.out/flow_class_compose kernel_proof - - Inconclusive(SufficientConditionFailed) n1/edge_width,n2.out/causality,n4.out/causality
+n1.out/gradient kernel_proof - - - n1/edge_width
+n1.out/numeric number_checker independent_reference - - n1/edge_width
+n1.out/whole_causality unresolved - - - n1/edge_width
+n1/edge_width finite_evaluator - - - n2/residual_width,n4/shape
+n2.out/causality kernel_proof - - - n2/residual_width,n3.out/causality
+n2.out/gradient kernel_proof - - - n2/residual_width
+n2/residual_width finite_evaluator - - - n3/shape
+n3.out/causality kernel_proof - - - n3/shape
+n3/shape finite_evaluator - - - -
+n4.out/causality kernel_proof - - - n4/shape
+n4.out/cost solver - - - n4/shape
+n4.out/numeric number_checker independent_reference - - n4/shape
+n4/shape finite_evaluator - - - -
+case 19
+N n0 cond 3 3 - causality:out,shape: - 2
+N n1 reverse 3 3 - causality:out,numeric:out,shape: - 0
+N n2 reverse 3 3 - causality:out,cost:out,shape: - 0
+n0.out/causality kernel_proof - - Inconclusive(SufficientConditionFailed) n0/branch_widths,n0/termination_test,n1.out/causality,n2.out/causality
+n0.out/whole_causality unresolved - - - n0/branch_widths,n0/termination_test
+n0/branch_widths finite_evaluator - - - n1/shape,n2/shape
+n0/termination_test kernel_proof - - - n0/branch_widths
+n1.out/causality kernel_proof - - - n1/shape
+n1.out/numeric number_checker independent_reference - - n1/shape
+n1/shape finite_evaluator - - - -
+n2.out/causality kernel_proof - - - n2/shape
+n2.out/cost solver - - - n2/shape
+n2/shape finite_evaluator - - - -
