@@ -139,6 +139,11 @@ pub(super) fn upgrade(
         return Err(incompatible());
     }
     let version = version as usize;
+    // Only an empty database can become a new managed catalog. A plain
+    // catalog has no authenticated prefix to authorize that transition.
+    if managed && version != 0 && version != latest {
+        return Err(incompatible());
+    }
     validate(db, version)?;
     if version >= 4 && conflict {
         return Err(error(

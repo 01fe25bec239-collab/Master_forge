@@ -168,3 +168,130 @@ fn posting_units_and_large_totals() {
     assert_eq!(l.balance(0, Money).spent, 2 * u128::from(u64::MAX));
     assert!(l.state(0).unwrap().frozen);
 }
+
+#[test]
+fn closed_dispute() {
+    let mut l = Ledger::new(0, money(10)).unwrap();
+    assert_eq!(l.open(0, 1, money(2)), Opened);
+    assert_eq!(l.admit_op(1, req(1, 2)), Admitted);
+    assert_eq!(l.settle(1, key(1), post(1, 2)), Posted);
+    assert_eq!(l.release(1, key(1), 1), Released);
+    assert_eq!(l.close(1), Closed);
+    for amount in [8, 8, 4] {
+        assert_eq!(l.settle(1, key(1), post(1, amount)), SettlementConflict);
+        assert_eq!(l.balance(0, Money).reserved, 6);
+        assert!(l.state(0).unwrap().frozen);
+    }
+    assert_eq!(l.admit_op(0, req(2, 8)), Refused);
+}
+#[test]
+fn fuel_dispute() {
+    let mut l = Ledger::new(0, [(Fuel, 10)].into()).unwrap();
+    let r = |i| Request {
+        upper: Amounts::new(),
+        ..req(i, 0)
+    };
+    assert_eq!(l.admit_op(0, r(1)), Admitted);
+    let p = Posting {
+        delta: Amounts::new(),
+        ..post(1, 0)
+    };
+    assert_eq!(l.settle(0, key(1), p.clone()), Posted);
+    assert_eq!(
+        l.settle(
+            0,
+            key(1),
+            Posting {
+                final_packet: true,
+                ..p
+            }
+        ),
+        SettlementConflict
+    );
+    assert_eq!(l.admit_op(0, r(2)), Refused);
+}
+#[test]
+fn matching_reconciliation_only() {
+    let mut l = ledger();
+    l.admit_op(0, req(1, 8));
+    l.settle(0, key(1), post(1, 2));
+    l.release(0, key(1), 1);
+    for i in [2, 3] {
+        assert_eq!(l.settle(0, key(1), post(i, 2)), SettlementConflict);
+    }
+    for i in [2, 3] {
+        let p = Posting {
+            reconciled: true,
+            ..post(i, 2)
+        };
+        assert_eq!(l.settle(0, key(1), p.clone()), Posted);
+        assert_eq!(l.settle(0, key(1), p), Replay);
+        assert_eq!(l.state(0).unwrap().frozen, i == 2);
+    }
+    assert_eq!(l.balance(0, Money).reserved, 0);
+    assert_eq!(l.balance(0, Money).spent, 6);
+    assert_eq!(l.release(0, key(1), 1), Replay);
+}
+#[test]
+fn coverage_lifetime() {
+    let mut l = blocked();
+    let covered = |id, node, amount| Request {
+        covered_by: Some(node),
+        ..req(id, amount)
+    };
+    assert_eq!(l.admit_op(0, covered(1, 99, 1)), Invalid);
+    assert!(l.state(0).unwrap().ops.is_empty());
+    assert_eq!(l.admit_op(0, req(1, 4)), Waits);
+    assert_eq!(l.mark_uncertain(1), Held);
+    assert_eq!(l.admit_op(0, covered(2, 1, 1)), Admitted);
+    assert_eq!(l.admit_op(0, covered(3, 1, 3)), Waits);
+    assert_eq!(l.close(1), Closed);
+    assert_ne!(l.admit(0, key(3)), Admitted);
+    assert_eq!(l.admit_op(0, covered(2, 1, 1)), Admitted);
+    assert_eq!(l.admit_op(0, covered(4, 1, 1)), Invalid);
+    assert!(!l.state(0).unwrap().ops.contains_key(&key(4)));
+}
+#[test]
+fn open_overflow() {
+    let mut l = Ledger::new(0, [(Fuel, 1), (Money, u64::MAX)].into()).unwrap();
+    assert_eq!(l.admit_op(0, req(1, u64::MAX)), Admitted);
+    assert_eq!(l.open(0, 1, [(Fuel, 1), (Money, 1)].into()), Overflow);
+    assert!(l.state(1).is_none());
+}
+#[test]
+fn closed_stop() {
+    let mut l = blocked();
+    assert_eq!(l.close(1), Closed);
+    let s = l.state(1).unwrap().clone();
+    assert_eq!(l.stop(1), Refused);
+    assert_eq!(l.state(1), Some(&s));
+}
+#[test]
+fn past_final_packet() {
+    let mut l = ledger();
+    l.admit_op(0, req(1, 8));
+    l.settle(
+        0,
+        key(1),
+        Posting {
+            final_packet: true,
+            ..post(1, 2)
+        },
+    );
+    assert_eq!(l.settle(0, key(1), post(2, 1)), SettlementConflict);
+}
+
+#[test]
+fn dispute_reaches_open_ancestor_as_excess() {
+    let mut l = Ledger::new(0, money(10)).unwrap();
+    assert_eq!(l.open(0, 1, money(4)), Opened);
+    assert_eq!(l.open(1, 2, money(2)), Opened);
+    assert_eq!(l.admit_op(2, req(1, 2)), Admitted);
+    l.settle(2, key(1), post(1, 2));
+    l.release(2, key(1), 1);
+    l.close(2);
+    assert_eq!(l.settle(2, key(1), post(1, 13)), SettlementConflict);
+    let m = l.balance(0, Money);
+    assert_eq!((m.held, m.reserved, m.excess, m.inclusive), (4, 0, 9, 2));
+    assert!(l.state(0).unwrap().frozen);
+}

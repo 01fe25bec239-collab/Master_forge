@@ -132,6 +132,28 @@ impl Control {
             bytes[72] != 0,
         ))
     }
+    /// Called only after the managed store has acquired the catalog lock.
+    pub(super) fn clean_staging(&self) -> Result<()> {
+        let prefix = format!("{}.", self.path.file_name().unwrap().to_string_lossy());
+        let dir = self.path.parent().unwrap();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|v| v.strip_prefix(&prefix))
+                .and_then(|v| v.strip_suffix(".next"))
+            else {
+                continue;
+            };
+            if (crate::store::is_upload(id) || id.parse::<u32>().is_ok())
+                && entry.file_type()?.is_file()
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
     fn save(&self, pos: Position, pending: Option<Digest>, create: bool) -> Result<()> {
         let mut body = self.identity.to_vec();
         body.extend(pos.sequence.to_le_bytes());
@@ -141,7 +163,7 @@ impl Control {
         let tag = blake3::keyed_hash(&self.key, &body);
         let temp = self
             .path
-            .with_extension(format!("{}.next", std::process::id()));
+            .with_extension(format!("{}.next", crate::store::upload_uuid()?));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]

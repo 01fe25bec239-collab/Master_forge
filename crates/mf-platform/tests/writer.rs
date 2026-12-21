@@ -837,3 +837,292 @@ fn changed_epoch_is_a_request_conflict() {
         Ok(Answer::OpConflict)
     );
 }
+
+use mf_platform::ledger::Posting;
+fn packet(measurement: u64, amount: u64) -> Posting {
+    Posting {
+        measurement,
+        sequence: measurement,
+        unit_version: 1,
+        scale: 1,
+        final_packet: false,
+        reconciled: false,
+        delta: [(Meter::Money, amount)].into(),
+    }
+}
+fn changed_bill(amount: u64) -> Fact {
+    let mut bill = fact(BILL);
+    bill.used
+        .iter_mut()
+        .find(|x| x.meter() == Meter::Money)
+        .unwrap()
+        .amount = Some(amount);
+    bill
+}
+#[test]
+fn disputed_bill_exposure() {
+    let (d, mut b) = running();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    b.ack_quiesced(call(), changed_bill(17)).unwrap();
+    drop(b);
+    let mut b = d.open();
+    let s = b.budget_state(call(), 0).unwrap();
+    let m = s.meters[&Meter::Money];
+    assert_eq!((m.spent, m.reserved), (2, 15));
+    assert!(s.frozen);
+}
+#[test]
+fn stop_rechecks_issuer() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let other = Call { grant: 8, ..c };
+    b.grant(other, permit(&[Right::Execute])).unwrap();
+    b.fund(c, budget(10)).unwrap();
+    let mut limits = budget(8);
+    limits.insert(Meter::Fuel, 1);
+    assert_eq!(b.delegate(c, 0, 1, limits), Ok(Answer::Opened));
+    for (caller, attempt, amount, deadline) in [(c, 41, 4, 20), (other, 42, 1, 70)] {
+        let request = Request {
+            key: Key { attempt, ..key() },
+            upper: [(Meter::Money, amount)].into(),
+            deadline,
+            covered_by: None,
+        };
+        assert_eq!(
+            b.reserve(caller, 0, request, Occupancy::default()),
+            Ok(Answer::Waits)
+        );
+    }
+    b.revoke(other.grant).unwrap();
+    let now = Call { now: 21, ..c };
+    assert_eq!(b.stop(now, 1), Ok(Answer::Stopped));
+    let s = b.budget_state(now, 0).unwrap();
+    assert_eq!(
+        s.ops[&Key {
+            attempt: 42,
+            ..key()
+        }],
+        Answer::Refused
+    );
+    assert_eq!(s.meters[&Meter::Fuel].spent, 1);
+    assert_eq!(s.meters[&Meter::Money].reserved, 0);
+}
+#[test]
+fn verified_bill_in_quarantine() {
+    let mut states = Vec::new();
+    for first in [false, true] {
+        let (d, mut b) = running();
+        if first {
+            b.ack_quiesced(call(), fact(UNKNOWN)).unwrap();
+        }
+        b.ack_quiesced(call(), changed_bill(12)).unwrap();
+        if !first {
+            b.ack_quiesced(call(), fact(UNKNOWN)).unwrap();
+        }
+        drop(b);
+        let mut b = d.open();
+        let h = b.ack_quiesced(call(), changed_bill(12)).unwrap();
+        assert!(h.quarantined);
+        assert_eq!(h.occupancy.plain, 200);
+        let m = b.budget_state(call(), 0).unwrap().meters[&Meter::Money];
+        assert_eq!((m.spent, m.reserved), (12, 0));
+        states.push((h, b.budget_state(call(), 0).unwrap()));
+    }
+    assert_eq!(states[0], states[1]);
+}
+#[test]
+fn verified_watermark() {
+    let (_d, mut b) = running();
+    let mut p = packet(1, 2);
+    p.final_packet = true;
+    p.delta.insert(Meter::WallNanoseconds, 2_000_000_000);
+    assert_eq!(b.settle(call(), key(), p), Ok(Answer::Posted));
+    let h = b.ack_quiesced(call(), fact(BILL)).unwrap();
+    assert!(h.billed && !h.quarantined);
+    assert_eq!(h.money, 0);
+}
+#[test]
+fn conflicts_bind_prefix() {
+    let position = |value| {
+        let (d, mut b) = running();
+        b.settle(call(), key(), packet(1, 2)).unwrap();
+        assert_eq!(
+            b.settle(call(), key(), packet(1, value)),
+            Ok(Answer::SettlementConflict)
+        );
+        drop(b);
+        d.open().position().unwrap()
+    };
+    assert_ne!(position(4), position(17));
+}
+#[test]
+fn reconcile_after_reopen() {
+    let (d, mut b) = running();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    let mut p = packet(2, 2);
+    assert_eq!(
+        b.settle(call(), key(), p.clone()),
+        Ok(Answer::SettlementConflict)
+    );
+    drop(b);
+    let mut b = d.open();
+    p.reconciled = true;
+    assert_eq!(b.settle(call(), key(), p), Ok(Answer::Posted));
+    let h = b.resolve(call(), key()).unwrap();
+    assert_eq!((h.money, h.quarantined), (0, false));
+}
+#[test]
+fn invalid_cover_never_registers() {
+    let (_d, mut b) = setup();
+    b.fund(call(), budget(10)).unwrap();
+    let mut r = Request {
+        key: key(),
+        upper: [(Meter::Money, 1)].into(),
+        deadline: 50,
+        covered_by: Some(99),
+    };
+    assert_eq!(
+        b.reserve(call(), 0, r.clone(), Occupancy::default()),
+        Ok(Answer::Invalid)
+    );
+    assert!(b.budget_state(call(), 0).unwrap().ops.is_empty());
+    r.covered_by = None;
+    assert_eq!(
+        b.reserve(call(), 0, r, Occupancy::default()),
+        Ok(Answer::Admitted)
+    );
+}
+fn log_rows(d: &Dir) -> Vec<(String, bool)> {
+    let db = rusqlite::Connection::open_with_flags(
+        d.0.join("catalog/catalog.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.prepare("SELECT operation,allowed FROM access_log ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+#[test]
+fn budget_access_outcomes() {
+    let (d, mut b) = running();
+    b.budget_state(call(), 0).unwrap();
+    assert_eq!(
+        b.budget_state(Call { now: 100, ..call() }, 0),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        log_rows(&d),
+        vec![("budget".into(), true), ("budget".into(), false)]
+    );
+}
+#[test]
+fn segment_access_outcomes() {
+    use mf_types::segment::{SealRequest, SegmentStore};
+    let (d, mut b) = setup();
+    let other = Call { grant: 8, ..call() };
+    let mut p = permit(&[Right::Read, Right::WriteNew]);
+    p.quota = 1;
+    b.grant(other, p).unwrap();
+    let mut s = b.segments(other);
+    let request = SealRequest {
+        request: RequestId::from_raw(48),
+        bytes: b"ab",
+        expected: ObjectType::AIR_SEGMENT.id_of(b"ab"),
+    };
+    let handle = s.seal(request).unwrap();
+    assert!(s.read(&handle).is_err());
+    assert_eq!(log_rows(&d).last(), Some(&("segment".into(), false)));
+    assert!(
+        s.seal(SealRequest {
+            bytes: b"ba",
+            ..request
+        })
+        .is_err()
+    );
+    assert_eq!(log_rows(&d).last(), Some(&("seal replay".into(), false)));
+}
+fn control_file(d: &Dir) -> PathBuf {
+    fs::read_dir(d.0.join("control"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+#[test]
+fn recovery_stop_only() {
+    let (d, b) = running();
+    drop(b);
+    fs::remove_file(control_file(&d)).unwrap();
+    let mut b = d.open();
+    assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+    assert_eq!(b.stop(Call { now: 100, ..call() }, 0), Err(Error::NotFound));
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert_eq!(
+        b.recovery_stops().map(|(_, node)| node).collect::<Vec<_>>(),
+        [0]
+    );
+    assert_eq!(b.ack_quiesced(call(), fact(BILL)), Err(Error::RecoveryOnly));
+    assert_eq!(b.submit(call(), 1, key()), Err(Error::RecoveryOnly));
+    assert_eq!(b.position(), None);
+    assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
+}
+#[test]
+fn stale_control_temp() {
+    let (d, b) = setup();
+    drop(b);
+    let path = control_file(&d);
+    let stale = path.with_extension(format!("{}.next", std::process::id()));
+    fs::hard_link(&path, &stale).unwrap();
+    let interrupted = path.with_extension("a548bee8-4b67-4f30-aece-000000000001.next");
+    fs::write(&interrupted, b"partial").unwrap();
+    let unrelated = path.with_extension("other.next");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    let b = d.open();
+    assert!(b.list(call()).is_ok());
+    assert!(!stale.exists() && !interrupted.exists() && unrelated.exists());
+}
+#[test]
+fn foreign_review() {
+    let (_d, mut b) = setup();
+    let p = proposal(1, Cell::default(), 42);
+    b.review(call(), &p).unwrap();
+    let c = Call { grant: 8, ..call() };
+    b.grant(c, permit(&[Right::Read, Right::WriteNew])).unwrap();
+    assert!(matches!(b.review(c, &p), Err(Error::NotFound)));
+}
+#[test]
+fn parent_cannot_pass_policy_admin() {
+    let (_d, mut b) = setup();
+    let parent = Call { grant: 8, ..call() };
+    b.grant(parent, permit(&[Right::PolicyAdmin])).unwrap();
+    let mut child = permit(&[Right::PolicyAdmin]);
+    child.parent = Some(parent.grant);
+    assert_eq!(
+        b.grant(Call { grant: 9, ..call() }, child),
+        Err(Error::NotFound)
+    );
+}
+#[test]
+fn stopped_before_publication() {
+    let (_d, mut b) = running();
+    b.submit(call(), 5, key()).unwrap();
+    b.ack_quiesced(call(), capture(b"x")).unwrap();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    b.stop(call(), 0).unwrap();
+    assert_eq!(
+        b.publish(call(), 5, key(), RequestId::from_raw(42), b"x"),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn resolve_current_fence() {
+    let (_d, mut b) = running();
+    let reader = Call { grant: 8, ..call() };
+    b.grant(reader, permit(&[Right::Read])).unwrap();
+    b.revoke(call().grant).unwrap();
+    assert!(b.resolve(reader, key()).unwrap().stopped);
+}

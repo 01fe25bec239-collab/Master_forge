@@ -271,7 +271,7 @@ impl Files {
     }
 }
 
-fn upload_uuid() -> Result<String> {
+pub(crate) fn upload_uuid() -> Result<String> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -289,7 +289,7 @@ fn upload_uuid() -> Result<String> {
     ))
 }
 
-fn is_upload(name: &str) -> bool {
+pub(crate) fn is_upload(name: &str) -> bool {
     name.len() == 36
         && name.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',

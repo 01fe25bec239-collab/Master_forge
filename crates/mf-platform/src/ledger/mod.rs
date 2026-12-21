@@ -107,8 +107,60 @@ pub struct State {
 struct Operation {
     request: Request,
     posts: BTreeMap<u64, Posting>,
+    // Preserve the original evidence even after an exact late reconciliation.
+    conflicts: Vec<Posting>,
+    challenged_bill: Amounts,
     dispute: bool,
     close: Option<u64>,
+}
+impl Operation {
+    fn unresolved(&self) -> impl Iterator<Item = &Posting> {
+        self.conflicts.iter().filter(|p| {
+            !self.posts.get(&p.measurement).is_some_and(|verified| {
+                verified.reconciled
+                    && !p.reconciled
+                    && verified.sequence == p.sequence
+                    && verified.final_packet == p.final_packet
+                    && verified.delta == p.delta
+            })
+        })
+    }
+    fn disputed(&self) -> bool {
+        self.dispute || self.unresolved().next().is_some()
+    }
+    fn amounts(&self, m: Meter) -> (u128, u128) {
+        let delta = |p: &Posting| u128::from(p.delta.get(&m).copied().unwrap_or(0));
+        let spent = self.posts.values().map(delta).sum::<u128>();
+        if self.close.is_some() && !self.disputed() {
+            return (spent, 0);
+        }
+        // A revised measurement replaces the earlier amount in the upper bound.
+        // Replays and alternative bodies for that identity never stack.
+        let mut unpaid = BTreeMap::new();
+        for p in self.unresolved() {
+            let prior = self
+                .posts
+                .get(&p.measurement)
+                .or_else(|| self.posts.values().find(|v| v.sequence == p.sequence));
+            let id = prior.map_or(p.measurement, |v| v.measurement);
+            let extra = delta(p).saturating_sub(prior.map_or(0, delta));
+            let entry = unpaid.entry(id).or_insert(0);
+            *entry = extra.max(*entry);
+        }
+        let bound = self
+            .request
+            .upper
+            .get(&m)
+            .max(self.challenged_bill.get(&m))
+            .copied()
+            .unwrap_or(0);
+        (
+            spent,
+            u128::from(bound)
+                .saturating_sub(spent)
+                .max(unpaid.values().sum()),
+        )
+    }
 }
 #[derive(Clone)]
 struct Node {
@@ -197,9 +249,18 @@ impl Ledger {
     fn refresh(&mut self) {
         // Fold child edges once, leaves first. A resident posting uses at least
         // one byte, so even usize::MAX u64 deltas fit in a u128 on these targets.
+        let mut disputed = std::collections::BTreeSet::new();
         for &id in self.order.iter().rev() {
             let node = &self.nodes[&id];
-            let mut frozen = node.state.phase == Phase::Uncertain;
+            if node.records.values().any(Operation::disputed) || disputed.contains(&id) {
+                disputed.insert(id);
+                if node.state.phase == Phase::Closed
+                    && let Some(parent) = node.parent
+                {
+                    disputed.insert(parent);
+                }
+            }
+            let mut frozen = node.state.phase == Phase::Uncertain || disputed.contains(&id);
             let mut totals = BTreeMap::new();
             for (&m, &limit) in &node.limit {
                 let mut b = Balance::default();
@@ -207,21 +268,14 @@ impl Ledger {
                     if !matches!(node.state.ops[k], Admitted | CancelRequested | Released) {
                         continue;
                     }
-                    let upper = op.request.upper.get(&m).copied().unwrap_or(0) as u128;
                     if m == Meter::Fuel {
-                        b.spent += upper.max(1);
+                        b.spent +=
+                            u128::from(op.request.upper.get(&m).copied().unwrap_or(0).max(1));
                         continue;
                     }
-                    let actual = op
-                        .posts
-                        .values()
-                        .map(|p| p.delta.get(&m).copied().unwrap_or(0) as u128)
-                        .sum::<u128>();
-                    b.spent += actual;
-                    if op.close.is_none() || op.dispute {
-                        b.reserved += upper.saturating_sub(actual)
-                    }
-                    frozen |= op.dispute;
+                    let (spent, reserved) = op.amounts(m);
+                    b.spent += spent;
+                    b.reserved += reserved;
                 }
                 for child in self.nodes.values().filter(|ch| ch.parent == Some(id)) {
                     let limit = child.limit[&m] as u128;
@@ -255,27 +309,37 @@ impl Ledger {
         if p.limit.keys().ne(limit.keys()) {
             return Invalid;
         }
+        let mut fits = true;
         for (&m, &amount) in &limit {
-            if assess(
+            match assess(
                 p.state.meters[&m],
                 p.limit[&m],
                 amount,
                 p.protected(m, None),
                 false,
                 false,
-            ) != Admitted
-            {
-                return Refused;
+            ) {
+                Overflow => return Overflow,
+                Admitted => (),
+                _ => fits = false,
             }
+        }
+        if !fits {
+            return Refused;
         }
         self.nodes.insert(n, Node::new(Some(parent), limit));
         self.order.push(n);
         self.refresh();
         Opened
     }
+    fn covered(&self, n: u64, req: &Request) -> bool {
+        req.covered_by
+            .and_then(|id| self.nodes.get(&id))
+            .is_some_and(|ch| ch.parent == Some(n) && ch.state.phase != Phase::Closed)
+    }
     pub fn admit_op(&mut self, n: u64, request: Request) -> Answer {
         let k = request.key;
-        let Some(node) = self.nodes.get_mut(&n) else {
+        let Some(node) = self.nodes.get(&n) else {
             return Refused;
         };
         if let Some(old) = node.records.get(&k) {
@@ -285,14 +349,19 @@ impl Ledger {
                 OpConflict
             };
         }
-        if request.upper.keys().any(|m| !node.limit.contains_key(m)) {
+        if request.covered_by.is_some() && !self.covered(n, &request)
+            || request.upper.keys().any(|m| !node.limit.contains_key(m))
+        {
             return Invalid;
         }
+        let node = self.nodes.get_mut(&n).unwrap();
         node.records.insert(
             k,
             Operation {
                 request,
                 posts: BTreeMap::new(),
+                conflicts: vec![],
+                challenged_bill: Amounts::new(),
                 dispute: false,
                 close: None,
             },
@@ -306,6 +375,8 @@ impl Ledger {
         let mut answer = Admitted;
         if req.deadline <= self.now {
             answer = DeadlinePassed
+        } else if req.covered_by.is_some() && !self.covered(n, req) {
+            answer = Invalid;
         } else if !self.live(n) {
             answer = if retry { Waits } else { Refused }
         } else {
@@ -316,16 +387,12 @@ impl Ledger {
                     .copied()
                     .unwrap_or(0)
                     .max(u64::from(m == Meter::Fuel));
-                let covered = req
-                    .covered_by
-                    .and_then(|id| self.nodes.get(&id))
-                    .is_some_and(|ch| ch.parent == Some(n) && ch.state.phase == Phase::Open);
                 match assess(
                     node.state.meters[&m],
                     limit,
                     upper,
                     node.protected(m, Some(k)),
-                    covered,
+                    req.covered_by.is_some(),
                     false,
                 ) {
                     Overflow => {
@@ -347,7 +414,7 @@ impl Ledger {
         answer
     }
     pub fn stop(&mut self, n: u64) -> Answer {
-        if !self.nodes.contains_key(&n) {
+        if self.state(n).is_none_or(|s| s.phase == Phase::Closed) {
             return Refused;
         }
         let ids: Vec<_> = self
@@ -441,7 +508,9 @@ impl Ledger {
                             || (p.final_packet && v.sequence > p.sequence)))
             });
         if conflict {
-            op.dispute = true;
+            if !op.conflicts.contains(&p) {
+                op.conflicts.push(p);
+            }
         } else {
             op.posts.insert(p.measurement, p);
         }
@@ -460,7 +529,10 @@ impl Ledger {
             return Refused;
         }
         let op = node.records.get_mut(&k).unwrap();
-        if op.dispute {
+        // A verified watermark can arrive during supervisor quarantine.
+        // Record the same close in either order. amounts() keeps the liability
+        // until all disputes clear, independently of the verified watermark.
+        if op.unresolved().next().is_some() {
             return Held;
         }
         if let Some(w) = op.close {
@@ -502,9 +574,10 @@ impl Ledger {
         if s.phase == Phase::Closed {
             return Replay;
         }
-        if s.ops
-            .values()
-            .any(|a| matches!(a, Admitted | CancelRequested | Waits))
+        if self.nodes[&n].records.values().any(Operation::disputed)
+            || s.ops
+                .values()
+                .any(|a| matches!(a, Admitted | CancelRequested | Waits))
             || self
                 .nodes
                 .values()
@@ -584,21 +657,20 @@ impl Ledger {
         }
         self.refresh()
     }
-    pub(crate) fn remaining(&self, n: u64, k: Key, m: Meter) -> u64 {
-        let op = &self.nodes[&n].records[&k];
-        if op.close.is_some() && !op.dispute {
-            return 0;
+    pub(crate) fn remaining(&self, n: u64, k: Key, m: Meter) -> u128 {
+        self.nodes[&n].records[&k].amounts(m).1
+    }
+    pub(crate) fn challenge_bill(&mut self, n: u64, k: Key, total: Amounts) {
+        let op = self.nodes.get_mut(&n).unwrap().records.get_mut(&k).unwrap();
+        for (m, value) in total {
+            let entry = op.challenged_bill.entry(m).or_default();
+            *entry = (*entry).max(value);
         }
-        op.posts
-            .values()
-            .fold(op.request.upper.get(&m).copied().unwrap_or(0), |v, p| {
-                v.saturating_sub(p.delta.get(&m).copied().unwrap_or(0))
-            })
+        self.dispute(n, k);
     }
     pub(crate) fn bill(&mut self, n: u64, k: Key, total: Amounts) -> Answer {
         let op = &self.nodes[&n].records[&k];
-        if op.dispute
-            || op.close.is_some()
+        if op.close.is_some()
             || op
                 .request
                 .upper
@@ -622,18 +694,21 @@ impl Ledger {
                 *left = value;
             }
         }
-        let seq = op.posts.len() as u64 + 1;
-        let Some(measurement) = (0..=op.posts.len() as u64).find(|v| !op.posts.contains_key(v))
-        else {
-            return Held;
-        };
-        if op
-            .posts
-            .values()
-            .any(|p| p.sequence >= seq || p.final_packet)
-        {
+        let watermark = op.posts.len() as u64;
+        if op.posts.values().any(|p| p.sequence > watermark) {
             return Held;
         }
+        if op.posts.values().any(|p| p.final_packet) {
+            return if delta.values().all(|&x| x == 0) {
+                self.release(n, k, watermark)
+            } else {
+                Held
+            };
+        }
+        let seq = watermark + 1;
+        let Some(measurement) = (0..=watermark).find(|v| !op.posts.contains_key(v)) else {
+            return Held;
+        };
         let posting = Posting {
             measurement,
             delta,
@@ -651,7 +726,7 @@ impl Ledger {
 }
 impl Ledger {
     pub(crate) fn disputed(&self, n: u64, k: Key) -> bool {
-        self.nodes[&n].records[&k].dispute
+        self.nodes[&n].records[&k].disputed()
     }
     pub(crate) fn can_issue(&self, n: u64, k: Key) -> bool {
         self.live(n) && self.nodes[&n].records[&k].request.deadline > self.now

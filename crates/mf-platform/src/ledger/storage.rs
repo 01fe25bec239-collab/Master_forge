@@ -61,15 +61,22 @@ impl Ledger {
                 )?;
                 let owner = db.last_insert_rowid();
                 save(db, "upper", owner, &op.request.upper)?;
-                for p in op.posts.values() {
+                save(db, "challenged", owner, &op.challenged_bill)?;
+                for (p, conflict) in op
+                    .posts
+                    .values()
+                    .map(|p| (p, false))
+                    .chain(op.conflicts.iter().map(|p| (p, true)))
+                {
                     db.execute(
-                        "INSERT INTO ledger_post VALUES(?,?,?,?,?)",
+                        "INSERT INTO ledger_post VALUES(?,?,?,?,?,?)",
                         params![
                             owner,
                             p.measurement as i64,
                             p.sequence as i64,
                             p.final_packet,
-                            p.reconciled
+                            p.reconciled,
+                            conflict
                         ],
                     )?;
                     save(db, "delta", db.last_insert_rowid(), &p.delta)?;
@@ -129,6 +136,7 @@ impl Ledger {
                     CancelRequested,
                     Released,
                     Refused,
+                    Invalid,
                     Overflow,
                     DeadlinePassed,
                 ]
@@ -143,27 +151,31 @@ impl Ledger {
                     request,
                     posts: BTreeMap::new(),
                     dispute: o.get(8)?,
+                    conflicts: vec![],
+                    challenged_bill: amounts(db, "challenged", owner)?,
                     close: o.get::<_, Option<i64>>(9)?.map(|v| v as u64),
                 };
                 let mut stmt = db.prepare(
-                    "SELECT rowid, measurement, sequence, final, reconciled FROM ledger_post WHERE
-            op=?",
+                    "SELECT rowid, measurement, sequence, final, reconciled, conflict FROM ledger_post WHERE
+            op=? ORDER BY rowid",
                 )?;
                 let mut posts = stmt.query([owner])?;
                 while let Some(p) = posts.next()? {
                     let measurement = p.get::<_, i64>(1)? as u64;
-                    op.posts.insert(
+                    let body = Posting {
                         measurement,
-                        Posting {
-                            measurement,
-                            sequence: p.get::<_, i64>(2)? as u64,
-                            final_packet: p.get(3)?,
-                            reconciled: p.get(4)?,
-                            unit_version: 1,
-                            scale: 1,
-                            delta: amounts(db, "delta", p.get(0)?)?,
-                        },
-                    );
+                        sequence: p.get::<_, i64>(2)? as u64,
+                        final_packet: p.get(3)?,
+                        reconciled: p.get(4)?,
+                        unit_version: 1,
+                        scale: 1,
+                        delta: amounts(db, "delta", p.get(0)?)?,
+                    };
+                    if p.get::<_, bool>(5)? {
+                        op.conflicts.push(body);
+                    } else {
+                        op.posts.insert(measurement, body);
+                    }
                 }
                 node.records.insert(key, op);
             }

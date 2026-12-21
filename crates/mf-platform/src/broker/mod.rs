@@ -33,6 +33,7 @@ impl From<mf_types::Diagnostic> for Error {
 pub struct Broker {
     store: Store,
     scope: Scope,
+    recovery_stops: std::collections::BTreeSet<u64>,
     cache: Option<(ObjectId, std::ops::Range<u64>, Vec<u8>)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,25 +134,35 @@ impl Broker {
             {
                 return Err(Error::Conflict);
             }
+            control.clean_staging()?;
             control.initialize(tx)?;
-        } else if control.verify(&store.db).is_ok()
-            && !store.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM writer_scope WHERE domain=? AND project=? AND
+        } else if !store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM writer_scope WHERE domain=? AND project=? AND
             incarnation=?)",
-                ids,
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+            ids,
+            |r| r.get::<_, bool>(0),
+        )? {
             return Err(Error::NotFound);
+        } else if control.verify(&store.db).is_ok() {
+            control.clean_staging()?;
         }
         store.control = Some(control);
         Ok(Self {
             store,
             scope,
+            recovery_stops: Default::default(),
             cache: None,
         })
     }
+    /// JOIN: the trusted supervisor consumes these cancellation requests while
+    /// the catalog is held. They never attest quiescence or settle a charge.
+    pub fn recovery_stops(&self) -> impl Iterator<Item = (Scope, u64)> + '_ {
+        self.recovery_stops.iter().map(|&n| (self.scope, n))
+    }
     fn ready(&self) -> Result<()> {
+        if !self.recovery_stops.is_empty() {
+            return Err(Error::RecoveryOnly);
+        }
         self.store
             .control
             .as_ref()
@@ -227,14 +238,17 @@ impl Broker {
                 .update(object.as_bytes());
         }
         let binding = *hash.finalize().as_bytes();
-        if let Some(stored) = db
+        if let Some((stored, owner)) = db
             .query_row(
-                "SELECT binding FROM proposal WHERE id=?",
+                "SELECT binding, grant_id FROM proposal WHERE id=?",
                 [p.id as i64],
-                |r| r.get::<_, [u8; 32]>(0),
+                |r| Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, [u8; 16]>(1)?)),
             )
             .optional()?
         {
+            if owner != c.grant.to_le_bytes() {
+                return Err(Error::NotFound);
+            }
             if stored != binding {
                 return Err(Error::Conflict);
             }
@@ -476,4 +490,102 @@ impl Broker {
             Ok(())
         })
     }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn decision_needs_current_read() {
+    use crate::authority::{Actor, Constraint, Factor, Policy};
+    use mf_types::{Bytes, DomainId, ProjectId};
+    let root = std::env::temp_dir().join(format!("decision-read-{}", std::process::id()));
+    let dir = |name: &str| {
+        let p = root.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let mut b = Broker::create(
+        &dir("catalog"),
+        Scope {
+            domain: DomainId::from_raw(1),
+            project: ProjectId::from_raw(2),
+            incarnation: 1,
+        },
+        Config::new(Some(30.), Bytes::new(4096), Bytes::new(65536)).unwrap(),
+        Local {
+            control: dir("control"),
+            project: dir("project"),
+            backup: dir("backup"),
+            key: [42; 32],
+            store_id: 1,
+            generation: 1,
+        },
+    )
+    .unwrap();
+    let c = Call {
+        actor: Actor {
+            principal: 1,
+            session: 1,
+            audience: 1,
+            purpose: 1,
+            recipient: 1,
+            attempt: 1,
+        },
+        grant: 1,
+        now: 1,
+    };
+    b.grant(
+        c,
+        Permit {
+            policy: Policy {
+                factors: Factor::ALL
+                    .into_iter()
+                    .map(|f| {
+                        (
+                            f,
+                            Constraint::Rights(
+                                [Right::Read, Right::WriteNew, Right::Promote].into(),
+                            ),
+                        )
+                    })
+                    .collect(),
+                extension: false,
+                campaign: false,
+                revision: 1,
+            },
+            parent: None,
+            objects: None,
+            expires: 100,
+            quota: 4096,
+        },
+    )
+    .unwrap();
+    let r = b
+        .review(
+            c,
+            &Proposal {
+                id: 1,
+                policy: 1,
+                evidence_epoch: 1,
+                deadline: 50,
+                cells: [(1, (Cell::default(), vec![42]))].into(),
+                evidence: vec![1],
+            },
+        )
+        .unwrap();
+    // Isolate removal of just the read right after dispatch, keeping promotion.
+    b.write(c, Right::WriteNew, b"withdraw read", |db| {
+        db.execute(
+            "UPDATE permission SET rights=rights & ~?",
+            [1u32 << Right::Read as u32],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    b.authorize(c, Right::Promote).unwrap();
+    assert_eq!(
+        b.decide(c, RequestId::from_raw(1), &r, Action::Accept),
+        Err(Error::NotFound)
+    );
+    drop(b);
+    std::fs::remove_dir_all(root).unwrap();
 }

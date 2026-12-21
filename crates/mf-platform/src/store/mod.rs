@@ -10,6 +10,7 @@ mod segment;
 pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};
 use files::Files;
+pub(crate) use files::{is_upload, upload_uuid};
 pub use handles::Pin;
 use mf_types::ProjectId;
 use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};

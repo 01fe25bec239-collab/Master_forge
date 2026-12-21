@@ -13,7 +13,7 @@ pub struct Occupancy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Holds {
     pub occupancy: Occupancy,
-    pub money: u64,
+    pub money: u128,
     pub quarantined: bool,
     pub stopped: bool,
     pub billed: bool,
@@ -51,7 +51,16 @@ pub(super) fn assignment(
     .ok_or(Error::NotFound)
 }
 pub(super) fn live_ledger(db: &Connection, now: u64) -> Result<Ledger> {
+    let mut ledger = fenced_ledger(db, now)?;
+    ledger.advance(now);
+    Ok(ledger)
+}
+fn fenced_ledger(db: &Connection, now: u64) -> Result<Ledger> {
     let mut ledger = Ledger::load(db)?;
+    fence_issuers(db, &mut ledger, now)?;
+    Ok(ledger)
+}
+fn fence_issuers(db: &Connection, ledger: &mut Ledger, now: u64) -> Result<()> {
     let mut stmt = db.prepare(
         "SELECT node, lease, epoch, operation, attempt FROM assignment a JOIN
             permission p ON p.id=a.grant_id WHERE p.revoked OR p.expiry<=? OR
@@ -69,8 +78,7 @@ pub(super) fn live_ledger(db: &Connection, now: u64) -> Result<Ledger> {
             },
         );
     }
-    ledger.advance(now);
-    Ok(ledger)
+    Ok(())
 }
 pub(super) fn has(db: &Connection, k: Key, kind: FactKind) -> Result<bool> {
     Ok(db.query_row(
@@ -117,9 +125,19 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
 }
 impl Broker {
     pub fn stop(&mut self, c: Call, node: u64) -> Result<Answer> {
+        if self.ready() == Err(Error::RecoveryOnly) {
+            // No catalog mutation, refund or new authority from a held scope.
+            check(&self.store.db, c, Right::Cancel)?;
+            self.recovery_stops.insert(node);
+            return Ok(Answer::Stopped);
+        }
         self.write(c, Right::Cancel, b"stop", |db| {
             let mut ledger = Ledger::load(db)?;
             let result = ledger.stop(node);
+            if result != Answer::Stopped {
+                return Ok(result);
+            }
+            fence_issuers(db, &mut ledger, c.now)?;
             ledger.advance(c.now);
             ledger.save(db)?;
             Ok(result)
@@ -169,12 +187,23 @@ impl Broker {
                     hold.shared as i64
                 ],
             )? == 1;
-            if !fresh && db.query_row(
- "SELECT EXISTS(SELECT 1 FROM assignment WHERE lease=? AND operation=? AND attempt=? AND epoch<>? AND grant_id=?)",
- params![k.lease as i64,k.operation as i64,k.attempt,k.generation as i64,c.grant.to_le_bytes()],|r|r.get::<_,bool>(0))?{
- return Ok(Answer::OpConflict)
- }
- let (n, found, prior, _, owner) = assignment(db, k.attempt, k.generation)?;
+            if !fresh
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM assignment WHERE lease=? AND operation=?
+                 AND attempt=? AND epoch<>? AND grant_id=?)",
+                    params![
+                        k.lease as i64,
+                        k.operation as i64,
+                        k.attempt,
+                        k.generation as i64,
+                        c.grant.to_le_bytes()
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Ok(Answer::OpConflict);
+            }
+            let (n, found, prior, _, owner) = assignment(db, k.attempt, k.generation)?;
             if owner != c.grant {
                 return Err(Error::NotFound);
             }
@@ -183,6 +212,13 @@ impl Broker {
             }
             let answer = l.admit_op(node, request);
             if !l.state(node).is_some_and(|s| s.ops.contains_key(&k)) {
+                if fresh && answer == Answer::Invalid {
+                    db.execute(
+                        "DELETE FROM assignment WHERE attempt=? AND epoch=?",
+                        params![k.attempt, k.generation as i64],
+                    )?;
+                    return Ok(answer);
+                }
                 return Err(Error::Conflict);
             }
             l.save(db)?;
@@ -206,11 +242,12 @@ impl Broker {
         })
     }
     pub fn budget_state(&mut self, c: Call, n: u64) -> Result<State> {
-        self.write(c, Right::Read, b"budget", |db| {
+        let outcome = self.write(c, Right::Read, b"budget", |db| {
             let l = live_ledger(db, c.now)?;
             l.save(db)?;
             l.state(n).cloned().ok_or(Error::NotFound)
-        })
+        });
+        self.logged(c, "budget", outcome)
     }
     pub fn close_budget(&mut self, c: Call, n: u64, verified: bool) -> Result<Answer> {
         self.write(c, Right::Execute, b"close", |db| {
@@ -230,7 +267,7 @@ impl Broker {
         self.logged(
             c,
             "holds",
-            check(db, c, Right::Read).and_then(|_| holds(db, &Ledger::load(db)?, k)),
+            check(db, c, Right::Read).and_then(|_| holds(db, &fenced_ledger(db, c.now)?, k)),
         )
     }
     /// JOIN: the trusted supervisor supplies a validated report, never a release command.
@@ -250,14 +287,19 @@ impl Broker {
             Right::Execute
         };
         self.write(c, right, &body, |db| {
-            let mut ledger = live_ledger(db, c.now)?;
+            let mut ledger = fenced_ledger(db, c.now)?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
+            if f.kind() == FactKind::StopAsked {
+                ledger.fence(n, k);
+            }
+            ledger.advance(c.now);
             let _ = holds(db, &ledger, k)?;
             let mut prior = db.prepare(
                 "SELECT body FROM supervisor_fact WHERE attempt=? AND epoch=? AND kind=?",
             )?;
-            let mut conflict = quarantined || f.certainty() != Certainty::Confirmed;
+            let mut conflict = f.certainty() != Certainty::Confirmed;
             let mut duplicate = false;
+            let mut confirmed_bill = false;
             for row in prior
                 .query_map(params![attempt, f.epoch() as i64, f.kind() as i32], |r| {
                     r.get::<_, Vec<u8>>(0)
@@ -272,11 +314,12 @@ impl Broker {
                 else {
                     return Err(Error::RecoveryOnly);
                 };
+                confirmed_bill |=
+                    v.kind() == FactKind::BillFinal && v.certainty() == Certainty::Confirmed;
                 conflict |= v.sequence() == f.sequence()
                     || v.certainty() != f.certainty()
                     || v.object != f.object
                     || charges(&v) != charges(&f);
-                duplicate = true;
             }
             if !duplicate {
                 db.execute(
@@ -289,14 +332,17 @@ impl Broker {
                         body
                     ],
                 )?;
-                if f.kind() == FactKind::StopAsked {
-                    ledger.fence(n, k)
-                }
-                if !conflict && f.kind() == FactKind::BillFinal {
-                    conflict = ledger.bill(n, k, charges(&f)) != Answer::Released;
+                if f.kind() == FactKind::BillFinal {
+                    // Occupancy uncertainty must not suppress a verified spend.
+                    if !confirmed_bill && f.certainty() == Certainty::Confirmed {
+                        conflict |= ledger.bill(n, k, charges(&f)) != Answer::Released;
+                    }
+                    if conflict {
+                        ledger.challenge_bill(n, k, charges(&f));
+                    }
                 }
             }
-            if conflict {
+            if conflict || quarantined {
                 db.execute(
                     "UPDATE assignment SET quarantined=1 WHERE attempt=? AND epoch=?",
                     params![attempt, f.epoch() as i64],

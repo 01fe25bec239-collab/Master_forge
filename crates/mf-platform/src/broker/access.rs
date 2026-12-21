@@ -112,24 +112,20 @@ pub struct Segments {
 }
 type SegmentResult<T> = std::result::Result<T, SegmentError>;
 impl Segments {
-    fn gate(&self, right: Right, op: &str) -> SegmentResult<()> {
+    fn gate(&self, right: Right) -> SegmentResult<()> {
         self.broker
-            .logged(
-                self.caller,
-                op,
-                check(&self.broker.store.db, self.caller, right),
-            )
+            .ready()
+            .and_then(|_| check(&self.broker.store.db, self.caller, right))
             .map_err(|_| SegmentError::UnknownHandle)
     }
-}
-impl SegmentStore for Segments {
-    fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
-        self.gate(Right::WriteNew, "seal")?;
-        self.gate(Right::Read, "seal replay")?;
-        self.broker.store.seal(request)
+    fn finish<T>(&self, op: &str, outcome: SegmentResult<T>) -> SegmentResult<T> {
+        self.broker
+            .log(self.caller, op, outcome.is_ok())
+            .map_err(|_| SegmentError::UnknownHandle)?;
+        outcome
     }
-    fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
-        self.gate(Right::Read, "segment")?;
+    fn read_checked(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
+        self.gate(Right::Read)?;
         let bytes = SegmentStore::read(&self.broker.store, handle)?;
         let tx = self
             .broker
@@ -154,8 +150,40 @@ impl SegmentStore for Segments {
             .map_err(|_| SegmentError::UnknownHandle)?;
         Ok(bytes)
     }
+}
+impl SegmentStore for Segments {
+    fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
+        let mut op = "seal";
+        let outcome = (|| {
+            self.gate(Right::WriteNew)?;
+            self.gate(Right::Read)?;
+            if self
+                .broker
+                .store
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM segment_request WHERE domain=? AND request=?)",
+                    params![
+                        self.broker.scope.domain.raw() as i64,
+                        request.request.raw().to_le_bytes()
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|_| SegmentError::UnknownHandle)?
+            {
+                op = "seal replay";
+            }
+            self.broker.store.seal(request)
+        })();
+        self.finish(op, outcome)
+    }
+    fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
+        self.finish("segment", self.read_checked(handle))
+    }
     fn release(&mut self, handle: SegmentHandle) -> SegmentResult<()> {
-        self.gate(Right::WriteNew, "release")?;
-        SegmentStore::release(&mut self.broker.store, handle)
+        let result = self
+            .gate(Right::WriteNew)
+            .and_then(|()| SegmentStore::release(&mut self.broker.store, handle));
+        self.finish("release", result)
     }
 }

@@ -52,7 +52,7 @@ CREATE TABLE ledger_op (
 ) STRICT;
 CREATE TABLE ledger_post (
  op INTEGER, measurement INTEGER, sequence INTEGER NOT NULL, final INTEGER NOT NULL, reconciled INTEGER NOT NULL,
- PRIMARY KEY(op,measurement)
+ conflict INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE ledger_amount (
  kind TEXT, owner INTEGER, meter INTEGER, ticks INTEGER NOT NULL,
@@ -65,7 +65,7 @@ CREATE TABLE assignment (
 ) STRICT;
 CREATE TABLE supervisor_fact (
  attempt INTEGER, epoch INTEGER, kind INTEGER, seq INTEGER, body BLOB NOT NULL,
- PRIMARY KEY(attempt,epoch,kind,seq)
+ PRIMARY KEY(attempt,epoch,kind,seq,body)
 ) STRICT;
 CREATE TABLE issued (
  run INTEGER, epoch BLOB, attempt INTEGER NOT NULL, generation INTEGER NOT NULL, succeeded INTEGER NOT NULL DEFAULT 0,
