@@ -6,14 +6,21 @@ use std::{
     process::{Command, Stdio},
 };
 const SUB: &[u8] = include_bytes!("sub.air");
+const TUPLE: &[u8] = include_bytes!("tuple.air");
+const SCAN: &[u8] = include_bytes!("scan.air");
 
 fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
-    let id = ObjectType::AIR_SEGMENT.id_of(SUB);
+    let design = match broken {
+        "tuple" => TUPLE,
+        "scan" => SCAN,
+        _ => SUB,
+    };
+    let id = ObjectType::AIR_SEGMENT.id_of(design);
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("{}-{broken}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let path = root.join(id.to_hex());
-    let mut length = SUB.len() as u64;
+    let mut length = design.len() as u64;
     match broken {
         "directory" => {
             fs::create_dir(&path).unwrap();
@@ -31,7 +38,7 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
             fs::write(path, changed).unwrap();
         }
         _ => {
-            fs::write(path, SUB).unwrap();
+            fs::write(path, design).unwrap();
             if broken == "length" {
                 length += 1;
             }
@@ -100,6 +107,13 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
                     0.5,
                 ),
             ];
+            if broken == "tuple" {
+                call.inputs = vec![val("input.0", 0.75), val("input.1", 0.25)];
+                for v in &mut call.inputs {
+                    v.shape = vec![1];
+                    v.words.as_mut().unwrap().truncate(4);
+                }
+            }
         }
         send(Message::Call(call));
     }
@@ -204,4 +218,20 @@ fn load_requires_regular_file_and_assigned_length() {
             "{problem} {replies:?}"
         );
     }
+}
+
+#[test]
+fn sealed_aggregates_answer_or_name_the_operation() {
+    use CallKind::*;
+    let replies = run(&[Load, Run], "tuple");
+    assert!(
+        matches!(replies.as_slice(), [Message::Capture(a), Message::Capture(_), Message::Final(_)]
+            if a.refusal.is_none() && a.outputs[0].words() == 0.5f64.to_le_bytes()),
+        "{replies:?}"
+    );
+    let replies = run(&[Load], "scan");
+    assert!(
+        matches!(replies.as_slice(), [Message::Final(f)] if f.reason() == "Unsupported(scan)"),
+        "{replies:?}"
+    );
 }

@@ -94,3 +94,35 @@ fn inspection_projects_literal_and_variable_dimensions() {
     }
     assert!(inspection::dimensions(&reader, reader.views().len()).is_err());
 }
+
+#[test]
+fn a_sealed_tuple_binds_each_field() {
+    let bytes = include_bytes!("tuple.air");
+    let design = Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes)).unwrap();
+    let field = |x| Tensor {
+        ty: Type::Array(Element::F32, vec![1]),
+        data: [Number::Float(x)].into(),
+    };
+    let inputs = std::collections::BTreeMap::from([
+        ("input.0".into(), field(0.75)),
+        ("input.1".into(), field(0.25)),
+    ]);
+    let (program, slots) = design.program(&inputs).unwrap();
+    let report = reference(&program, &slots).unwrap();
+    assert_eq!(report.outputs[0].data[..], [Number::Float(0.5)]);
+}
+
+#[test]
+fn unbound_forms_are_refused_by_name() {
+    for (name, bytes) in [
+        ("scan", &include_bytes!("scan.air")[..]),
+        ("while", &include_bytes!("while.air")[..]),
+    ] {
+        assert_eq!(
+            Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes))
+                .err()
+                .unwrap(),
+            Error::Unsupported(name.into())
+        );
+    }
+}

@@ -46,7 +46,7 @@ pub(crate) fn same<'a, 'b>(
         .all(|x| b.next().is_some_and(|y| x.compatible(y)))
         && b.next().is_none()
 }
-fn marker(ty: &Type) -> bool {
+pub(crate) fn marker(ty: &Type) -> bool {
     matches!(ty, Type::Tensor(_,dims) if dims==&[Dim::Lit(u32::MAX)] && *ty==Type::f32([Dim::Lit(u32::MAX)]))
 }
 fn numeric(t: &Type) -> bool {

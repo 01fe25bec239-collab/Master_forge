@@ -80,7 +80,15 @@ pub mod inspection {
     pub fn validate(reader: &Reader) -> Result<(), Error> {
         reader.graph().check_graph()
     }
-    /// Tensor dimensions of an operation occurrence. None denotes T.
+    /// Whether an occurrence returns several values, in the typed or the
+    /// legacy form. Only a projection reads them.
+    pub fn aggregate(reader: &Reader, index: usize) -> bool {
+        reader.views().nth(index).is_some_and(|view| {
+            matches!(view.kind, Kind::Op(op)
+                if matches!(op.ty, crate::Type::Tuple(_)) || crate::ports::marker(&op.ty))
+        })
+    }
+    /// Dimensions of an occurrence which returns one f32 tensor. None denotes T.
     pub fn dimensions(reader: &Reader, index: usize) -> Result<Vec<Option<usize>>, Error> {
         let view = reader
             .views()
@@ -92,6 +100,9 @@ pub mod inspection {
         let crate::Type::Tensor(_, dims) = &op.ty else {
             return Err(Error::Unsupported("expected a tensor"));
         };
+        if op.ty != crate::Type::f32(dims.clone()) || crate::ports::marker(&op.ty) {
+            return Err(Error::Unsupported("expected one f32 tensor"));
+        }
         dims.iter()
             .map(|dim| match dim {
                 crate::Dim::Lit(n) => Ok(Some(*n as usize)),
