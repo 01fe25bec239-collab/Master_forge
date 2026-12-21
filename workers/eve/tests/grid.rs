@@ -1,6 +1,7 @@
 //! Differential experiments only. These are not calibrated model screens.
 use mf_eve::{Attention, Scan, VERSION, attention_grid, probes, scan_grid};
 use mf_reference::exp;
+use std::collections::BTreeSet;
 
 #[test]
 fn cases_replay_and_include_edges() {
@@ -14,8 +15,72 @@ fn cases_replay_and_include_edges() {
     for word in [0, 1, 1 << 31, 0x80000001, 0x7f7fffff, 0xff7fffff] {
         assert!(a.cases.iter().flatten().any(|v| v.to_bits() == word))
     }
-    assert_eq!(attention_grid(1).count(), 108);
-    assert_eq!(scan_grid(1).count(), 72);
+}
+
+#[test]
+fn distinct_attention_grid() {
+    let mut expected = BTreeSet::new();
+    for t in [1, 2, 15, 16, 17, 64] {
+        for d in [1, 4, 32] {
+            for chunk in [1, 4, 16] {
+                for sigma in [1f32, 20.] {
+                    expected.insert((t, d, chunk, sigma.to_bits()));
+                }
+            }
+        }
+    }
+    for a in attention_grid(1) {
+        assert!(expected.remove(&(a.t, a.d, a.chunk, a.sigma.to_bits())));
+        for values in [&a.q, &a.k, &a.v] {
+            assert_eq!(values.len(), a.t * a.d);
+        }
+    }
+    assert!(expected.is_empty());
+}
+
+#[test]
+fn distinct_scan_grid() {
+    let mut expected = BTreeSet::new();
+    for t in [1, 2, 31, 32, 33, 128] {
+        for d in [1, 4] {
+            for chunk in [1, 8, 32] {
+                for (lo, hi) in [(0.5f32, 1f32), (1e-4, 1e-2)] {
+                    expected.insert((t, d, chunk, lo.to_bits(), hi.to_bits()));
+                }
+            }
+        }
+    }
+    for s in scan_grid(1) {
+        let (lo, hi) = s.range;
+        assert!(expected.remove(&(s.t, s.d, s.chunk, lo.to_bits(), hi.to_bits())));
+        assert_eq!(s.a.len(), s.t * s.d);
+        assert_eq!(s.b.len(), s.t * s.d);
+        assert!(s.a.iter().all(|a| (lo..=hi).contains(a)));
+    }
+    assert!(expected.is_empty());
+}
+
+#[test]
+fn scaled_draws_match_fixed_seed() {
+    // Independent SplitMix64 and Box-Muller calculation for each scale.
+    for a in attention_grid(1).filter(|a| (a.t, a.d, a.chunk) == (1, 1, 1)) {
+        let expected = if a.sigma == 1. {
+            [0xbce76c03, 0xbe6963bc, 0x3dd32159]
+        } else {
+            [0xc121fc3d, 0x410a492d, 0xc1a9d4af]
+        };
+        assert_eq!([a.q[0], a.k[0], a.v[0]].map(f32::to_bits), expected);
+    }
+    for s in scan_grid(1).filter(|s| (s.t, s.d, s.chunk) == (1, 1, 1)) {
+        assert_eq!(
+            s.b[0].to_bits(),
+            if s.range.0 == 0.5 {
+                0x3f40d4fc
+            } else {
+                0x3dd32159
+            }
+        );
+    }
 }
 
 fn dot(q: &[f32], k: &[f32]) -> f64 {
