@@ -1,0 +1,1958 @@
+#![forbid(unsafe_code)]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+use mf_platform::{authority::*, broker::*, store::Config};
+use mf_types::{Bytes, DomainId, ObjectType, ProjectId, RequestId};
+use std::{fs, path::PathBuf};
+struct Dir(PathBuf, u128);
+impl Dir {
+    fn new() -> Self {
+        static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("writer-{}-{id}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        for dir in ["control", "catalog", "project", "backup"] {
+            fs::create_dir(path.join(dir)).unwrap();
+        }
+        // Independent installations must have distinct store identities.
+        Self(path, id as u128 + 1)
+    }
+    fn open(&self) -> Broker {
+        self.connect(!self.0.join("catalog/catalog.sqlite").exists())
+            .unwrap()
+    }
+    fn scope(&self) -> Scope {
+        Scope {
+            domain: DomainId::from_raw(1),
+            project: ProjectId::from_raw(2),
+            incarnation: 3,
+        }
+    }
+    fn local(&self) -> Local {
+        Local {
+            control: self.0.join("control"),
+            project: self.0.join("project"),
+            backup: self.0.join("backup"),
+            key: [0x42; 32],
+            store_id: self.1,
+            generation: 1,
+        }
+    }
+    fn connect(&self, create: bool) -> Result<Broker> {
+        self.connect_as(create, self.scope(), self.local())
+    }
+    fn connect_as(&self, create: bool, scope: Scope, local: Local) -> Result<Broker> {
+        let open = if create { Broker::create } else { Broker::open };
+        open(
+            &self.0.join("catalog"),
+            scope,
+            Config::new(Some(30.), Bytes::new(4096), Bytes::new(65536)).unwrap(),
+            local,
+        )
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap()
+    }
+}
+fn call() -> Call {
+    Call {
+        actor: Actor {
+            principal: 1,
+            session: 2,
+            audience: 3,
+            purpose: 4,
+            recipient: 5,
+            attempt: 6,
+        },
+        grant: 7,
+        now: 10,
+    }
+}
+fn setup() -> (Dir, Broker) {
+    setup_at(Dir::new())
+}
+fn setup_at(dir: Dir) -> (Dir, Broker) {
+    let mut b = dir.open();
+    b.grant(
+        call(),
+        permit(&[
+            Right::Read,
+            Right::Promote,
+            Right::WriteNew,
+            Right::Cancel,
+            Right::Execute,
+        ]),
+    )
+    .unwrap();
+    (dir, b)
+}
+fn proposal(id: u64, prior: Cell, data: u8) -> Proposal {
+    Proposal {
+        id,
+        policy: 1,
+        evidence_epoch: 1,
+        deadline: 90,
+        cells: [(1, (prior, vec![data]))].into(),
+        evidence: vec![42],
+    }
+}
+#[test]
+fn one_effect() {
+    let (d, mut b) = setup();
+    let p = proposal(1, Cell::default(), 42);
+    let review = b.review(call(), &p).unwrap();
+    let id = RequestId::from_raw(1);
+    let result = b.decide(call(), id, &review, Action::Accept).unwrap();
+    assert_eq!(result.cells[&1].generation, 1);
+    assert_eq!(result.cells[&1].object, Some(ObjectType::BLOB.id_of(&[42])));
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(
+        b.decide(call(), id, &review, Action::Accept),
+        Ok(result.clone())
+    );
+    assert_eq!(
+        b.decide(call(), id, &review, Action::Reject),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        b.decide(call(), RequestId::from_raw(2), &review, Action::Accept),
+        Err(Error::Conflict)
+    );
+    assert_eq!(b.cell(call(), 1), Ok(result.cells[&1]));
+}
+
+#[test]
+fn withdraw_before_effect_and_replay() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let a = b.review(c, &proposal(1, Cell::default(), 1)).unwrap();
+    let first = RequestId::from_raw(1);
+    let prior = b.decide(c, first, &a, Action::Accept).unwrap().cells[&1];
+    let p = b.review(c, &proposal(2, prior, 2)).unwrap();
+    let id = RequestId::from_raw(2);
+    assert_eq!(
+        b.decide(Call { now: 100, ..c }, id, &p, Action::Accept),
+        Err(Error::NotFound)
+    );
+    b.revoke(c.grant).unwrap();
+    assert_eq!(b.decide(c, id, &p, Action::Accept), Err(Error::NotFound));
+    assert_eq!(b.decide(c, first, &a, Action::Accept), Err(Error::NotFound));
+    let other = Call { grant: 8, ..c };
+    b.grant(other, permit(&[Right::Read])).unwrap();
+    assert_eq!(b.cell(other, 1), Ok(prior));
+}
+#[test]
+fn factors() {
+    let (_d, mut b) = setup();
+    for right in [
+        Right::Read,
+        Right::Execute,
+        Right::WriteNew,
+        Right::Transfer,
+        Right::Share,
+        Right::Provision,
+        Right::Promote,
+        Right::Cancel,
+        Right::PolicyAdmin,
+    ] {
+        for f in Factor::ALL {
+            let mut p = permit(&[right]);
+            p.policy.factors.remove(&f);
+            assert_eq!(
+                b.grant(Call { grant: 9, ..call() }, p),
+                Err(Error::NotFound)
+            );
+        }
+    }
+    let mut p = permit(&[Right::Read]);
+    p.policy.factors.insert(
+        Factor::Campaign,
+        Constraint::Inapplicable("no campaign".into()),
+    );
+    p.policy.campaign = true;
+    assert_eq!(
+        b.grant(Call { grant: 9, ..call() }, p),
+        Err(Error::NotFound)
+    );
+    p = permit(&[Right::PolicyAdmin]);
+    p.parent = Some(7);
+    assert_eq!(
+        b.grant(Call { grant: 9, ..call() }, p),
+        Err(Error::NotFound)
+    );
+}
+fn permit(rights: &[Right]) -> Permit {
+    let factors = Factor::ALL
+        .into_iter()
+        .map(|f| (f, Constraint::Rights(rights.iter().copied().collect())))
+        .collect();
+    Permit {
+        policy: Policy {
+            factors,
+            extension: false,
+            campaign: false,
+            revision: 1,
+        },
+        expires: 100,
+        parent: None,
+        objects: None,
+        quota: 4096,
+    }
+}
+#[test]
+fn filtered_access() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let empty = b.list(c).unwrap();
+    let p = proposal(1, Cell::default(), 42);
+    let r = b.review(c, &p).unwrap();
+    let id = b
+        .decide(c, RequestId::from_raw(1), &r, Action::Accept)
+        .unwrap()
+        .cells[&1]
+        .object
+        .unwrap();
+    let full = b.list(c).unwrap();
+    assert_ne!(empty.generation, full.generation);
+    assert_eq!(full.entries, vec![id]);
+    let mut grant = permit(&[Right::Read]);
+    grant.parent = Some(c.grant);
+    grant.objects = Some([(id, 0..1)].into());
+    grant.quota = 2;
+    let child = Call { grant: 9, ..c };
+    b.grant(child, grant).unwrap();
+    assert_eq!(b.read(child, id, 0..1), Ok(vec![42]));
+    assert_eq!(b.read(child, id, 0..2), Err(Error::NotFound));
+    assert_eq!(b.read(child, id, 0..1), Ok(vec![42]));
+    assert_eq!(b.read(child, id, 0..1), Err(Error::NotFound));
+    b.revoke(c.grant).unwrap();
+    assert_eq!(b.read(c, id, 0..1), Err(Error::NotFound));
+    assert_eq!(b.list(child), Err(Error::NotFound));
+}
+
+#[test]
+fn rollback_is_held() {
+    let (d, b) = setup();
+    drop(b);
+    let db = d.0.join("catalog/catalog.sqlite");
+    let before = fs::read(&db).unwrap();
+    let mut b = d.open();
+    b.revoke(call().grant).unwrap();
+    let tip = b.position().unwrap();
+    drop(b);
+    fs::write(db, before).unwrap();
+    let b = d.open();
+    assert_eq!(b.position(), Some(tip));
+    assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+    drop(b);
+    assert!(d.connect(true).is_err());
+}
+#[test]
+fn missing_and_damaged_control() {
+    let (d, b) = setup();
+    drop(b);
+    let file = fs::read_dir(d.0.join("control"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&file, b"broken").unwrap();
+    assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+    fs::remove_file(file).unwrap();
+    assert!(d.connect(true).is_err());
+    assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+}
+
+#[test]
+fn invalidation_preserves_running_pin() {
+    let (d, mut b) = setup();
+    let c = call();
+    let p = b.review(c, &proposal(1, Cell::default(), 4)).unwrap();
+    let head = b
+        .decide(c, RequestId::from_raw(1), &p, Action::Accept)
+        .unwrap()
+        .cells[&1];
+    let pin = b.pin_campaign(c, 11, 1, head).unwrap();
+    assert_eq!(b.start_under(c, 11, 21), Ok(pin.clone()));
+    b.invalidate(c, 11).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.running_pin(c, 21), Ok(pin));
+    assert_eq!(b.start_under(c, 11, 22), Err(Error::Conflict));
+    assert!(!b.campaign(c, 11).unwrap().valid());
+    assert_eq!(b.pin_campaign(c, 11, 1, head), Err(Error::Conflict));
+}
+
+use mf_platform::ledger::{Amounts, Answer, Key, Request};
+use mf_wire::{
+    Codec, Message,
+    record::{Certainty, Fact, FactKind, Meter},
+};
+fn key() -> Key {
+    Key {
+        lease: 4,
+        operation: 7,
+        generation: 3,
+        attempt: 41,
+    }
+}
+fn budget(n: u64) -> Amounts {
+    [
+        (Meter::Money, n),
+        (Meter::WallNanoseconds, 3_000_000_000),
+        (Meter::Fuel, 5),
+    ]
+    .into()
+}
+fn running() -> (Dir, Broker) {
+    running_at(Dir::new())
+}
+fn running_at(dir: Dir) -> (Dir, Broker) {
+    let (d, mut b) = setup_at(dir);
+    b.fund(call(), budget(10)).unwrap();
+    let mut upper = budget(8);
+    upper.insert(Meter::Fuel, 1);
+    let req = Request {
+        key: key(),
+        upper,
+        deadline: 80,
+        covered_by: None,
+    };
+    let hold = Occupancy {
+        cpu: 1,
+        plain: 200,
+        shared: 80,
+    };
+    assert_eq!(
+        b.reserve(call(), 0, req.clone(), hold),
+        Ok(Answer::Admitted)
+    );
+    assert_eq!(b.reserve(call(), 0, req, hold), Ok(Answer::Replay));
+    (d, b)
+}
+// JOIN: recorded supervisor reports, synthetic callers.
+fn fact(bytes: &[u8]) -> Fact {
+    let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL).unwrap();
+    let Message::Fact(f) = codec.receive(&mut &bytes[..]).unwrap().unwrap().body else {
+        panic!()
+    };
+    f
+}
+const GONE: &[u8] = include_bytes!("../../../schemas/recorded/tree-gone.bin");
+const QUIET: &[u8] = include_bytes!("../../../schemas/recorded/device-quiet.bin");
+const BILL: &[u8] = include_bytes!("../../../schemas/recorded/bill-final.bin");
+const UNKNOWN: &[u8] = include_bytes!("../../../schemas/recorded/tree-not-confirmed.bin");
+#[test]
+fn late_bill() {
+    let (d, mut b) = running();
+    let c = call();
+    let stop = Fact {
+        kind: Some(FactKind::StopAsked as i32),
+        ..fact(GONE)
+    };
+    b.ack_quiesced(c, stop).unwrap();
+    let late = Call { now: 99, ..c };
+    let held = b.resolve(late, key()).unwrap();
+    assert_eq!(
+        (held.occupancy.plain, held.occupancy.shared, held.money),
+        (200, 80, 8)
+    );
+    let idle = b.ack_quiesced(late, fact(GONE)).unwrap();
+    assert_eq!(
+        (
+            idle.occupancy.cpu,
+            idle.occupancy.plain,
+            idle.occupancy.shared,
+            idle.money
+        ),
+        (0, 0, 80, 8)
+    );
+    drop(b);
+    let mut b = d.open();
+    let quiet = b.ack_quiesced(late, fact(QUIET)).unwrap();
+    assert_eq!((quiet.occupancy.shared, quiet.money), (0, 8));
+    let done = b.ack_quiesced(late, fact(BILL)).unwrap();
+    assert_eq!(done.money, 0);
+    assert_eq!(b.ack_quiesced(late, fact(BILL)), Ok(done));
+    assert_eq!(
+        b.budget_state(late, 0).unwrap().meters[&Meter::Money].spent,
+        2
+    );
+}
+#[test]
+fn uncertain_and_changed_bills() {
+    for first in [
+        fact(UNKNOWN),
+        Fact {
+            certainty: Some(Certainty::Unknown as i32),
+            ..fact(GONE)
+        },
+    ] {
+        let (_d, mut b) = running();
+        assert!(b.ack_quiesced(call(), first).unwrap().quarantined);
+        let held = b.ack_quiesced(call(), fact(GONE)).unwrap();
+        assert_eq!((held.occupancy.plain, held.money), (200, 8));
+    }
+    let (_d, mut b) = running();
+    let mut bill = fact(BILL);
+    let done = b.ack_quiesced(call(), bill.clone()).unwrap();
+    assert_eq!(done.occupancy.shared, 80);
+    bill.used
+        .iter_mut()
+        .find(|v| v.meter() == Meter::Money)
+        .unwrap()
+        .amount = Some(3);
+    assert!(b.ack_quiesced(call(), bill).unwrap().quarantined);
+    assert!(b.budget_state(call(), 0).unwrap().frozen);
+}
+
+fn capture(data: &[u8]) -> Fact {
+    let mut f = fact(include_bytes!(
+        "../../../schemas/recorded/capture-ready.bin"
+    ));
+    f.object = Some(ObjectType::BLOB.id_of(data).as_bytes().to_vec());
+    f
+}
+#[test]
+fn publication() {
+    let (d, mut b) = running();
+    let c = call();
+    let k = key();
+    let data = b"validated result";
+    let request = RequestId::from_raw(42);
+    b.submit(c, 5, k).unwrap();
+    assert_eq!(b.publish(c, 5, k, request, data), Err(Error::Conflict));
+    b.ack_quiesced(c, capture(data)).unwrap();
+    assert_eq!(b.publish(c, 5, k, request, data), Err(Error::Conflict));
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    assert_eq!(b.publish(c, 5, k, request, b"wrong"), Err(Error::Conflict));
+    let result = b.publish(c, 5, k, request, data).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.publish(c, 5, k, request, data), Ok(result));
+    assert_eq!(
+        b.publish(c, 5, k, RequestId::from_raw(43), data),
+        Err(Error::Conflict)
+    );
+    assert_eq!(b.read(c, result, 0..data.len() as u64), Ok(data.to_vec()));
+}
+#[test]
+fn latest_only() {
+    let (_d, mut b) = running();
+    let c = call();
+    let k = key();
+    b.submit(c, 5, k).unwrap();
+    b.ack_quiesced(c, capture(b"x")).unwrap();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let next = Key {
+        generation: 4,
+        attempt: 42,
+        ..k
+    };
+    let r = Request {
+        key: next,
+        upper: [(Meter::Money, 3), (Meter::Fuel, 1)].into(),
+        covered_by: None,
+        deadline: 80,
+    };
+    assert_eq!(
+        b.reserve(c, 0, r, Occupancy::default()),
+        Ok(Answer::Admitted)
+    );
+    b.submit(c, 5, next).unwrap();
+    assert_eq!(
+        b.publish(c, 5, k, RequestId::from_raw(42), b"x"),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn stale_approval_and_old_generation() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let mut head = Cell::default();
+    let mut old = Cell::default();
+    for (id, value) in [(1, 1), (2, 2), (3, 1)] {
+        let p = b.review(c, &proposal(id, head, value)).unwrap();
+        head = b
+            .decide(c, RequestId::from_raw(id.into()), &p, Action::Accept)
+            .unwrap()
+            .cells[&1];
+        if id == 1 {
+            old = head;
+        }
+    }
+    assert_eq!(old.object, head.object);
+    assert!(matches!(
+        b.review(c, &proposal(4, old, 3)),
+        Err(Error::Conflict)
+    ));
+    let p = proposal(4, head, 3);
+    let review = b.review(c, &p).unwrap();
+    b.advance_evidence(c, 2).unwrap();
+    assert_eq!(
+        b.decide(c, RequestId::from_raw(4), &review, Action::Accept),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn no_control_inside_backups() {
+    use std::os::unix::fs::symlink;
+    for name in ["catalog", "backup", "project"] {
+        let d = Dir::new();
+        fs::remove_dir(d.0.join("control")).unwrap();
+        symlink(d.0.join(name), d.0.join("control")).unwrap();
+        assert!(matches!(d.connect(true), Err(Error::RecoveryOnly)));
+    }
+}
+#[test]
+fn changed_identity_and_each_right() {
+    let (d, mut b) = setup();
+    let c = call();
+    let mut wrong = c;
+    wrong.actor.recipient += 1;
+    assert_eq!(b.list(wrong), Err(Error::NotFound));
+    let rights = [
+        Right::Read,
+        Right::Execute,
+        Right::WriteNew,
+        Right::Transfer,
+        Right::Share,
+        Right::Provision,
+        Right::Promote,
+        Right::Cancel,
+        Right::PolicyAdmin,
+    ];
+    for (i, &right) in rights.iter().enumerate() {
+        let child = Call {
+            grant: 100 + i as u128,
+            ..c
+        };
+        b.grant(child, permit(&[right])).unwrap();
+        for &required in &rights {
+            assert_eq!(b.authorize(child, required).is_ok(), required == right)
+        }
+    }
+    drop(b);
+    drop(d);
+}
+#[test]
+fn orders_and_retransmission() {
+    let mut schedules = 0;
+    for seed in [13, 29, 43] {
+        for opponent in ["reject", "modify", "cancel", "revoke", "expire", "edit"] {
+            for first in [true, false] {
+                for cut in 0..4 {
+                    let (d, mut b) = setup();
+                    let c = call();
+                    let observer = Call { grant: 8, ..c };
+                    b.grant(observer, permit(&[Right::Read])).unwrap();
+                    let a = b.review(c, &proposal(1, Cell::default(), seed)).unwrap();
+                    let other = b
+                        .review(c, &proposal(2, Cell::default(), seed + 1))
+                        .unwrap();
+                    let db = d.0.join("catalog/catalog.sqlite");
+                    drop(b);
+                    let before = fs::read(&db).unwrap();
+                    let mut b = d.open();
+                    for (i, accept) in [first, !first].into_iter().enumerate() {
+                        if cut == i * 2 {
+                            drop(b);
+                            b = d.open();
+                        }
+                        let id = RequestId::from_raw(1 + i as u128);
+                        if accept {
+                            let result = b.decide(c, id, &a, Action::Accept);
+                            assert_eq!(result.is_ok(), first, "{seed} {opponent} {first} {cut}");
+                            if cut == i * 2 + 1 {
+                                drop(b);
+                                b = d.open();
+                            }
+                            assert_eq!(b.decide(c, id, &a, Action::Accept), result);
+                        } else {
+                            match opponent {
+                                "revoke" => b.revoke(c.grant).unwrap(),
+                                "expire" => b.expire_reviews(90).unwrap(),
+                                _ => {
+                                    let (review, action) = match opponent {
+                                        "reject" => (&a, Action::Reject),
+                                        "modify" => (&a, Action::Modify),
+                                        "cancel" => (&a, Action::Cancel),
+                                        "edit" => (&other, Action::Accept),
+                                        _ => unreachable!(),
+                                    };
+                                    let result = b.decide(c, id, review, action);
+                                    assert_eq!(result.is_ok(), !first);
+                                    if cut == i * 2 + 1 {
+                                        drop(b);
+                                        b = d.open();
+                                    }
+                                    assert_eq!(b.decide(c, id, review, action), result);
+                                }
+                            }
+                            if matches!(opponent, "revoke" | "expire") && cut == i * 2 + 1 {
+                                drop(b);
+                                b = d.open();
+                            }
+                        }
+                    }
+                    let final_head = b.cell(observer, 1).unwrap();
+                    let expected = if first {
+                        Some(seed)
+                    } else if opponent == "edit" {
+                        Some(seed + 1)
+                    } else {
+                        None
+                    };
+                    assert_eq!(final_head.generation, u64::from(expected.is_some()));
+                    assert_eq!(
+                        final_head.object,
+                        expected.map(|value| ObjectType::BLOB.id_of(&[value]))
+                    );
+                    drop(b);
+                    let after = fs::read(&db).unwrap();
+                    fs::write(&db, before).unwrap();
+                    assert_eq!(d.open().cell(observer, 1), Err(Error::RecoveryOnly));
+                    fs::write(&db, after).unwrap();
+                    let mut b = d.open();
+                    assert_eq!(b.cell(observer, 1), Ok(final_head));
+                    let replay = b.decide(
+                        c,
+                        RequestId::from_raw(if first { 1 } else { 2 }),
+                        &a,
+                        Action::Accept,
+                    );
+                    assert_eq!(replay.is_ok(), first && opponent != "revoke");
+                    schedules += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(schedules, 144);
+}
+
+#[test]
+fn reinitialize_same_scope() {
+    let (d, b) = setup();
+    let pos = b.position();
+    drop(b);
+    assert!(matches!(d.connect(true), Err(Error::Conflict)));
+    assert_eq!(d.open().position(), pos);
+}
+#[test]
+fn direct_and_cached_after_withdrawal() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let p = b.review(c, &proposal(1, Cell::default(), 9)).unwrap();
+    let id = b
+        .decide(c, RequestId::from_raw(1), &p, Action::Accept)
+        .unwrap()
+        .cells[&1]
+        .object
+        .unwrap();
+    let other = Call { grant: 10, ..c };
+    let mut grant = permit(&[Right::Read]);
+    grant.objects = Some([(id, 0..1)].into());
+    b.grant(other, grant).unwrap();
+    assert_eq!(b.read(other, id, 0..1), Ok(vec![9]));
+    b.revoke(other.grant).unwrap();
+    assert_eq!(b.read(other, id, 0..1), Err(Error::NotFound));
+    assert_eq!(b.read(other, id, 0..0), Err(Error::NotFound));
+}
+#[test]
+fn pending_grant_fence() {
+    let (d, mut b) = running();
+    let c = call();
+    let child = Call { grant: 14, ..c };
+    let mut grant = permit(&[Right::Execute]);
+    grant.parent = Some(c.grant);
+    b.grant(child, grant).unwrap();
+    let k = Key {
+        attempt: 42,
+        ..key()
+    };
+    let request = Request {
+        key: k,
+        deadline: 60,
+        covered_by: None,
+        upper: [(Meter::Money, 5)].into(),
+    };
+    assert_eq!(
+        b.reserve(child, 0, request.clone(), Occupancy::default()),
+        Ok(Answer::Waits)
+    );
+    assert_eq!(
+        b.reserve(child, 0, request, Occupancy::default()),
+        Ok(Answer::Waits)
+    );
+    b.revoke(child.grant).unwrap();
+    drop(b);
+    let mut b = d.open();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let state = b.budget_state(c, 0).unwrap();
+    assert_eq!(state.ops[&k], Answer::Refused);
+    assert_eq!(state.meters[&Meter::Fuel].spent, 1);
+}
+#[test]
+fn new_bill_does_not_mask_a_dispute() {
+    let (_d, mut b) = running();
+    let c = call();
+    let k = key();
+    b.submit(c, 5, k).unwrap();
+    b.ack_quiesced(c, capture(b"x")).unwrap();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let post = mf_platform::ledger::Posting {
+        measurement: 9,
+        sequence: 2,
+        delta: [(Meter::Money, 2)].into(),
+        final_packet: false,
+        reconciled: false,
+        unit_version: 1,
+        scale: 1,
+    };
+    assert_eq!(b.settle(c, k, post), Ok(Answer::SettlementConflict));
+    assert_eq!(
+        b.publish(c, 5, k, RequestId::from_raw(1), b"x"),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn deadline_fences_dispatch() {
+    let (_d, mut b) = running();
+    assert_eq!(
+        b.submit(Call { now: 80, ..call() }, 3, key()),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn approval_needs_pinned_bytes() {
+    let (d, mut b) = setup();
+    let p = proposal(3, Cell::default(), 5);
+    let c = call();
+    let review = b.review(c, &p).unwrap();
+    let digest = ObjectType::BLOB.id_of(&p.evidence).to_hex();
+    let path =
+        d.0.join("catalog/domains/1/b3-v1/objects")
+            .join(&digest[..2])
+            .join(&digest);
+    fs::remove_file(path).unwrap();
+    assert!(
+        b.decide(c, RequestId::from_raw(3), &review, Action::Accept)
+            .is_err()
+    );
+}
+
+#[test]
+fn all_cells_recovered_by_request() {
+    let (d, mut b) = setup();
+    let mut p = proposal(1, Cell::default(), 42);
+    p.cells.insert(91, (Cell::default(), vec![3]));
+    let original = b.review(call(), &p).unwrap();
+    let id = RequestId::from_raw(12);
+    let receipt = b.decide(call(), id, &original, Action::Accept).unwrap();
+    drop(original);
+    drop(b);
+    let mut b = d.open();
+    let again = b.review(call(), &p).unwrap();
+    assert_eq!(receipt.cells[&91], b.cell(call(), 91).unwrap());
+    assert_eq!(receipt.cells[&1], b.cell(call(), 1).unwrap());
+    assert_eq!(
+        receipt,
+        b.decide(call(), id, &again, Action::Accept).unwrap()
+    );
+    p.evidence.push(42);
+    assert!(matches!(b.review(call(), &p), Err(Error::Conflict)));
+}
+
+#[test]
+fn stale_and_forked_files() {
+    let (d, mut b) = setup();
+    let file = fs::read_dir(d.0.join("control"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old = fs::read(&file).unwrap();
+    let tip = b.position();
+    b.revoke(7).unwrap();
+    drop(b);
+    fs::write(&file, old).unwrap();
+    let b = d.open();
+    assert_eq!(b.position(), tip);
+    assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+    drop(b);
+    let mut fork_dir = Dir::new();
+    fork_dir.1 = d.1;
+    let (other, mut second) = setup_at(fork_dir);
+    second
+        .grant(
+            Call {
+                grant: 10,
+                ..call()
+            },
+            permit(&[Right::Read]),
+        )
+        .unwrap();
+    drop(second);
+    let fork = fs::read_dir(other.0.join("control"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::copy(fork, file).unwrap();
+    assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+}
+#[test]
+fn pre_effect_policy_and_epoch() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let admin = Call { grant: 18, ..c };
+    b.grant(admin, permit(&[Right::PolicyAdmin])).unwrap();
+    let r = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+    b.advance_policy(admin, 2).unwrap();
+    assert_eq!(
+        b.decide(c, RequestId::from_raw(1), &r, Action::Accept),
+        Err(Error::NotFound)
+    );
+    assert_eq!(b.list(c), Err(Error::NotFound));
+}
+#[test]
+fn stopped_lease_stays_fenced() {
+    let (d, mut b) = running();
+    let c = call();
+    let k = key();
+    b.stop(c, 0).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.submit(c, 1, k), Err(Error::Conflict));
+    assert_eq!(b.resolve(c, k).unwrap().money, 8);
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    assert!(b.resolve(c, k).unwrap().stopped);
+    assert_eq!(b.resolve(c, k).unwrap().occupancy.plain, 200);
+}
+#[test]
+fn changed_epoch_is_a_request_conflict() {
+    let (_d, mut b) = running();
+    let r = Request {
+        key: Key {
+            generation: 4,
+            ..key()
+        },
+        upper: budget(8),
+        deadline: 80,
+        covered_by: None,
+    };
+    assert_eq!(
+        b.reserve(call(), 0, r, Occupancy::default()),
+        Ok(Answer::OpConflict)
+    );
+}
+
+use mf_platform::ledger::Posting;
+fn packet(measurement: u64, amount: u64) -> Posting {
+    Posting {
+        measurement,
+        sequence: measurement,
+        unit_version: 1,
+        scale: 1,
+        final_packet: false,
+        reconciled: false,
+        delta: [(Meter::Money, amount)].into(),
+    }
+}
+fn changed_bill(amount: u64) -> Fact {
+    let mut bill = fact(BILL);
+    bill.used
+        .iter_mut()
+        .find(|x| x.meter() == Meter::Money)
+        .unwrap()
+        .amount = Some(amount);
+    bill
+}
+#[test]
+fn disputed_bill_exposure() {
+    let (d, mut b) = running();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    b.ack_quiesced(call(), changed_bill(17)).unwrap();
+    drop(b);
+    let mut b = d.open();
+    let s = b.budget_state(call(), 0).unwrap();
+    let m = s.meters[&Meter::Money];
+    assert_eq!((m.spent, m.reserved), (2, 15));
+    assert!(s.frozen);
+}
+#[test]
+fn stop_rechecks_issuer() {
+    let (_d, mut b) = setup();
+    let c = call();
+    let other = Call { grant: 8, ..c };
+    b.grant(other, permit(&[Right::Execute])).unwrap();
+    b.fund(c, budget(10)).unwrap();
+    let mut limits = budget(8);
+    limits.insert(Meter::Fuel, 1);
+    assert_eq!(b.delegate(c, 0, 1, limits), Ok(Answer::Opened));
+    for (caller, attempt, amount, deadline) in [(c, 41, 4, 20), (other, 42, 1, 70)] {
+        let request = Request {
+            key: Key { attempt, ..key() },
+            upper: [(Meter::Money, amount)].into(),
+            deadline,
+            covered_by: None,
+        };
+        assert_eq!(
+            b.reserve(caller, 0, request, Occupancy::default()),
+            Ok(Answer::Waits)
+        );
+    }
+    b.revoke(other.grant).unwrap();
+    let now = Call { now: 21, ..c };
+    assert_eq!(b.stop(now, 1), Ok(Answer::Stopped));
+    let s = b.budget_state(now, 0).unwrap();
+    assert_eq!(
+        s.ops[&Key {
+            attempt: 42,
+            ..key()
+        }],
+        Answer::Refused
+    );
+    assert_eq!(s.meters[&Meter::Fuel].spent, 1);
+    assert_eq!(s.meters[&Meter::Money].reserved, 0);
+}
+#[test]
+fn verified_bill_in_quarantine() {
+    let mut states = Vec::new();
+    for first in [false, true] {
+        let (d, mut b) = running();
+        if first {
+            b.ack_quiesced(call(), fact(UNKNOWN)).unwrap();
+        }
+        b.ack_quiesced(call(), changed_bill(12)).unwrap();
+        if !first {
+            b.ack_quiesced(call(), fact(UNKNOWN)).unwrap();
+        }
+        drop(b);
+        let mut b = d.open();
+        let h = b.ack_quiesced(call(), changed_bill(12)).unwrap();
+        assert!(h.quarantined);
+        assert_eq!(h.occupancy.plain, 200);
+        let m = b.budget_state(call(), 0).unwrap().meters[&Meter::Money];
+        assert_eq!((m.spent, m.reserved), (12, 0));
+        states.push((h, b.budget_state(call(), 0).unwrap()));
+    }
+    assert_eq!(states[0], states[1]);
+}
+#[test]
+fn verified_watermark() {
+    let (_d, mut b) = running();
+    let mut p = packet(1, 2);
+    p.final_packet = true;
+    p.delta.insert(Meter::WallNanoseconds, 2_000_000_000);
+    assert_eq!(b.settle(call(), key(), p), Ok(Answer::Posted));
+    let h = b.ack_quiesced(call(), fact(BILL)).unwrap();
+    assert!(h.billed && !h.quarantined);
+    assert_eq!(h.money, 0);
+}
+#[test]
+fn conflicts_bind_prefix() {
+    let identity = Dir::new().1;
+    let position = |value| {
+        let mut dir = Dir::new();
+        dir.1 = identity;
+        let (d, mut b) = running_at(dir);
+        b.settle(call(), key(), packet(1, 2)).unwrap();
+        assert_eq!(
+            b.settle(call(), key(), packet(1, value)),
+            Ok(Answer::SettlementConflict)
+        );
+        drop(b);
+        d.open().position().unwrap()
+    };
+    assert_ne!(position(4), position(17));
+}
+#[test]
+fn reconcile_after_reopen() {
+    let (d, mut b) = running();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    let mut p = packet(2, 2);
+    assert_eq!(
+        b.settle(call(), key(), p.clone()),
+        Ok(Answer::SettlementConflict)
+    );
+    drop(b);
+    let mut b = d.open();
+    p.reconciled = true;
+    assert_eq!(b.settle(call(), key(), p), Ok(Answer::Posted));
+    let h = b.resolve(call(), key()).unwrap();
+    assert_eq!((h.money, h.quarantined), (0, false));
+}
+#[test]
+fn invalid_cover_never_registers() {
+    let (_d, mut b) = setup();
+    b.fund(call(), budget(10)).unwrap();
+    let mut r = Request {
+        key: key(),
+        upper: [(Meter::Money, 1)].into(),
+        deadline: 50,
+        covered_by: Some(99),
+    };
+    assert_eq!(
+        b.reserve(call(), 0, r.clone(), Occupancy::default()),
+        Ok(Answer::Invalid)
+    );
+    assert!(b.budget_state(call(), 0).unwrap().ops.is_empty());
+    r.covered_by = None;
+    assert_eq!(
+        b.reserve(call(), 0, r, Occupancy::default()),
+        Ok(Answer::Admitted)
+    );
+}
+fn log_rows(d: &Dir) -> Vec<(String, bool)> {
+    let db = rusqlite::Connection::open_with_flags(
+        d.0.join("catalog/catalog.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.prepare("SELECT operation,allowed FROM access_log ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+#[test]
+fn budget_access_outcomes() {
+    let (d, mut b) = running();
+    b.budget_state(call(), 0).unwrap();
+    assert_eq!(
+        b.budget_state(Call { now: 100, ..call() }, 0),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        log_rows(&d),
+        vec![("budget".into(), true), ("budget".into(), false)]
+    );
+}
+#[test]
+fn segment_access_outcomes() {
+    use mf_types::segment::{SealRequest, SegmentStore};
+    let (d, mut b) = setup();
+    let other = Call { grant: 8, ..call() };
+    let mut p = permit(&[Right::Read, Right::WriteNew]);
+    p.quota = 1;
+    b.grant(other, p).unwrap();
+    let mut s = b.segments(other);
+    let request = SealRequest {
+        request: RequestId::from_raw(48),
+        bytes: b"ab",
+        expected: ObjectType::AIR_SEGMENT.id_of(b"ab"),
+    };
+    let handle = s.seal(request).unwrap();
+    assert!(s.read(&handle).is_err());
+    assert_eq!(log_rows(&d).last(), Some(&("segment".into(), false)));
+    assert!(
+        s.seal(SealRequest {
+            bytes: b"ba",
+            ..request
+        })
+        .is_err()
+    );
+    assert_eq!(log_rows(&d).last(), Some(&("seal replay".into(), false)));
+}
+fn control_file(d: &Dir) -> PathBuf {
+    fs::read_dir(d.0.join("control"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+#[test]
+fn recovery_stop_only() {
+    let (d, b) = running();
+    drop(b);
+    let original = control_file(&d);
+    fs::remove_file(&original).unwrap();
+    let mut b = d.open();
+    assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+    assert_eq!(b.stop(Call { now: 100, ..call() }, 0), Err(Error::NotFound));
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert_eq!(
+        b.recovery_stops().map(|(_, node)| node).collect::<Vec<_>>(),
+        [0]
+    );
+    assert_eq!(b.ack_quiesced(call(), fact(BILL)), Err(Error::RecoveryOnly));
+    assert_eq!(b.submit(call(), 1, key()), Err(Error::RecoveryOnly));
+    assert_eq!(b.position(), None);
+    assert!(!original.exists());
+    drop(b);
+    assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
+    let mut held = d.open();
+    assert_eq!(held.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+    assert_eq!(held.stop(call(), 0), Ok(Answer::Stopped));
+}
+#[test]
+fn stale_control_temp() {
+    let (d, b) = setup();
+    drop(b);
+    let path = control_file(&d);
+    let stale = path.with_extension(format!("{}.next", std::process::id()));
+    fs::hard_link(&path, &stale).unwrap();
+    let interrupted = path.with_extension("a548bee8-4b67-4f30-aece-000000000001.next");
+    fs::write(&interrupted, b"partial").unwrap();
+    let unrelated = path.with_extension("other.next");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    let b = d.open();
+    assert!(b.list(call()).is_ok());
+    assert!(!stale.exists() && !interrupted.exists() && unrelated.exists());
+}
+#[test]
+fn foreign_review() {
+    let (_d, mut b) = setup();
+    let p = proposal(1, Cell::default(), 42);
+    b.review(call(), &p).unwrap();
+    let c = Call { grant: 8, ..call() };
+    b.grant(c, permit(&[Right::Read, Right::WriteNew])).unwrap();
+    assert!(matches!(b.review(c, &p), Err(Error::NotFound)));
+}
+#[test]
+fn parent_cannot_pass_policy_admin() {
+    let (_d, mut b) = setup();
+    let parent = Call { grant: 8, ..call() };
+    b.grant(parent, permit(&[Right::PolicyAdmin])).unwrap();
+    let mut child = permit(&[Right::PolicyAdmin]);
+    child.parent = Some(parent.grant);
+    assert_eq!(
+        b.grant(Call { grant: 9, ..call() }, child),
+        Err(Error::NotFound)
+    );
+}
+#[test]
+fn stopped_before_publication() {
+    let (_d, mut b) = running();
+    b.submit(call(), 5, key()).unwrap();
+    b.ack_quiesced(call(), capture(b"x")).unwrap();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    b.stop(call(), 0).unwrap();
+    assert_eq!(
+        b.publish(call(), 5, key(), RequestId::from_raw(42), b"x"),
+        Err(Error::Conflict)
+    );
+}
+#[test]
+fn resolve_current_fence() {
+    let (_d, mut b) = running();
+    let reader = Call { grant: 8, ..call() };
+    b.grant(reader, permit(&[Right::Read])).unwrap();
+    b.revoke(call().grant).unwrap();
+    assert!(b.resolve(reader, key()).unwrap().stopped);
+}
+
+fn stop_fact(attempt: u32) -> Fact {
+    Fact {
+        attempt: Some(attempt.into()),
+        kind: Some(FactKind::StopAsked as i32),
+        ..fact(GONE)
+    }
+}
+
+fn pinned_path(d: &Dir, b: &mut Broker) -> PathBuf {
+    let p = proposal(1, Cell::default(), 9);
+    b.review(call(), &p).unwrap();
+    let digest = ObjectType::BLOB.id_of(&p.evidence).to_hex();
+    d.0.join("catalog/domains/1/b3-v1/objects")
+        .join(&digest[..2])
+        .join(&digest)
+}
+#[test]
+fn recovery_stop_survives_restart() {
+    let (d, mut b) = running();
+    let path = pinned_path(&d, &mut b);
+    let before = b.position().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert_eq!(b.position().unwrap().sequence, before.sequence + 1);
+    assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 1);
+    drop(b);
+    assert!(!path.exists());
+    fs::write(&path, bytes).unwrap();
+    for _ in 0..2 {
+        let mut b = d.open();
+        assert_eq!(
+            b.recovery_stops().map(|(_, node)| node).collect::<Vec<_>>(),
+            [0]
+        );
+        assert!(b.submit(call(), 5, key()).is_err());
+    }
+    let mut b = d.open();
+    let held = b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+    assert!(held.stopped);
+    assert_eq!((held.money, held.occupancy.plain), (8, 200));
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.recovery_stops().count(), 0);
+    assert!(b.submit(call(), 5, key()).is_err());
+    assert!(b.budget_state(call(), 0).unwrap().stopped);
+}
+#[test]
+fn cancel_pending_before_admission() {
+    let (d, mut b) = running();
+    let k = Key {
+        attempt: 42,
+        ..key()
+    };
+    let r = Request {
+        key: k,
+        deadline: 60,
+        covered_by: None,
+        upper: [(Meter::Money, 5)].into(),
+    };
+    assert_eq!(
+        b.reserve(
+            call(),
+            0,
+            r.clone(),
+            Occupancy {
+                cpu: 1,
+                plain: 100,
+                shared: 50
+            }
+        ),
+        Ok(Answer::Waits)
+    );
+    let stop = stop_fact(k.attempt);
+    let h = b.ack_quiesced(call(), stop.clone()).unwrap();
+    assert_eq!(
+        (h.money, h.stopped, h.occupancy),
+        (0, true, Occupancy::default())
+    );
+    drop(b);
+    let mut b = d.open();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    assert_eq!(b.ack_quiesced(call(), stop), Ok(h));
+    assert_eq!(b.resolve(call(), k), Ok(h));
+    assert_eq!(b.submit(call(), 5, k), Err(Error::Conflict));
+    let state = b.budget_state(call(), 0).unwrap();
+    assert!(matches!(state.ops[&k], Answer::Refused | Answer::Stopped));
+    assert_eq!(
+        (
+            state.meters[&Meter::Money].reserved,
+            state.meters[&Meter::Fuel].spent
+        ),
+        (0, 1)
+    );
+}
+#[test]
+fn cumulative_does_not_consume_packet_identity() {
+    for prior in [true, false] {
+        let (d, mut b) = running();
+        if prior {
+            assert_eq!(
+                b.settle(
+                    call(),
+                    key(),
+                    Posting {
+                        measurement: 0,
+                        ..packet(1, 1)
+                    }
+                ),
+                Ok(Answer::Posted)
+            );
+        }
+        assert!(b.ack_quiesced(call(), fact(BILL)).unwrap().billed);
+        drop(b);
+        let mut b = d.open();
+        let late = Posting {
+            measurement: if prior { 1 } else { 7 },
+            reconciled: true,
+            ..packet(if prior { 3 } else { 1 }, 4)
+        };
+        assert_eq!(b.settle(call(), key(), late.clone()), Ok(Answer::Posted));
+        drop(b);
+        let mut b = d.open();
+        assert_eq!(b.settle(call(), key(), late.clone()), Ok(Answer::Replay));
+        assert!(b.ack_quiesced(call(), fact(BILL)).unwrap().billed);
+        let m = b.budget_state(call(), 0).unwrap().meters[&Meter::Money];
+        assert_eq!((m.spent, m.reserved), (6, 0));
+        assert_eq!(
+            b.settle(
+                call(),
+                key(),
+                Posting {
+                    delta: [(Meter::Money, 9)].into(),
+                    ..late
+                }
+            ),
+            Ok(Answer::SettlementConflict)
+        );
+    }
+}
+fn final_second() -> Posting {
+    let mut p = packet(2, 1);
+    p.final_packet = true;
+    p.delta.insert(Meter::WallNanoseconds, 2_000_000_000);
+    p
+}
+#[test]
+fn bill_waits_for_gap() {
+    for uncertain in [false, true] {
+        let mut outcomes = Vec::new();
+        for early in [false, true] {
+            let (d, mut b) = running();
+            if uncertain {
+                b.ack_quiesced(call(), fact(UNKNOWN)).unwrap();
+            }
+            b.settle(call(), key(), final_second()).unwrap();
+            if early {
+                let h = b.ack_quiesced(call(), fact(BILL)).unwrap();
+                assert!(!h.billed);
+                assert_eq!(h.money, 7);
+                assert!(b.budget_state(call(), 0).unwrap().frozen);
+            }
+            drop(b);
+            let mut b = d.open();
+            assert_eq!(b.settle(call(), key(), packet(1, 1)), Ok(Answer::Posted));
+            if !early {
+                b.ack_quiesced(call(), fact(BILL)).unwrap();
+            }
+            drop(b);
+            let mut b = d.open();
+            let h = b.resolve(call(), key()).unwrap();
+            let mut again = fact(BILL);
+            again.sequence = Some(again.sequence() + 1);
+            assert_eq!(b.ack_quiesced(call(), again), Ok(h));
+            let s = b.budget_state(call(), 0).unwrap();
+            let m = s.meters[&Meter::Money];
+            assert_eq!(
+                (m.spent, m.reserved, s.frozen, h.billed),
+                (2, if uncertain { 6 } else { 0 }, uncertain, !uncertain)
+            );
+            outcomes.push((h, s));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+    }
+}
+
+#[test]
+fn delivery_waits_for_each_attempt() {
+    let (d, mut b) = running();
+    let second = Key {
+        attempt: 42,
+        ..key()
+    };
+    let request = Request {
+        key: second,
+        upper: [(Meter::Money, 1)].into(),
+        deadline: 80,
+        covered_by: None,
+    };
+    assert_eq!(
+        b.reserve(call(), 0, request, Occupancy::default()),
+        Ok(Answer::Admitted)
+    );
+    let path = pinned_path(&d, &mut b);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    drop(b);
+    fs::write(path, bytes).unwrap();
+    let mut b = d.open();
+    for _ in 0..2 {
+        assert!(
+            b.ack_quiesced(call(), stop_fact(key().attempt))
+                .unwrap()
+                .stopped
+        );
+    }
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.recovery_stops().count(), 1);
+    let h = b.resolve(call(), second).unwrap();
+    assert!(h.stopped);
+    assert_eq!(h.money, 1);
+    let mut uncertain = stop_fact(second.attempt);
+    uncertain.certainty = Some(Certainty::Unknown as i32);
+    b.ack_quiesced(call(), uncertain).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.recovery_stops().count(), 1);
+    // Replaying a confirmed sibling must not count uncertain evidence.
+    b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+    assert_eq!(b.recovery_stops().count(), 1);
+    let h = b.ack_quiesced(call(), stop_fact(second.attempt)).unwrap();
+    assert!(h.stopped && h.quarantined);
+    assert_eq!(h.money, 1);
+    drop(b);
+    assert_eq!(d.open().recovery_stops().count(), 0);
+}
+#[test]
+fn invalid_delivery_never_allows_issue() {
+    for cut in [true, false] {
+        let (d, b) = running();
+        let path = control_file(&d);
+        drop(b);
+        let mut bytes = fs::read(&path).unwrap();
+        if cut {
+            bytes.truncate(10);
+        } else {
+            *bytes.last_mut().unwrap() ^= 1;
+        }
+        fs::write(&path, &bytes).unwrap();
+        let mut held = d.open();
+        assert_eq!(held.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+        assert_eq!(held.stop(call(), 0), Ok(Answer::Stopped));
+        assert_eq!(held.recovery_stops().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 1);
+        drop(held);
+        assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+    }
+}
+#[test]
+fn conflicting_total_survives_gap_closure() {
+    let (d, mut b) = running();
+    b.settle(call(), key(), final_second()).unwrap();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    b.ack_quiesced(call(), changed_bill(17)).unwrap();
+    drop(b);
+    let mut b = d.open();
+    b.settle(call(), key(), packet(1, 1)).unwrap();
+    let h = b.resolve(call(), key()).unwrap();
+    assert!(h.quarantined && !h.billed);
+    let s = b.budget_state(call(), 0).unwrap();
+    let m = s.meters[&Meter::Money];
+    assert_eq!((m.spent, m.reserved, s.frozen), (2, 15, true));
+}
+
+fn with_child() -> (Dir, Broker) {
+    let (d, mut b) = running();
+    assert_eq!(
+        b.delegate(
+            call(),
+            0,
+            1,
+            [
+                (Meter::Money, 1),
+                (Meter::Fuel, 1),
+                (Meter::WallNanoseconds, 0)
+            ]
+            .into()
+        ),
+        Ok(Answer::Opened)
+    );
+    (d, b)
+}
+fn pending(b: &Broker) -> Vec<u64> {
+    b.recovery_stops().map(|(_, n)| n).collect()
+}
+
+fn with_active_child() -> (Dir, Broker) {
+    let (d, mut first) = with_child();
+    let k = Key {
+        attempt: 42,
+        ..key()
+    };
+    let r = Request {
+        key: k,
+        upper: [(Meter::Money, 1)].into(),
+        deadline: 70,
+        covered_by: None,
+    };
+    assert_eq!(
+        first.reserve(call(), 1, r, Occupancy::default()),
+        Ok(Answer::Admitted)
+    );
+    (d, first)
+}
+#[test]
+fn two_brokers_merge_deliveries() {
+    let (d, mut first) = with_active_child();
+    let path = pinned_path(&d, &mut first);
+    let bytes = fs::read(&path).unwrap();
+    let mut second = d.open();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(first.stop(call(), 1), Ok(Answer::Stopped));
+    assert_eq!(second.stop(call(), 0), Ok(Answer::Stopped));
+    assert_eq!(pending(&first), [0, 1]);
+    assert_eq!(pending(&second), [0, 1]);
+    fs::write(path, bytes).unwrap();
+    assert!(first.submit(call(), 5, key()).is_err());
+    first.ack_quiesced(call(), stop_fact(42)).unwrap();
+    assert_eq!(pending(&second), [0]);
+    drop(first);
+    drop(second);
+    let mut b = d.open();
+    assert_eq!(pending(&b), [0]);
+    b.ack_quiesced(call(), stop_fact(41)).unwrap();
+    assert!(pending(&b).is_empty());
+    drop(b);
+    assert!(pending(&d.open()).is_empty());
+}
+#[test]
+fn damaged_stop_prefix_holds_issue() {
+    for remove in [true, false] {
+        let (d, mut b) = running();
+        let pin = pinned_path(&d, &mut b);
+        let bytes = fs::read(&pin).unwrap();
+        let path = control_file(&d);
+        let earlier = fs::read(&path).unwrap();
+        fs::remove_file(&pin).unwrap();
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        fs::write(pin, bytes).unwrap();
+        if remove {
+            let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+            db.execute(
+                "DELETE FROM prefix WHERE seq=(SELECT max(seq) FROM prefix)",
+                [],
+            )
+            .unwrap();
+        } else {
+            fs::write(path, earlier).unwrap();
+        }
+        let mut b = d.open();
+        assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    }
+}
+#[test]
+fn closed_child_keeps_stop_path() {
+    let (d, mut b) = with_child();
+    assert_eq!(b.close_budget(call(), 1, true), Ok(Answer::Closed));
+    let pin = pinned_path(&d, &mut b);
+    fs::remove_file(pin).unwrap();
+    let pos = b.position().unwrap();
+    assert_eq!(b.stop(call(), 1), Ok(Answer::Stopped));
+    assert_eq!(b.position().unwrap().sequence, pos.sequence + 1);
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert!(pending(&b).contains(&0));
+}
+
+#[test]
+fn simultaneous_stop_requests() {
+    let (d, mut first) = with_active_child();
+    let mut second = d.open();
+    assert_eq!(second.list(call()), Err(Error::RecoveryOnly));
+    let before = first.position().unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            assert_eq!(first.stop(call(), 0), Ok(Answer::Stopped));
+        });
+        start.wait();
+        assert_eq!(second.stop(call(), 1), Ok(Answer::Stopped));
+    });
+    assert_eq!(pending(&first), [0, 1]);
+    assert_eq!(pending(&second), [0, 1]);
+    assert_eq!(first.position().unwrap().sequence, before.sequence + 2);
+}
+
+#[test]
+fn confirmed_delivery_stays_empty() {
+    let (d, mut b) = running();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+    assert!(pending(&b).is_empty());
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert!(pending(&b).is_empty());
+}
+
+#[test]
+fn delivery_set_is_bound_to_position() {
+    for confirmed in [true, false] {
+        let (d, mut b) = running();
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        if confirmed {
+            b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+        }
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        let edit = if confirmed {
+            "UPDATE stop_delivery SET outcome='Pending' WHERE node=0"
+        } else {
+            "DELETE FROM stop_delivery"
+        };
+        assert_eq!(db.execute(edit, []).unwrap(), 1);
+        assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+        drop(b);
+        assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+    }
+}
+
+#[test]
+fn local_fence_is_shared_by_open_handles() {
+    let (d, mut first) = running();
+    let mut second = d.open();
+    let path = control_file(&d);
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(second.stop(call(), 0), Ok(Answer::Stopped));
+    drop(second);
+    fs::write(&path, original).unwrap();
+    assert_eq!(pending(&first), [0]);
+    assert_eq!(first.list(call()), Err(Error::RecoveryOnly));
+    assert_eq!(first.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+}
+
+fn wait_for_capacity(b: &mut Broker) -> Key {
+    let k = Key {
+        attempt: 42,
+        ..key()
+    };
+    let r = Request {
+        key: k,
+        deadline: 60,
+        covered_by: None,
+        upper: [(Meter::Money, 5)].into(),
+    };
+    assert_eq!(
+        b.reserve(call(), 0, r, Occupancy::default()),
+        Ok(Answer::Waits)
+    );
+    k
+}
+
+#[test]
+fn local_stop_survives_last_handle() {
+    let (d, mut b) = running();
+    let path = control_file(&d);
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    drop(b);
+    fs::write(&path, original).unwrap();
+    let mut b = d.open();
+    assert_eq!(pending(&b), [0]);
+    assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+    assert_eq!(
+        b.ack_quiesced(Call { now: 100, ..call() }, stop_fact(41)),
+        Err(Error::NotFound)
+    );
+    assert_eq!(pending(&b), [0]);
+    b.ack_quiesced(call(), stop_fact(41)).unwrap();
+    assert!(pending(&b).is_empty());
+    drop(b);
+    let mut b = d.open();
+    assert!(b.budget_state(call(), 0).unwrap().stopped);
+    assert_eq!(b.submit(call(), 5, key()), Err(Error::Conflict));
+}
+
+#[test]
+fn durable_confirmation_retires_local_stop() {
+    let (d, mut first) = running();
+    let mut second = d.open();
+    let path = control_file(&d);
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(second.stop(call(), 0), Ok(Answer::Stopped));
+    fs::write(&path, original).unwrap();
+    assert_eq!(first.stop(call(), 0), Ok(Answer::Stopped));
+    assert_eq!(pending(&first), [0]);
+    let h = first.ack_quiesced(call(), stop_fact(41)).unwrap();
+    assert_eq!((h.money, h.occupancy.plain), (8, 200));
+    assert!(pending(&first).is_empty());
+    assert!(pending(&second).is_empty());
+}
+
+fn assert_delivery(d: &Dir, node: u64, expected: &str) {
+    let b = d.open();
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    let outcome: String = db
+        .query_row(
+            "SELECT outcome FROM stop_delivery WHERE node=?",
+            [node as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(outcome, expected);
+    assert_eq!(pending(&b).contains(&node), expected == "Pending");
+}
+
+#[test]
+fn waiting_stop_has_an_outcome() {
+    for confirmed_first in [false, true] {
+        let (d, mut b) = setup();
+        b.fund(call(), budget(10)).unwrap();
+        let mut child = budget(8);
+        child.insert(Meter::Fuel, 1);
+        assert_eq!(b.delegate(call(), 0, 1, child), Ok(Answer::Opened));
+        let k = wait_for_capacity(&mut b);
+        if confirmed_first {
+            b.ack_quiesced(call(), stop_fact(k.attempt)).unwrap();
+            drop(b);
+            b = d.open();
+        }
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        if !confirmed_first {
+            assert_delivery(&d, 0, "Pending");
+            let mut b = d.open();
+            let h = b.ack_quiesced(call(), stop_fact(k.attempt)).unwrap();
+            assert_eq!((h.money, h.occupancy), (0, Occupancy::default()));
+        }
+        assert_delivery(&d, 0, "Confirmed");
+    }
+}
+
+#[test]
+fn empty_stop_has_an_outcome() {
+    let (d, mut b) = with_child();
+    assert_eq!(b.stop(call(), 1), Ok(Answer::Stopped));
+    assert_eq!(b.close_budget(call(), 1, true), Ok(Answer::Closed));
+    drop(b);
+    assert_delivery(&d, 1, "NoWork");
+}
+
+#[test]
+fn stop_counts_prior_confirmation() {
+    let (d, mut b) = running();
+    b.ack_quiesced(call(), stop_fact(41)).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert!(pending(&b).is_empty());
+    let h = b.resolve(call(), key()).unwrap();
+    assert!(h.stopped);
+    assert_eq!((h.money, h.occupancy.plain), (8, 200));
+    drop(b);
+    assert_delivery(&d, 0, "Confirmed");
+}
+
+#[test]
+fn deadline_precedes_stop_fact() {
+    for target in [41, 42] {
+        let (d, mut b) = running();
+        let k = wait_for_capacity(&mut b);
+        b.ack_quiesced(Call { now: 60, ..call() }, stop_fact(target))
+            .unwrap();
+        drop(b);
+        let mut b = d.open();
+        let state = b.budget_state(call(), 0).unwrap();
+        assert_eq!(state.ops[&k], Answer::DeadlinePassed);
+        assert_eq!(state.meters[&Meter::Fuel].spent, 1);
+    }
+}
+
+#[test]
+fn deadline_precedes_node_stop() {
+    for recovery in [false, true] {
+        let (d, mut b) = running();
+        let k = wait_for_capacity(&mut b);
+        let path = pinned_path(&d, &mut b);
+        let bytes = fs::read(&path).unwrap();
+        if recovery {
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(b.stop(Call { now: 60, ..call() }, 0), Ok(Answer::Stopped));
+        drop(b);
+        if recovery {
+            fs::write(path, bytes).unwrap();
+        }
+        assert_eq!(
+            d.open().budget_state(call(), 0).unwrap().ops[&k],
+            Answer::DeadlinePassed
+        );
+    }
+}
+
+#[test]
+fn local_delivery_waits_for_each_target() {
+    let (d, mut b) = with_active_child();
+    let path = control_file(&d);
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    for node in [0, 1] {
+        assert_eq!(b.stop(call(), node), Ok(Answer::Stopped));
+    }
+    drop(b);
+    fs::write(path, original).unwrap();
+    let mut b = d.open();
+    let mut unknown = stop_fact(42);
+    unknown.certainty = Some(Certainty::Unknown as i32);
+    b.ack_quiesced(call(), unknown).unwrap();
+    assert_eq!(pending(&b), [0, 1]);
+    b.ack_quiesced(call(), stop_fact(42)).unwrap();
+    assert_eq!(pending(&b), [0]);
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+    b.ack_quiesced(call(), stop_fact(41)).unwrap();
+    assert!(pending(&b).is_empty());
+    assert_eq!(b.resolve(call(), key()).unwrap().money, 8);
+}
+
+#[test]
+fn local_no_work_commits_before_unfencing() {
+    let (d, mut b) = with_child();
+    let path = control_file(&d);
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(call(), 1), Ok(Answer::Stopped));
+    drop(b);
+    fs::write(path, original).unwrap();
+    let mut b = d.open();
+    assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+    assert_eq!(b.stop(call(), 1), Ok(Answer::Stopped));
+    assert!(pending(&b).is_empty());
+    assert!(b.budget_state(call(), 1).unwrap().stopped);
+    b.submit(call(), 5, key()).unwrap();
+    drop(b);
+    assert_delivery(&d, 1, "NoWork");
+}
+
+#[test]
+fn reused_catalog_path_does_not_transfer_stops() {
+    for (project, incarnation, new_store, generation) in [
+        (4, 3, false, 1),
+        (2, 4, false, 1),
+        (2, 3, true, 1),
+        (2, 3, false, 2),
+    ] {
+        let (d, mut b) = running();
+        let path = control_file(&d);
+        let record = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        let catalog = d.0.join("catalog");
+        let prior = d.0.join("prior");
+        fs::rename(&catalog, &prior).unwrap();
+        fs::create_dir(&catalog).unwrap();
+        let mut local = d.local();
+        if new_store {
+            local.store_id = u128::MAX;
+        }
+        local.generation = generation;
+        let scope = Scope {
+            project: ProjectId::from_raw(project),
+            incarnation,
+            ..d.scope()
+        };
+        let mut fresh = d.connect_as(true, scope, local).unwrap();
+        assert!(pending(&fresh).is_empty());
+        fresh.grant(call(), permit(&[Right::Read])).unwrap();
+        drop(fresh);
+        fs::rename(&catalog, d.0.join("replacement")).unwrap();
+        fs::rename(prior, catalog).unwrap();
+        fs::write(&path, record).unwrap();
+        let mut original = d.open();
+        assert_eq!(pending(&original), [0]);
+        assert_eq!(original.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+    }
+}
+
+#[test]
+fn wrong_store_does_not_share_fence() {
+    let (d, mut b) = running();
+    fs::remove_file(control_file(&d)).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    for (store_id, generation) in [(u128::MAX, 1), (d.1, 2)] {
+        let local = Local {
+            store_id,
+            generation,
+            ..d.local()
+        };
+        assert!(matches!(
+            d.connect_as(false, d.scope(), local),
+            Err(Error::NotFound)
+        ));
+    }
+    assert_eq!(pending(&d.open()), [0]);
+}
+
+#[test]
+fn budget_refusal_needs_no_cancellation() {
+    for local in [false, true] {
+        let (d, mut b) = setup();
+        b.fund(call(), budget(10)).unwrap();
+        let request = Request {
+            key: key(),
+            upper: [(Meter::Money, 11)].into(),
+            deadline: 80,
+            covered_by: None,
+        };
+        assert_eq!(
+            b.reserve(call(), 0, request, Occupancy::default()),
+            Ok(Answer::Stopped)
+        );
+        drop(b);
+        let mut b = d.open();
+        if local {
+            let path = control_file(&d);
+            let record = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+            drop(b);
+            fs::write(&path, record).unwrap();
+            b = d.open();
+            assert_eq!(pending(&b), [0]);
+        }
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        assert_delivery(&d, 0, "NoWork");
+        let s = d.open().budget_state(call(), 0).unwrap();
+        assert_eq!(s.ops[&key()], Answer::Stopped);
+        assert_eq!(s.meters[&Meter::Fuel].spent, 0);
+        assert_eq!(s.meters[&Meter::Money].reserved, 0);
+    }
+}
+
+#[test]
+fn delivery_tracks_cancelled_work_beside_a_refusal() {
+    let (d, mut b) = running();
+    let waiter = wait_for_capacity(&mut b);
+    let refused = Key {
+        attempt: 43,
+        ..key()
+    };
+    let request = Request {
+        key: refused,
+        upper: [(Meter::Money, 11)].into(),
+        deadline: 80,
+        covered_by: None,
+    };
+    assert_eq!(
+        b.reserve(call(), 0, request, Occupancy::default()),
+        Ok(Answer::Stopped)
+    );
+    drop(b);
+    let mut b = d.open();
+    let state = b.budget_state(call(), 0).unwrap();
+    assert_eq!(state.ops[&waiter], Answer::Stopped);
+    assert_eq!(state.ops[&refused], Answer::Stopped);
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+    drop(b);
+    assert_delivery(&d, 0, "Pending");
+    let mut b = d.open();
+    b.ack_quiesced(call(), stop_fact(waiter.attempt)).unwrap();
+    drop(b);
+    assert_delivery(&d, 0, "Confirmed");
+    let h = d.open().resolve(call(), key()).unwrap();
+    assert_eq!((h.money, h.occupancy.plain), (8, 200));
+}
+
+#[test]
+fn fence_follows_identity_when_control_directory_moves() {
+    let (d, mut b) = running();
+    let original = d.0.join("control");
+    let moved = d.0.join("moved-control");
+    fs::rename(&original, &moved).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    drop(b);
+    let local = Local {
+        control: moved,
+        ..d.local()
+    };
+    let mut b = d.connect_as(false, d.scope(), local).unwrap();
+    assert_eq!(pending(&b), [0]);
+    assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+}

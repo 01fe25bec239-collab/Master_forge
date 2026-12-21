@@ -1,6 +1,10 @@
 use mf_air::{AirBuilder, Definition, Dim, Limits, Op, Type};
-use mf_platform::store::{Config, Grant, Store};
-use mf_types::{Bytes, DomainId};
+use mf_platform::{
+    authority::{Actor, Call, Constraint, Factor, Permit, Policy, Right, Scope},
+    broker::{Broker, Local, Segments},
+    store::Config,
+};
+use mf_types::{Bytes, DomainId, ProjectId};
 use std::path::{Path, PathBuf};
 
 pub struct Fixture(pub PathBuf);
@@ -19,11 +23,73 @@ impl Drop for Fixture {
     }
 }
 
-pub fn open(path: &Path, limit: Bytes) -> Store {
-    // JOIN: fixed test grant until the permission broker is available.
-    let grant = Grant::fixed(DomainId::from_raw(1));
+pub fn open(path: &Path, limit: Bytes) -> Segments {
     let config = Config::new(Some(30.), limit, Bytes::new(1 << 20)).unwrap();
-    Store::open(path, grant, config).unwrap()
+    let scope = Scope {
+        domain: DomainId::from_raw(1),
+        project: ProjectId::from_raw(1),
+        incarnation: 1,
+    };
+    for dir in ["catalog", "control", "project", "backup"] {
+        std::fs::create_dir_all(path.join(dir)).unwrap();
+    }
+    let catalog = path.join("catalog");
+    let open = if catalog.join("catalog.sqlite").exists() {
+        Broker::open
+    } else {
+        Broker::create
+    };
+    let mut broker = open(
+        &catalog,
+        scope,
+        config,
+        Local {
+            control: path.join("control"),
+            project: path.join("project"),
+            backup: path.join("backup"),
+            key: [0x17; 32],
+            store_id: 1,
+            generation: 1,
+        },
+    )
+    .unwrap();
+    let actor = Actor {
+        principal: 1,
+        session: 1,
+        audience: 1,
+        purpose: 1,
+        recipient: 1,
+        attempt: 1,
+    };
+    let c = Call {
+        actor,
+        grant: 1,
+        now: 1,
+    };
+    let policy = Policy {
+        factors: Factor::ALL
+            .into_iter()
+            .map(|f| (f, Constraint::Rights([Right::Read, Right::WriteNew].into())))
+            .collect(),
+        extension: false,
+        campaign: false,
+        revision: 1,
+    };
+    if broker.list(c).is_err() {
+        broker
+            .grant(
+                c,
+                Permit {
+                    policy,
+                    expires: 2,
+                    parent: None,
+                    objects: None,
+                    quota: 1 << 20,
+                },
+            )
+            .unwrap();
+    }
+    broker.segments(c)
 }
 
 pub const LIMITS: Limits = Limits {

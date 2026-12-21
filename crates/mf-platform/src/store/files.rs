@@ -5,6 +5,7 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
+use std::sync::{Arc, Mutex, Weak};
 
 // A concurrent process launch can briefly duplicate the descriptor until
 // exec. Release the lock explicitly when this writer closes, including on
@@ -20,7 +21,7 @@ impl Drop for WriterLock {
 /// Only the broker chooses the root. Hold its writer lock through publication
 /// and catalog commit, including orphan collection.
 pub(super) struct Files {
-    _lock: WriterLock,
+    _lock: Arc<WriterLock>,
     pub(super) domain: DomainId,
     pub(super) objects: PathBuf,
     incoming: PathBuf,
@@ -142,6 +143,43 @@ impl Files {
         self._lock.0.try_clone().unwrap()
     }
 
+    // A second local broker may submit cancellations to the same writer.
+    // Retain its lock and paths without starting a second staging cleanup.
+    pub(super) fn managed(root: &Path, grant: Grant) -> Result<(Self, bool)> {
+        struct Lease {
+            lock: Weak<WriterLock>,
+            objects: PathBuf,
+            incoming: PathBuf,
+        }
+        static WRITERS: Mutex<std::collections::BTreeMap<(PathBuf, DomainId), Lease>> =
+            Mutex::new(std::collections::BTreeMap::new());
+        let key = (root.canonicalize().map_err(io_error)?, grant.domain);
+        let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        writers.retain(|_, lease| lease.lock.strong_count() != 0);
+        if let Some(lease) = writers.get(&key)
+            && let Some(lock) = lease.lock.upgrade()
+        {
+            return Ok((
+                Self {
+                    _lock: lock,
+                    domain: grant.domain,
+                    objects: lease.objects.clone(),
+                    incoming: lease.incoming.clone(),
+                },
+                true,
+            ));
+        }
+        let files = Self::open(root, grant)?;
+        writers.insert(
+            key,
+            Lease {
+                lock: Arc::downgrade(&files._lock),
+                objects: files.objects.clone(),
+                incoming: files.incoming.clone(),
+            },
+        );
+        Ok((files, false))
+    }
     pub(super) fn open(root: &Path, grant: Grant) -> Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(error(
@@ -170,7 +208,7 @@ impl Files {
                 "Cannot lock the catalog. Close the other writer and retry.",
             )
         })?;
-        let lock = WriterLock(lock);
+        let lock = Arc::new(WriterLock(lock));
         let domains = directory(&root, "domains")?;
         let domain = directory(&domains, &grant.domain.raw().to_string())?;
         let incoming = directory(&domain, "incoming")?;
@@ -271,7 +309,7 @@ impl Files {
     }
 }
 
-fn upload_uuid() -> Result<String> {
+pub(crate) fn upload_uuid() -> Result<String> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -289,7 +327,7 @@ fn upload_uuid() -> Result<String> {
     ))
 }
 
-fn is_upload(name: &str) -> bool {
+pub(crate) fn is_upload(name: &str) -> bool {
     name.len() == 36
         && name.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',

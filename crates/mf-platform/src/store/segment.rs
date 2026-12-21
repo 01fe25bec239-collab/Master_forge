@@ -1,4 +1,4 @@
-//! JOIN: the sealed AIR segment contract, scoped to the store's fixed grant.
+//! Sealed AIR segments within the broker-owned domain.
 use super::*;
 use catalog::sql;
 use commit::{finish, write};
@@ -13,6 +13,18 @@ fn unavailable(e: Diagnostic) -> SegmentError {
     SegmentError::Unavailable(e.to_string())
 }
 
+fn publish(
+    control: Option<&crate::broker::control::Control>,
+    tx: rusqlite::Transaction<'_>,
+    body: &[u8],
+) -> Result<()> {
+    if let Some(c) = control {
+        c.commit(tx, body)
+            .map_err(|_| error(43, "Unconfirmed segment. Recover the catalog before use."))
+    } else {
+        finish(tx)
+    }
+}
 impl Store {
     fn active(&self, handle: &SegmentHandle) -> SegmentResult<()> {
         let state = self.db.query_row("SELECT s.released, p.owner IS NOT NULL FROM segment_request s
@@ -111,7 +123,7 @@ impl SegmentStore for Store {
                 "INSERT INTO segment_request VALUES(?,?,?,?,0)",
                 params![domain, key, actual.as_bytes(), pin.owner],
             )?;
-            finish(tx)?;
+            publish(self.control.as_ref(), tx, &key)?;
             Ok(SegmentHandle::new(actual, pin.owner as u64))
         })();
         // A failed commit may be ambiguous. Remove only an unregistered new
@@ -189,6 +201,6 @@ impl SegmentStore for Store {
             params![domain, handle.pin() as i64],
         )
         .map_err(unavailable)?;
-        finish(tx).map_err(unavailable)
+        publish(self.control.as_ref(), tx, handle.id().as_bytes()).map_err(unavailable)
     }
 }

@@ -790,3 +790,18 @@ mod lifecycle;
 mod metadata;
 pub(super) mod publication;
 mod segments;
+
+#[test]
+fn catalog_kinds_do_not_mix() {
+    require_local_store!();
+    let plain = Fixture::new();
+    let managed = Fixture::new();
+    let normal = |p: &Path| Store::open(p, Grant::fixed(DOMAIN), config());
+    let writer = |p: &Path| Store::managed(p, DOMAIN, config());
+    drop(normal(&plain.0).unwrap());
+    drop(writer(&managed.0).unwrap());
+    assert!(normal(&managed.0).is_err());
+    assert!(writer(&plain.0).is_err());
+    drop(normal(&plain.0).unwrap());
+    drop(writer(&managed.0).unwrap());
+}
