@@ -804,13 +804,13 @@ fn interruption_receipts_report_only_the_latest_attempt() {
         (Reason::EngineError, Reason::Budget),
     ] {
         for dispatched in [false, true] {
-            for confirm in [false, true] {
+            for dispatched_reason in [None, Some(previous), Some(current)] {
                 let mut g = sample(Balanced);
                 let old = Receipt::test(&g, id, State::Inconclusive(previous), Evidence::Solver);
                 let latest = Receipt::test(&g, id, State::Inconclusive(current), Evidence::Solver);
                 g.record(id, old.clone()).unwrap();
-                if confirm {
-                    interrupt(&mut g, id, current);
+                if let Some(reason) = dispatched_reason {
+                    interrupt(&mut g, id, reason);
                 }
                 if dispatched {
                     dispatch_one(&mut g, id, Attempt::Finished(Box::new(latest.clone())));
