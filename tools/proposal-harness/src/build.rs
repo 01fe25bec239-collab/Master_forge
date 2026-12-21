@@ -679,18 +679,6 @@ impl Part {
         }
         let at = done[&Place::Region(region)].expect("the walk ended here");
         self::graph(graph.validate(at), &format!("region {region}"))?;
-        // The writing axis belongs to the slot's contract, which has just been
-        // checked. No digest below may depend on it.
-        let mut unwritten = AirBuilder::new();
-        for mut row in graph.rows().iter().cloned() {
-            if let Kind::Op(op) = &mut row.kind
-                && let mf_air::Role::Mechanism(slot) = &mut op.role
-            {
-                slot.writing = None;
-            }
-            unwritten.push(row);
-        }
-        let graph = unwritten;
         let nodes = done
             .into_iter()
             .filter_map(|(place, row)| match place {

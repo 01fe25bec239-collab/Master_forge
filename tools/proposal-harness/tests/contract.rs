@@ -1297,6 +1297,49 @@ fn a_slot_kind_is_separate_from_its_class() {
         }),
         proposal_harness::check(&good)
     );
+    // Neither is the class, while another kind is another design.
+    let wide = send(|b, y| b.slot(y, "memory", FlowClass::Global)).unwrap();
+    assert_eq!(
+        proposal_harness::check(&wide),
+        proposal_harness::check(&good)
+    );
+    let other = send(|b, y| b.slot(y, "state", FlowClass::ScanState)).unwrap();
+    assert_ne!(
+        proposal_harness::check(&other),
+        proposal_harness::check(&good)
+    );
+    // The graph keeps both, so a later edit is held to them.
+    let kept = send(|b, y| {
+        b.slot(y, "memory", FlowClass::ScanState);
+        b.writes(y, 1, 0, Direction::Backward);
+    })
+    .unwrap();
+    let design = proposal_harness::Design::build(&kept).unwrap();
+    let part = design.root();
+    let slots: Vec<_> = part
+        .graph
+        .rows()
+        .iter()
+        .filter_map(|row| match &row.kind {
+            mf_air::Kind::Op(op) => match &op.role {
+                mf_air::Role::Mechanism(slot) => Some(slot.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        slots,
+        [mf_air::Slot {
+            kind: "memory".into(),
+            class: mf_air::InfoFlow::ScanState,
+            writing: Some(mf_air::Writing {
+                port: 1,
+                axis: 0,
+                backward: true,
+            }),
+        }]
+    );
     assert!(
         written(|b, y| {
             b.slot(y, "memory", FlowClass::ScanState);
