@@ -212,3 +212,47 @@ fn forged_selection_and_overlapping_broadcast() {
         Err(Error::Invalid("SettingInvalid"))
     );
 }
+
+#[test]
+fn pruning_preserves_possible_axis_failures_and_used_roots() {
+    for (name, word, expected) in [
+        (
+            "roll",
+            256,
+            "abc871c08b67d8759ac77680cb9c3c78d552a72da023f8afa1b813c16e4e4a17",
+        ),
+        (
+            "reduce_max",
+            1,
+            "abea937b73d89394ae63c279c0b8700c6791e1323be61cbbcda19afef59de8de",
+        ),
+    ] {
+        for length in [Dim::Var("T".into()), Dim::Lit(0), Dim::Lit(3)] {
+            let mut g = AirBuilder::new();
+            let t = Type::f32([length.clone()]);
+            let x = g.op(Op::builtin("input", t.clone(), 0), &[]);
+            let before = g.region(&[], &[x]);
+            let primal = g.ordered(before).unwrap();
+            let result = if name == "roll" { t } else { Type::f32([]) };
+            let y = g.op(
+                Op::new(lookup(name, 1).unwrap().clone(), result, [word, 0]),
+                &[x],
+            );
+            let root = g.region(&[], &[y]);
+            if matches!(length, Dim::Var(_)) {
+                assert_eq!(g.ordered(root).unwrap().to_string(), expected);
+            }
+            if length == Dim::Lit(3) {
+                assert_eq!(g.ordered(before).unwrap(), primal);
+            } else {
+                assert_eq!(
+                    g.ordered(before),
+                    Err(Error::Invalid(
+                        "return the terminal dependency of each mandatory effect"
+                    ))
+                );
+                assert!(Arena::default().intern(&g, before).is_err());
+            }
+        }
+    }
+}

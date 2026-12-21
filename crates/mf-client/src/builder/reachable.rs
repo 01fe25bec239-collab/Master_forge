@@ -47,7 +47,7 @@ impl Keep {
 }
 
 /// Return the original draft handles in compact node order.
-pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, Reason> {
+pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, DraftError> {
     let mut nodes = Keep::new(p.nodes.len());
     let mut regions = Keep::new(p.regions.len());
     let mut types = Keep::new(p.types.len());
@@ -94,13 +94,22 @@ pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, Reason> {
             stack.extend(n.operands.iter().rev().map(|&j| (false, j)));
         }
     }
+    // Lines 3401, 3409, 3510. Check before remapping, with all declared
+    // learning roots already marked. Used rows retain their original encoding.
+    let lengths = std::cell::LazyCell::new(|| pruning::closed_lengths(&p.dimensions));
+    let open = |&i: &u32| !matches!(lengths.get(i as usize), Some(Some(1..)));
+    for (node, live) in p.nodes.iter().zip(&nodes.remap) {
+        if live.is_none() && pruning::can_fail(p, node, open) {
+            return Err(DraftError::Mandatory);
+        }
+    }
     let mut next = 0;
     while let Some(&i) = types.visits.get(next) {
         next += 1;
         let t = &p.types[i as usize];
         for &j in &t.parts {
             if j >= i {
-                return Err(Reason::Malformed);
+                return Err(Reason::Malformed.into());
             }
             types.mark(j)?;
         }
@@ -114,7 +123,7 @@ pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, Reason> {
         let d = &p.dimensions[i as usize];
         for j in d.left.into_iter().chain(d.right) {
             if j >= i {
-                return Err(Reason::Malformed);
+                return Err(Reason::Malformed.into());
             }
             dims.mark(j)?;
         }

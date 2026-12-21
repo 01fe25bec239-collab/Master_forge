@@ -9,10 +9,21 @@ mod library;
 pub use library::{Mechanism, library};
 mod occurrence;
 pub use occurrence::Position;
+mod pruning;
 mod reachable;
 mod source;
 pub use args::{Block, Dim, Field, Param, Port, State, Ty, hex, unhex};
 pub use source::*;
+
+enum DraftError {
+    Invalid(Reason),
+    Mandatory,
+}
+impl From<Reason> for DraftError {
+    fn from(reason: Reason) -> Self {
+        Self::Invalid(reason)
+    }
+}
 
 #[derive(Default, Clone, Debug)]
 pub struct Builder {
@@ -120,9 +131,16 @@ impl Builder {
     pub fn inspect(&self) -> &Proposal {
         &self.proposal
     }
-    pub fn finish(mut self) -> Result<Proposal, Reason> {
+    pub fn finish(self) -> Result<Proposal, Reason> {
+        self.finish_checked().map_err(|e| match e {
+            DraftError::Invalid(reason) => reason,
+            DraftError::Mandatory => Reason::Malformed,
+        })
+    }
+
+    fn finish_checked(mut self) -> Result<Proposal, DraftError> {
         if self.error.is_some() {
-            return Err(Reason::Malformed);
+            return Err(Reason::Malformed.into());
         }
         reachable::compact(&mut self.proposal)?;
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])?.encode(Frame {
@@ -550,7 +568,10 @@ impl Builder {
             .map_err(|_| "request IDs exhausted")?;
         let session = SESSION.hash_one(std::process::id());
         let request = RequestId::from_raw((u128::from(session) << 64) | u128::from(id));
-        let proposal = self.clone().finish().map_err(|e| e.to_string())?;
+        let proposal = self.clone().finish_checked().map_err(|e| match e {
+            DraftError::Invalid(reason) => reason.to_string(),
+            DraftError::Mandatory => pruning::MANDATORY.to_owned(),
+        })?;
         // The ordered primal does not bind the learning record or explicit
         // derivatives. Check the compact proposal so scratch has no effect.
         let covers_design = proposal.learning.is_none()

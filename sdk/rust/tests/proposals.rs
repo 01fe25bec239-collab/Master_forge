@@ -127,3 +127,102 @@ fn scratch_labels_survive_reopen_and_rejoin_the_design() {
         assert!(b.diff(&reopened).editorial);
     }
 }
+
+#[test]
+fn unused_possible_axis_fault_refuses_before_submission() {
+    for (op, word) in [("roll", 256), ("reduce_max", 1)] {
+        for literal in [false, true] {
+            let mut b = Builder::default();
+            let n = if literal {
+                b.literal(3)
+            } else {
+                b.variable("T")
+            };
+            let t = b.tensor(ElementType::F32, None, &[n]);
+            let x = b.input(t, 0);
+            let output = if op == "roll" {
+                t
+            } else {
+                b.tensor(ElementType::F32, None, &[])
+            };
+            let y = b.op(op, output, word, &[x]);
+            b.region(&[], &[x]);
+            if literal {
+                assert_eq!(b.clone().finish().unwrap().nodes.len(), 1);
+            } else {
+                assert!(b.clone().finish().is_err());
+                let mut bytes = Vec::new();
+                assert_eq!(
+                    b.submit(&mut bytes).unwrap_err(),
+                    "return the terminal dependency of each mandatory effect"
+                );
+                assert!(bytes.is_empty());
+            }
+            b.region(&[], &[y]);
+            assert_eq!(b.finish().unwrap().nodes.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn pruning_checks_only_selected_axes_and_both_reshape_volumes() {
+    for (name, setting, out, ok) in [
+        ("roll", 257, 0, true),
+        ("reduce_max", 2, 1, true),
+        ("reduce_max", 3, 2, false),
+        ("reshape", 0, 0, false),
+        ("reshape", 0, 3, false),
+    ] {
+        let mut b = Builder::default();
+        let t = b.variable("T");
+        let n = b.literal(3);
+        let a = b.tensor(ElementType::F32, None, &[t, n]);
+        let targets = [
+            a,
+            b.tensor(ElementType::F32, None, &[t]),
+            b.tensor(ElementType::F32, None, &[]),
+            b.tensor(ElementType::F32, None, &[n]),
+        ];
+        let x = b.input(a, 0);
+        b.op(name, targets[out], setting, &[x]);
+        b.region(&[], &[x]);
+        assert_eq!(b.finish().is_ok(), ok, "{name} {setting} {out}");
+    }
+    for factor in [Some(0), Some(1), None] {
+        let mut b = Builder::default();
+        let count = b.literal(3);
+        let n = match factor {
+            Some(k) => b.dimension("scale", count, None, Some(k)),
+            None => b.variable("T"),
+        };
+        let a = b.tensor(ElementType::F32, None, &[count]);
+        let z = b.tensor(ElementType::F32, None, &[n]);
+        let x = b.input(a, 0);
+        b.op("reshape", z, 0, &[x]);
+        b.region(&[], &[x]);
+        assert_eq!(b.finish().is_ok(), factor == Some(1));
+    }
+}
+
+#[test]
+fn pruning_observes_exact_conversion_ranges() {
+    use ElementType::*;
+    for (from, to, total) in [
+        (I8, I16, true),
+        (U8, I8, false),
+        (I8, U16, false),
+        (U8, I16, true),
+        (I16, F32, true),
+        (I32, F32, false),
+        (F64, F32, true),
+        (F32, I32, false),
+    ] {
+        let mut b = Builder::default();
+        let a = b.scalar(from, None);
+        let z = b.scalar(to, None);
+        let x = b.input(a, 0);
+        b.op("convert", z, 0, &[x]);
+        b.region(&[], &[x]);
+        assert_eq!(b.finish().is_ok(), total, "{from:?} to {to:?}");
+    }
+}

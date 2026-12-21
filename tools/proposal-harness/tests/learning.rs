@@ -1062,3 +1062,33 @@ fn sdk_and_air_agree_on_nested_model_positions() {
         }
     }
 }
+
+#[test]
+fn tap_only_roll_remains_in_the_proposal() {
+    for open in [false, true] {
+        let mut b = Builder::default();
+        let n = if open { b.variable("T") } else { b.literal(3) };
+        let ty = b.tensor(F32, None, &[n]);
+        let x = b.input(ty, 0);
+        let m = b.region(&[], &[x]);
+        let primal = check(&b.clone().finish().unwrap()).unwrap();
+        let y = b.op("roll", ty, 256, &[x]);
+        b.learning(m, None);
+        b.signal(SignalKind::Tap, y, 0, ty);
+        let proposal = b.finish().unwrap();
+        assert_eq!(proposal.nodes.len(), 2);
+        if open {
+            // The independent /2 primal cannot bind a tap-only fault (3510).
+            assert!(
+                check(&proposal)
+                    .unwrap_err()
+                    .detail
+                    .contains("terminal dependency")
+            );
+        } else {
+            let reply = check(&proposal).unwrap();
+            assert_eq!(reply.test_root, primal.test_root);
+            assert_ne!(reply.test_form, primal.test_form);
+        }
+    }
+}

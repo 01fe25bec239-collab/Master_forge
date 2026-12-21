@@ -221,16 +221,37 @@ impl AirBuilder {
             if visited.is_some() || i < original_rows {
                 continue;
             }
-            if let Kind::Op(op) = &row.kind
-                && (matches!(op.def.name.as_str(), "state_in" | "state_out")
-                    || self.must_sequence(row, op))
-            {
-                return Err(Error::Invalid(
-                    "return the terminal dependency of each mandatory effect",
-                ));
+            if let Kind::Op(op) = &row.kind {
+                let rule = crate::registry::entry(&op.def.name, op.def.version.into());
+                self.check_unused(row, op, rule)?;
             }
         }
         Ok(out)
+    }
+
+    // Lines 3409, 3504, 3510. Refuse an unbound fault at projection time
+    // without changing the effect or sequencing of an operation in use.
+    fn check_unused(
+        &self,
+        row: &Row,
+        op: &Op,
+        rule: Option<&crate::registry::Entry>,
+    ) -> Result<(), Error> {
+        let source = row
+            .links
+            .get(row.regions)
+            .and_then(|&i| self.rows.get(i))
+            .and_then(|r| match &r.kind {
+                Kind::Op(input) => Some(&input.ty),
+                Kind::Region(_) => None,
+            });
+        if matches!(op.def.name.as_str(), "state_in" | "state_out")
+            || self.must_sequence(row, op)
+            || rule.is_some_and(|r| r.can_fail(op, source))
+        {
+            return Err(Error::Invalid(crate::pruning::MANDATORY));
+        }
+        Ok(())
     }
 }
 
@@ -539,5 +560,40 @@ impl Reader {
             text.push('\n')
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DType,
+        registry::{Entry, entry},
+    };
+
+    #[test]
+    fn checked_add_depends_on_the_entry_and_element_type() {
+        let mut rule = entry("add", 1).unwrap().clone();
+        for (requested, integer) in [(DType::I32, true), (DType::U8, true), (DType::F32, false)] {
+            let ty = Type::Scalar(crate::Precision {
+                requested,
+                floor: None,
+                unit: None,
+            });
+            let mut graph = AirBuilder::new();
+            let x = graph.op(Op::builtin("input", ty.clone(), 0), &[]);
+            let op = Op::new(rule.definition.clone(), ty, [0; 2]);
+            let y = graph.op(op.clone(), &[x, x]);
+            let check = |entry: &Entry| graph.check_unused(&graph.rows()[y], &op, Some(entry));
+            rule.errors = "[]";
+            assert_eq!(check(&rule), Ok(()));
+            rule.errors = r#"["IntegerOverflow"]"#;
+            let expected = if integer {
+                Err(Error::Invalid(crate::pruning::MANDATORY))
+            } else {
+                Ok(())
+            };
+            assert_eq!(check(&rule), expected);
+        }
     }
 }

@@ -70,6 +70,29 @@ def reply_line(data):
 
 
 class Cases(unittest.TestCase):
+    def test_preserve_possible_axis_faults(self):
+        for op, word, expected in [
+            ("roll", 256, "abc871c08b67d8759ac77680cb9c3c78d552a72da023f8afa1b813c16e4e4a17"),
+            ("reduce_max", 1, "abea937b73d89394ae63c279c0b8700c6791e1323be61cbbcda19afef59de8de"),
+        ]:
+            with self.subTest(op=op), Builder() as b:
+                t = b.tensor("f32", None, [b.variable("T")])
+                x = b.input(t, 0)
+                result = t if op == "roll" else b.tensor("f32", None, [])
+                y = b.op(op, result, word, [x])
+                b.region([], [x])
+                with self.assertRaisesRegex(Refused, "return the terminal dependency"):
+                    b.submit()
+                b.region([], [y])
+                self.assertEqual(b.validate()["root"], expected)
+        with Builder() as b:
+            t = b.tensor("f32", None, [b.literal(3)])
+            x = b.input(t, 0)
+            b.region([], [x])
+            before = b.validate()
+            b.op("roll", t, 256, [x])
+            self.assertEqual(b.validate(), before)
+
     def test_add(self):
         with Builder() as b:
             ty = b.tensor("f32", None, [b.variable("T")])

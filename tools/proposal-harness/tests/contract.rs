@@ -1207,3 +1207,53 @@ fn conflicting_label_keeps_its_owning_body() {
         assert_delta(&a, &b, false, true);
     }
 }
+
+#[test]
+fn sdk_and_air_prune_the_same_conversions() {
+    use ElementType::*;
+    use mf_air::{AirBuilder, DType as D, Op, Precision, Type, registry};
+    let kinds = [
+        (I8, D::I8),
+        (I16, D::I16),
+        (I32, D::I32),
+        (I64, D::I64),
+        (U8, D::U8),
+        (U16, D::U16),
+        (U32, D::U32),
+        (U64, D::U64),
+        (F8e4m3, D::F8E4M3),
+        (F8e5m2, D::F8E5M2),
+        (F16, D::F16),
+        (Bf16, D::BF16),
+        (F32, D::F32),
+        (F64, D::F64),
+    ];
+    let ty = |requested| {
+        Type::Scalar(Precision {
+            requested,
+            floor: None,
+            unit: None,
+        })
+    };
+    for (src, a) in kinds {
+        for (dst, z) in kinds {
+            let mut b = Builder::default();
+            let input = b.scalar(src, None);
+            let output = b.scalar(dst, None);
+            let x = b.input(input, 0);
+            b.op("convert", output, 0, &[x]);
+            b.region(&[], &[x]);
+
+            let mut g = AirBuilder::new();
+            let x = g.op(Op::builtin("input", ty(a), 0), &[]);
+            let convert = registry::lookup("convert", 1).unwrap().clone();
+            g.op(Op::new(convert, ty(z), [0; 2]), &[x]);
+            let root = g.region(&[], &[x]);
+            assert_eq!(
+                b.finish().is_ok(),
+                g.validate(root).is_ok(),
+                "{a:?} to {z:?}"
+            );
+        }
+    }
+}

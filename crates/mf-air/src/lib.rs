@@ -40,6 +40,7 @@ pub use graph::*;
 pub use mf_types::{MeaningDigest, RootId, SemDigest};
 mod encoding;
 mod meaning;
+mod pruning;
 pub mod registry;
 pub use encoding::*;
 mod segment;
