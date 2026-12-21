@@ -20,6 +20,22 @@ impl Value {
         }
         Ok(t.data[0].truth())
     }
+    fn check_carry(&self, next: &Value, fuel: &mut usize, depth: usize) -> Result<()> {
+        if depth > mf_wire::MAX_DEPTH {
+            return Err(Budget);
+        }
+        *fuel = fuel.checked_sub(1).ok_or(Budget)?;
+        match (self, next) {
+            (Self::Tensor(a), Self::Tensor(b)) if a.ty == b.ty => Ok(()),
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
+                for (initial, item) in a.iter().zip(b.iter()) {
+                    initial.check_carry(item, fuel, depth + 1)?;
+                }
+                Ok(())
+            }
+            _ => Err(ShapeMismatch),
+        }
+    }
     fn flatten(&self, into: &mut Vec<Tensor>, depth: usize) -> Result<()> {
         if depth > mf_wire::MAX_DEPTH || into.len() >= mf_wire::MAX_LINKS {
             return Err(Budget);
@@ -40,6 +56,7 @@ struct Run<'a> {
     program: &'a Program,
     inputs: &'a [Tensor],
     state: Vec<Tensor>,
+    read_only: bool,
     fuel: usize,
 }
 pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
@@ -50,6 +67,7 @@ pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
         program,
         inputs,
         state: vec![],
+        read_only: false,
         fuel: FUEL,
     };
     let mut outputs = vec![];
@@ -126,6 +144,9 @@ impl Run<'_> {
             ("proj", [Tuple(parts)], []) => parts.get(i).ok_or(SettingInvalid)?.clone(),
             ("state_in", [], []) => T(self.inputs.first().ok_or(SettingInvalid)?.clone()),
             ("state_out", [old, next], []) => {
+                if self.read_only {
+                    return Err(InvalidProgram);
+                }
                 let next = next.tensor()?;
                 if old.tensor()?.ty != next.ty {
                     return Err(ShapeMismatch);
@@ -141,11 +162,17 @@ impl Run<'_> {
                 let mut frame = args.to_vec();
                 let mut left = n.bound.ok_or(SettingInvalid)?;
                 loop {
-                    let result = self.region(test, &frame, depth)?;
-                    let [c] = result.as_slice() else {
+                    let read_only = std::mem::replace(&mut self.read_only, true);
+                    let result = self.region(test, &frame, depth);
+                    self.read_only = read_only;
+                    let result = result?;
+                    let [T(c)] = result.as_slice() else {
                         return Err(ShapeMismatch);
                     };
-                    if !c.condition()? {
+                    if c.ty.array()? != (Element::Bool, &[]) {
+                        return Err(ShapeMismatch);
+                    }
+                    if !c.data[0].truth() {
                         break;
                     }
                     left = left.checked_sub(1).ok_or(LoopBoundExceeded)?;
@@ -153,6 +180,7 @@ impl Run<'_> {
                         .region(body, &frame, depth)?
                         .try_into()
                         .map_err(|_| ShapeMismatch)?;
+                    args[0].check_carry(&carry, &mut self.fuel, 0)?;
                     frame[0] = carry;
                 }
                 frame.remove(0)
@@ -182,6 +210,7 @@ impl Run<'_> {
                         .region(body, &frame, depth)?
                         .try_into()
                         .map_err(|_| ShapeMismatch)?;
+                    args[0].check_carry(&carry, &mut self.fuel, 0)?;
                     let y = y.tensor()?;
                     if y.ty.array()? != (ye, &yd[1..]) {
                         return Err(ShapeMismatch);

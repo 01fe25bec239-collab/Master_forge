@@ -120,7 +120,7 @@ impl Tensor {
         numbers::supported(e, name)?;
         for &v in self.data.iter() {
             v.check(e)?;
-            if matches!(name, "input" | "weight")
+            if matches!(name, "input" | "weight" | "state_in")
                 && let Number::Float(x) = v
                 && x.is_finite()
                 && v.convert(e)? != v

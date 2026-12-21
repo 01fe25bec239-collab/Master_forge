@@ -219,3 +219,95 @@ fn narrow_sources_and_wide_intermediates() {
         );
     }
 }
+
+#[test]
+fn while_requires_boolean_scalar() {
+    for ty in ["f32[]", "bool[1]"] {
+        run(&format!(
+            "while test word 0
+region test
+node no const 0 -> {ty}
+return no
+region main
+node zero const 0 -> i32[]
+node result while 0 zero -> i32[] @test @body bound=0
+return result
+err ShapeMismatch"
+        ));
+    }
+}
+
+#[test]
+fn predicate_cannot_write_state_through_call() {
+    run("while test word 0
+in i32[] 0
+region write
+node old param 0 -> i32[]
+node one const 1 -> i32[]
+node state state_out 0 old one -> i32[]
+node no const 0 -> bool[]
+return no
+region test
+node old param 0 -> i32[]
+node no call 0 old -> bool[] @write
+return no
+region main
+node old state_in 0 -> i32[]
+node result while 0 old -> i32[] @test @body bound=0
+return result
+err InvalidProgram");
+}
+
+#[test]
+fn scan_preserves_carry_shape() {
+    run("scan test word 0
+in f64[] 0000000000000000
+in f64[1,1] 3ff0000000000000
+region body
+node x param 1 -> f64[1]
+return x x
+region main
+node start input 0 -> f64[]
+node xs input 1 -> f64[1,1]
+node c,ys scan 0 start xs -> f64[1] f64[1,1] @body
+return c ys
+err ShapeMismatch");
+}
+
+#[test]
+fn while_preserves_nested_carry_type() {
+    run("while test word 0
+in f64[] 0000000000000000
+region test
+node carry param 0 -> tuple
+node b proj 0 carry -> bool[]
+return b
+region body
+node no const 0 -> bool[]
+node x const 0 -> f32[]
+node pair tuple 0 x x -> tuple
+node next tuple 0 no pair -> tuple
+return next
+region main
+node x input 0 -> f64[]
+node yes const 1 -> bool[]
+node pair tuple 0 x x -> tuple
+node initial tuple 0 yes pair -> tuple
+node c while 0 initial -> tuple @test @body bound=1
+return c
+err ShapeMismatch");
+}
+
+#[test]
+fn external_state_requires_exact_widening() {
+    for kind in ["f16", "bf16", "f32"] {
+        run(&format!(
+            "state_in test word 0
+in {kind}[] 3ff0000000000001
+region main
+node s state_in 0 -> {kind}[]
+return s
+err NotExact"
+        ));
+    }
+}
