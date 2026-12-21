@@ -963,17 +963,24 @@ fn sdk_and_air_agree_on_nested_model_positions() {
     use mf_air::learning::{Body, Learning, Mode, Signal};
     use std::collections::BTreeMap;
 
-    let positions = |reverse: bool, copy: bool| {
+    let positions = |reverse: bool, copy: bool, explicit: bool| {
         let mut b = Builder::default();
         let t = b.tensor(F32, None, &[]);
         let mut labels = BTreeMap::new();
-        let mut identity = |b: &mut Builder| {
+        let mut identity = |b: &mut Builder, value: bool| {
             let p = b.param(t, 0);
+            if value {
+                b.role(p, RoleKind::Value, "");
+            }
             labels.insert(p.0, "formal");
             b.region(&[t], &[p])
         };
-        let first = identity(&mut b);
-        let second = if copy { identity(&mut b) } else { first };
+        let first = identity(&mut b, false);
+        let second = if copy {
+            identity(&mut b, explicit)
+        } else {
+            first
+        };
         let p = b.param(t, 0);
         let inside = b.call(t, first, 0, &[p]);
         let nested = b.region(&[t], &[inside]);
@@ -1047,8 +1054,11 @@ fn sdk_and_air_agree_on_nested_model_positions() {
         assert_eq!(sdk.len(), 8);
         sdk
     };
-    let baseline = positions(false, false);
+    let baseline = positions(false, false, false);
     for (reverse, copy) in [(true, false), (false, true), (true, true)] {
-        assert_eq!(positions(reverse, copy), baseline);
+        assert_eq!(positions(reverse, copy, false), baseline);
+        if copy {
+            assert_eq!(positions(reverse, copy, true), baseline);
+        }
     }
 }

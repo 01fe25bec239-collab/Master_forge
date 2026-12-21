@@ -1,5 +1,5 @@
 //! Number the submitted definitions before any primal interning.
-use super::{Annotation, Builder, Node, Proposal, Region, reachable};
+use super::{Annotation, Builder, Node, Proposal, Region, Role, RoleKind, reachable};
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 /// Closed region in first-visit order, local definition, result port.
@@ -32,7 +32,15 @@ fn normalize(p: &mut Proposal) {
         }
         type_ids.push(intern(&mut types, ty));
     }
+    // AIR defaults to Value. Only the exact default may be omitted (3541).
+    let value = Role {
+        kind: Some(RoleKind::Value as i32),
+        ..Default::default()
+    };
     for n in &mut p.nodes {
+        if n.role.as_ref() == Some(&value) {
+            n.role = None;
+        }
         n.r#type = Some(type_ids[n.r#type() as usize]);
         if let Some(id) = n.flow.as_mut().and_then(|f| f.steps.as_mut()) {
             *id = dim_ids[*id as usize];
@@ -50,6 +58,7 @@ struct Body {
     local: HashMap<u32, u32>,
     rows: Vec<u32>,
     class: Option<u32>,
+    uses: u32,
 }
 
 // Like AIR's learning table, intern the ordered local definitions together
@@ -89,7 +98,8 @@ pub(super) fn annotations(b: &Builder) -> Option<BTreeMap<Position, &Annotation>
     if let Some(l) = &p.learning {
         stack.extend(l.updates.iter().rev().filter_map(|u| u.rule.map(Open)));
         stack.extend(l.objective.map(Open));
-        stack.extend(l.model.map(Open));
+        // The learning model names the same root, not a second call.
+        stack.extend(l.model.filter(|&r| Some(r) != p.root).map(Open));
     }
     stack.extend(p.root.map(Open));
 
@@ -99,10 +109,11 @@ pub(super) fn annotations(b: &Builder) -> Option<BTreeMap<Position, &Annotation>
     while let Some(item) = stack.pop() {
         match item {
             Open(id) => {
-                let Entry::Vacant(entry) = bodies.entry(id) else {
+                let body = bodies.entry(id).or_insert_with(Body::default);
+                body.uses += 1;
+                if body.uses > 1 {
                     continue;
-                };
-                entry.insert(Body::default());
+                }
                 preorder.push(id);
                 stack.push(Close(id));
                 if let Some(l) = &p.learning
@@ -138,10 +149,24 @@ pub(super) fn annotations(b: &Builder) -> Option<BTreeMap<Position, &Annotation>
 
     let mut labels = BTreeMap::new();
     let mut positions = HashMap::new();
+    // Reserve conflict positions by canonical body, then local definition.
+    // Count ordered uses even when callers reuse a single source body, so
+    // copying that body cannot shift another owner's labels (3698–3702).
+    let mut offsets = vec![0; classes.len()];
+    for id in &preorder {
+        let region = intern(&mut positions, bodies[id].class?);
+        offsets[region as usize] += bodies[id].uses;
+    }
+    let mut start = classes.len() as u32;
+    for count in &mut offsets {
+        let end = start + (*count - 1);
+        *count = start;
+        start = end;
+    }
     let mut conflicts = std::collections::HashSet::new();
     for id in preorder {
         let body = &bodies[&id];
-        let region = intern(&mut positions, body.class?);
+        let region = positions[&body.class?];
         let mut separate = Vec::new();
         for (local, &row) in body.rows.iter().enumerate() {
             let Some(label) = b.source_labels.get(&sources[row as usize]) else {
@@ -156,13 +181,12 @@ pub(super) fn annotations(b: &Builder) -> Option<BTreeMap<Position, &Annotation>
                 labels.insert(pos, label);
             }
         }
-        if !separate.is_empty() {
-            let extra = (classes.len() + conflicts.len()) as u32;
-            if conflicts.insert((region, separate.clone())) {
-                for (local, label) in separate {
-                    labels.insert((extra, local, 0), label);
-                }
+        if !separate.is_empty() && conflicts.insert((region, separate.clone())) {
+            let extra = &mut offsets[region as usize];
+            for (local, label) in separate {
+                labels.insert((*extra, local, 0), label);
             }
+            *extra += 1;
         }
     }
     Some(labels)

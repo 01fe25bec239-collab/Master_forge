@@ -1166,3 +1166,44 @@ fn copied_closed_body_keeps_later_labels_and_distinct_calls() {
     assert_eq!(copied.annotations()[&(2, 0, 0)].name, "later");
     assert_delta(&shared, &build(true, true), false, true);
 }
+
+#[test]
+fn conflicting_label_keeps_its_owning_body() {
+    let build = |target: &str, reuse: bool| {
+        let mut b = Builder::default();
+        let t = b.tensor(ElementType::F32, None, &[]);
+        let x = b.input(t, 0);
+        let mut calls = Vec::new();
+        for name in ["neg", "square"] {
+            let mut first = None;
+            for copy in [false, true] {
+                if reuse
+                    && name != target
+                    && let Some(body) = first
+                {
+                    calls.push(b.call(t, body, 0, &[x]));
+                    continue;
+                }
+                let p = b.param(t, 0);
+                let result = b.op(name, t, 0, &[p]);
+                let label = if copy && name == target {
+                    "alternate"
+                } else {
+                    "base"
+                };
+                b.annotate(result, label, "", "");
+                let body = b.region(&[t], &[result]);
+                first = Some(body);
+                calls.push(b.call(t, body, 0, &[x]));
+            }
+        }
+        b.region(&[], &calls);
+        b
+    };
+    for reuse in [false, true] {
+        let a = build("neg", reuse);
+        let b = build("square", reuse);
+        assert_ne!(a.annotations(), b.annotations());
+        assert_delta(&a, &b, false, true);
+    }
+}
