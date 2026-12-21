@@ -1375,7 +1375,7 @@ fn invalid_delivery_never_allows_issue() {
     drop(b);
     let request = control_file(&d);
     let mut body = fs::read(&request).unwrap();
-    body[0] ^= 1;
+    *body.last_mut().unwrap() ^= 1;
     fs::write(&request, body).unwrap();
     fs::write(&path, bytes).unwrap();
     assert!(matches!(d.connect(false), Err(Error::RecoveryOnly)));
