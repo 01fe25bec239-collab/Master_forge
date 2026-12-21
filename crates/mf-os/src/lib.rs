@@ -216,6 +216,20 @@ pub fn with_number_mode<T>(_: bool, _: impl FnOnce() -> T) -> io::Result<T> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn peer_uid<T>(_: &T) -> io::Result<u32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod retry_tests {
     #[test]
@@ -238,19 +252,5 @@ mod retry_tests {
             super::peer_uid(&()).unwrap_err().kind(),
             std::io::ErrorKind::Unsupported
         );
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn peer_uid<T>(_: &T) -> io::Result<u32> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
-pub fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
-        match op() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
     }
 }

@@ -8,4 +8,4 @@ pub use limits::{Limits, MARGIN, Usage};
 mod report;
 pub use report::{Facts, Output};
 mod job;
-pub use job::{Handle, JobManifest, UsageReport, launch, run, spawn};
+pub use job::{Handle, JobManifest, UsageReport, launch, reconcile, run, spawn};

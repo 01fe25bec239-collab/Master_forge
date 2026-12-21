@@ -94,6 +94,16 @@ impl Permit {
         if files.keys().ne(required.keys()) {
             return Err(denied.into());
         }
+        let disk = a
+            .limits
+            .iter()
+            .find(|c| c.meter() == mf_wire::record::Meter::DiskBytes)
+            .ok_or(denied)?
+            .amount();
+        required
+            .values()
+            .try_fold(disk, |remaining, len| remaining.checked_sub(*len))
+            .ok_or(denied)?;
         for (id, file) in files {
             file.copy_blob(id, required[&id], File::create_new(dir.join(id.to_hex()))?)?;
         }
@@ -160,10 +170,21 @@ mod tests {
         assert!(permit.validate(&a, 130000).is_err());
         assert!(permit.stage(&a, vec![], &dir).is_err());
         assert!(permit.stage(&a, vec![handle(), handle()], &dir).is_err());
+        a.limits.push(mf_wire::record::Charge {
+            meter: Some(mf_wire::record::Meter::DiskBytes as i32),
+            amount: Some(2),
+        });
+        assert!(permit.stage(&a, vec![handle()], &dir).is_err());
+        assert!(!dir.join(id.to_hex()).exists());
+        a.limits[0].amount = Some(3);
         std::fs::write(&path, b"xyz").unwrap();
         assert!(permit.stage(&a, vec![handle()], &dir).is_err());
         std::fs::remove_file(dir.join(id.to_hex())).unwrap();
         std::fs::write(&path, b"abc").unwrap();
+        a.inputs.push(NamedObject {
+            name: Some("alias".into()),
+            ..a.inputs[0].clone()
+        });
         permit.stage(&a, vec![handle()], &dir).unwrap();
         assert_eq!(std::fs::read(dir.join(id.to_hex())).unwrap(), b"abc");
         std::fs::remove_dir_all(dir).unwrap();

@@ -65,6 +65,7 @@ pub struct Row {
     pub needed: bool,
     pub found: bool,
     pub tested: bool,
+    pub test: Option<&'static str>,
 }
 
 /// Found on other platforms means a candidate mechanism, never qualification.
@@ -106,11 +107,21 @@ pub fn table(host: Host, tier: Tier, needs: &[Control]) -> Vec<Row> {
                 }
                 Host::Other => false,
             };
+        let test = match (host, tier, control) {
+            (Host::Mac, Tier::Process, WallTime | OutputSize) => {
+                Some("supervisor_jobs::live_job_controls")
+            }
+            (Host::Mac, Tier::Process, HandleScope | EmptyEnvironment) => {
+                Some("tree::tests::environment_and_handles")
+            }
+            _ => None,
+        };
         Row {
             control,
             needed: needs.contains(&control) || (base && tier == Tier::Process),
             found,
-            tested: found && host == Host::Mac,
+            tested: found && test.is_some(),
+            test,
         }
     })
     .collect()

@@ -3,36 +3,32 @@ use super::{
     Action, CLEANUP, Facts, Handle, JobManifest, Meter, Output, Placed, Usage, UsageReport,
 };
 use mf_os::{POLL, Tree};
-use mf_types::RequestId;
+use mf_types::{ObjectIdHasher, ObjectType, RequestId};
 use mf_wire::{
     Frame, Message,
     record::{Assignment, Call, CallKind, Certainty, Control},
 };
+#[cfg(test)]
+use std::os::unix::net::UnixStream;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
     net::Shutdown,
-    os::unix::{fs::DirBuilderExt, net::UnixStream},
-    path::{Path, PathBuf},
+    path::Path,
     sync::mpsc,
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const STDERR: usize = 64 << 10; // choice
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(u64::MAX, |d| d.as_millis().try_into().unwrap_or(u64::MAX))
 }
-struct Folder(PathBuf, bool);
-impl Drop for Folder {
-    fn drop(&mut self) {
-        if self.1 {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
+use super::recovery::Folder;
+#[cfg(test)]
+use super::recovery::{reconcile, save_tree};
 fn disk(dir: &Path) -> io::Result<u64> {
     let mut total = 0u64;
     for entry in fs::read_dir(dir)? {
@@ -46,7 +42,7 @@ fn disk(dir: &Path) -> io::Result<u64> {
     }
     Ok(total)
 }
-fn encode(body: Message, attempt: u64) -> io::Result<Vec<u8>> {
+pub(super) fn encode(body: Message, attempt: u64) -> io::Result<Vec<u8>> {
     let mut bytes = vec![];
     codec()
         .send(
@@ -58,6 +54,19 @@ fn encode(body: Message, attempt: u64) -> io::Result<Vec<u8>> {
         )
         .map_err(io::Error::other)?;
     Ok(bytes)
+}
+fn program_pin(program: &Path) -> io::Result<[u8; 32]> {
+    let mut file = File::open(program)?;
+    let mut hasher = ObjectIdHasher::new(ObjectType::BLOB, file.metadata()?.len());
+    let mut buf = [0; 8192];
+    loop {
+        let n = mf_os::retry_interrupted(|| file.read(&mut buf))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(*hasher.finish().map_err(io::Error::other)?.as_bytes())
 }
 pub fn spawn(job: JobManifest, placed: Placed, lease: u64) -> io::Result<Handle> {
     let a = job.assignment;
@@ -79,11 +88,7 @@ pub fn spawn(job: JobManifest, placed: Placed, lease: u64) -> io::Result<Handle>
         || !job.program.is_absolute()
         || !job.root.is_absolute()
         || !job.program.symlink_metadata()?.is_file()
-        || *blake3::Hasher::new()
-            .update_reader(File::open(&job.program)?)?
-            .finalize()
-            .as_bytes()
-            != pin
+        || program_pin(&job.program)? != pin
     {
         return Err(denied.into());
     }
@@ -98,11 +103,8 @@ pub fn spawn(job: JobManifest, placed: Placed, lease: u64) -> io::Result<Handle>
         }
         frames.push(encode(Message::Call(c.clone()), a.attempt())?);
     }
-    let work = job
-        .root
-        .join(format!("{}-{}-{}", a.lease(), a.epoch(), a.attempt()));
-    fs::DirBuilder::new().mode(0o700).create(&work)?;
-    let folder = Folder(work.clone(), true);
+    let mut folder = Folder::prepare(&job.root, &a, &frames[0])?;
+    let work = folder.work.clone();
     job.permit.stage(&a, job.inputs, &work)?;
     if disk(&work)? > limits.disk
         || limits.wall == 0
@@ -119,6 +121,7 @@ pub fn spawn(job: JobManifest, placed: Placed, lease: u64) -> io::Result<Handle>
         .collect::<Vec<_>>();
     let start = Instant::now();
     let tree = Tree::spawn(&job.program, &work, &[], &env)?;
+    folder.hold = true;
     let (action, rx) = mpsc::channel();
     let state = Watch {
         tree,
@@ -146,51 +149,149 @@ struct Watch {
     frames: Vec<Vec<u8>>,
     start: Instant,
 }
-fn read(socket: &mut UnixStream, buf: &mut [u8]) -> io::Result<Option<usize>> {
-    match socket.read(buf) {
-        Ok(0) => Ok(None),
-        Ok(n) => Ok(Some(n)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(Some(0))
-        }
-        Err(e) => Err(e),
-    }
-}
-fn drain(tree: &mut Tree, report: &mut UsageReport, max: u64) -> io::Result<bool> {
-    let mut buf = [0u8; STDERR];
-    let mut eof = false;
-    let until = Instant::now() + POLL;
-    loop {
-        let out = read(&mut tree.output, &mut buf)?;
-        let n = out.unwrap_or_default();
-        let kept = n.min(max.saturating_sub(report.output.raw().len() as u64) as usize);
-        report.output.append(&buf[..kept]);
-        report.usage.output = report.usage.output.saturating_add(n as u64);
-        let err = read(&mut tree.error, &mut buf)?.unwrap_or_default();
-        report
-            .stderr
-            .extend_from_slice(&buf[..err.min(STDERR - report.stderr.len())]);
-        eof |= out.is_none();
-        if n > kept || n + err == 0 || Instant::now() >= until {
-            return Ok(eof);
-        }
-    }
-}
-impl Watch {
-    fn watch(mut self, rx: mpsc::Receiver<Action>) -> UsageReport {
-        let mut r = UsageReport {
-            facts: Facts::new(self.a.attempt(), self.a.epoch(), now()),
+
+const COOPERATE: std::time::Duration = std::time::Duration::from_millis(100); // choice
+impl UsageReport {
+    fn new(attempt: u64, epoch: u64) -> Self {
+        Self {
+            facts: Facts::new(attempt, epoch, now()),
             usage: Usage::default(),
             output: Output::default(),
             stderr: vec![],
             stop_sent: false,
             limit: None,
             reason: None,
+        }
+    }
+}
+fn advance(
+    bytes: &[u8],
+    offset: &mut usize,
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+) -> io::Result<bool> {
+    match mf_os::retry_interrupted(|| write(&bytes[*offset..])) {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        Ok(n) => {
+            *offset += n;
+            Ok(*offset == bytes.len())
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+fn read(socket: &mut impl Read, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    match mf_os::retry_interrupted(|| socket.read(buf)) {
+        Ok(n) => Ok(Some(n)),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+#[derive(PartialEq)]
+enum Drain {
+    More,
+    Open,
+    Closed,
+}
+fn drain(
+    out: &mut impl Read,
+    err: &mut impl Read,
+    r: &mut UsageReport,
+    max: u64,
+    until: Instant,
+) -> io::Result<Drain> {
+    let mut buf = [0u8; STDERR];
+    loop {
+        let stdout = read(out, &mut buf)?;
+        let n = stdout.unwrap_or(0);
+        let keep = n.min(max.saturating_sub(r.output.raw().len() as u64) as usize);
+        r.output.append(&buf[..keep]);
+        r.usage.output = r.usage.output.saturating_add(n as u64);
+        let stderr = read(err, &mut buf)?;
+        r.stderr
+            .extend_from_slice(&buf[..stderr.unwrap_or(0).min(STDERR - r.stderr.len())]);
+        if stdout == Some(0) && stderr == Some(0) {
+            return Ok(Drain::Closed);
+        }
+        if n == 0 && stderr.unwrap_or(0) == 0 {
+            return Ok(Drain::Open);
+        }
+        if Instant::now() >= until || n > keep {
+            return Ok(Drain::More);
+        }
+    }
+}
+// Once all known processes are gone, an open writer means the tree is
+// uncertain. Queued bytes, in contrast, must be drained through EOF.
+fn finish_streams(
+    out: &mut impl Read,
+    err: &mut impl Read,
+    r: &mut UsageReport,
+    max: u64,
+    deadline: Instant,
+) -> bool {
+    loop {
+        match drain(out, err, r, max, deadline.min(Instant::now() + POLL)) {
+            Ok(Drain::Closed) => return true,
+            Ok(Drain::More) if Instant::now() < deadline => continue,
+            _ => return false,
+        }
+    }
+}
+
+struct Monitor<'a> {
+    limits: &'a Limits,
+    work: &'a Path,
+    start: Instant,
+    expires: u64,
+    report: UsageReport,
+    stream_error: bool,
+}
+impl Monitor<'_> {
+    fn observe(&mut self, tree: &mut Tree) -> bool {
+        let r = &mut self.report;
+        let drained = drain(
+            &mut tree.output,
+            &mut tree.error,
+            r,
+            self.limits.output,
+            Instant::now() + POLL,
+        );
+        self.stream_error |= drained.is_err();
+        let size = disk(self.work);
+        let sample = r.usage.measure(
+            tree,
+            self.start.elapsed(),
+            size.as_ref().copied().unwrap_or_default(),
+            r.usage.output,
+        );
+        let failed = sample.is_err_and(|e| e.kind() != io::ErrorKind::WouldBlock)
+            && !matches!(tree.try_exit(), Ok(Some(_)));
+        if self.stream_error || failed || size.is_err() {
+            r.reason.get_or_insert("Observation or transport failed");
+        }
+        self.check_limits();
+        matches!(drained, Ok(Drain::Closed))
+    }
+    fn check_limits(&mut self) {
+        let r = &mut self.report;
+        r.limit = r.limit.or_else(|| self.limits.exceeded(&r.usage));
+        if now() >= self.expires {
+            r.limit.get_or_insert(Meter::WallNanoseconds);
+        }
+        if r.limit.is_some() {
+            r.reason.get_or_insert("Limit reached");
+        }
+    }
+}
+impl Watch {
+    fn watch(mut self, rx: mpsc::Receiver<Action>) -> UsageReport {
+        let mut monitor = Monitor {
+            limits: &self.limits,
+            work: &self.folder.work,
+            start: self.start,
+            expires: self.a.deadline_ms(),
+            report: UsageReport::new(self.a.attempt(), self.a.epoch()),
+            stream_error: false,
         };
         let mut finish = false;
         let mut closed = false;
@@ -199,121 +300,375 @@ impl Watch {
         let mut offset = 0;
         loop {
             let tick = Instant::now();
-            let mut failed = false;
             if let Ok(action) = rx.try_recv() {
                 match action {
                     Action::Finish => finish = true,
-                    Action::Stop(at) => deadline = Some(at),
+                    Action::Stop(at) => {
+                        deadline = Some(at);
+                        monitor.report.reason = Some("Stop requested");
+                        break;
+                    }
                 }
             }
-            if deadline.is_none() || index == 0 {
-                while let Some(frame) = self.frames.get(index) {
-                    match self.tree.input.write(&frame[offset..]) {
-                        Ok(0) => {
-                            failed = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            offset += n;
-                            if offset == frame.len() {
-                                offset = 0;
-                                index += 1;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            failed = true;
-                            break;
-                        }
+            if let Some(frame) = self.frames.get(index) {
+                match advance(frame, &mut offset, |bytes| self.tree.input.write(bytes)) {
+                    Ok(true) => {
+                        offset = 0;
+                        index += 1;
                     }
-                    if deadline.is_some() || tick.elapsed() >= POLL {
+                    Ok(false) => {}
+                    Err(_) => {
+                        monitor.report.reason = Some("Worker input failed");
                         break;
                     }
                 }
             }
             if finish && !closed && index == self.frames.len() {
-                failed |= self.tree.input.shutdown(Shutdown::Write).is_err();
+                if self.tree.input.shutdown(Shutdown::Write).is_err() {
+                    monitor.report.reason = Some("Worker input shutdown failed");
+                    break;
+                }
                 closed = true;
             }
-            failed |= drain(&mut self.tree, &mut r, self.limits.output).is_err();
-            let exited = self.tree.try_exit();
-            let size = disk(&self.folder.0);
-            failed |= size.is_err() || exited.is_err();
-            let sample = r.usage.measure(
-                &mut self.tree,
-                self.start.elapsed(),
-                size.unwrap_or_default(),
-                r.usage.output,
-            );
-            if let Err(e) = sample
-                && e.kind() != io::ErrorKind::WouldBlock
-                && !matches!(self.tree.try_exit(), Ok(Some(_)))
-            {
-                failed = true
-            }
-            r.limit = self.limits.exceeded(&r.usage);
-            if now() >= self.a.deadline_ms() {
-                r.limit = Some(Meter::WallNanoseconds)
-            }
-            if deadline.is_some() {
-                r.reason = Some("Stop requested")
-            } else if r.limit.is_some() {
-                r.reason = Some("Limit reached")
-            } else if failed {
-                r.reason = Some("Observation or transport failed")
-            } else if let Ok(Some(success)) = exited {
-                if !success || !closed {
-                    r.reason = Some("Worker ended early")
+            let exit = self.tree.try_exit();
+            monitor.observe(&mut self.tree);
+            match exit {
+                Ok(Some(success)) => {
+                    if !success || !closed {
+                        monitor.report.reason.get_or_insert("Worker ended early");
+                    }
+                    break;
                 }
+                Err(_) => {
+                    monitor
+                        .report
+                        .reason
+                        .get_or_insert("Cannot confirm worker exit");
+                    break;
+                }
+                Ok(None) => {}
+            }
+            if monitor.report.reason.is_some() {
                 break;
             }
-            if r.reason.is_some() {
-                break;
+            if index == self.frames.len() || offset != 0 {
+                thread::sleep(POLL.saturating_sub(tick.elapsed()));
             }
-            thread::sleep(POLL.saturating_sub(tick.elapsed()));
         }
-        if r.reason.is_some() {
-            r.output.fence();
-            if !closed && index > 0 && offset == 0 {
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + CLEANUP);
+        if monitor.report.reason.is_some() {
+            monitor.report.output.fence();
+            if !closed {
+                // Finish only the assignment or an already started frame. Never
+                // issue another queued call after the stop request.
+                let partial = index == 0 || offset > 0;
+                let seq = index + usize::from(partial);
                 let stop = Call {
                     attempt: self.a.attempt,
-                    sequence: Some(index as u64),
+                    sequence: Some(seq as u64),
                     kind: Some(CallKind::Stop as i32),
                     ..Default::default()
                 };
                 if let Ok(bytes) = encode(Message::Call(stop), self.a.attempt()) {
-                    r.stop_sent = self.tree.input.write_all(&bytes).is_ok();
+                    let until = deadline.min(Instant::now() + COOPERATE);
+                    while Instant::now() < until {
+                        if !monitor.report.stop_sent {
+                            let pending = if index < seq {
+                                &self.frames[index]
+                            } else {
+                                &bytes
+                            };
+                            match advance(pending, &mut offset, |b| self.tree.input.write(b)) {
+                                Ok(true) if index < seq => {
+                                    index += 1;
+                                    offset = 0;
+                                    continue;
+                                }
+                                Ok(true) => monitor.report.stop_sent = true,
+                                Ok(false) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        if monitor.observe(&mut self.tree)
+                            || !matches!(self.tree.try_exit(), Ok(None))
+                        {
+                            break;
+                        }
+                        thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
+                    }
                 }
             }
         }
-        let gone = self
-            .tree
-            .stop(deadline.unwrap_or_else(|| Instant::now() + CLEANUP));
-        let eof = drain(&mut self.tree, &mut r, self.limits.output).unwrap_or(false);
-        let at = now();
-        r.facts.tree.at_ms = Some(at);
+        let stopped = self.tree.stop_observing(deadline, |tree| {
+            monitor.observe(tree);
+        });
+        let eof = finish_streams(
+            &mut self.tree.output,
+            &mut self.tree.error,
+            &mut monitor.report,
+            self.limits.output,
+            deadline,
+        );
+        let gone = stopped && eof && !monitor.stream_error;
+        monitor.report.usage.wall = self
+            .start
+            .elapsed()
+            .as_nanos()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        if let Ok(bytes) = disk(&self.folder.work) {
+            monitor.report.usage.disk = monitor.report.usage.disk.max(bytes);
+        } else {
+            monitor
+                .report
+                .reason
+                .get_or_insert("Final disk reading failed");
+        }
+        monitor.check_limits();
+        let mut r = monitor.report;
+        r.facts.tree.at_ms = Some(now());
         r.facts.tree.certainty = Some(if gone {
             Certainty::Confirmed
         } else {
             Certainty::NotConfirmed
         } as i32);
-        // An uncertain tree keeps the directory on hold. Never remove a reused path.
-        self.folder.1 = false;
-        if gone && fs::remove_dir_all(&self.folder.0).is_ok() {
-            r.facts.mount.at_ms = Some(at);
+        if gone && self.folder.cleanup(&r.facts.tree).is_ok() {
+            r.facts.mount.at_ms = Some(now());
             r.facts.mount.certainty = Some(Certainty::Confirmed as i32);
         } else {
-            r.output.fence();
             r.reason.get_or_insert("Cleanup not confirmed");
         }
-        if r.usage.output > self.limits.output {
-            r.limit = Some(Meter::OutputBytes);
-            r.reason = Some("Output limit reached")
-        }
-        if !eof || r.reason.is_some() || !r.output.matches_calls(self.a.attempt(), &self.calls) {
+        if r.reason.is_some() || !r.output.matches_calls(self.a.attempt(), &self.calls) {
             r.output.fence();
             r.reason.get_or_insert("Missing or invalid worker final");
         }
         r
     }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn open_stream_holds_attempt() {
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        parent.set_nonblocking(true).unwrap();
+        let (mut err, other) = UnixStream::pair().unwrap();
+        err.set_nonblocking(true).unwrap();
+        drop(other);
+        let mut r = UsageReport::new(1, 3);
+        assert!(!finish_streams(
+            &mut parent,
+            &mut err,
+            &mut r,
+            4096,
+            Instant::now() + CLEANUP
+        ));
+        drop(child);
+    }
+    #[test]
+    fn drain_queued_data() {
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        let (mut err, other) = UnixStream::pair().unwrap();
+        parent.set_nonblocking(true).unwrap();
+        err.set_nonblocking(true).unwrap();
+        drop(other);
+        child.write_all(b"complete").unwrap();
+        drop(child);
+        let mut r = UsageReport::new(1, 3);
+        assert!(finish_streams(
+            &mut parent,
+            &mut err,
+            &mut r,
+            4096,
+            Instant::now() + CLEANUP
+        ));
+        assert_eq!(r.output.raw(), b"complete");
+    }
+    #[test]
+    fn multiple_drain_passes() {
+        struct Slow(&'static [u8]);
+        impl Read for Slow {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                thread::sleep(POLL);
+                self.0.read(&mut buf[..1])
+            }
+        }
+        let mut r = UsageReport::new(1, 3);
+        assert!(finish_streams(
+            &mut Slow(b"payload"),
+            &mut io::empty(),
+            &mut r,
+            4096,
+            Instant::now() + CLEANUP
+        ));
+        assert_eq!(r.output.raw(), b"payload");
+        let mut broken = io::repeat(1).take(1);
+        assert!(!finish_streams(
+            &mut broken,
+            &mut io::empty(),
+            &mut r,
+            0,
+            Instant::now()
+        ));
+    }
+    #[test]
+    fn stop_retries() {
+        let mut n = 0;
+        let mut offset = 0;
+        let mut data = vec![];
+        while !advance(b"stop", &mut offset, |b| {
+            n += 1;
+            match n {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                3 => Err(io::ErrorKind::WouldBlock.into()),
+                _ => {
+                    data.push(b[0]);
+                    Ok(1)
+                }
+            }
+        })
+        .unwrap()
+        {
+            assert!(n < 9)
+        }
+        assert_eq!(data, b"stop");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn restart_holds_uncertain_attempt() {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("../../target")
+        .join(format!("restart-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let a = Assignment {
+        attempt: Some(41),
+        epoch: Some(3),
+        lease: Some(12),
+        grant: Some(vec![1; 16]),
+        program: Some(vec![1; 32]),
+        deadline_ms: Some(u64::MAX),
+        ..Default::default()
+    };
+    let bytes = encode(Message::Assignment(a.clone()), a.attempt()).unwrap();
+    let mut dir = Folder::prepare(&root, &a, &bytes).unwrap();
+    dir.hold = true;
+    let path = dir.work.clone();
+    assert!(reconcile(&root, &a).is_err());
+    drop(dir);
+    let facts = reconcile(&root, &a).unwrap();
+    assert_eq!(facts.tree.certainty(), Certainty::Unknown);
+    assert_eq!(facts.mount.certainty(), Certainty::Unknown);
+    assert!(path.exists());
+    assert_eq!(
+        Folder::prepare(&root, &a, &bytes).err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let mut wrong = a.clone();
+    wrong.program = Some(vec![2; 32]);
+    assert!(reconcile(&root, &wrong).is_err());
+    let mut tree = facts.tree;
+    tree.certainty = Some(Certainty::Confirmed as i32);
+    save_tree(path.parent().unwrap(), &tree).unwrap();
+    assert_eq!(
+        reconcile(&root, &a).unwrap().mount.certainty(),
+        Certainty::Confirmed
+    );
+    assert!(!path.exists());
+    fs::remove_dir(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn short_parent_cannot_release_a_live_writer() {
+    use std::{
+        env,
+        os::fd::OwnedFd,
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    if env::var_os("MF_STREAM_HOLDER").is_some() {
+        thread::sleep(Duration::from_millis(450));
+        std::process::exit(0);
+    }
+    let root = env::current_dir()
+        .unwrap()
+        .join("../../target")
+        .join(format!("stream-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let a = Assignment {
+        attempt: Some(33),
+        epoch: Some(4),
+        lease: Some(19),
+        grant: Some(vec![1; 16]),
+        program: Some(vec![1; 32]),
+        deadline_ms: Some(u64::MAX),
+        ..Default::default()
+    };
+    let bytes = encode(Message::Assignment(a.clone()), a.attempt()).unwrap();
+    let mut folder = Folder::prepare(&root, &a, &bytes).unwrap();
+    folder.hold = true;
+    let work = folder.work.clone();
+    let exe = env::current_exe().unwrap();
+    let mut tree = Tree::spawn(
+        &exe,
+        &work,
+        &["--exact", "supervisor::job::mac::tests::drain_queued_data"],
+        &[],
+    )
+    .unwrap();
+    let deadline = Instant::now() + CLEANUP;
+    while tree.try_exit().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(POLL)
+    }
+    // Reproduce the socket state of an unobserved descendant deterministically:
+    // a separately reaped, bounded helper still owns the worker's output.
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    tree.output = reader;
+    let (input, _reader) = UnixStream::pair().unwrap();
+    tree.input = input;
+    let mut holder = Command::new(exe)
+        .env_clear()
+        .env("MF_STREAM_HOLDER", "1")
+        .args([
+            "--exact",
+            "supervisor::job::mac::short_parent_cannot_release_a_live_writer",
+        ])
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .spawn()
+        .unwrap();
+    let watch = Watch {
+        tree,
+        folder,
+        a,
+        limits: Limits {
+            memory: u64::MAX,
+            wall: u64::MAX,
+            processes: 2,
+            cpu: u64::MAX,
+            disk: 1024,
+            output: 4096,
+        },
+        calls: vec![],
+        frames: vec![bytes],
+        start: Instant::now(),
+    };
+    let (tx, rx) = mpsc::channel();
+    tx.send(Action::Finish).unwrap();
+    let r = watch.watch(rx);
+    let held = work.exists();
+    let alive = holder.try_wait().unwrap().is_none();
+    assert!(holder.wait().unwrap().success());
+    fs::remove_dir_all(root).unwrap();
+    assert!(alive && held);
+    assert_eq!(r.facts.tree.certainty(), Certainty::NotConfirmed);
+    assert_eq!(r.facts.mount.certainty(), Certainty::Unknown);
+    assert!(!r.output.accepted(33));
 }

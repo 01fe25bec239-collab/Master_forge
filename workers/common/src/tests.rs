@@ -172,6 +172,14 @@ fn capture_errors() {
                     outputs: vec![v.clone(), v],
                     ..Default::default()
                 },
+                "bad-shape" => Answer {
+                    outputs: vec![Value {
+                        name: Some("out.0".into()),
+                        shape: vec![2],
+                        ..v
+                    }],
+                    ..Default::default()
+                },
                 "state." => Answer {
                     state: vec![v],
                     ..Default::default()
@@ -183,16 +191,65 @@ fn capture_errors() {
             })
         }
     }
-    for name in ["out.0", "state.", "bogus", "out.9"] {
+    for name in ["out.0", "state.", "bogus", "out.9", "bad-shape"] {
         let r = exercise(
             &[CallKind::Load, CallKind::Run],
             false,
             &mut Bad(name),
             |_| {},
         );
+        if name == "bad-shape" {
+            assert!(
+                matches!(r.as_slice(),[Message::Final(f)] if f.reason()==mf_types::Reason::Malformed.to_string())
+            );
+        }
         assert!(
             matches!(r.as_slice(),[Message::Final(f)] if f.outcome()==Outcome::Refused && f.reason()!="OutputTooLarge"),
             "{r:?}"
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn supervisor_loss() {
+    use std::{
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+    if std::env::var_os("MF_LIFETIME").is_some() {
+        monitor_supervisor().unwrap();
+        io::stdout().write_all(b"watching").unwrap();
+        io::stdout().flush().unwrap();
+        thread::sleep(Duration::from_secs(5));
+        return;
+    }
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    parent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut worker = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::supervisor_loss"])
+        .env_clear()
+        .env("MF_LIFETIME", "1")
+        .stdout(Stdio::from(OwnedFd::from(child)))
+        .spawn()
+        .unwrap();
+    let mut data = Vec::new();
+    while !data.ends_with(b"watching") {
+        let mut b = [0];
+        parent.read_exact(&mut b).unwrap();
+        data.push(b[0]);
+    }
+    drop(parent);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while worker.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5))
+    }
+    if worker.try_wait().unwrap().is_none() {
+        worker.kill().unwrap();
+    }
+    assert_eq!(worker.wait().unwrap().code(), Some(1));
 }

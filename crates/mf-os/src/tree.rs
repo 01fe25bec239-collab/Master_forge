@@ -499,3 +499,53 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn grace_samples_until_kill() {
+    use std::{
+        env, fs,
+        io::{Read, Write},
+    };
+    if env::var_os("MF_GRACE").is_some() {
+        // SAFETY: the isolated test child changes only its own TERM disposition.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
+        std::io::stdout().write_all(b"ready").unwrap();
+        std::io::stdout().flush().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        fs::write("late", b"shutdown").unwrap();
+        thread::sleep(CLEANUP);
+        return;
+    }
+    let dir = env::current_dir()
+        .unwrap()
+        .join("../../target")
+        .join(format!("grace-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut t = Tree::spawn(
+        &env::current_exe().unwrap(),
+        &dir,
+        &["--exact", "tree::grace_samples_until_kill"],
+        &[("MF_GRACE", "yes")],
+    )
+    .unwrap();
+    t.output.set_nonblocking(false).unwrap();
+    t.output.set_read_timeout(Some(CLEANUP)).unwrap();
+    let mut data = vec![];
+    while !data.ends_with(b"ready") {
+        let mut b = [0];
+        t.output.read_exact(&mut b).unwrap();
+        data.push(b[0]);
+    }
+    let mut saw = false;
+    let start = Instant::now();
+    let gone = t.stop_observing(start + CLEANUP, |tree| {
+        if dir.join("late").exists() && tree.sample().is_ok_and(|s| s.processes == 1) {
+            saw = true
+        }
+    });
+    fs::remove_dir_all(dir).unwrap();
+    assert!(saw && gone && t.killed && start.elapsed() >= GRACE);
+}

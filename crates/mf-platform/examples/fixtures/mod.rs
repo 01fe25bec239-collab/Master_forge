@@ -1,5 +1,5 @@
-//! Each disposable request is checked before dispatch. An unexpectedly
-//! available route is a test failure, never permission to run unsupervised.
+// Each disposable request is checked before dispatch. An unexpectedly
+// available route is a test failure, never permission to run unsupervised.
 use mf_platform::supervisor::{Origin, PlacementRequest, Tier, place};
 use mf_wire::record::Control;
 use std::{
@@ -21,7 +21,9 @@ pub fn run() -> io::Result<()> {
         return Ok(());
     }
     let program = env::current_exe()?;
-    let digest = *blake3::hash(&fs::read(&program)?).as_bytes();
+    let digest = *mf_types::ObjectType::BLOB
+        .id_of(&fs::read(&program)?)
+        .as_bytes();
     let root = program
         .parent()
         .ok_or(io::ErrorKind::NotFound)?

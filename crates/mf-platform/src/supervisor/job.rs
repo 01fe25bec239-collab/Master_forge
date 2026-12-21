@@ -81,3 +81,12 @@ pub fn spawn(_: JobManifest, _: Placed, _: u64) -> io::Result<Handle> {
 pub use mac::spawn;
 #[cfg(target_os = "macos")]
 mod mac;
+
+#[cfg(target_os = "macos")]
+mod recovery;
+#[cfg(target_os = "macos")]
+pub use recovery::reconcile;
+#[cfg(not(target_os = "macos"))]
+pub fn reconcile(_: &Path, _: &Assignment) -> io::Result<Facts> {
+    Err(io::ErrorKind::Unsupported.into())
+}

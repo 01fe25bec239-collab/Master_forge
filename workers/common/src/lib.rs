@@ -239,7 +239,27 @@ pub fn serve(
         outputs,
     }))
 }
+// Our supervisor uses a full-duplex socket for stdout. Its unused reverse
+// direction stays open through normal stdin EOF, even during long calls.
+// A cooperating worker must also join any children before exiting.
+#[cfg(target_os = "macos")]
+fn monitor_supervisor() -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let fd = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    if !fd.metadata()?.file_type().is_socket() {
+        return Ok(());
+    }
+    let mut life = UnixStream::from(std::os::fd::OwnedFd::from(fd));
+    std::thread::Builder::new().spawn(move || {
+        let _ = life.read_exact(&mut [0]);
+        std::process::exit(1);
+    })?;
+    Ok(())
+}
 pub fn stdio(worker: &mut impl Worker) -> Result<(), StreamError> {
+    #[cfg(target_os = "macos")]
+    monitor_supervisor()?;
     serve(
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
