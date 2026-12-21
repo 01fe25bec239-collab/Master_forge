@@ -938,3 +938,82 @@ fn sign_off_confirmation_preserves_the_interrupted_dispatch() {
         check_missing_consent(&g);
     }
 }
+
+#[test]
+fn a_class_without_a_check_is_reported() {
+    let graph = |preset, leaf: &[Clause], root: &[Clause]| {
+        let n = Node::new(
+            "r",
+            Kind::Residual,
+            4,
+            4,
+            vec![Node::new("x", Kind::Token, 4, 4, vec![])],
+        );
+        let mut db = Contracts::default();
+        for (node, clauses) in [(&n.children()[0], leaf), (&n, root)] {
+            let mut c = Contract::default();
+            c.clauses.insert(Clause::Shape);
+            c.clauses.extend(clauses.iter().cloned());
+            let id = db.put_contract(c).unwrap();
+            db.attach(node.subject(), id).unwrap();
+        }
+        let mut g = obligations(&n, &db, preset).unwrap();
+        for id in g.checks().keys().cloned().collect::<Vec<_>>() {
+            let numeric = g.checks()[&id].class() == Numerical;
+            if g.checks()[&id].class() == SignOff {
+                put(&mut g, &id, State::Unverified, Evidence::SignedReview);
+            } else {
+                put(&mut g, &id, State::Proven, kernel(numeric, numeric));
+            }
+        }
+        g
+    };
+    let flow = Clause::Causality("out".into());
+    let number = Clause::Numeric("out".into());
+    let every = [flow.clone(), number.clone()];
+    // No rewrite was applied, so equivalence asks nothing.
+    for preset in [Strict, Balanced, Frontier] {
+        let g = graph(preset, &every, &every);
+        for action in [Compile, Execute, Train] {
+            assert_eq!(vote(&g, action), Decision::Allow);
+        }
+    }
+    // An explicit subset inside the design is supported.
+    let subset = graph(Balanced, std::slice::from_ref(&flow), &every);
+    assert_eq!(vote(&subset, Train), Decision::Allow);
+
+    // A check of one part does not cover the output of the whole design.
+    let missing_number = graph(Balanced, &every, std::slice::from_ref(&flow));
+    assert_eq!(vote(&missing_number, Compile), Decision::Allow);
+    assert_eq!(vote(&missing_number, Execute), Decision::Allow);
+    let report = gate(Balanced, &missing_number, train());
+    assert_eq!(report.decision, Decision::Deny);
+    let (id, outcome) = report
+        .outcomes
+        .iter()
+        .find(|(_, o)| o.decision == Decision::Deny)
+        .unwrap();
+    assert!(!missing_number.checks().contains_key(id));
+    assert!(outcome.reason.starts_with("MissingRequired"));
+    assert!(outcome.reason.contains("Numerical"));
+    assert_eq!(
+        explain(Balanced, &missing_number, train(), id).reason,
+        outcome.reason
+    );
+
+    let shape_only = [
+        (Strict, Decision::Deny, Decision::Deny),
+        (Balanced, Decision::AllowWithWarning, Decision::Deny),
+        (
+            Frontier,
+            Decision::AllowWithWarning,
+            Decision::AllowWithWarning,
+        ),
+    ];
+    for (preset, execute, train) in shape_only {
+        let g = graph(preset, &[], &[]);
+        assert_eq!(vote(&g, Compile), Decision::Allow);
+        assert_eq!(vote(&g, Execute), execute);
+        assert_eq!(vote(&g, Train), train);
+    }
+}

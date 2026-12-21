@@ -309,6 +309,7 @@ impl Obligation {
 }
 #[derive(Debug)]
 pub struct ObligationGraph {
+    root: String,
     checks: BTreeMap<String, Obligation>,
     order: Vec<String>,
     keys: BTreeMap<String, ObjectId>,
@@ -327,6 +328,19 @@ struct Summary {
 impl ObligationGraph {
     pub fn checks(&self) -> &BTreeMap<String, Obligation> {
         &self.checks
+    }
+    /// Whether the design's own output, state or sign-off has a check of this
+    /// class. A check of one part makes no claim about the whole design.
+    pub(super) fn covers(&self, class: Class) -> bool {
+        self.checks.iter().any(|(id, o)| {
+            o.class == class
+                && id
+                    .strip_prefix(&self.root)
+                    .is_some_and(|rest| rest.starts_with(['.', '/']))
+        })
+    }
+    pub(super) fn root(&self) -> &str {
+        &self.root
     }
     pub fn key(&self, id: &str) -> Option<ObjectId> {
         self.keys.get(id).copied()
@@ -539,6 +553,7 @@ pub fn obligations(
     preset: Preset,
 ) -> Result<ObligationGraph, &'static str> {
     let mut g = ObligationGraph {
+        root: root.id.clone(),
         checks: BTreeMap::new(),
         order: vec![],
         keys: BTreeMap::new(),
