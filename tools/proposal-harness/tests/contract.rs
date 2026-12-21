@@ -891,3 +891,232 @@ fn diff_follows_scan_bodies_and_ordered_operand_uses() {
         assert!(a.diff(&edited).editorial);
     }
 }
+
+#[test]
+fn diff_preserves_editable_fields_at_the_save_boundary() {
+    use ElementType::*;
+    for bindings in [true, false] {
+        let mut a = Builder::default();
+        let t = a.tensor(F32, Some(F16), &[]);
+        let u = a.tensor(F32, Some(F32), &[]);
+        let x = a.constant(t, "00000000");
+        let y = a.constant(u, "00000000");
+        let mark = |b: &mut Builder, left, right| {
+            if bindings {
+                b.bind(left, [1; 32]);
+                b.bind(right, [2; 32]);
+            } else {
+                b.role(left, RoleKind::Output, "");
+                b.role(right, RoleKind::Buffer, "");
+            }
+        };
+        mark(&mut a, x, y);
+        a.region(&[], &[x, y]);
+        let mut b = regenerate(&a, Lang::Python).unwrap().reopen().unwrap();
+        mark(&mut b, y, x);
+        b.floor(t, F32);
+        b.floor(u, F16);
+        b.region(&[], &[y, x]);
+        assert_eq!(
+            proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
+            proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
+        );
+        assert_eq!(
+            a.diff(&b),
+            Delta {
+                semantic: true,
+                editorial: false,
+                floors: vec![
+                    (t, Some(F16 as i32), Some(F32 as i32)),
+                    (u, Some(F32 as i32), Some(F16 as i32))
+                ]
+            },
+            "bindings={bindings}"
+        );
+    }
+}
+
+#[test]
+fn diff_rechecks_one_sided_use_groups() {
+    let mut base = Builder::default();
+    let t = base.tensor(ElementType::F32, None, &[]);
+    let x = base.constant(t, "00000000");
+    base.region(&[], &[x]);
+    let make = |reverse, repeated| {
+        let mut b = base.clone();
+        let y = b.constant(t, "00000000");
+        let args = if reverse { [y, x] } else { [x, y] };
+        b.annotate(y, if reverse { "new" } else { "old" }, "", "");
+        if repeated {
+            b.region(&[], &[args[0], args[1], args[1]]);
+        } else {
+            let z = b.op("sub", t, 0, &args);
+            b.region(&[], &[z]);
+        }
+        b
+    };
+    for repeated in [true, false] {
+        let (a, b) = (make(false, repeated), make(true, repeated));
+        assert_eq!(
+            proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
+            proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
+        );
+        for delta in [a.diff(&b), b.diff(&a)] {
+            assert_eq!(
+                delta,
+                Delta {
+                    semantic: true,
+                    editorial: false,
+                    floors: vec![]
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn diff_rejects_replacements_on_different_retained_operands() {
+    use ElementType::*;
+    let mut base = Builder::default();
+    let t = base.tensor(F32, Some(F16), &[]);
+    let u = base.tensor(F32, Some(F32), &[]);
+    let x = base.constant(t, "00000000");
+    let y = base.constant(u, "00000000");
+    base.region(&[], &[x, y]);
+    let make = |ty, operand, label: &str| {
+        let mut b = base.clone();
+        let z = b.op("neg", ty, 0, &[operand]);
+        b.annotate(z, label, "", "");
+        b.region(&[], &[x, y, z]);
+        proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
+        b
+    };
+    let (a, b) = (make(t, x, "one"), make(u, y, "two"));
+    for delta in [a.diff(&b), b.diff(&a)] {
+        assert_eq!(
+            delta,
+            Delta {
+                semantic: true,
+                editorial: false,
+                floors: vec![]
+            }
+        );
+    }
+}
+
+#[test]
+fn diff_preserves_operand_sharing_in_structural_pairs() {
+    let make = |shared| {
+        let mut b = Builder::default();
+        let t = b.tensor(ElementType::F32, None, &[]);
+        let x = b.constant(t, "00000000");
+        let y = if shared { x } else { b.constant(t, "00000000") };
+        let sub = b.op("sub", t, 0, &[x, y]);
+        let out = b.op("neg", t, 0, &[sub]);
+        b.annotate(out, if shared { "shared" } else { "split" }, "", "");
+        b.region(&[], &[out]);
+        proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
+        b
+    };
+    let (a, b) = (make(true), make(false));
+    for delta in [a.diff(&b), b.diff(&a)] {
+        assert_eq!(
+            delta,
+            Delta {
+                semantic: true,
+                editorial: false,
+                floors: vec![]
+            }
+        );
+    }
+}
+
+#[test]
+fn diff_matches_reordered_writers_by_body_and_bound_signal() {
+    use ElementType::*;
+    let make = |reverse: bool, same_body: bool, same_signal: bool, edit: bool| {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, None, &[]);
+        let w = b.weight(t, 1, 0);
+        let ta = b.tensor(F32, Some(F16), &[]);
+        let tb = if same_signal {
+            ta
+        } else {
+            b.tensor(F32, Some(F32), &[])
+        };
+        let x = b.input(ta, 0);
+        let y = b.input(tb, 1);
+        let m = b.region(&[], &[w, x, y]);
+        b.learning(m, None);
+        let part = b.part(1, 0, PartGroup::Local);
+        let left = b.signal(SignalKind::Tap, x, 0, ta);
+        let right = b.signal(SignalKind::Tap, y, 0, tb);
+        let mut after = None;
+        for k in if reverse { [1, 0] } else { [0, 1] } {
+            let old = b.param(t, 0);
+            b.annotate(
+                old,
+                if edit && k == 0 {
+                    "changed"
+                } else {
+                    ["first", "second"][k]
+                },
+                "",
+                "",
+            );
+            let out = if same_body || k == 0 {
+                old
+            } else {
+                b.op("neg", t, 0, &[old])
+            };
+            let rule = b.region(&[t, [ta, tb][k]], &[out]);
+            let sig = if same_signal { left } else { [left, right][k] };
+            after = Some(b.update(rule, &[sig], &[part], &[], after));
+        }
+        b.learning(m, None);
+        proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
+        b
+    };
+    for (body, signal) in [(false, false), (false, true), (true, false), (true, true)] {
+        let a = make(false, body, signal, false);
+        let b = make(true, body, signal, false);
+        let edited = make(true, body, signal, true);
+        assert_eq!(a.diff(&edited).editorial, !(body && signal));
+        assert_eq!(
+            a.diff(&b),
+            Delta {
+                semantic: true,
+                editorial: false,
+                floors: vec![]
+            },
+            "same body {body}, same signal {signal}"
+        );
+    }
+}
+
+#[test]
+fn diff_rechecks_binding_edits_even_when_floors_stay_equal() {
+    let mut a = Builder::default();
+    let t = a.tensor(ElementType::F32, None, &[]);
+    let x = a.constant(t, "00000000");
+    let y = a.constant(t, "00000000");
+    a.bind(x, [1; 32]);
+    a.bind(y, [2; 32]);
+    a.region(&[], &[x, y]);
+    let mut b = regenerate(&a, Lang::Rust).unwrap().reopen().unwrap();
+    b.bind(x, [2; 32]);
+    b.bind(y, [1; 32]);
+    b.region(&[], &[y, x]);
+    assert_eq!(
+        proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
+        proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
+    );
+    assert_eq!(
+        a.diff(&b),
+        Delta {
+            semantic: true,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+}

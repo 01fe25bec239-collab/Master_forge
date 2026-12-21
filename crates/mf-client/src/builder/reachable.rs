@@ -49,7 +49,9 @@ impl Keep {
 }
 
 pub(super) struct LiveIds {
-    pub nodes: Vec<Option<u32>>,
+    pub regions: Vec<Option<u32>>,
+    pub types: Vec<Option<u32>>,
+    pub dims: Vec<Option<u32>>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,11 +62,20 @@ pub(super) enum Order {
     Comparison,
 }
 pub(super) fn compact(p: &mut Proposal, order: Order) -> Result<LiveIds, Reason> {
+    compact_with_roots(p, order, &[])
+}
+
+pub(super) fn compact_with_roots(
+    p: &mut Proposal,
+    order: Order,
+    roots: &[u32],
+) -> Result<LiveIds, Reason> {
     let mut nodes = Keep::new(p.nodes.len());
     let mut regions = Keep::new(p.regions.len());
     let mut types = Keep::new(p.types.len());
     let mut dims = Keep::new(p.dimensions.len());
     let mut stack = vec![(true, p.root.ok_or(Reason::Missing)?)];
+    stack.extend(roots.iter().map(|&r| (true, r)));
     if let Some(l) = &p.learning {
         stack.extend(
             l.model
@@ -186,5 +197,9 @@ pub(super) fn compact(p: &mut Proposal, order: Order) -> Result<LiveIds, Reason>
             types.rewrite(c.r#type.as_mut().ok_or(Reason::Missing)?)?
         }
     }
-    Ok(LiveIds { nodes: nodes.remap })
+    Ok(LiveIds {
+        regions: regions.remap,
+        types: types.remap,
+        dims: dims.remap,
+    })
 }

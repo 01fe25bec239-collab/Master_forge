@@ -43,10 +43,25 @@ fn local(p: &Proposal, region: u32, signals: bool) -> Option<Vec<u32>> {
 // reconstruct its live source rows on demand, including after source replay.
 #[derive(Default, Clone, Debug)]
 pub(in crate::builder) struct History {
+    nodes: BTreeMap<(u32, usize), Editable>,
     floors: BTreeMap<(u32, usize), Option<i32>>,
     labels: BTreeMap<(u32, usize), Option<Annotation>>,
 }
+#[derive(Clone, Debug)]
+struct Editable {
+    role: Option<Role>,
+    derivative: Option<Vec<u8>>,
+}
 impl History {
+    pub(in crate::builder) fn node(&mut self, port: u32, end: usize, n: &Node) {
+        if end > 0 {
+            self.nodes.entry((port, end)).or_insert_with(|| Editable {
+                role: n.role.clone(),
+                derivative: n.derivative.clone(),
+            });
+        }
+    }
+
     pub(in crate::builder) fn floor(&mut self, ty: u32, end: usize, before: Option<i32>) {
         self.floors.entry((ty, end)).or_insert(before);
     }
@@ -76,8 +91,7 @@ fn key<T: Eq + std::hash::Hash>(table: &mut HashMap<T, u32>, value: T) -> u32 {
 }
 #[derive(Default)]
 pub(super) struct Index {
-    dims: HashMap<Dimension, u32>,
-    types: HashMap<ValueType, u32>,
+    tables: Tables,
     operations: HashMap<Node, u32>,
     bodies: HashMap<(Region, Vec<u32>), u32>,
     body_rows: HashMap<Node, u32>,
@@ -89,8 +103,8 @@ pub(super) struct Index {
 // unrelated occurrences in the structural comparison.
 #[derive(PartialEq, Eq, Hash)]
 struct Saved {
-    body: u32,
-    children: Vec<u32>,
+    region: Region,
+    rows: Vec<u32>,
     fields: Vec<(Option<i32>, Option<Annotation>)>,
 }
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,80 +119,100 @@ struct Scope {
     body: u32,
     saved: u32,
     rows: Vec<u32>,
+    order: Vec<u32>,
     occurrences: BTreeMap<u32, (u32, u32)>,
 }
-pub(super) struct Scopes {
+pub(super) struct Scopes<'a> {
+    proposal: &'a Proposal,
     regions: Vec<Option<Scope>>,
     root: u32,
     // A prior revision contributes only actual live rows of the saved
     // scope. A region used as a child is never a prior model revision.
     roots: HashMap<(u32, usize), Option<u32>>,
 }
-struct Types {
-    dims: Vec<Option<u32>>,
-    types: Vec<Option<u32>>,
+// A model row takes its source from the first save that reached it.
+// Walk shared chains only once, skipping active child and learning scopes.
+fn prior_saves(p: &Proposal, live: &reachable::LiveIds, survivors: &BTreeSet<u32>) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    let mut saves = Vec::new();
+    let mut remaining = survivors.len();
+    for (r, region) in p.regions.iter().enumerate().take(p.root() as usize) {
+        if live.regions[r].is_some() {
+            continue;
+        }
+        let mut needed = false;
+        let mut stack = region.results.clone();
+        while let Some(id) = stack.pop() {
+            if seen.insert(id)
+                && let Some(node) = p.nodes.get(id as usize)
+            {
+                if survivors.contains(&id) {
+                    needed = true;
+                    remaining -= 1;
+                }
+                stack.extend(&node.operands);
+            }
+        }
+        if needed {
+            saves.push(r as u32);
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    saves
 }
 
 impl Index {
-    fn types(&mut self, p: &Proposal) -> Types {
-        let mut dims: Vec<Option<u32>> = Vec::new();
-        for mut d in p.dimensions.clone() {
-            let id = (|| {
-                for part in d.left.iter_mut().chain(&mut d.right) {
-                    *part = (*dims.get(*part as usize)?)?;
-                }
-                Some(key(&mut self.dims, d))
-            })();
-            dims.push(id);
-        }
-        let mut types: Vec<Option<u32>> = Vec::new();
-        for mut t in p.types.clone() {
-            let id = (|| {
-                t.floor = None;
-                for d in &mut t.dimensions {
-                    *d = (*dims.get(*d as usize)?)?;
-                }
-                for part in &mut t.parts {
-                    *part = (*types.get(*part as usize)?)?;
-                }
-                Some(key(&mut self.types, t))
-            })();
-            types.push(id);
-        }
-        Types { dims, types }
-    }
-
-    pub(super) fn scopes(&mut self, b: &Builder, live: &reachable::LiveIds) -> Scopes {
+    pub(super) fn scopes<'a>(
+        &mut self,
+        b: &'a Builder,
+        live: reachable::LiveIds,
+        compact: &Proposal,
+    ) -> Option<Scopes<'a>> {
         let p = &b.proposal;
-        let types = self.types(p);
-        let children = p
-            .nodes
-            .iter()
-            .zip(&live.nodes)
-            .filter(|(_, id)| id.is_some())
-            .flat_map(|(n, _)| n.regions.iter().copied())
-            .chain(p.learning.iter().flat_map(|l| {
-                l.objective
-                    .into_iter()
-                    .chain(l.updates.iter().map(Update::rule))
-            }))
+        let mut unclaimed = local(p, p.root(), true)?
+            .into_iter()
             .collect::<BTreeSet<_>>();
+        let saves = prior_saves(p, &live, &unclaimed);
+        // Reuse the live tables unless the source includes discarded siblings.
+        let (mut graph, mut ids, active) = if saves.is_empty() {
+            (
+                Proposal {
+                    dimensions: compact.dimensions.clone(),
+                    types: compact.types.clone(),
+                    ..Default::default()
+                },
+                live,
+                None,
+            )
+        } else {
+            let mut graph = p.clone();
+            let ids =
+                reachable::compact_with_roots(&mut graph, reachable::Order::Wire, &saves).ok()?;
+            (graph, ids, Some(live.regions))
+        };
+        let (dims, types) = self.tables.resolve(&mut graph, Floors::Ignore)?;
+        for id in ids.dims.iter_mut().flatten() {
+            *id = dims[*id as usize];
+        }
+        for id in ids.types.iter_mut().flatten() {
+            *id = types[*id as usize];
+        }
         let mut result = Scopes {
+            proposal: p,
             regions: Vec::new(),
             root: p.root(),
             roots: HashMap::new(),
         };
-        // A later save may move an existing row, but cannot assign it a
-        // second source identity. Only its first live declaration binds it.
-        let mut unclaimed = local(p, p.root(), true)
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<BTreeSet<_>>();
         for r in 0..p.regions.len() {
-            let scope = self.scope(b, r, &types, &result.regions);
-            if let Some(s) = &scope
-                && (r as u32 == p.root() || !children.contains(&(r as u32)))
-            {
+            if ids.regions[r].is_none() {
+                result.regions.push(None);
+                continue;
+            }
+            let active = active.as_ref().is_none_or(|a| a[r].is_some());
+            let mut s = self.scope(b, r, &ids, &result.regions, active)?;
+            if r as u32 == p.root() || saves.binary_search(&(r as u32)).is_ok() {
                 for (row, &port) in s.rows.iter().enumerate() {
                     if !unclaimed.remove(&port) {
                         continue;
@@ -189,17 +223,21 @@ impl Index {
                     }
                 }
             }
-            result.regions.push(scope);
+            if !active {
+                s.rows = Vec::new();
+            }
+            result.regions.push(Some(s));
         }
-        result
+        Some(result)
     }
 
     fn scope(
         &mut self,
         b: &Builder,
         r: usize,
-        types: &Types,
+        types: &reachable::LiveIds,
         previous: &[Option<Scope>],
+        active: bool,
     ) -> Option<Scope> {
         let p = &b.proposal;
         let rows = local(p, r as u32, false)?;
@@ -209,8 +247,82 @@ impl Index {
             rows.clone()
         };
         let mut region = p.regions[r].clone();
+        for ty in &mut region.parameters {
+            *ty = (*types.types.get(*ty as usize)?)?;
+        }
+        let mut positions = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        let mut body = Vec::new();
+        let mut saved_rows = Vec::new();
+        let mut fields = Vec::new();
+        for (position, &id) in live.iter().enumerate() {
+            let mut n = p.nodes[id as usize].clone();
+            let ty = n.r#type();
+            n.r#type = Some((*types.types.get(ty as usize)?)?);
+            if let Some(step) = n.flow.as_mut().and_then(|f| f.steps.as_mut()) {
+                *step = (*types.dims.get(*step as usize)?)?;
+            }
+            let mut children = Vec::new();
+            for target in &mut n.regions {
+                let child = previous.get(*target as usize)?.as_ref()?;
+                *target = child.body;
+                if position < rows.len() {
+                    children.push(child.saved);
+                }
+            }
+            if active {
+                let mut op = n.clone();
+                for arg in &mut op.operands {
+                    *arg = *bindings.get(arg)?;
+                }
+                bindings.insert(id, key(&mut self.operations, op));
+            }
+            if position < rows.len() {
+                for arg in &mut n.operands {
+                    *arg = *positions.get(arg)?;
+                }
+                positions.insert(id, position as u32);
+                if active {
+                    body.push(key(&mut self.body_rows, n.clone()));
+                }
+                n.regions = children;
+                let original = at_save(
+                    &b.history.nodes,
+                    id,
+                    r,
+                    Editable {
+                        role: n.role,
+                        derivative: n.derivative,
+                    },
+                );
+                n.role = original.role;
+                n.derivative = original.derivative;
+                saved_rows.push(key(&mut self.body_rows, n));
+                let floor = at_save(&b.history.floors, ty, r, p.types[ty as usize].floor);
+                let label = at_save(&b.history.labels, id, r, b.annotations.get(&id).cloned());
+                fields.push((floor, label));
+            }
+        }
+        for x in &mut region.results {
+            *x = *positions.get(x)?;
+        }
+        let saved = key(
+            &mut self.saved,
+            Saved {
+                region: region.clone(),
+                rows: saved_rows,
+                fields,
+            },
+        );
+        if !active {
+            return Some(Scope {
+                saved,
+                rows,
+                ..Default::default()
+            });
+        }
         let mut uses = HashMap::<_, Vec<Use>>::new();
-        for &id in &region.results {
+        for &id in &p.regions[r].results {
             uses.entry(id).or_default().push(Use::Yield);
         }
         if r as u32 == p.root()
@@ -224,56 +336,7 @@ impl Index {
                 ));
             }
         }
-        for ty in &mut region.parameters {
-            *ty = (*types.types.get(*ty as usize)?)?;
-        }
-        let mut positions = BTreeMap::new();
-        let mut bindings = BTreeMap::new();
-        let mut body = Vec::new();
-        let mut children = Vec::new();
-        let mut fields = Vec::new();
-        for (position, &id) in live.iter().enumerate() {
-            let mut n = p.nodes[id as usize].clone();
-            let ty = n.r#type();
-            n.r#type = Some((*types.types.get(ty as usize)?)?);
-            if let Some(step) = n.flow.as_mut().and_then(|f| f.steps.as_mut()) {
-                *step = (*types.dims.get(*step as usize)?)?;
-            }
-            for target in &mut n.regions {
-                let child = previous.get(*target as usize)?.as_ref()?;
-                *target = child.body;
-                if position < rows.len() {
-                    children.push(child.saved);
-                }
-            }
-            let mut op = n.clone();
-            for arg in &mut op.operands {
-                *arg = *bindings.get(arg)?;
-            }
-            bindings.insert(id, key(&mut self.operations, op));
-            if position < rows.len() {
-                for arg in &mut n.operands {
-                    *arg = *positions.get(arg)?;
-                }
-                positions.insert(id, position as u32);
-                body.push(key(&mut self.body_rows, n));
-                let floor = at_save(&b.history.floors, ty, r, p.types[ty as usize].floor);
-                let label = at_save(&b.history.labels, id, r, b.annotations.get(&id).cloned());
-                fields.push((floor, label));
-            }
-        }
-        for x in &mut region.results {
-            *x = *positions.get(x)?;
-        }
         let body = key(&mut self.bodies, (region, body));
-        let saved = key(
-            &mut self.saved,
-            Saved {
-                body,
-                children,
-                fields,
-            },
-        );
         let mut occurrences = BTreeMap::new();
         // Include every consumer and its operand slot, recursively out to
         // the results. Returning two peers doesn't establish their identity.
@@ -293,12 +356,17 @@ impl Index {
             body,
             saved,
             rows,
+            order: live,
             occurrences,
         })
     }
 }
 
-impl Scopes {
+impl Scopes<'_> {
+    pub(super) fn body(&self, region: u32) -> Option<u32> {
+        Some(self.regions.get(region as usize)?.as_ref()?.body)
+    }
+
     pub(super) fn corresponding(&self, other: &Self, i: u32, j: u32) -> (BTreeMap<u32, u32>, bool) {
         let (Some(a), Some(b)) = (&self.regions[i as usize], &other.regions[j as usize]) else {
             return (BTreeMap::new(), true);
@@ -341,10 +409,59 @@ impl Scopes {
                 ([x], [y]) => {
                     retained.insert(*x, *y);
                 }
-                ([], _) | (_, []) => (),
                 _ => ambiguous = true,
             }
         }
+        // Operation keys describe values. Also require the same individual
+        // operands, including repeated uses and sharing across subgraphs.
+        // Rejecting a candidate invalidates all users of that candidate.
+        for &x in &a.order {
+            if let Some(&y) = retained.get(&x) {
+                let old = &self.proposal.nodes[x as usize].operands;
+                let new = &other.proposal.nodes[y as usize].operands;
+                if old.len() != new.len()
+                    || old.iter().zip(new).any(|(u, v)| retained.get(u) != Some(v))
+                {
+                    retained.remove(&x);
+                    ambiguous = true;
+                }
+            }
+        }
         (retained, ambiguous)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_live_scopes_build_occurrences() {
+        let mut b = Builder::default();
+        let t = b.tensor(ElementType::F32, None, &[]);
+        let x = b.input(t, 0);
+        let mut chain = x;
+        for _ in 0..384 {
+            chain = b.op("neg", t, 0, &[chain]);
+        }
+        for _ in 0..384 {
+            b.region(&[], &[chain]);
+        }
+        b.region(&[], &[x]);
+        let start = std::time::Instant::now();
+        assert!(!b.diff(&b).semantic);
+        eprintln!("diff time {:?}", start.elapsed());
+        let mut index = Index::default();
+        let (_, scopes) = view(&b, &mut index).unwrap();
+        let scopes = scopes.unwrap();
+        assert_eq!(
+            scopes
+                .regions
+                .iter()
+                .flatten()
+                .map(|s| s.occurrences.len())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(index.operations.len(), 1);
     }
 }

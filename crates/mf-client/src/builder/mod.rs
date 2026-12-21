@@ -103,6 +103,12 @@ impl Builder {
             },
         ))
     }
+    fn revise(&mut self, p: Port, f: impl FnOnce(&mut Node)) {
+        if let Some(n) = self.proposal.nodes.get(p.0 as usize) {
+            self.history.node(p.0, self.proposal.regions.len(), n);
+        }
+        self.edit(p, f)
+    }
     fn edit(&mut self, p: Port, f: impl FnOnce(&mut Node)) {
         if let Some(n) = self.proposal.nodes.get_mut(p.0 as usize) {
             f(n)
@@ -330,10 +336,10 @@ calls! {
         self.node(name, ty, setting, inputs)
     }
     fn bind(self, port: Port, derivative: [u8; 32]) -> () {
-        self.edit(port, |n| n.derivative = Some(derivative.to_vec()))
+        self.revise(port, |n| n.derivative = Some(derivative.to_vec()))
     }
     fn role(self, port: Port, role: RoleKind, name: String) -> () {
-        self.edit(port, |n| {
+        self.revise(port, |n| {
             n.role = Some(Role {
                 kind: Some(role as i32),
                 name: (!name.is_empty()).then(|| name.into()),
