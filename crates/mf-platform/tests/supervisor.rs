@@ -120,3 +120,104 @@ fn missing_run_capture() {
     ];
     assert!(!out.matches_calls(41, &calls));
 }
+
+#[test]
+fn exact_replies() {
+    use mf_wire::record::{Call, CallKind, Capture, ElementType, Heartbeat, Value};
+    let calls = [
+        Call {
+            attempt: Some(41),
+            sequence: Some(1),
+            kind: Some(CallKind::Load as i32),
+            artifact: Some(vec![1; 32]),
+            ..Default::default()
+        },
+        Call {
+            attempt: Some(41),
+            sequence: Some(2),
+            kind: Some(CallKind::Run as i32),
+            seed: Some(0),
+            repeats: Some(1),
+            ..Default::default()
+        },
+        Call {
+            attempt: Some(41),
+            sequence: Some(3),
+            kind: Some(CallKind::Report as i32),
+            ..Default::default()
+        },
+    ];
+    let value = |n: &str| Value {
+        name: Some(n.into()),
+        element: Some(ElementType::U8 as i32),
+        shape: vec![],
+        words: Some(vec![1]),
+    };
+    let check = |output: &str, state: &str, refusal: &str, before: usize, after: usize| {
+        let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL).unwrap();
+        let mut bytes = vec![];
+        let mut seq = 1;
+        let mut send = |body| {
+            codec
+                .send(
+                    &mut bytes,
+                    Frame {
+                        request: RequestId::from_raw(1),
+                        body,
+                    },
+                )
+                .unwrap()
+        };
+        for i in 0..=before + after {
+            if i == before {
+                send(Message::Capture(Capture {
+                    attempt: Some(41),
+                    sequence: Some(seq),
+                    design: Some(vec![1; 32]),
+                    case: Some(0),
+                    repeat: Some(0),
+                    seed: Some(0),
+                    nonfinite: Some(0),
+                    outputs: if output.is_empty() {
+                        vec![]
+                    } else {
+                        vec![value(output)]
+                    },
+                    state: if state.is_empty() {
+                        vec![]
+                    } else {
+                        vec![value(state)]
+                    },
+                    refusal: (!refusal.is_empty()).then(|| refusal.into()),
+                }));
+            } else {
+                send(Message::Heartbeat(Heartbeat {
+                    attempt: Some(41),
+                    sequence: Some(seq),
+                    used: vec![],
+                }))
+            }
+            seq += 1;
+        }
+        send(Message::Final(Final {
+            attempt: Some(41),
+            sequence: Some(seq),
+            outcome: Some(Outcome::Complete as i32),
+            ..Default::default()
+        }));
+        let mut out = Output::default();
+        out.append(&bytes);
+        out.matches_calls(41, &calls)
+    };
+    assert!(check("out.0", "state.h", "", 0, 1));
+    assert!(check("", "", "OperationError", 0, 1));
+    assert!(!check("", "", "WrongArithmetic", 0, 1));
+    for n in ["bogus", "out.9", "out.00"] {
+        assert!(!check(n, "", "", 0, 1))
+    }
+    for n in ["state.", "out.0", "x"] {
+        assert!(!check("out.0", n, "", 0, 1))
+    }
+    assert!(!check("out.0", "", "", 1, 0));
+    assert!(!check("out.0", "", "", 0, 5));
+}

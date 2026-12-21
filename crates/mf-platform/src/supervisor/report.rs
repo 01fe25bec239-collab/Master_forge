@@ -92,27 +92,31 @@ impl Output {
         self.check(attempt, Some(calls))
     }
     fn check(&self, attempt: u64, calls: Option<&[Call]>) -> bool {
-        let mut runs = vec![];
+        // A report occupies its own place among run replies. Expand repeats lazily.
+        let mut replies = Vec::new();
         let mut design = None;
-        let mut reports = 0usize;
-        for call in calls.unwrap_or_default() {
+        let mut case = 0;
+        for (i, call) in calls.unwrap_or_default().iter().enumerate() {
+            if call.attempt != Some(attempt) || call.sequence != Some(i as u64 + 1) {
+                return false;
+            }
             match call.kind() {
-                CallKind::Load if design.is_none() => design = Some(call.artifact()),
+                CallKind::Load if design.is_none() => design = call.artifact.as_deref(),
                 CallKind::Unload => design = None,
                 CallKind::Run if call.repeats() > 0 => {
-                    let Some(id) = design else { return false };
-                    runs.push((id, call.seed(), call.repeats()));
+                    let (Some(id), Some(seed)) = (design, call.seed) else {
+                        return false;
+                    };
+                    replies.push((Some((case, id, seed)), call.repeats()));
+                    case += 1;
                 }
-                CallKind::Report => reports += 1,
+                CallKind::Report => replies.push((None, 1)),
                 _ => return false,
             }
         }
-        let mut expected = runs
-            .into_iter()
-            .enumerate()
-            .flat_map(|(case, (id, seed, count))| {
-                (0..count).map(move |repeat| (case as u64, repeat, id, seed))
-            });
+        let mut expected = replies.into_iter().flat_map(|(run, n)| {
+            (0..n).map(move |repeat| run.map(|(case, id, seed)| (case, repeat, id, seed)))
+        });
         if self.fenced {
             return false;
         }
@@ -123,11 +127,26 @@ impl Output {
         while let Ok(Some(frame)) = codec.receive(&mut stream) {
             match frame.body {
                 Message::Heartbeat(h) if h.attempt() == attempt && h.sequence() == seq => {
-                    reports = reports.saturating_sub(1)
+                    if calls.is_some() && expected.next() != Some(None) {
+                        return false;
+                    }
                 }
                 Message::Capture(c) if c.attempt() == attempt && c.sequence() == seq => {
-                    if calls.is_some()
-                        && expected.next() != Some((c.case(), c.repeat(), c.design(), c.seed()))
+                    if matches!(
+                        c.refusal.as_deref(),
+                        Some("WrongArithmetic" | "OutputTooLarge" | "NotLoaded" | "AlreadyLoaded")
+                    ) || !c.outputs.iter().all(|v| {
+                        v.name()
+                            .strip_prefix("out.")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .is_some_and(|i| i < c.outputs.len() && v.name() == format!("out.{i}"))
+                    }) || !c.state.iter().all(|v| {
+                        v.name()
+                            .strip_prefix("state.")
+                            .is_some_and(|s| !s.is_empty())
+                    }) || (calls.is_some()
+                        && expected.next()
+                            != Some(Some((c.case(), c.repeat(), c.design(), c.seed()))))
                     {
                         return false;
                     }
@@ -153,7 +172,7 @@ impl Output {
                             return false;
                         }
                     }
-                    return chunks.is_empty() && expected.next().is_none() && reports == 0;
+                    return chunks.is_empty() && expected.next().is_none();
                 }
                 _ => return false,
             }

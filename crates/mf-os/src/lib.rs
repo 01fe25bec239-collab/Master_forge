@@ -125,6 +125,8 @@ impl ReadHandle {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Writes before verification finishes. Discard the entire destination
+    /// on any error, including a length or digest mismatch.
     pub fn copy_blob(
         mut self,
         id: mf_types::ObjectId,
@@ -140,7 +142,7 @@ impl ReadHandle {
         let mut buf = [0; 8192];
         let mut input = self.0.take(len);
         loop {
-            let n = input.read(&mut buf)?;
+            let n = retry_interrupted(|| input.read(&mut buf))?;
             if n == 0 {
                 break;
             }
@@ -212,4 +214,43 @@ pub fn number_mode() -> io::Result<NumberMode> {
 #[cfg(not(target_arch = "aarch64"))]
 pub fn with_number_mode<T>(_: bool, _: impl FnOnce() -> T) -> io::Result<T> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod retry_tests {
+    #[test]
+    fn interrupted_io() {
+        let mut n = 0;
+        let result = super::retry_interrupted(|| {
+            n += 1;
+            if n == 1 {
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(result.unwrap(), 7);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn unsupported_peer() {
+        assert_eq!(
+            super::peer_uid(&()).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn peer_uid<T>(_: &T) -> io::Result<u32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
 }

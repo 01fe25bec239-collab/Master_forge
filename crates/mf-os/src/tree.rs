@@ -114,19 +114,28 @@ impl Identity {
         Ok(info(self.pid)?.is_some_and(|(id, _, _)| id == self))
     }
 }
+fn record_size(actual: i32, expected: i32) -> Result<bool> {
+    if actual > 0 && actual != expected {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(actual == expected)
+}
 fn info(pid: Pid) -> Result<Option<(Identity, u32, u32)>> {
     let mut data = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: the flavor matches the output layout. Read only a full record.
     let b = unsafe {
-        if libc::proc_pidinfo(
-            pid.as_raw_pid(),
-            libc::PROC_PIDTBSDINFO,
-            0,
-            data.as_mut_ptr().cast(),
+        *libc::__error() = 0;
+        if !record_size(
+            libc::proc_pidinfo(
+                pid.as_raw_pid(),
+                libc::PROC_PIDTBSDINFO,
+                0,
+                data.as_mut_ptr().cast(),
+                size,
+            ),
             size,
-        ) != size
-        {
+        )? {
             let err = io::Error::last_os_error();
             return match process::test_kill_process(pid) {
                 Err(rustix::io::Errno::SRCH) => Ok(None),
@@ -135,6 +144,7 @@ fn info(pid: Pid) -> Result<Option<(Identity, u32, u32)>> {
                 _ if err.raw_os_error() == Some(libc::ESRCH) => {
                     Err(io::ErrorKind::WouldBlock.into())
                 }
+                _ if err.raw_os_error() == Some(0) => Err(io::ErrorKind::InvalidData.into()),
                 _ => Err(err),
             };
         }
@@ -149,6 +159,18 @@ fn info(pid: Pid) -> Result<Option<(Identity, u32, u32)>> {
         b.pbi_pgid,
     )))
 }
+// With the two fixed selectors, zero with cleared errno can mean an
+// empty list. It cannot establish exit on its own. Recheck the group,
+// the retained identities and the direct child on two consecutive scans.
+fn list_size(n: i32, errno: i32) -> Result<usize> {
+    if n <= 0 && errno != 0 {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    if n < 0 || !(n as usize).is_multiple_of(size_of::<i32>()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(n as usize / size_of::<i32>())
+}
 fn list(kind: u32, pid: Pid) -> Result<Vec<i32>> {
     const INITIAL: usize = 16; // choice: grow until the result fits
     let mut ids = vec![0i32; INITIAL];
@@ -156,18 +178,34 @@ fn list(kind: u32, pid: Pid) -> Result<Vec<i32>> {
         let size =
             i32::try_from(size_of_val(ids.as_slice())).map_err(|_| io::ErrorKind::InvalidData)?;
         // SAFETY: the buffer holds size bytes of pid_t and remains live for the call.
-        let n = unsafe {
-            libc::proc_listpids(kind, pid.as_raw_pid() as u32, ids.as_mut_ptr().cast(), size)
+        // __error returns this thread's writable errno cell.
+        let (n, err) = unsafe {
+            *libc::__error() = 0;
+            let n =
+                libc::proc_listpids(kind, pid.as_raw_pid() as u32, ids.as_mut_ptr().cast(), size);
+            (n, *libc::__error())
         };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let count = list_size(n, err)?;
         if n < size {
-            ids.truncate(n as usize / size_of::<i32>());
+            ids.truncate(count);
             return Ok(ids);
         }
         ids.resize(ids.len() * 2, 0);
     }
+}
+fn cpu_ns(ticks: u128, status: i32, numer: u32, denom: u32) -> Result<u64> {
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "mach_timebase_info returned kernel status {status}"
+        )));
+    }
+    if denom == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(
+        u64::try_from(ticks.saturating_mul(u128::from(numer)) / u128::from(denom))
+            .unwrap_or(u64::MAX),
+    )
 }
 #[allow(deprecated)] // libc exposes the Darwin timebase ABI without a new dependency.
 fn usage(id: Identity) -> Result<(u64, u64, u64)> {
@@ -175,20 +213,17 @@ fn usage(id: Identity) -> Result<(u64, u64, u64)> {
     let mut clock = libc::mach_timebase_info { numer: 0, denom: 0 };
     // SAFETY: the flavor selects the v0 layout behind the opaque buffer.
     // Both structures are local and only read after a successful fill.
-    let r = unsafe {
-        if libc::proc_pid_rusage(id.pid(), libc::RUSAGE_INFO_V0, r.as_mut_ptr().cast()) != 0
-            || libc::mach_timebase_info(&mut clock) != 0
-            || clock.denom == 0
-        {
+    let (r, status) = unsafe {
+        if libc::proc_pid_rusage(id.pid(), libc::RUSAGE_INFO_V0, r.as_mut_ptr().cast()) != 0 {
             return Err(io::Error::last_os_error());
         }
-        r.assume_init()
+        (r.assume_init(), libc::mach_timebase_info(&mut clock))
     };
     let ticks = u128::from(r.ri_user_time) + u128::from(r.ri_system_time);
     Ok((
         r.ri_phys_footprint,
         r.ri_resident_size,
-        (ticks * u128::from(clock.numer) / u128::from(clock.denom)) as u64,
+        cpu_ns(ticks, status, clock.numer, clock.denom)?,
     ))
 }
 
@@ -199,7 +234,20 @@ pub struct Sample {
     pub resident: u64,
     pub cpu_ns: u64,
 }
+#[derive(Default)]
+struct EmptyScans(bool);
+impl EmptyScans {
+    fn confirmed(&mut self, clear: bool) -> bool {
+        let previous = self.0;
+        self.0 = clear;
+        clear && previous
+    }
+}
+fn wait(pid: Pid, options: WaitOptions) -> Result<Option<(Pid, process::WaitStatus)>> {
+    crate::retry_interrupted(|| process::waitpid(Some(pid), options).map_err(Into::into))
+}
 pub struct Tree {
+    killed: bool,
     root: Identity,
     known: HashMap<Identity, u64>,
     exit: Option<bool>,
@@ -228,7 +276,7 @@ impl Tree {
         })();
         let root = root.inspect_err(|_| {
             let _ = process::kill_process(pid, Signal::KILL);
-            let _ = process::waitpid(Some(pid), WaitOptions::empty());
+            let _ = wait(pid, WaitOptions::empty());
         })?;
         Ok(Self {
             root,
@@ -236,6 +284,7 @@ impl Tree {
             exit: None,
             uncertain: false,
             done: false,
+            killed: false,
             input,
             output,
             error,
@@ -246,7 +295,7 @@ impl Tree {
     }
     pub fn try_exit(&mut self) -> Result<Option<bool>> {
         if self.exit.is_none()
-            && let Some((_, status)) = process::waitpid(Some(self.root.pid), WaitOptions::NOHANG)?
+            && let Some((_, status)) = wait(self.root.pid, WaitOptions::NOHANG)?
         {
             self.exit = Some(status.exit_status() == Some(0));
         }
@@ -317,37 +366,136 @@ impl Tree {
         }
     }
     pub fn stop(&mut self, deadline: Instant) -> bool {
+        self.stop_observing(deadline, |_| {})
+    }
+    pub fn stop_observing(
+        &mut self,
+        deadline: Instant,
+        mut observe: impl FnMut(&mut Self),
+    ) -> bool {
         if self.done {
             return !self.uncertain;
         }
         let _ = self.observe();
-        self.signal(Signal::TERM);
+        if !self.killed {
+            self.signal(Signal::TERM);
+        }
         let kill_at = Instant::now() + GRACE;
-        let mut empty = false;
+        let mut scans = EmptyScans::default();
         loop {
             let reaped = matches!(self.try_exit(), Ok(Some(_)));
             let clear = self.observe().is_ok_and(|p| p.is_empty())
                 && reaped
                 && process::test_kill_process_group(self.root.pid) == Err(rustix::io::Errno::SRCH);
-            if clear && empty {
+            observe(self);
+            if scans.confirmed(clear) {
                 self.done = true;
                 return !self.uncertain;
             }
-            empty = clear;
+
             if Instant::now() >= kill_at || Instant::now() >= deadline {
+                self.killed = true;
                 self.signal(Signal::KILL);
             }
             if Instant::now() >= deadline {
                 return false;
             }
-            thread::sleep(POLL);
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 }
 impl Drop for Tree {
     fn drop(&mut self) {
-        if !self.done {
+        if !self.done && !self.killed {
             self.stop(Instant::now() + CLEANUP);
         }
+        if self.killed && self.exit.is_none() {
+            // Reap the direct child without restarting the caller's deadline.
+            let pid = self.root.pid;
+            let _ = thread::Builder::new().spawn(move || wait(pid, WaitOptions::empty()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    #[test]
+    fn darwin_results() {
+        assert_eq!(
+            cpu_ns(1, 0, 1, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(cpu_ns(1, 5, 1, 1).unwrap_err().to_string().contains("5"));
+        assert_eq!(cpu_ns(u128::from(u64::MAX) * 2, 0, 4, 1).unwrap(), u64::MAX);
+        assert_eq!(
+            record_size(1, 2).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            list_size(0, libc::EINVAL).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(list_size(0, 0).unwrap(), 0);
+        assert!(list_size(3, 0).is_err());
+    }
+    #[test]
+    fn empty_twice() {
+        let mut observations = EmptyScans::default();
+        for (clear, want) in [(true, false), (false, false), (true, false), (true, true)] {
+            assert_eq!(observations.confirmed(clear), want);
+        }
+    }
+    #[test]
+    fn environment_and_handles() {
+        let key = "MF_TEST_CLOSED";
+        if let Ok(fd) = std::env::var(key) {
+            assert_eq!(std::env::vars_os().count(), 1);
+            let fd = fd.parse::<i32>().unwrap();
+            // SAFETY: F_GETFD only queries the descriptor number supplied by our parent.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+            return;
+        }
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let inheritable = rustix::io::dup(&file).unwrap();
+        let fd = inheritable.as_raw_fd().to_string();
+        let mut tree = Tree::spawn(
+            &std::env::current_exe().unwrap(),
+            &std::env::current_dir().unwrap(),
+            &["--exact", "tree::tests::environment_and_handles"],
+            &[(key, &fd)],
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while tree.try_exit().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(POLL)
+        }
+        assert_eq!(tree.try_exit().unwrap(), Some(true));
+        assert!(tree.stop(deadline));
+    }
+    #[test]
+    fn deadline_does_not_restart_grace() {
+        let mut t = Tree::spawn(
+            &std::env::current_exe().unwrap(),
+            &std::env::current_dir().unwrap(),
+            &["--exact", "tests::sleeper"],
+            &[("SLEEPER", "yes")],
+        )
+        .unwrap();
+        let pid = t.root.pid;
+        assert!(!t.stop(Instant::now()));
+        assert!(t.killed);
+        drop(t);
+        // A background reap may already have collected it.
+        let until = Instant::now() + Duration::from_secs(2);
+        while process::test_kill_process(pid).is_ok() && Instant::now() < until {
+            thread::sleep(POLL)
+        }
+        assert_eq!(
+            process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        );
     }
 }

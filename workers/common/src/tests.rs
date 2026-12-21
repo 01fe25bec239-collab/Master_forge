@@ -20,12 +20,24 @@ impl Worker for Echo {
     fn unload(&mut self) {}
 }
 fn drive(kinds: &[CallKind], cut: bool) -> Vec<Message> {
+    exercise(kinds, cut, &mut Echo, |_| {})
+}
+fn exercise(
+    kinds: &[CallKind],
+    cut: bool,
+    worker: &mut impl Worker,
+    alter: impl Fn(&mut Call),
+) -> Vec<Message> {
     let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS]).unwrap();
     let id = ObjectType::BLOB.id_of(b"abc");
     let dir = std::env::current_dir()
         .unwrap()
         .join("../../target")
-        .join(format!("loop-{}-{kinds:?}", std::process::id()));
+        .join(format!(
+            "loop-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(id.to_hex()), b"abc").unwrap();
     let request = RequestId::from_raw(1);
@@ -54,7 +66,7 @@ fn drive(kinds: &[CallKind], cut: bool) -> Vec<Message> {
         )
         .unwrap();
     for (n, &k) in kinds.iter().enumerate() {
-        let c = Call {
+        let mut c = Call {
             attempt: Some(41),
             sequence: Some(n as u64 + 1),
             kind: Some(k as i32),
@@ -63,6 +75,7 @@ fn drive(kinds: &[CallKind], cut: bool) -> Vec<Message> {
             repeats: (k == CallKind::Run).then_some(2),
             ..Default::default()
         };
+        alter(&mut c);
         codec
             .send(
                 &mut bytes,
@@ -77,8 +90,8 @@ fn drive(kinds: &[CallKind], cut: bool) -> Vec<Message> {
         bytes.push(1)
     }
     let mut out = vec![];
-    serve(&mut bytes.as_slice(), &mut out, &dir, &mut Echo).unwrap();
-    if kinds.contains(&CallKind::Load) && kinds.contains(&CallKind::Run) {
+    serve(&mut bytes.as_slice(), &mut out, &dir, worker).unwrap();
+    if kinds.contains(&CallKind::Unload) && kinds.contains(&CallKind::Run) {
         assert_eq!(
             fs::read(dir.join(ObjectType::BLOB.id_of(b"result").to_hex())).unwrap(),
             b"result"
@@ -116,4 +129,70 @@ fn identical_outputs_share_one_checked_file() {
     stage(&p, b"abc").unwrap();
     assert!(stage(&p, b"bad").is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn call_identity_and_failed_outputs() {
+    use CallKind::*;
+    for (attempt, seq) in [(42, 1), (41, 2)] {
+        let r = exercise(&[Report], false, &mut Echo, |c| {
+            c.attempt = Some(attempt);
+            c.sequence = Some(seq)
+        });
+        assert!(matches!(r.as_slice(),[Message::Final(f)] if f.outcome()==Outcome::Refused));
+    }
+    for (k, cut) in [
+        (vec![Load, Run, Stop], false),
+        (vec![Load, Run, Load], false),
+        (vec![Load, Run], true),
+    ] {
+        let r = drive(&k, cut);
+        assert!(
+            matches!(r.last(),Some(Message::Final(f)) if f.outcome()!=Outcome::Complete && f.outputs.is_empty())
+        );
+    }
+}
+#[test]
+fn capture_errors() {
+    use mf_wire::record::ElementType;
+    struct Bad(&'static str);
+    impl Worker for Bad {
+        fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn unload(&mut self) {}
+        fn run(&mut self, _: &Call, _: u32) -> Result<Answer, String> {
+            let v = Value {
+                name: Some(self.0.into()),
+                element: Some(ElementType::U8 as i32),
+                shape: vec![],
+                words: Some(vec![1]),
+            };
+            Ok(match self.0 {
+                "out.0" => Answer {
+                    outputs: vec![v.clone(), v],
+                    ..Default::default()
+                },
+                "state." => Answer {
+                    state: vec![v],
+                    ..Default::default()
+                },
+                _ => Answer {
+                    outputs: vec![v],
+                    ..Default::default()
+                },
+            })
+        }
+    }
+    for name in ["out.0", "state.", "bogus", "out.9"] {
+        let r = exercise(
+            &[CallKind::Load, CallKind::Run],
+            false,
+            &mut Bad(name),
+            |_| {},
+        );
+        assert!(
+            matches!(r.as_slice(),[Message::Final(f)] if f.outcome()==Outcome::Refused && f.reason()!="OutputTooLarge"),
+            "{r:?}"
+        );
+    }
 }

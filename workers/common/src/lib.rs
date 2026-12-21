@@ -149,7 +149,17 @@ pub fn serve(
                     };
                     let mut blobs = vec![];
                     match worker.run(&c, repeat) {
-                        Err(s) if s == "WrongArithmetic" => break 'calls refuse(&s),
+                        Err(s)
+                            if matches!(
+                                s.as_str(),
+                                "WrongArithmetic"
+                                    | "OutputTooLarge"
+                                    | "NotLoaded"
+                                    | "AlreadyLoaded"
+                            ) =>
+                        {
+                            break 'calls refuse(&s);
+                        }
                         Err(s) => capture.refusal = Some(s),
                         Ok(answer) => {
                             capture.outputs = answer.outputs;
@@ -158,8 +168,26 @@ pub fn serve(
                             blobs = answer.blobs;
                         }
                     }
+                    let names: BTreeSet<_> = capture.outputs.iter().map(Value::name).collect();
+                    if names.len() != capture.outputs.len() {
+                        break 'calls refuse(&mf_types::Reason::Duplicate.to_string());
+                    }
+                    if !(0..names.len()).all(|i| names.contains(format!("out.{i}").as_str()))
+                        || capture.state.iter().any(|v| {
+                            !v.name()
+                                .strip_prefix("state.")
+                                .is_some_and(|s| !s.is_empty())
+                        })
+                    {
+                        break 'calls refuse("Invalid output or state name");
+                    }
                     match send(Message::Capture(capture)) {
-                        Err(StreamError::Refused(_)) => break 'calls refuse("OutputTooLarge"),
+                        Err(StreamError::Refused(mf_types::Reason::Size)) => {
+                            break 'calls refuse("OutputTooLarge");
+                        }
+                        Err(StreamError::Refused(reason)) => {
+                            break 'calls refuse(&reason.to_string());
+                        }
                         other => other?,
                     }
                     seq += 1;
