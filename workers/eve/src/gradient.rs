@@ -26,9 +26,44 @@ pub struct Gradient {
     pub analytic: Vec<f64>,
     pub central: Vec<f64>,
 }
+fn validate(
+    version: u32,
+    cases: usize,
+    step: f64,
+    inputs: &[&Vec<f64>],
+    analytic: &[f64],
+) -> Result<(), GradientError> {
+    if version == 0 || cases == 0 || !step.is_finite() || step <= 0. {
+        return Err(MissingMetadata);
+    }
+    let mut owners = std::collections::BTreeSet::new();
+    for v in inputs {
+        if !v.is_empty() && !owners.insert(v.as_ptr()) {
+            return Err(SharedStorage);
+        }
+    }
+    if analytic.is_empty() || inputs.iter().map(|v| v.len()).sum::<usize>() != analytic.len() {
+        return Err(Shape);
+    }
+    if !(2. * step).is_finite() || !analytic.iter().all(|x| x.is_finite()) {
+        return Err(InvalidNumber);
+    }
+    for &x in inputs.iter().flat_map(|v| v.iter()) {
+        if !(x + step).is_finite() || !(x - step).is_finite() || x + step == x || x - step == x {
+            return Err(InvalidNumber);
+        }
+    }
+    Ok(())
+}
+
 impl Gradient {
     pub fn first_difference(&self, tolerance: f64) -> Result<Option<usize>, GradientError> {
-        if !tolerance.is_finite() || tolerance < 0. {
+        let inputs = self.inputs.iter().collect::<Vec<_>>();
+        validate(self.version, self.cases, self.step, &inputs, &self.analytic)?;
+        if self.central.len() != self.analytic.len() {
+            return Err(Shape);
+        }
+        if !tolerance.is_finite() || tolerance < 0. || !self.central.iter().all(|x| x.is_finite()) {
             return Err(InvalidNumber);
         }
         Ok(self
@@ -52,34 +87,14 @@ pub fn gradient(
     else {
         return Err(MissingMetadata);
     };
-    if version == 0 || cases == 0 || !step.is_finite() || step <= 0. {
-        return Err(MissingMetadata);
-    }
-    let mut owners = std::collections::BTreeSet::new();
-    for v in inputs {
-        if !owners.insert(v.as_ptr()) {
-            return Err(SharedStorage);
-        }
-    }
+    validate(version, cases, step, inputs, analytic)?;
     let mut values = inputs
         .iter()
         .flat_map(|v| v.iter().copied())
         .collect::<Vec<_>>();
-    if analytic.is_empty() || values.len() != analytic.len() {
-        return Err(Shape);
-    }
     let mut central = vec![];
-    for (i, derivative) in analytic.iter().enumerate() {
+    for i in 0..values.len() {
         let x = values[i];
-        if !derivative.is_finite()
-            || !(x + step).is_finite()
-            || !(x - step).is_finite()
-            || x + step == x
-            || x - step == x
-            || !(2. * step).is_finite()
-        {
-            return Err(InvalidNumber);
-        }
         values[i] = x + step;
         let plus = loss(&values);
         values[i] = x - step;

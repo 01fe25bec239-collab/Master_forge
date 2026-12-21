@@ -75,3 +75,44 @@ fn all_twenty_derivatives() {
     let bad = gradient(meta(), &[&start], &analytic.map(|x| -x), loss).unwrap();
     assert!(bad.first_difference(1. / 1073741824.).unwrap().is_some());
 }
+
+#[test]
+fn comparison_rejects_invalid_results() {
+    let probe = || gradient(meta(), &[&vec![1.]], &[2.], |x| x[0] * x[0]).unwrap();
+    let mut g = probe();
+    g.step = 0.;
+    assert_eq!(g.first_difference(0.), Err(MissingMetadata));
+    let mut g = probe();
+    g.version = 0;
+    assert_eq!(g.first_difference(0.), Err(MissingMetadata));
+    let mut g = probe();
+    g.cases = 0;
+    assert_eq!(g.first_difference(0.), Err(MissingMetadata));
+    let mut g = probe();
+    g.inputs.clear();
+    assert_eq!(g.first_difference(0.), Err(Shape));
+    let mut g = probe();
+    g.central.clear();
+    assert_eq!(g.first_difference(0.), Err(Shape));
+    let mut g = probe();
+    g.analytic.push(2.);
+    assert_eq!(g.first_difference(0.), Err(Shape));
+    let mut g = probe();
+    g.central[0] = f64::NAN;
+    assert_eq!(g.first_difference(0.), Err(InvalidNumber));
+    let mut g = probe();
+    g.analytic[0] = f64::INFINITY;
+    assert_eq!(g.first_difference(0.), Err(InvalidNumber));
+    let mut g = probe();
+    g.inputs[0][0] = f64::MAX;
+    assert_eq!(g.first_difference(0.), Err(InvalidNumber));
+}
+
+#[test]
+fn empty_vectors_do_not_share_storage() {
+    let a = vec![];
+    let b = vec![];
+    assert_eq!(gradient(meta(), &[&a, &b], &[], |_| 0.).unwrap_err(), Shape);
+    let g = gradient(meta(), &[&a, &b, &vec![1.]], &[1.], |x| x[0]).unwrap();
+    assert_eq!(g.first_difference(0.), Ok(None));
+}

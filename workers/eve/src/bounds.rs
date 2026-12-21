@@ -32,22 +32,53 @@ impl Evidence {
             return Err(Budget);
         }
         // Also check the local arithmetic used to form the enclosures.
-        use std::hint::black_box as opaque;
-        let x = opaque(1. + f32::EPSILON);
-        let y = opaque(1. - f32::EPSILON);
-        let tie = opaque(f32::EPSILON / 2.);
-        if (1. + tie) != 1.
-            || x + tie != 1. + 2. * f32::EPSILON
-            || x * y - 1. != 0.
-            || opaque(f32::MIN_POSITIVE) * 0.5 != f32::from_bits(1 << 22)
-            || opaque(f32::from_bits(1)) * 8388608. != f32::MIN_POSITIVE
-            || opaque(f64::MIN_POSITIVE) * 0.5 != f64::from_bits(1 << 51)
-            || opaque(f64::from_bits(1)) * 4503599627370496. != f64::MIN_POSITIVE
-        {
-            return Err(Inapplicable);
-        }
-        Ok(())
+        let (single, double) = arithmetic_words();
+        check_arithmetic(single, double)
     }
+}
+
+fn arithmetic_words() -> ([u32; 6], [u64; 6]) {
+    use std::hint::black_box as opaque;
+    let x = opaque(1. + f32::EPSILON);
+    let y = opaque(1. - f32::EPSILON);
+    let tie = opaque(f32::EPSILON / 2.);
+    let single = [
+        1. + tie,
+        x + tie,
+        opaque(f32::from_bits(1)) * 8388608.,
+        opaque(f32::MIN_POSITIVE) * 0.5,
+        x * y - 1.,
+        opaque(x * y) - 1.,
+    ];
+    let x = opaque(1. + f64::EPSILON);
+    let y = opaque(1. - f64::EPSILON);
+    let tie = opaque(f64::EPSILON / 2.);
+    let double = [
+        1. + tie,
+        x + tie,
+        opaque(f64::from_bits(1)) * 4503599627370496.,
+        opaque(f64::MIN_POSITIVE) * 0.5,
+        x * y - 1.,
+        opaque(x * y) - 1.,
+    ];
+    (single.map(f32::to_bits), double.map(f64::to_bits))
+}
+
+fn check_arithmetic(single: [u32; 6], double: [u64; 6]) -> Result<(), BoundError> {
+    if single != [0x3f800000, 0x3f800002, 1 << 23, 1 << 22, 0, 0]
+        || double
+            != [
+                0x3ff0000000000000,
+                0x3ff0000000000002,
+                1 << 52,
+                1 << 51,
+                0,
+                0,
+            ]
+    {
+        return Err(Inapplicable);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +211,9 @@ pub fn affine_hull(
                 Ok(())
             };
             if matches!(s.modes, Modes::Separate | Modes::Both) {
+                if !e.separate {
+                    return Err(Inapplicable);
+                }
                 include(a * x + b)?
             }
             // Explicit alternative being bounded, never a reference operation.
@@ -302,4 +336,18 @@ pub fn linear_bound(
         radii.push(radius.next_up());
     }
     Ok(radii)
+}
+
+#[test]
+fn bad_arithmetic_words_refuse_bounds() {
+    let (single, double) = arithmetic_words();
+    assert!(check_arithmetic(single, double).is_ok());
+    for i in 0..6 {
+        let mut wrong = single;
+        wrong[i] ^= 1;
+        assert_eq!(check_arithmetic(wrong, double), Err(Inapplicable));
+        let mut wrong = double;
+        wrong[i] ^= 1;
+        assert_eq!(check_arithmetic(single, wrong), Err(Inapplicable));
+    }
 }

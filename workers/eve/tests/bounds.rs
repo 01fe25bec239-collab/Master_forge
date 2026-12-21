@@ -258,3 +258,27 @@ fn sequential_shadow() {
         Err(BoundError::Vacuous)
     );
 }
+
+#[test]
+fn affine_requires_evidence_for_each_separate_step() {
+    let e = Evidence {
+        separate: false,
+        ..evidence()
+    };
+    let fused = AffineStep {
+        stored: 1.,
+        declared: 1.,
+        input: 0.,
+        reference: 1.,
+        valid: true,
+        modes: Modes::Fused,
+    };
+    assert!(affine_hull(1., &[fused], &e).is_ok());
+    for modes in [Modes::Separate, Modes::Both] {
+        let steps = [fused, AffineStep { modes, ..fused }];
+        assert_eq!(
+            affine_hull(1., &steps, &e).unwrap_err(),
+            BoundError::Inapplicable
+        );
+    }
+}
