@@ -272,13 +272,16 @@ impl Learning<'_> {
                 graph: &extended,
                 root: self.model.root,
             };
-            // Check scope before validating added roots. A child formal
-            // must never be interpreted as a model formal, even temporarily.
+            // A model site can reuse closed operands from a child. Only
+            // the selected child occurrence or a free child formal would
+            // require choosing a call path before adding these roots.
             let scoped = augmented.scoped_rows()?;
             for &(region, i) in &scoped {
                 if region != augmented.root
                     && scoped.contains(&(augmented.root, i))
                     && !primary.contains_key(&i)
+                    && (seen.contains(&i)
+                        || matches!(&extended.rows[i].kind, Kind::Op(op) if op.def.name == "param"))
                 {
                     return Err(Error::Unsupported(
                         "child signal needs an explicit call path",

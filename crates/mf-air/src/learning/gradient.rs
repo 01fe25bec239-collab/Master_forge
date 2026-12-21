@@ -1,16 +1,38 @@
 //! Trace only demanded output ports. A summary belongs to one child output,
 //! so sharing a region between calls cannot cross-wire the operands.
 use super::*;
-use crate::{Control, DType};
+use crate::{Control, DType, Dim};
 
 // The last component is selected first, so projections push and tuple
 // constructors pop. An empty path demands the value as a whole.
 type Port = (usize, Vec<usize>);
 type Query = usize; // index of the summary for a region and selection path
+// A literal scan segment acts like a region. Its carry outputs come
+// from the last iteration, its history outputs from every iteration.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Segment {
+    carry: usize,
+    steps: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Caller {
+    Site(Query, usize),
+    Prefix(Query, usize, Segment),
+    Parent(Query),
+}
+
+enum Task {
+    Visit(Query, Port),
+    Input(Query, Port),
+    Send(Caller, Port),
+    Demand(Caller, usize, Port, Option<Segment>),
+}
+
 #[derive(Default)]
 struct Summary {
     inputs: BTreeSet<Port>,
-    callers: BTreeSet<(Query, usize)>,
+    callers: BTreeSet<Caller>,
 }
 
 impl Body<'_> {
@@ -19,32 +41,112 @@ impl Body<'_> {
         roots: &[Port],
         form: &mut Text,
     ) -> Result<BTreeSet<Port>, Error> {
-        let mut work = roots.iter().cloned().map(|p| (0, p)).collect::<Vec<_>>();
+        use Task::*;
+        let mut work = roots
+            .iter()
+            .cloned()
+            .map(|p| Visit(0, p))
+            .collect::<Vec<_>>();
         let rows = self.graph.rows();
         let mut visited = BTreeSet::new();
         let mut queries = BTreeMap::new();
         let mut summaries = vec![Summary::default()];
-        let forward = |work: &mut Vec<(Query, Port)>,
-                       (parent, call): (Query, usize),
-                       (arg, path): &Port|
-         -> Result<(), Error> {
-            let arg = *arg;
-            let row = &rows[call];
-            let Kind::Op(op) = &row.kind else {
-                return Err(WIRING);
+        while let Some(task) = work.pop() {
+            let (query, (i, mut path)) = match task {
+                Visit(query, port) => (query, port),
+                Input(query, input) => {
+                    let summary = &mut summaries[query];
+                    if summary.inputs.insert(input.clone()) {
+                        work.extend(summary.callers.iter().map(|&c| Send(c, input.clone())));
+                    }
+                    continue;
+                }
+                Send(caller, (arg, path)) => {
+                    match caller {
+                        Caller::Prefix(parent, child, prefix) if arg < prefix.carry => {
+                            work.push(Demand(
+                                Caller::Parent(parent),
+                                child,
+                                (arg, path),
+                                Some(prefix),
+                            ));
+                        }
+                        Caller::Parent(parent) | Caller::Prefix(parent, ..) => {
+                            work.push(Input(parent, (arg, path)));
+                        }
+                        Caller::Site(parent, call) => {
+                            let row = &rows[call];
+                            let Kind::Op(op) = &row.kind else {
+                                return Err(WIRING);
+                            };
+                            let shift = usize::from(op.def.name == "cond");
+                            let at = *row.links.get(row.regions + shift + arg).ok_or(WIRING)?;
+                            work.push(Visit(parent, (at, path.clone())));
+                            if literal(&op.control).is_none() && arg < carry(&op.control) {
+                                // Unknown trip count: include every possible prior carry.
+                                let mut earlier = path;
+                                earlier.push(arg);
+                                work.push(Visit(parent, (call, earlier)));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Demand(caller, child, output, segment) => {
+                    let key = (child, output.clone(), segment);
+                    if let Some(&id) = queries.get(&key) {
+                        let summary: &mut Summary = &mut summaries[id];
+                        if summary.callers.insert(caller) {
+                            work.extend(summary.inputs.iter().map(|p| Send(caller, p.clone())));
+                        }
+                        continue;
+                    }
+                    let id = summaries.len();
+                    queries.insert(key, id);
+                    summaries.push(Summary {
+                        callers: BTreeSet::from([caller]),
+                        ..Summary::default()
+                    });
+                    match segment {
+                        Some(Segment { carry, steps: 0 }) => {
+                            if output.0 < carry {
+                                work.push(Input(id, output));
+                            }
+                        }
+                        Some(Segment { carry, steps }) if steps > 1 => {
+                            // Compose exact prefix and suffix transfers. Equal-length
+                            // segments reuse the same summary even for very large T.
+                            let prefix = Segment {
+                                carry,
+                                steps: steps / 2,
+                            };
+                            let suffix = Segment {
+                                carry,
+                                steps: steps - prefix.steps,
+                            };
+                            if output.0 >= carry {
+                                work.push(Demand(
+                                    Caller::Parent(id),
+                                    child,
+                                    output.clone(),
+                                    Some(prefix),
+                                ));
+                            }
+                            work.push(Demand(
+                                Caller::Prefix(id, child, prefix),
+                                child,
+                                output,
+                                Some(suffix),
+                            ));
+                        }
+                        _ => {
+                            let result = *rows[child].links.get(output.0).ok_or(WIRING)?;
+                            work.push(Visit(id, (result, output.1)));
+                        }
+                    }
+                    continue;
+                }
             };
-            let shift = usize::from(op.def.name == "cond");
-            let at = *row.links.get(row.regions + shift + arg).ok_or(WIRING)?;
-            work.push((parent, (at, path.clone())));
-            if arg < carry(&op.control) {
-                // A loop input can come from an earlier iteration.
-                let mut selection = path.clone();
-                selection.push(arg);
-                work.push((parent, (call, selection)));
-            }
-            Ok(())
-        };
-        while let Some((query, (i, mut path))) = work.pop() {
             if !visited.insert((query, i, path.clone())) {
                 continue;
             }
@@ -59,24 +161,19 @@ impl Body<'_> {
             match name {
                 "param" => {
                     let input = (op.words[0] as usize, path);
-                    let summary = &mut summaries[query];
-                    if summary.inputs.insert(input.clone()) {
-                        for &caller in &summary.callers {
-                            forward(&mut work, caller, &input)?
-                        }
-                    }
+                    work.push(Input(query, input));
                     continue;
                 }
                 "proj" => {
                     path.push(op.words[0] as usize);
-                    work.push((query, (args[0], path)));
+                    work.push(Visit(query, (args[0], path)));
                     continue;
                 }
                 "tuple" => {
                     if let Some(port) = path.pop() {
-                        work.push((query, (*args.get(port).ok_or(WIRING)?, path)));
+                        work.push(Visit(query, (*args.get(port).ok_or(WIRING)?, path)));
                     } else {
-                        work.extend(args.iter().map(|&a| (query, (a, Vec::new()))));
+                        work.extend(args.iter().map(|&a| Visit(query, (a, Vec::new()))));
                     }
                     continue;
                 }
@@ -92,7 +189,7 @@ impl Body<'_> {
                     }
                 }
                 "yes for a and b, none for c" => {
-                    work.extend(args[1..].iter().map(|&a| (query, (a, path.clone()))));
+                    work.extend(args[1..].iter().map(|&a| Visit(query, (a, path.clone()))));
                     continue;
                 }
                 "read from the region" if !children.is_empty() && row.derivative.is_none() => {
@@ -100,28 +197,23 @@ impl Body<'_> {
                     // Keep the rest of the selection in the summary key.
                     if path.is_empty() && matches!(op.ty, Type::Tuple(_)) {
                         let body = *children.last().ok_or(WIRING)?;
-                        work.extend((0..rows[body].links.len()).map(|j| (query, (i, vec![j]))));
+                        work.extend(
+                            (0..rows[body].links.len()).map(|j| Visit(query, (i, vec![j]))),
+                        );
                         continue;
                     }
                     let port = path.pop().unwrap_or(0);
-                    if port < carry(&op.control) {
-                        work.push((query, (*args.get(port).ok_or(WIRING)?, path.clone())));
+                    let segment = literal(&op.control);
+                    if segment.is_none() && port < carry(&op.control) {
+                        work.push(Visit(query, (*args.get(port).ok_or(WIRING)?, path.clone())));
                     }
                     for &child in &children[usize::from(name == "while")..] {
-                        let key = (child, port, path.clone());
-                        let target = *queries.entry(key).or_insert_with(|| {
-                            summaries.push(Summary::default());
-                            summaries.len() - 1
-                        });
-                        let summary = &mut summaries[target];
-                        let caller = (query, i);
-                        if summary.callers.insert(caller) {
-                            for p in &summary.inputs {
-                                forward(&mut work, caller, p)?
-                            }
-                            let result = *rows[child].links.get(port).ok_or(WIRING)?;
-                            work.push((target, (result, path.clone())));
-                        }
+                        work.push(Demand(
+                            Caller::Site(query, i),
+                            child,
+                            (port, path.clone()),
+                            segment,
+                        ));
                     }
                     continue;
                 }
@@ -144,9 +236,23 @@ impl Body<'_> {
                 "read from the region" | "pass-through" | "yes" | "identity" => (),
                 _ => return Err(DERIVATIVE),
             }
-            work.extend(args.iter().map(|&arg| (query, (arg, Vec::new()))));
+            work.extend(args.iter().map(|&arg| Visit(query, (arg, Vec::new()))));
         }
         Ok(summaries.swap_remove(0).inputs)
+    }
+}
+
+fn literal(control: &Option<Control>) -> Option<Segment> {
+    match control {
+        Some(Control::Scan {
+            steps: Dim::Lit(steps),
+            carry,
+            ..
+        }) => Some(Segment {
+            carry: *carry,
+            steps: *steps,
+        }),
+        _ => None,
     }
 }
 

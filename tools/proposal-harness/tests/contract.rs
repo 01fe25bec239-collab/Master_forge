@@ -361,3 +361,158 @@ fn diff_keeps_scan_labels_when_dimension_ids_shift() {
         }
     );
 }
+
+#[test]
+fn diff_preserves_call_scopes_on_insertion() {
+    use ElementType::*;
+    let mut a = Builder::default();
+    let t = a.tensor(F32, Some(F16), &[]);
+    let x = a.input(t, 0);
+    let p = a.param(t, 0);
+    a.annotate(p, "first", "", "");
+    let body = a.region(&[t], &[p]);
+    let old = a.call(t, body, 0, &[x]);
+    a.region(&[], &[old]);
+    let mut b = a.clone();
+    let t2 = b.tensor(F32, Some(F32), &[]);
+    let y = b.input(t2, 1);
+    let q = b.param(t2, 0);
+    let body = b.region(&[t2], &[q]);
+    let new = b.call(t2, body, 0, &[y]);
+    for results in [[new, old], [old, new]] {
+        b.region(&[], &results);
+        assert_eq!(
+            a.diff(&b),
+            Delta {
+                semantic: true,
+                editorial: false,
+                floors: vec![]
+            }
+        );
+    }
+}
+
+#[test]
+fn diff_preserves_equal_constant_occurrences() {
+    use ElementType::*;
+    let mut a = Builder::default();
+    let t = a.tensor(F32, Some(F16), &[]);
+    let u = a.tensor(F32, Some(F32), &[]);
+    let x = a.constant(t, "00000000");
+    let y = a.constant(u, "00000000");
+    a.annotate(x, "first", "", "");
+    a.annotate(y, "second", "", "");
+    a.region(&[], &[x, y]);
+    let mut b = a.clone();
+    b.region(&[], &[y, x]);
+    assert_eq!(
+        a.diff(&b),
+        Delta {
+            semantic: true,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+    b.floor(t, Bf16);
+    assert_eq!(
+        a.diff(&b).floors,
+        vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
+    );
+}
+
+#[test]
+fn diff_tracks_repeated_taps_in_order() {
+    use ElementType::*;
+    let mut a = Builder::default();
+    let t = a.tensor(F32, Some(F16), &[]);
+    let x = a.input(t, 0);
+    let model = a.region(&[], &[x]);
+    a.learning(model, None);
+    let mut taps = vec![];
+    for _ in 0..2 {
+        let ty = a.tensor(F32, Some(F16), &[]);
+        a.signal(SignalKind::Tap, x, 0, ty);
+        taps.push(ty);
+    }
+    for ty in taps {
+        let mut b = a.clone();
+        b.floor(ty, F32);
+        assert_eq!(
+            a.diff(&b).floors,
+            vec![(ty, Some(F16 as i32), Some(F32 as i32))]
+        );
+    }
+}
+
+#[test]
+fn diff_prunes_before_type_resolution() {
+    let mut b = Builder::default();
+    let t = b.tensor(ElementType::F32, None, &[]);
+    let x = b.input(t, 0);
+    b.region(&[], &[x]);
+    let mut scratch = b.clone();
+    scratch.tuple(&[Ty(999999)]);
+    assert_eq!(scratch.clone().finish(), b.clone().finish());
+    assert_eq!(
+        b.diff(&scratch),
+        Delta {
+            semantic: false,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+}
+
+#[test]
+fn diff_retains_the_surviving_declaration_after_pruning() {
+    use ElementType::*;
+    let mut a = Builder::default();
+    let t = a.tensor(F32, Some(F16), &[]);
+    let u = a.tensor(F32, Some(F32), &[]);
+    let x = a.constant(t, "00000000");
+    let y = a.constant(u, "00000000");
+    a.annotate(y, "retained", "", "");
+    a.region(&[], &[x, y]);
+    let mut b = regenerate(&a, Lang::Python).unwrap().reopen().unwrap();
+    b.region(&[], &[y]);
+    assert_eq!(
+        a.diff(&b),
+        Delta {
+            semantic: true,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+    b.floor(u, Bf16);
+    assert_eq!(
+        a.diff(&b).floors,
+        vec![(u, Some(F32 as i32), Some(Bf16 as i32))]
+    );
+}
+
+#[test]
+fn diff_ignores_unreachable_repeated_declarations() {
+    use ElementType::*;
+    let build = |scratch| {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, Some(F16), &[]);
+        let u = b.tensor(F32, Some(F32), &[]);
+        if scratch {
+            b.constant(u, "00000000");
+        }
+        let x = b.constant(t, "00000000");
+        let y = b.constant(u, "00000000");
+        b.annotate(x, "one", "", "");
+        b.annotate(y, "two", "", "");
+        b.region(&[], &[x, y]);
+        b
+    };
+    assert_eq!(
+        build(false).diff(&build(true)),
+        Delta {
+            semantic: false,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+}

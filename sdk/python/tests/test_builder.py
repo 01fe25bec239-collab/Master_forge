@@ -1,4 +1,8 @@
 import datetime
+import io
+import json
+from contextlib import contextmanager
+from unittest.mock import Mock
 import subprocess
 import unittest
 from pathlib import Path
@@ -53,6 +57,16 @@ def model(b, case):
     else:
         raise ValueError(case)
     return [v, s] if case == 2 else [v]
+
+
+@contextmanager
+def reply_line(data):
+    # Use the real helper schema and change only the received line.
+    with Builder() as b:
+        b.close()
+        b._closed = False
+        b._process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(data))
+        yield b
 
 
 class Cases(unittest.TestCase):
@@ -188,15 +202,11 @@ class Cases(unittest.TestCase):
             b.validate()
 
     def test_helper_framing(self):
-        import io
-        from unittest.mock import patch, Mock
         for reply in [b'{"ok":"99"}', b'{"ok":', b'{}\n', b'[]\n', b'\xff\n', b'{"ok":"not-a-number"}\n']:
-            process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"ok":{"count":"u32"}}\n' + reply))
-            with self.subTest(reply=reply), patch("subprocess.Popen",return_value=process):
-                b = Builder()
+            with self.subTest(reply=reply), reply_line(reply) as b:
                 with self.assertRaises(Refused):
                     b.count(9)
-                process.wait.assert_called_once()
+                b._process.wait.assert_called_once()
         with Builder() as b:
             with self.assertRaises(Refused):
                 b.tuple([0] * 4300000)
@@ -229,8 +239,6 @@ class Cases(unittest.TestCase):
             restarted.answer(current)
 
     def test_invalid_reply_values(self):
-        import io
-        from unittest.mock import patch, Mock
 
         digest = b"0" * 64
         for call, reply in [
@@ -252,8 +260,28 @@ class Cases(unittest.TestCase):
             (lambda b: b.answer(b""), b'{"ok":{"form":"%s","root":"%s","note":null,"note":null}}' % (digest, digest)),
             (lambda b: b.floor(0, "f32"), b'{"ok":"1"}'),
         ]:
-            process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"ok":{"count":"u32","floor":"unit","literal":"u32"}}\n' + reply + b'\n'))
-            with self.subTest(reply=reply), patch("subprocess.Popen", return_value=process):
-                with Builder() as b:
-                    with self.assertRaises(Refused):
-                        call(b)
+            with self.subTest(reply=reply), reply_line(reply + b'\n') as b:
+                with self.assertRaises(Refused):
+                    call(b)
+
+    def test_special_replies_use_wire_contract(self):
+        with Builder() as b:
+            entries = b.library()
+            t = b.tensor("f32", None, [])
+            b.region([], [b.input(t, 0)])
+            frame = b.submit()
+        damaged = (24).to_bytes(4, "little") + frame[4:26] + b"\x01\x00"
+        for call, value in [
+            (lambda b: b.submit(), damaged.hex()),
+            (lambda b: b.answer(b""), {"form": "0"*64, "root": None, "note": "z"*4097}),
+            (lambda b: b.answer(b""), {"form": "0"*64, "root": None, "note": "\ud800"}),
+            (lambda b: b.diff(""), {"semantic": True, "editorial": False, "floors": [["0", "999999999", "14"]]}),
+            (lambda b: b.library(), [dict(entries[0], equivalents=[None])] + entries[1:]),
+        ]:
+            line = json.dumps({"ok": value}).encode() + b"\n"
+            with self.subTest(call=call), reply_line(line) as b:
+                with self.assertRaises(Refused):
+                    call(b)
+        answer = {"form": "0"*64, "root": None, "note": "é"*2048}
+        with reply_line(json.dumps({"ok": answer}).encode() + b"\n") as b:
+            self.assertEqual(b.answer(b""), answer)

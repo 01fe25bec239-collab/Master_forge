@@ -602,3 +602,123 @@ fn a_child_formal_cannot_be_appended_to_a_closed_model() {
     assert_eq!(err.code, LEARNING);
     assert!(err.detail.contains("call path"), "{err:?}");
 }
+
+#[test]
+fn literal_scan_follows_exact_carry_history() {
+    for (steps, swapped, history, ok) in [
+        (Some(0), false, false, true),
+        (Some(0), false, true, true),
+        (Some(1), false, false, false),
+        (Some(1), false, true, true),
+        (Some(2), false, false, false),
+        (Some(2), false, true, false),
+        (Some(0), true, false, false),
+        (Some(0), true, true, true),
+        (Some(1), true, false, true),
+        (Some(1), true, true, false),
+        (Some(2), true, false, true),
+        (Some(2), true, true, false),
+        (None, false, true, false),
+        (None, true, false, false),
+    ] {
+        for reverse in [false, true] {
+            let mut b = Builder::default();
+            let n = match steps {
+                Some(k) => b.literal(k),
+                None => b.variable("T"),
+            };
+            let t = b.tensor(F32, None, &[]);
+            let seq = b.tensor(F32, None, &[n]);
+            let x = b.input(t, 0);
+            let xs = b.input(seq, 1);
+            let init = if swapped {
+                b.op("bitcast", t, 0, &[x])
+            } else {
+                x
+            };
+            let p = b.param(t, 0);
+            let q = b.param(t, 1);
+            let yields = if swapped {
+                [q, p]
+            } else {
+                [b.op("bitcast", t, 0, &[p]), b.op("add", t, 0, &[p, q])]
+            };
+            let body = b.region(&[t, t], &yields);
+            let pair = b.tuple(&[t, seq]);
+            let scan = b.scan(pair, body, n, 0, reverse, 1, &[init, xs]);
+            let ty = if history { seq } else { t };
+            let out = b.op("proj", ty, u32::from(history), &[scan]);
+            let model = b.region(&[], &[out]);
+            let loss = b.param(ty, 0);
+            b.role(loss, RoleKind::Objective, "");
+            let objective = b.region(&[ty], &[loss]);
+            b.learning(model, Some(objective));
+            b.signal(SignalKind::Gradient, x, 0, t);
+            let answer = check(&b.finish().unwrap());
+            if ok {
+                answer.unwrap_or_else(|e| {
+                    panic!("{steps:?} swap={swapped} history={history}: {e:?}")
+                });
+            } else {
+                assert!(answer.unwrap_err().detail.contains("derivative"));
+            }
+        }
+    }
+}
+
+#[test]
+fn scan_carry_parity_keeps_initial_occurrences() {
+    for steps in [1, 2, 3, 4, 1_000_000_000, 1_000_000_001] {
+        let mut b = Builder::default();
+        let n = b.literal(steps);
+        let t = b.tensor(F32, None, &[]);
+        let seq = b.tensor(F32, None, &[n]);
+        let x = b.input(t, 0);
+        let bad = b.op("bitcast", t, 0, &[x]);
+        let xs = b.input(seq, 1);
+        let p = b.param(t, 0);
+        let q = b.param(t, 1);
+        let body = b.region(&[t, t, t], &[q, p]);
+        let pair = b.tuple(&[t, t]);
+        let scan = b.scan(pair, body, n, 0, false, 2, &[bad, x, xs]);
+        let y = b.op("proj", t, 0, &[scan]);
+        let m = b.region(&[], &[y]);
+        let loss = b.param(t, 0);
+        b.role(loss, RoleKind::Objective, "");
+        let o = b.region(&[t], &[loss]);
+        b.learning(m, Some(o));
+        b.signal(SignalKind::Gradient, x, 0, t);
+        assert_eq!(
+            check(&b.finish().unwrap()).is_ok(),
+            steps % 2 == 1,
+            "{steps}"
+        );
+    }
+}
+
+#[test]
+fn tap_can_share_closed_operands_with_a_child() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let x = b.input(t, 0);
+    let c = b.constant(t, "3f800000");
+    let p = b.param(t, 0);
+    let sum = b.op("add", t, 0, &[p, c]);
+    let body = b.region(&[t], &[sum]);
+    let call = b.call(t, body, 0, &[x]);
+    let model = b.region(&[], &[call]);
+    let primal = check(&b.clone().finish().unwrap()).unwrap();
+    let extra = b.op("add", t, 0, &[x, c]);
+    b.learning(model, None);
+    b.signal(SignalKind::Tap, extra, 0, t);
+    let tapped = check(&b.clone().finish().unwrap()).unwrap();
+    assert_eq!(tapped.test_root, primal.test_root);
+    assert_ne!(tapped.test_form, primal.test_form);
+    b.signal(SignalKind::Tap, sum, 0, t);
+    assert!(
+        check(&b.finish().unwrap())
+            .unwrap_err()
+            .detail
+            .contains("call path")
+    );
+}

@@ -46,69 +46,21 @@ def _u32(text):
     return number
 
 
-def _proposal(text):
-    if type(text) is not str or not re.fullmatch("[0-9a-fA-F]+", text):
-        raise ValueError("invalid proposal frame")
-    frame = bytes.fromhex(text)
-    # mf-wire v1 output envelope: length, version, LE128 request ID,
-    # length-delimited proposal (tag 28). Rust validates the design.
-    if (len(frame) <= 27 or int.from_bytes(frame[:4], "little") != len(frame) - 4
-            or frame[4:8] != b"\x08\x01\x12\x10" or frame[24:26] != b"\xe2\x01"):
-        raise ValueError("invalid proposal envelope")
-    size = 0
-    for index, byte in enumerate(frame[26:30]):
-        size |= (byte & 127) << (7 * index)
-        if byte < 128:
-            if byte and size == len(frame) - 27 - index:
-                return frame
-            break
-    raise ValueError("invalid proposal length")
-
-
-def _digest(text):
-    return type(text) is str and re.fullmatch("[0-9a-fA-F]{64}", text)
-
-
-def _result(calls, args, value):
+def _result(calls, args, value, data, helper):
     name = args[0]
-    if name == "describe":
-        if (type(value) is dict and value and all(k.isidentifier() and v in ("u32", "unit")
-                                                 for k, v in value.items())):
-            return value
-    elif name == "submit":
-        return _proposal(value)
-    elif name == "answer":
-        if type(value) is dict and set(value) == {"form", "root", "note"} and _digest(value["form"]):
-            root, note = value["root"], value["note"]
-            if (_digest(root) and note is None) or (root is None and type(note) is str and note):
-                return value
-    elif name == "source" and type(value) is str:
-        return value
-    elif name == "diff" and type(value) is dict and set(value) == {"semantic", "editorial", "floors"}:
-        if type(value["semantic"]) is bool and type(value["editorial"]) is bool and type(value["floors"]) is list:
-            for change in value["floors"]:
-                if type(change) is not list or len(change) != 3:
-                    raise ValueError("invalid floor change")
-                _u32(change[0])
-                for floor in change[1:]:
-                    if floor is not None:
-                        _u32(floor)
-            return value
-    elif name == "library" and type(value) is list:
-        for item in value:
-            if (type(item) is not dict or not _digest(item.get("reference"))
-                    or not all(type(item.get(k)) is str for k in ("name", "contract", "paper", "licence"))
-                    or type(item.get("equivalents")) is not list):
-                raise ValueError("invalid library entry")
-            _u32(item.get("version"))
-        return value
-    elif name in ("reopen", "withdraw") or calls.get(name) == "unit":
-        if value is None:
-            return None
-    elif calls.get(name) == "u32":
+    kind = "describe" if name == "describe" else calls.get(name)
+    if kind == "unit" and value is None:
+        return None
+    if kind == "u32":
         result = _u32(value)
         if name != "count" or args[1:] == [value]:
             return result
+    if kind is not None and kind not in ("unit", "u32"):
+        # Give Rust the actual received line. Do not re-encode JSON or
+        # interpret any wire records here.
+        checked = subprocess.run([helper, "--check-reply", kind], input=data, capture_output=True)
+        if checked.returncode == 0 and checked.stdout == b"ok\n":
+            return bytes.fromhex(value) if kind == "submit" else value
     raise ValueError("unexpected helper result for " + name)
 
 
@@ -118,8 +70,9 @@ class Builder:
     def __init__(self, helper=None):
         self._closed = False
         try:
+            self._helper = helper or os.environ["MF_SDK_HELPER"]
             self._process = subprocess.Popen(
-                [helper or os.environ["MF_SDK_HELPER"]],
+                [self._helper],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             )
         except (OSError, KeyError) as exc:
@@ -165,7 +118,7 @@ class Builder:
             if type(reply) is not dict or len(reply) != 1:
                 raise ValueError("invalid response")
             if "ok" in reply:
-                return _result(self._calls, args, reply["ok"])
+                return _result(self._calls, args, reply["ok"], data, self._helper)
             if type(reply.get("error")) is not str:
                 raise ValueError("invalid response")
         except (OSError, ValueError, TypeError, RecursionError) as exc:

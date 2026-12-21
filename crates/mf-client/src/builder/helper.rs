@@ -1,19 +1,127 @@
 #![forbid(unsafe_code)]
 //! Bounded line adapter for a single draft. Never launches a service.
 use mf_client::builder::{Builder, call_results, hex, unhex};
+use mf_client::builder::{ElementType, Field};
 use mf_client::builder::{Lang, SourceArtifact, regenerate};
-use mf_wire::MAX_BYTES;
+use mf_types::RequestId;
+use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message, record::ProposalAnswer};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
+fn schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut schema = call_results();
+        for name in ["source", "submit", "answer", "diff", "library"] {
+            schema[name] = Value::from(name);
+        }
+        for name in ["reopen", "withdraw"] {
+            schema[name] = Value::from("unit");
+        }
+        schema
+    })
+}
+
+fn library_reply() -> Value {
+    Value::Array(mf_client::builder::library().map(|e|
+            json!({"name":e.name,"version":e.version.to_string(),"reference":hex(&e.reference),
+              "contract":e.contract,"paper":e.paper,"licence":e.licence,"equivalents":e.equivalents})
+        ).collect())
+}
+
+// Validate the received JSON through the same record types and codec as
+// the producer. This also covers the bytes after they cross the pipe.
+fn check(kind: &str, v: &Value) -> Option<()> {
+    let codec = || Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS]).ok();
+    match kind {
+        "submit" => {
+            let bytes = unhex(v.as_str()?)?;
+            let mut input = &bytes[..];
+            let frame = codec()?.receive(&mut input).ok()??;
+            (input.is_empty() && matches!(frame.body, Message::Proposal(_))).then_some(())
+        }
+        "answer" => {
+            if v.as_object()?.len() != 3 {
+                return None;
+            }
+            let answer = ProposalAnswer {
+                test_form: Some(<[u8; 32]>::read(v.get("form")?)?.into()),
+                test_root: Option::<[u8; 32]>::read(v.get("root")?)?.map(Into::into),
+                note: match v.get("note")? {
+                    Value::Null => None,
+                    text => Some(String::read(text)?),
+                },
+            };
+            if answer.note.as_deref() == Some("") {
+                return None;
+            }
+            codec()?
+                .encode(Frame {
+                    request: RequestId::from_raw(1),
+                    body: Message::ProposalAnswer(answer),
+                })
+                .ok()?;
+            Some(())
+        }
+        "diff" => {
+            if v.as_object()?.len() != 3 {
+                return None;
+            }
+            v.get("semantic")?.as_bool()?;
+            v.get("editorial")?.as_bool()?;
+            for change in v.get("floors")?.as_array()? {
+                let [ty, a, b] = change.as_array()?.as_slice() else {
+                    return None;
+                };
+                u32::read(ty)?;
+                for floor in [a, b] {
+                    if let Some(tag) = Option::<u32>::read(floor)? {
+                        let element = ElementType::try_from(i32::try_from(tag).ok()?).ok()?;
+                        if element == ElementType::Unspecified {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(())
+        }
+        "library" => (v == &library_reply()).then_some(()),
+        "source" => v.as_str().map(|_| ()),
+        "unit" => v.as_null(),
+        "u32" => u32::read(v).map(|_| ()),
+        "describe" => (v == schema()).then_some(()),
+        _ => None,
+    }
+}
+
 fn request(b: &mut Builder, line: &str, used: &mut usize) -> Result<Value, String> {
     let fields: Vec<Value> = serde_json::from_str(line).map_err(|_| "expected one JSON array")?;
+    let name = fields
+        .first()
+        .and_then(Value::as_str)
+        .ok_or("missing call")?;
+    let value = execute(b, line, used, &fields)?;
+    let kind = if name == "describe" {
+        "describe"
+    } else {
+        schema()[name].as_str().ok_or("unknown call")?
+    };
+    check(kind, &value).ok_or("invalid helper result")?;
+    Ok(value)
+}
+
+fn execute(
+    b: &mut Builder,
+    line: &str,
+    used: &mut usize,
+    fields: &[Value],
+) -> Result<Value, String> {
     let language = |s: &str| match s {
         "rust" => Ok(Lang::Rust),
         "python" => Ok(Lang::Python),
         _ => Err("Unsupported"),
     };
-    match fields.as_slice() {
+    match fields {
         [Value::String(s), Value::String(lang)] if s == "source" => {
             Ok(Value::String(regenerate(b, language(lang)?)?.text))
         }
@@ -36,11 +144,8 @@ fn request(b: &mut Builder, line: &str, used: &mut usize) -> Result<Value, Strin
                 Ok(Value::Null)
             }
         }
-        [Value::String(s)] if s=="library"=>Ok(Value::Array(mf_client::builder::library().map(|e|
-            json!({"name":e.name,"version":e.version.to_string(),"reference":hex(&e.reference),
-              "contract":e.contract,"paper":e.paper,"licence":e.licence,"equivalents":e.equivalents})
-        ).collect())),
-        [Value::String(s)] if s == "describe" => Ok(call_results()),
+        [Value::String(s)] if s == "library" => Ok(library_reply()),
+        [Value::String(s)] if s == "describe" => Ok(schema().clone()),
         [Value::String(s)] if s == "withdraw" => {
             b.withdraw();
             Ok(Value::Null)
@@ -70,6 +175,23 @@ fn request(b: &mut Builder, line: &str, used: &mut usize) -> Result<Value, Strin
 fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--check-reply") {
+        let kind = args.next().unwrap_or_default();
+        let mut data = Vec::new();
+        input
+            .by_ref()
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() <= MAX_BYTES
+            && let Ok(reply) = serde_json::from_slice::<Value>(&data)
+            && let Some(value) = reply.get("ok")
+            && check(&kind, value).is_some()
+        {
+            writeln!(output, "ok")?;
+        }
+        return Ok(());
+    }
     let mut b = Builder::default();
     let mut used = 0;
     loop {

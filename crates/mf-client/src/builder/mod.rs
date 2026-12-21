@@ -10,14 +10,14 @@ mod library;
 pub use library::{Mechanism, library};
 mod reachable;
 mod source;
-use args::Field;
-pub use args::{Block, Dim, Param, Port, State, Ty, hex, unhex};
+pub use args::{Block, Dim, Field, Param, Port, State, Ty, hex, unhex};
 pub use source::*;
 
 #[derive(Default, Clone, Debug)]
 pub struct Builder {
     proposal: Proposal,
     calls: Vec<Value>,
+    declarations: delta::Declarations,
     error: Option<&'static str>,
     withdrawn: bool,
     pending: Pending,
@@ -73,6 +73,7 @@ macro_rules! calls {
 
 impl Builder {
     fn node(&mut self, name: &str, ty: Ty, word: u32, inputs: &[Port]) -> Port {
+        self.declarations.record(name);
         Port(push(
             &mut self.proposal.nodes,
             Node {

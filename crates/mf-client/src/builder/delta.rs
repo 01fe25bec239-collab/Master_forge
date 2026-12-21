@@ -1,7 +1,7 @@
 //! Compare reachable designs. A type is a value, but two evaluations with
 //! identical operands are still distinct sites.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 fn intern<T: Eq + std::hash::Hash>(table: &mut HashMap<T, u32>, value: T, id: u32) -> u32 {
     *table.entry(value).or_insert(id)
@@ -52,69 +52,108 @@ fn resolve(p: &mut Proposal) -> Option<()> {
     Some(())
 }
 
-#[derive(Default)]
-struct Sites {
-    nodes: HashMap<Node, u32>,
-    children: HashMap<Vec<u32>, u32>,
-}
-
 struct View {
     graph: Proposal,
-    // Matched producer and occurrence -> original draft handle.
-    ports: BTreeMap<(u32, usize), u32>,
+    labels: BTreeSet<u32>,
 }
 
-impl Sites {
-    fn view(&mut self, b: &Builder) -> Option<View> {
-        let mut graph = b.proposal.clone();
-        resolve(&mut graph)?;
-        let live = reachable::compact(&mut graph, reachable::Order::Comparison).ok()?;
-        let mut keys = vec![None; live.nodes.len()];
-        let mut visits = vec![(0, 0); graph.nodes.len()];
-        // Builder operands and child yields precede their users. Compare
-        // producer identity independently of floor edits and output order.
-        for (old, at) in live.nodes.into_iter().enumerate() {
-            let Some(at) = at else { continue };
-            let mut key = b.proposal.nodes[old].clone();
-            // Shape handles, including scan length, are local to the draft.
-            // The resolved graph above still compares their actual values.
-            key.r#type = None;
-            if let Some(flow) = &mut key.flow {
-                flow.steps = None;
-            }
-            for j in &mut key.operands {
-                *j = keys[*j as usize]?;
-            }
-            for r in &mut key.regions {
-                let child = &b.proposal.regions[*r as usize];
-                let results = child
-                    .results
-                    .iter()
-                    .map(|&j| keys[j as usize])
-                    .collect::<Option<Vec<_>>>()?;
-                let id = self.children.len() as u32;
-                *r = intern(&mut self.children, results, id);
-            }
-            let id = self.nodes.len() as u32;
-            let key = intern(&mut self.nodes, key, id);
-            keys[old] = Some(key);
-            visits[at as usize] = (key, old as u32);
-        }
-        let mut counts = HashMap::new();
-        let mut ports = BTreeMap::new();
-        for (key, old) in visits {
-            let count = counts.entry(key).or_insert(0);
-            ports.insert((key, *count), old);
-            *count += 1;
-        }
-        Some(View { graph, ports })
+fn view(b: &Builder) -> Option<View> {
+    let mut graph = b.proposal.clone();
+    let live = reachable::compact(&mut graph, reachable::Order::Wire).ok()?;
+    resolve(&mut graph)?;
+    reachable::compact(&mut graph, reachable::Order::Comparison).ok()?;
+    let labels = b
+        .annotations
+        .keys()
+        .copied()
+        .filter(|&id| live.nodes[id as usize].is_some())
+        .collect();
+    Some(View { graph, labels })
+}
+
+// Assign source row IDs when the draft is written, before any pruning,
+// rewiring or table numbering for transmission. Replay assigns the same IDs.
+#[derive(Default, Clone, Debug)]
+pub(super) struct Declarations {
+    next: BTreeMap<String, usize>,
+    ids: Vec<usize>,
+}
+impl Declarations {
+    pub(super) fn record(&mut self, operation: &str) {
+        let next = self.next.entry(operation.into()).or_default();
+        self.ids.push(*next);
+        *next += 1;
     }
+}
+
+// The path is supplied by the paired enclosing calls. A declaration ID
+// distinguishes repeated rows within one binding in the current scope.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Binding<'a> {
+    operation: &'a str,
+    slot: Option<u64>,
+    instance: Option<u32>,
+}
+
+fn local(b: &Builder, region: u32) -> BTreeMap<Binding<'_>, BTreeMap<usize, u32>> {
+    let p = &b.proposal;
+    let mut stack = p.regions[region as usize].results.clone();
+    if region == p.root()
+        && let Some(l) = &p.learning
+    {
+        stack.extend(l.signals.iter().map(Signal::node));
+    }
+    let mut seen = BTreeSet::new();
+    let mut rows = BTreeMap::<_, BTreeMap<_, _>>::new();
+    while let Some(i) = stack.pop() {
+        if !seen.insert(i) {
+            continue;
+        }
+        let n = &p.nodes[i as usize];
+        stack.extend(&n.operands);
+        let operation = n.operation();
+        let slot = match operation {
+            "input" | "param" | "weight" | "call" => n.setting,
+            _ => None,
+        };
+        let instance = n.role.as_ref().and_then(|r| r.instance);
+        let binding = Binding {
+            operation,
+            slot,
+            instance,
+        };
+        rows.entry(binding)
+            .or_default()
+            .insert(b.declarations.ids[i as usize], i);
+    }
+    rows
+}
+
+fn corresponding(a: &Builder, b: &Builder, i: u32, j: u32) -> Vec<(u32, u32)> {
+    let mut pairs = Vec::new();
+    let right = local(b, j);
+    for (binding, old) in local(a, i) {
+        let Some(new) = right.get(&binding) else {
+            continue;
+        };
+        if old.len() == new.len() {
+            // Compare ordered live occurrences of this binding. Scratch
+            // declarations can shift their source IDs across drafts.
+            pairs.extend(old.into_values().zip(new.values().copied()));
+        } else {
+            // Insertion or deletion: retain each surviving source row.
+            pairs.extend(
+                old.into_iter()
+                    .filter_map(|(id, x)| new.get(&id).map(|&y| (x, y))),
+            );
+        }
+    }
+    pairs
 }
 
 impl Builder {
     pub fn diff(&self, other: &Self) -> Delta {
-        let mut sites = Sites::default();
-        let (Some(a), Some(b)) = (sites.view(self), sites.view(other)) else {
+        let (Some(mut a), Some(mut b)) = (view(self), view(other)) else {
             return Delta {
                 semantic: self.proposal != other.proposal,
                 editorial: self.annotations != other.annotations,
@@ -126,37 +165,9 @@ impl Builder {
         let mut pairs = Vec::new();
         let left = &self.proposal;
         let right = &other.proposal;
-        let mut regions = BTreeSet::from([(left.root(), right.root())]);
-        for (key, &i) in &a.ports {
-            let Some(&j) = b.ports.get(key) else {
-                editorial |= self.annotations.contains_key(&i);
-                continue;
-            };
-            matches.insert(i, j);
-            editorial |= self.annotations.get(&i) != other.annotations.get(&j);
-            let (x, y) = (&left.nodes[i as usize], &right.nodes[j as usize]);
-            pairs.push((x.r#type(), y.r#type()));
-            regions.extend(x.regions.iter().copied().zip(y.regions.iter().copied()));
-        }
-        editorial |= b
-            .ports
-            .iter()
-            .any(|(key, j)| !a.ports.contains_key(key) && other.annotations.contains_key(j));
+        let mut regions = vec![(left.root(), right.root())];
         if let (Some(x), Some(y)) = (&left.learning, &right.learning) {
             regions.extend(x.objective.zip(y.objective));
-            // Signals correspond by source occurrence, kind and result port.
-            let signals = y
-                .signals
-                .iter()
-                .map(|s| ((s.node(), s.kind(), s.port()), s.r#type()))
-                .collect::<HashMap<_, _>>();
-            for s in &x.signals {
-                if let Some(&j) = matches.get(&s.node())
-                    && let Some(&t) = signals.get(&(j, s.kind(), s.port()))
-                {
-                    pairs.push((s.r#type(), t));
-                }
-            }
             // Rule formals are ordered by the slots being updated. Match
             // successive writes to those slots in the declared sequence.
             let writers = |l: &Learning| {
@@ -190,7 +201,24 @@ impl Builder {
                 }
             }
         }
-        for (i, j) in regions {
+        // Descend only through corresponding call sites. Two paths with
+        // the same pair of bodies have identical local correspondences.
+        let mut compared = BTreeSet::new();
+        while let Some((i, j)) = regions.pop() {
+            if !compared.insert((i, j)) {
+                continue;
+            }
+            for (x, y) in corresponding(self, other, i, j) {
+                if i == left.root() && j == right.root() {
+                    matches.insert(x, y);
+                }
+                a.labels.remove(&x);
+                b.labels.remove(&y);
+                editorial |= self.annotations.get(&x) != other.annotations.get(&y);
+                let (old, new) = (&left.nodes[x as usize], &right.nodes[y as usize]);
+                pairs.push((old.r#type(), new.r#type()));
+                regions.extend(old.regions.iter().copied().zip(new.regions.iter().copied()));
+            }
             pairs.extend(
                 left.regions[i as usize]
                     .parameters
@@ -198,6 +226,25 @@ impl Builder {
                     .copied()
                     .zip(right.regions[j as usize].parameters.iter().copied()),
             );
+        }
+        editorial |= !a.labels.is_empty() || !b.labels.is_empty();
+        if let (Some(x), Some(y)) = (&left.learning, &right.learning) {
+            let mut signals = HashMap::<_, VecDeque<_>>::new();
+            for s in &y.signals {
+                signals
+                    .entry((s.node(), s.kind(), s.port()))
+                    .or_default()
+                    .push_back(s.r#type());
+            }
+            for s in &x.signals {
+                if let Some(&j) = matches.get(&s.node())
+                    && let Some(t) = signals
+                        .get_mut(&(j, s.kind(), s.port()))
+                        .and_then(VecDeque::pop_front)
+                {
+                    pairs.push((s.r#type(), t));
+                }
+            }
         }
         let mut seen = BTreeSet::new();
         let mut floors = BTreeSet::new();
