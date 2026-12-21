@@ -76,6 +76,26 @@ pub mod inspection {
     pub fn validate(reader: &Reader) -> Result<(), Error> {
         reader.graph().check_graph()
     }
+    /// Tensor dimensions of an operation occurrence. None denotes T.
+    pub fn dimensions(reader: &Reader, index: usize) -> Result<Vec<Option<usize>>, Error> {
+        let view = reader
+            .views()
+            .nth(index)
+            .ok_or(Error::Invalid("unknown occurrence"))?;
+        let Kind::Op(op) = view.kind else {
+            return Err(Error::Invalid("expected an operation"));
+        };
+        let crate::Type::Tensor(_, dims) = &op.ty else {
+            return Err(Error::Unsupported("expected a tensor"));
+        };
+        dims.iter()
+            .map(|dim| match dim {
+                crate::Dim::Lit(n) => Ok(Some(*n as usize)),
+                crate::Dim::Var(name) if name == "T" => Ok(None),
+                _ => Err(Error::Unsupported("expected a literal dimension or T")),
+            })
+            .collect()
+    }
     pub fn digest(reader: &Reader) -> Result<SemDigest, Error> {
         let b = reader.graph();
         b.ordered(b.rows().len() - 1)
