@@ -32,7 +32,7 @@ pub struct Case {
 
 pub struct Plan {
     policy: Policy,
-    names: BTreeSet<String>,
+    names: Vec<String>,
     cases: BTreeMap<Key, Case>,
     version: u32,
     seed: u64,
@@ -183,6 +183,7 @@ fn index(
     side: Finished,
     plan: &Plan,
     role: Side,
+    declared: &BTreeSet<&str>,
 ) -> Result<BTreeMap<Key, Vec<Observation>>, Fault> {
     if side.end != End::Complete {
         return Err(Fault::Terminal(role, side.end));
@@ -203,7 +204,7 @@ fn index(
         }
         let mut by_name = BTreeMap::new();
         for value in c.values {
-            if !plan.names.contains(&value.output) {
+            if !declared.contains(value.output.as_str()) {
                 return Err(Fault::ForeignMember);
             }
             if &value.run != run {
@@ -243,8 +244,10 @@ pub fn probe(
             return Err(Fault::RepeatedMember);
         }
     }
-    let candidates = index(candidate, plan, Side::Candidate)?;
-    let references = index(reference, plan, Side::Reference)?;
+    // Membership is unordered. The checker receives both sides in policy order.
+    let declared = plan.names.iter().map(String::as_str).collect();
+    let candidates = index(candidate, plan, Side::Candidate, &declared)?;
+    let references = index(reference, plan, Side::Reference, &declared)?;
     let mut report = Report {
         seed: plan.seed,
         version: plan.version,

@@ -18,6 +18,9 @@ fn output(name: &str) -> Continuous {
     }
 }
 fn fixture() -> (Plan, Finished, Finished, Published) {
+    with_outputs(vec![output("out.0"), output("state.h")])
+}
+fn with_outputs(outputs: Vec<Continuous>) -> (Plan, Finished, Finished, Published) {
     let run = Run {
         subject: "fast".into(),
         reference: "slow".into(),
@@ -39,15 +42,18 @@ fn fixture() -> (Plan, Finished, Finished, Published) {
         evidence: vec![],
     };
     let key = Key { case: 0, repeat: 0 };
-    let outputs = vec![output("out.0"), output("state.h")];
-    let obs = |name: &str, value: f64| {
-        Observation::native(
-            run.clone(),
-            name,
-            Tensor::new("float64", vec![1], value.to_le_bytes().to_vec()),
-        )
-    };
-    let values = vec![obs("out.0", 1.), obs("state.h", 2.)];
+    let values: Vec<_> = outputs
+        .iter()
+        .enumerate()
+        .map(|(i, out)| {
+            let value = (i + 1) as f64;
+            Observation::native(
+                run.clone(),
+                &out.name,
+                Tensor::new("float64", vec![1], value.to_le_bytes().to_vec()),
+            )
+        })
+        .collect();
     let plan = Plan::new(
         "absolute",
         1,
@@ -82,6 +88,23 @@ fn full_group_from_named_inputs() {
     assert!(report.first_difference.is_none());
     let g = report.cases.values().next().unwrap();
     assert_eq!(mf_check::consume(g, g.required()).status(), "Pass");
+}
+
+#[test]
+fn reversed_captures_follow_declared_order() {
+    for outputs in [
+        (0..=10).map(|i| output(&format!("out.{i}"))).collect(),
+        vec![output("state.h"), output("out.0")],
+    ] {
+        let (plan, mut candidate, mut reference, commit) = with_outputs(outputs);
+        let key = commit.key;
+        candidate.captures[0].values.reverse();
+        reference.captures[0].values.reverse();
+        let report = probe(candidate, reference, &plan, &[commit]).unwrap();
+        let group = &report.cases[&key];
+        assert_eq!(mf_check::consume(group, group.required()).status(), "Pass");
+        assert!(report.first_difference.is_none());
+    }
 }
 #[test]
 fn refuse_forged_group() {
