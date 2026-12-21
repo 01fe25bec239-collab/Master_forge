@@ -454,26 +454,44 @@ fn nested(depth: usize) -> Node {
 #[test]
 fn nesting_limit_and_cleanup() {
     const CHILD: &str = "MF_TREE_DROP_TEST";
-    if std::env::var_os(CHILD).is_some() {
+    if let Ok(operation) = std::env::var(CHILD) {
         let n = nested(32766);
         assert_eq!(
             obligations(&n, &Contracts::default(), Preset::Balanced).unwrap_err(),
             "Reduce design nesting"
         );
+        match operation.as_str() {
+            "clone" => {
+                let copy = n.clone();
+                let mut current = &copy;
+                for i in (0..32766).rev() {
+                    assert_eq!(current.id(), format!("r{i}"));
+                    current = &current.children()[0];
+                }
+                assert_eq!(current.id(), "leaf");
+            }
+            "debug" => assert!(format!("{n:?}").contains(n.id())),
+            _ => unreachable!(),
+        }
         drop(n);
         return;
     }
     assert!(generate(&nested(128)).is_ok());
     assert!(generate(&nested(129)).is_err());
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .env(CHILD, "1")
-        .args([
-            "--exact",
-            "mf_verify::obligations::tests::nesting_limit_and_cleanup",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let tree = width5(4).with_rewrites(vec![Rewrite::Insert]).unwrap();
+    assert_eq!(tree.subject(), tree.clone().subject());
+    assert_eq!(tree.clone().rewrites(), [Rewrite::Insert]);
+    let statuses = ["clone", "debug"].map(|op| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, op)
+            .args([
+                "--exact",
+                "mf_verify::obligations::tests::nesting_limit_and_cleanup",
+            ])
+            .status()
+            .unwrap()
+    });
+    assert!(statuses.iter().all(|s| s.success()), "{statuses:?}");
 }
 
 fn with_contract(n: &Node, c: Contract) -> ObligationGraph {

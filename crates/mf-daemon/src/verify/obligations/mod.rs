@@ -41,7 +41,6 @@ pub enum Rewrite {
 /// use mf_daemon::mf_verify::obligations::{Node,Kind};
 /// fn replace(n:&mut Node){ n.kind=Kind::Token; n.children.clear(); }
 /// ```
-#[derive(Clone, Debug)]
 pub struct Node {
     id: String,
     kind: Kind,
@@ -52,6 +51,41 @@ pub struct Node {
     air: Option<SemDigest>,
     synthetic: bool,
     derivative: Option<mf_types::MeaningDigest>,
+}
+// These operations are available even before the nesting check runs.
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        fn shallow(n: &Node) -> Node {
+            Node {
+                id: n.id.clone(),
+                children: Vec::new(),
+                rewrites: n.rewrites.clone(),
+                ..*n
+            }
+        }
+        let mut copy = shallow(self);
+        let mut pending = vec![(self, &mut copy)];
+        while let Some((source, target)) = pending.pop() {
+            target.children = source.children.iter().map(shallow).collect();
+            pending.extend(source.children.iter().zip(&mut target.children));
+        }
+        copy
+    }
+}
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("input", &self.input)
+            .field("output", &self.output)
+            .field("child_count", &self.children.len())
+            .field("rewrites", &self.rewrites)
+            .field("air", &self.air)
+            .field("synthetic", &self.synthetic)
+            .field("derivative", &self.derivative)
+            .finish_non_exhaustive()
+    }
 }
 impl Drop for Node {
     fn drop(&mut self) {
