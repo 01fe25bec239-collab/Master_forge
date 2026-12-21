@@ -108,14 +108,18 @@ impl Arena {
         &mut self,
         segment: &Sealed,
         store: &impl SegmentStore,
-        lock: &[Definition],
+        lock: &[registry::Entry],
         limits: Limits,
     ) -> Result<RootId, StorageError> {
         if segment.len > limits.bytes {
             return Err(Error::Limit.into());
         }
         let _read = self.reserve(segment.len)?;
-        let _work = self.reserve(memory::decode_work(segment.len, lock, limits))?;
+        let _work = self.reserve(memory::decode_work(
+            segment.len,
+            lock.iter().map(|e| &e.definition),
+            limits,
+        ))?;
         let bytes = store.read(&segment.handle)?;
         if bytes.len() != segment.len {
             return Err(StorageError::Integrity);
@@ -163,7 +167,12 @@ mod tests {
             nodes: 1,
         };
         assert_eq!(
-            a.restore(&bad, &Pinned(bytes), &[op.def], limits),
+            a.restore(
+                &bad,
+                &Pinned(bytes),
+                &[registry::Entry::record(op.def).unwrap()],
+                limits
+            ),
             Err(StorageError::Integrity)
         );
         assert_eq!(a.node_count(), 0);

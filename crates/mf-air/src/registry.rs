@@ -53,24 +53,39 @@ pub fn lock() -> Vec<Entry> {
     TABLE.values().cloned().collect()
 }
 
-/// A recorded row of the producing lock. The segment bytes name only the
-/// meaning, so any wider record is compared with this build before reuse.
-pub trait Locked {
-    fn checked(&self) -> Result<Definition, Error>;
-}
-impl Locked for Definition {
-    fn checked(&self) -> Result<Definition, Error> {
-        Ok(self.clone())
-    }
-}
-impl Locked for Entry {
-    fn checked(&self) -> Result<Definition, Error> {
-        if self.definition.external_outputs.is_none() {
-            register(self)?;
-        } else if self.flow != self.definition.external_flow() {
+impl Entry {
+    /// The row this build records for a definition. A declaration outside the
+    /// table has no more than its definition and the flow derived from it.
+    pub fn record(definition: Definition) -> Result<Self, Error> {
+        if let Some(original) = entry(&definition.name, definition.version.into()) {
+            original.definition.check_registration(&definition)?;
+            return Ok(original.clone());
+        }
+        if definition.external_outputs.is_none() {
             return Err(Error::Binding);
         }
-        Ok(self.definition.clone())
+        Ok(Self {
+            flow: definition.external_flow(),
+            definition,
+            ports: "",
+            setting: "",
+            meaning: "",
+            derivative: "",
+            reference: false,
+            errors: "[]",
+            cost: "",
+            state: "",
+            check: "external",
+        })
+    }
+
+    /// The segment bytes name only the meaning of an operation. Compare the
+    /// whole row of the producing lock with this build before reuse.
+    pub(crate) fn check_reuse(&self) -> Result<(), Error> {
+        if Self::record(self.definition.clone())? != *self {
+            return Err(Error::Binding);
+        }
+        Ok(())
     }
 }
 
@@ -168,30 +183,8 @@ impl crate::AirBuilder {
         let mut used = BTreeMap::new();
         for row in graph.rows {
             if let crate::Kind::Op(op) = row.kind {
-                let flow = op.info_flow();
-                let d = op.def;
-                let key = (d.name.clone(), d.version);
-                let row = match entry(&d.name, d.version.into()) {
-                    Some(original) => {
-                        original.definition.check_registration(&d)?;
-                        original.clone()
-                    }
-                    // An external declaration has no row in the table. Its
-                    // definition and derived flow are all that is known.
-                    None => Entry {
-                        definition: d,
-                        ports: "",
-                        setting: "",
-                        meaning: "",
-                        derivative: "",
-                        reference: false,
-                        errors: "[]",
-                        cost: "",
-                        state: "",
-                        flow,
-                        check: "external",
-                    },
-                };
+                let key = (op.def.name.clone(), op.def.version);
+                let row = Entry::record(op.def)?;
                 if used.insert(key, row.clone()).is_some_and(|old| old != row) {
                     return Err(Error::Binding);
                 }

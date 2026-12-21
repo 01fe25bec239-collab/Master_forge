@@ -59,23 +59,34 @@ mod validate;
 
 /// Inspection surface for consumers that never execute or lower an operation.
 pub mod inspection {
-    pub use crate::registry::{Entry, Locked, lock};
+    pub use crate::registry::{Entry, lock};
     use crate::{Arena, SemDigest};
     pub use crate::{Definition, Error, Kind, Limits, Reader, View, inspect};
     use mf_types::ObjectId;
 
+    /// Open a design with the lock of its producer, as for reuse.
     pub fn decode(
         bytes: &[u8],
         id: ObjectId,
-        lock: &[impl Locked],
+        lock: &[Entry],
         limits: Limits,
     ) -> Result<Reader, Error> {
-        let lock = lock
-            .iter()
-            .map(Locked::checked)
-            .collect::<Result<Vec<_>, _>>()?;
         let mut arena = Arena::default();
-        let root = arena.load(bytes, id, &lock, limits)?;
+        let root = arena.load(bytes, id, lock, limits)?;
+        arena.read(root)
+    }
+    /// Look at an old segment of which only the definitions are known. The
+    /// result is bounded by the limits and never enters an arena of the caller.
+    pub fn history(
+        bytes: &[u8],
+        id: ObjectId,
+        definitions: &[Definition],
+        limits: Limits,
+    ) -> Result<Reader, Error> {
+        let rows = definitions.iter().map(|d| (d, None));
+        let graph = crate::segment::read(bytes, id, rows, limits)?;
+        let mut arena = Arena::default();
+        let root = arena.intern(&graph, graph.rows().len() - 1)?;
         arena.read(root)
     }
     pub fn validate(reader: &Reader) -> Result<(), Error> {

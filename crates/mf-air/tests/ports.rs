@@ -13,7 +13,7 @@ fn open(bytes: &[u8], def: Definition) -> Result<AirBuilder, Error> {
     decode(
         bytes,
         ObjectType::AIR_SEGMENT.id_of(bytes),
-        &[def],
+        &[registry::Entry::record(def)?],
         Limits {
             nodes: 16,
             depth: 16,

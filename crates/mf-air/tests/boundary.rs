@@ -155,7 +155,7 @@ fn segment_tag_matches_definition() {
             decode(
                 &bytes,
                 id,
-                std::slice::from_ref(&op.def),
+                &[registry::Entry::record(op.def.clone()).unwrap()],
                 Limits {
                     bytes: bytes.len(),
                     nodes: 1,

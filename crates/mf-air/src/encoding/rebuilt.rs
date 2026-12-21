@@ -218,10 +218,12 @@ fn rebuilt_malformed_categories() {
         }
     }
     let open = |v: &[u8], lock: &[Definition], cap| {
+        let rows = lock.iter().cloned().map(registry::Entry::record);
+        let lock = rows.collect::<Result<Vec<_>, _>>()?;
         decode(
             v,
             ObjectType::AIR_SEGMENT.id_of(v),
-            lock,
+            &lock,
             Limits {
                 bytes: cap,
                 nodes: 128,

@@ -210,6 +210,36 @@ fn a_flow_only_change_is_a_different_dependency() {
         .collect();
     assert_ne!(changed, recorded);
     assert_eq!(open(&changed).err(), Some(Error::Binding));
+    assert_eq!(
+        decode(&bytes, id, &changed, limits).err(),
+        Some(Error::Binding)
+    );
+    assert_eq!(
+        Arena::default().load(&bytes, id, &changed, limits),
+        Err(Error::Binding)
+    );
+    // The definitions alone still open the old bytes for inspection.
+    let definitions: Vec<_> = changed.iter().map(|e| e.definition.clone()).collect();
+    let old = inspection::history(&bytes, id, &definitions, limits).unwrap();
+    assert_eq!(inspection::digest(&old), b.ordered(root));
+
+    // A change to a row the design does not use leaves it open for reuse.
+    for edit in [
+        |e: &mut Entry| e.flow = InfoFlow::Global,
+        |e: &mut Entry| e.meaning = "another meaning",
+        |e: &mut Entry| e.definition.reference[0] ^= 1,
+        |e: &mut Entry| e.definition.name = "later".into(),
+    ] {
+        let mut whole = inspection::lock();
+        let other = whole
+            .iter_mut()
+            .find(|e| e.definition.name == "exp")
+            .unwrap();
+        edit(other);
+        let reader = open(&whole).unwrap();
+        assert_eq!(inspection::digest(&reader), b.ordered(root));
+        assert!(Arena::default().load(&bytes, id, &whole, limits).is_ok());
+    }
     assert_eq!(changed.iter().try_for_each(register), Err(Error::Binding));
 }
 
