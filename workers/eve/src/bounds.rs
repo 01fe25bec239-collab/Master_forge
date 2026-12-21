@@ -37,8 +37,14 @@ impl Evidence {
     }
 }
 
-fn arithmetic_words() -> ([u32; 6], [u64; 6]) {
+type ArithmeticWords = ([u32; 6], [u64; 6]);
+
+fn arithmetic_words() -> ArithmeticWords {
     use std::hint::black_box as opaque;
+    #[cfg(test)]
+    if let Some(words) = NEXT_WORDS.take() {
+        return words;
+    }
     let x = opaque(1. + f32::EPSILON);
     let y = opaque(1. - f32::EPSILON);
     let tie = opaque(f32::EPSILON / 2.);
@@ -338,16 +344,40 @@ pub fn linear_bound(
     Ok(radii)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_WORDS: std::cell::Cell<Option<ArithmeticWords>> = const { std::cell::Cell::new(None) };
+}
+
 #[test]
 fn bad_arithmetic_words_refuse_bounds() {
+    let evidence = Evidence {
+        rne: true,
+        gradual: true,
+        covered: true,
+        separate: true,
+        independent: true,
+        zero_sign_observable: false,
+        work: 2,
+        cells: 1,
+    };
+    let model = Linear {
+        lambda: 1.,
+        input: F32,
+        state: F32,
+    };
+    let bound = || linear_bound(model, &[1.], &[1.], &evidence);
+    assert!(bound().is_ok());
     let (single, double) = arithmetic_words();
-    assert!(check_arithmetic(single, double).is_ok());
     for i in 0..6 {
         let mut wrong = single;
         wrong[i] ^= 1;
-        assert_eq!(check_arithmetic(wrong, double), Err(Inapplicable));
+        NEXT_WORDS.set(Some((wrong, double)));
+        assert_eq!(bound(), Err(Inapplicable));
         let mut wrong = double;
         wrong[i] ^= 1;
-        assert_eq!(check_arithmetic(single, wrong), Err(Inapplicable));
+        NEXT_WORDS.set(Some((single, wrong)));
+        assert_eq!(bound(), Err(Inapplicable));
     }
+    assert!(bound().is_ok());
 }
