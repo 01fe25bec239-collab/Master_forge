@@ -529,6 +529,12 @@ fn independent_state_selectors() {
             ["s/shape", "s/termination_step"]
         );
         assert_eq!(g.checks["s.state/reset"].deps, ["s.state/carry"]);
+        for name in ["carry", "reset"] {
+            let invalid = &g.checks[&format!("s.{bad}/{name}")];
+            assert_eq!(invalid.route, Route::Unresolved);
+            assert_eq!(invalid.diagnostic, Some("MissingPort"));
+            assert_eq!(invalid.deps, ["s/shape", "s/termination_step"]);
+        }
         assert!(
             g.checks["s.out/causality"]
                 .deps
@@ -744,5 +750,31 @@ fn executable_claims_rebind_every_input() {
             assert_eq!(next.status(id), Some(&State::Unverified));
         }
         assert_eq!(next.binding("x/shape"), g.binding("x/shape"));
+    }
+}
+
+#[test]
+fn only_causality_consumers_reach_the_fallback() {
+    let reverse = Node::new("r", Kind::Reverse, 4, 4, vec![]);
+    let n = Node::new("x", Kind::Region, 4, 4, vec![reverse]);
+    for selectors in [&["*"][..], &["out"], &["*", "out"]] {
+        let mut c = Contract::standard(false);
+        c.clauses.remove(&Clause::Causality("out".into()));
+        for &port in selectors {
+            c.clauses.insert(Clause::Causality(port.into()));
+        }
+        for port in ["*", "out"] {
+            c.clauses.insert(Clause::Numeric(port.into()));
+            c.clauses.insert(Clause::Cost(port.into()));
+            c.clauses.insert(Clause::Gradient(port.into()));
+        }
+        let g = with_contract(&n, c);
+        assert!(g.checks["x.out/causality"].failed_rule());
+        for name in ["causality", "whole_causality"] {
+            assert_eq!(g.checks[&format!("x.out/{name}")].selectors(), selectors);
+        }
+        for name in ["numeric", "cost", "gradient"] {
+            assert_eq!(g.checks[&format!("x.out/{name}")].selectors(), ["*", "out"]);
+        }
     }
 }

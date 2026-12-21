@@ -442,9 +442,13 @@ impl ObligationGraph {
             // claim. Keep both consumer selectors on the shared check.
             if let Some(existing) = self.checks.get_mut(&id) {
                 existing.selectors.push(selector.into());
-                let whole = format!("{}.{port}/whole_causality", n.id);
-                if let Some(whole) = self.checks.get_mut(&whole) {
-                    whole.selectors.push(selector.into());
+                if fallback {
+                    let whole = format!("{}.{port}/whole_causality", n.id);
+                    self.checks
+                        .get_mut(&whole)
+                        .expect("generated fallback")
+                        .selectors
+                        .push(selector.into());
                 }
                 continue;
             }

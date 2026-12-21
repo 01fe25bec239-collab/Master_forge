@@ -239,6 +239,14 @@ mod tests {
         assert_ne!(changed.key("n2/sign_off"), g.key("n2/sign_off"));
     }
     #[test]
+    fn air_rewrites_require_a_new_design() {
+        let n = neg(1, 0);
+        assert!(n.clone().with_rewrites(vec![Rewrite::Insert]).is_err());
+        assert!(n.with_rewrites(vec![Rewrite::Insert]).is_err());
+        let local = Node::new("x", Kind::Token, 4, 4, vec![]);
+        assert!(local.with_rewrites(vec![Rewrite::Insert]).is_ok());
+    }
+    #[test]
     fn changed_air_content_changes_keys_with_equal_local_widths() {
         let a = generate(&neg(1, 0)).unwrap();
         let b = generate(&neg(1, 1)).unwrap();
