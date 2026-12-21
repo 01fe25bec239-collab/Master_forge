@@ -408,6 +408,12 @@ fn reviewed_screen_matches_exact_record_and_case() {
     cases[0].work.t += 1;
     refused(plan(&approved, outputs, cases));
     let (mut outputs, cases) = screen_request(&approved);
+    let Check::EmpiricalScreen { calibration, .. } = &mut outputs[0].checks[0] else {
+        panic!("expected an empirical screen");
+    };
+    calibration.workload.t = 1025;
+    refused(plan(&approved, outputs, cases));
+    let (mut outputs, cases) = screen_request(&approved);
     outputs[0].candidate_dtype = "float64".into();
     refused(plan(&approved, outputs, cases));
     let mut other = approved;
