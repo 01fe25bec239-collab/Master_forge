@@ -563,6 +563,10 @@ fn latest_interruption_explains_the_gate_even_after_replay() {
     let n = Node::new("x", Kind::Token, 4, 4, vec![]);
     for (previous, current) in [
         (State::Unverified, Reason::Budget),
+        (
+            State::Inconclusive(Reason::InsufficientEvidence),
+            Reason::EngineError,
+        ),
         (State::Inconclusive(Reason::Budget), Reason::EngineError),
         (State::Inconclusive(Reason::EngineError), Reason::Budget),
     ] {
@@ -782,6 +786,131 @@ fn unverified_cannot_describe_a_completed_assessment() {
             id,
             Mode::Researcher,
             remedy(Reason::MissingNumericalReceipt),
+        );
+    }
+}
+
+#[test]
+fn interruption_receipts_report_only_the_latest_attempt() {
+    let id = "x/shape";
+    let n = Node::new("x", Kind::Token, 4, 4, vec![]);
+    for (previous, current) in [
+        (Reason::Budget, Reason::EngineError),
+        (Reason::EngineError, Reason::Budget),
+    ] {
+        for dispatched in [false, true] {
+            for confirm in [false, true] {
+                let mut g = sample(Balanced);
+                let old = Receipt::test(&g, id, State::Inconclusive(previous), Evidence::Solver);
+                let latest = Receipt::test(&g, id, State::Inconclusive(current), Evidence::Solver);
+                g.record(id, old.clone()).unwrap();
+                if confirm {
+                    interrupt(&mut g, id, current);
+                }
+                if dispatched {
+                    dispatch_one(&mut g, id, Attempt::Finished(Box::new(latest.clone())));
+                } else {
+                    g.record(id, latest.clone()).unwrap();
+                }
+                g.record(id, old.clone()).unwrap();
+                let replay = reverify(&g, &n).unwrap();
+                for graph in [&g, &replay] {
+                    let claim = &graph.checks()[id];
+                    assert_eq!(claim.receipts(), &[old.clone(), latest.clone()]);
+                    assert_eq!(claim.state(), &State::Inconclusive(current));
+                    assert_eq!(claim.interruption(), Some(current));
+                    let report = gate(
+                        Balanced,
+                        graph,
+                        Request {
+                            action: Compile,
+                            ..train()
+                        },
+                    );
+                    assert_eq!(report.decision, Decision::Deny);
+                    assert!(!report.outcomes[id].satisfied);
+                    assert_eq!(report.outcomes[id].reason, remedy(current));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn completed_assessment_replaces_interruption_reports() {
+    let id = "x.out/numeric";
+    for reason in [Reason::Budget, Reason::EngineError] {
+        let mut g = sample(Balanced);
+        put(&mut g, id, State::Inconclusive(reason), Evidence::Solver);
+        put(&mut g, id, State::Proven, kernel(true, false));
+        assert_eq!(g.checks()[id].receipts().len(), 2);
+        assert_eq!(g.checks()[id].interruption(), None);
+        assert_eq!(
+            g.status(id),
+            Some(&State::Inconclusive(Reason::MissingNumericalReceipt))
+        );
+        check_retry_reason(
+            &g,
+            id,
+            Mode::Researcher,
+            remedy(Reason::MissingNumericalReceipt),
+        );
+    }
+}
+
+#[test]
+fn dispatched_interruption_reports_follow_scheduling_rules() {
+    let id = "x/shape";
+    for (reason, expected, following) in [
+        (
+            Reason::Budget,
+            Schedule::Interrupted,
+            Schedule::NotStartedBudget,
+        ),
+        (
+            Reason::EngineError,
+            Schedule::EngineError,
+            Schedule::NoRoute,
+        ),
+    ] {
+        let mut g = sample(Balanced);
+        let r = Receipt::test(&g, id, State::Inconclusive(reason), Evidence::Solver);
+        let report = verify(&mut g, |key, _, _| {
+            if key == id {
+                Attempt::Finished(Box::new(r.clone()))
+            } else {
+                Attempt::Unavailable
+            }
+        });
+        assert_eq!(report[id], expected);
+        assert_eq!(report["x.out/numeric"], following);
+        check_retry_reason(&g, id, Mode::Researcher, remedy(reason));
+    }
+}
+
+#[test]
+fn explicit_consent_review_finishes_even_with_an_interruption_label() {
+    let id = "x/sign_off";
+    for reason in [Reason::Budget, Reason::EngineError] {
+        let mut g = sample(Frontier);
+        interrupt(&mut g, id, reason);
+        let r = Receipt::test(&g, id, State::Inconclusive(reason), Evidence::Review);
+        assert_eq!(
+            dispatch_one(&mut g, id, Attempt::Finished(Box::new(r))),
+            Schedule::Finished
+        );
+        assert_eq!(g.checks()[id].interruption(), None);
+        check_retry_reason(
+            &g,
+            id,
+            Mode::Researcher,
+            "Missing signed review. Obtain the researcher's signature.",
+        );
+        check_retry_reason(
+            &g,
+            id,
+            Mode::Agent,
+            "Missing agent sign-off. Record the connection grant as agent-made.",
         );
     }
 }

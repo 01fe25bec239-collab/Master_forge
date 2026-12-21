@@ -207,6 +207,13 @@ impl Receipt {
         }
         Ok(&self.state)
     }
+    pub(in crate::mf_verify) fn reported_interruption(&self) -> Option<Reason> {
+        match self.state {
+            State::Inconclusive(reason @ (Reason::Budget | Reason::EngineError)) => Some(reason),
+            _ => None,
+        }
+    }
+
     // Keep each alternative intact. Choose a deterministic representative
     // for display only. The gate still evaluates every receipt separately.
     fn prefer(candidate: &State, current: &State) -> bool {
@@ -257,6 +264,7 @@ impl Receipt {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(super) enum Source {
     Delivery,
     Dispatch,
@@ -267,14 +275,16 @@ impl ObligationGraph {
         self.preset
     }
     pub fn record(&mut self, id: &str, r: Receipt) -> Result<(), &'static str> {
-        self.accept(id, r, Source::Delivery)
+        self.accept(id, r, Source::Delivery).map(|_| ())
     }
+    // Return an interruption to the scheduler so that a budget stop also
+    // applies to subsequent checks in this dispatch.
     pub(super) fn accept(
         &mut self,
         id: &str,
         r: Receipt,
         source: Source,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<Reason>, &'static str> {
         if self.binding(id) != Some(r.binding) {
             return Err("Request a receipt for the current claim");
         }
@@ -296,7 +306,7 @@ impl ObligationGraph {
         let duplicate = o.receipts.contains(&r);
         let dispatched = matches!(source, Source::Dispatch);
         if duplicate && !dispatched {
-            return Ok(());
+            return Ok(None);
         }
         // A dispatched review assesses consent even without a mathematical label.
         let review = dispatched
@@ -305,20 +315,30 @@ impl ObligationGraph {
                 r.evidence,
                 Evidence::Review | Evidence::SignedReview | Evidence::AgentGrant
             );
-        if r.state != State::Unverified || review {
+        // A report is part of history, but does not compete with assessed results.
+        let report = r.reported_interruption();
+        let interruption = report.filter(|_| !review);
+        if let Some(reason) = interruption {
+            // The scheduler records its own stops, including reports from dispatch.
+            if !dispatched {
+                o.attempt = AttemptStatus::Interrupted(reason, source);
+            }
+        } else if r.state != State::Unverified || review {
             o.attempt = AttemptStatus::Completed;
         }
         if !duplicate {
-            let candidate = r
-                .checked_label(o.class)
-                .cloned()
-                .unwrap_or_else(State::Inconclusive);
-            if Receipt::prefer(&candidate, &o.state) {
-                o.state = candidate;
+            if report.is_none() {
+                let candidate = r
+                    .checked_label(o.class)
+                    .cloned()
+                    .unwrap_or_else(State::Inconclusive);
+                if Receipt::prefer(&candidate, &o.state) {
+                    o.state = candidate;
+                }
             }
             o.receipts.push(r);
         }
-        Ok(())
+        Ok(interruption)
     }
 }
 impl Obligation {

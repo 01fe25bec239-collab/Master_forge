@@ -267,8 +267,11 @@ fn admits(
 fn qualifies(p: Preset, rule: Rule, mode: Mode, o: &Obligation) -> Result<(), String> {
     let mut errors = std::collections::BTreeSet::new();
     for r in o.receipts() {
-        // A placeholder no longer describes this check once it has been attempted.
-        if rule != Rule::Signed && o.attempted() && r.state() == &State::Unverified {
+        // Attempt history supplies the current interruption, independently of old reports.
+        if rule != Rule::Signed
+            && o.attempted()
+            && (r.state() == &State::Unverified || r.reported_interruption().is_some())
+        {
             continue;
         }
         match admits(p, rule, o.class(), mode, r) {

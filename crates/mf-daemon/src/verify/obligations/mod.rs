@@ -205,7 +205,7 @@ pub enum Class {
 #[derive(Debug, Clone, Copy)]
 enum AttemptStatus {
     Never,
-    Interrupted(Reason),
+    Interrupted(Reason, receipt::Source),
     Completed,
 }
 
@@ -236,10 +236,10 @@ impl Obligation {
         // Keep stronger evidence visible while a retry is outstanding.
         if matches!(self.state, State::Unverified | State::Inconclusive(_)) {
             match self.attempt {
-                AttemptStatus::Interrupted(Reason::Budget) => {
+                AttemptStatus::Interrupted(Reason::Budget, _) => {
                     return &State::Inconclusive(Reason::Budget);
                 }
-                AttemptStatus::Interrupted(Reason::EngineError) => {
+                AttemptStatus::Interrupted(Reason::EngineError, _) => {
                     return &State::Inconclusive(Reason::EngineError);
                 }
                 // A finished review has no mathematical floor.
@@ -253,7 +253,13 @@ impl Obligation {
     }
     pub(super) fn interruption(&self) -> Option<Reason> {
         match self.attempt {
-            AttemptStatus::Interrupted(reason) => Some(reason),
+            // A delivered mathematical label cannot stand in for a consent dispatch.
+            AttemptStatus::Interrupted(_, receipt::Source::Delivery)
+                if self.class == Class::SignOff =>
+            {
+                None
+            }
+            AttemptStatus::Interrupted(reason, _) => Some(reason),
             _ => None,
         }
     }

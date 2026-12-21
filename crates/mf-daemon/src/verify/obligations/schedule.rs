@@ -41,32 +41,30 @@ pub fn verify(
             Schedule::NotStartedBudget
         } else {
             match dispatch(&id, o.route, g.binding(&id).expect("generated binding")) {
-                Attempt::Finished(r) => {
-                    if g.accept(&id, *r, receipt::Source::Dispatch).is_ok() {
-                        Schedule::Finished
-                    } else {
-                        Schedule::EngineError
-                    }
-                }
+                Attempt::Finished(r) => match g.accept(&id, *r, receipt::Source::Dispatch) {
+                    Ok(None) => Schedule::Finished,
+                    Ok(Some(Reason::Budget)) => Schedule::Interrupted,
+                    Ok(Some(_)) | Err(_) => Schedule::EngineError,
+                },
                 Attempt::Unavailable => Schedule::NoRoute,
                 Attempt::EngineError => Schedule::EngineError,
                 Attempt::Exhausted => {
                     stopped = true;
                     Schedule::NotStartedBudget
                 }
-                Attempt::Interrupted => {
-                    stopped = true;
-                    Schedule::Interrupted
-                }
+                Attempt::Interrupted => Schedule::Interrupted,
             }
         };
         if let Some(reason) = match schedule {
             Schedule::EngineError => Some(Reason::EngineError),
-            Schedule::Interrupted => Some(Reason::Budget),
+            Schedule::Interrupted => {
+                stopped = true;
+                Some(Reason::Budget)
+            }
             _ => None,
         } {
             g.checks.get_mut(&id).expect("generated claim").attempt =
-                AttemptStatus::Interrupted(reason);
+                AttemptStatus::Interrupted(reason, receipt::Source::Dispatch);
         }
         report.insert(id, schedule);
     }
