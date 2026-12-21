@@ -3,6 +3,7 @@ use mf_types::RequestId;
 use mf_wire::record::NamedObject;
 struct Echo;
 impl Worker for Echo {
+    const ARTIFACT: ObjectType = ObjectType::BLOB;
     fn load(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
         assert_eq!(bytes, b"abc");
         Ok(vec![])
@@ -156,6 +157,7 @@ fn capture_errors() {
     use mf_wire::record::ElementType;
     struct Bad(&'static str);
     impl Worker for Bad {
+        const ARTIFACT: ObjectType = ObjectType::BLOB;
         fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
             Ok(vec![])
         }
@@ -306,6 +308,7 @@ fn repeat_outcomes() {
     use CallKind::*;
     struct Mixed(&'static str);
     impl Worker for Mixed {
+        const ARTIFACT: ObjectType = ObjectType::BLOB;
         fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
             Ok(vec![])
         }
@@ -367,6 +370,7 @@ fn capture_entry_limits() {
 
     struct Lists(usize, usize);
     impl Worker for Lists {
+        const ARTIFACT: ObjectType = ObjectType::BLOB;
         fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
             Ok(vec![])
         }
@@ -437,4 +441,24 @@ fn capture_entry_limits() {
         assert_eq!(f.outcome(), Outcome::Complete);
         assert!(f.outputs.is_empty());
     }
+}
+
+#[test]
+fn load_checks_the_declared_type() {
+    struct Sealed;
+    impl Worker for Sealed {
+        const ARTIFACT: ObjectType = ObjectType::AIR_SEGMENT;
+        fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
+            panic!("a blob is not a sealed segment")
+        }
+        fn run(&mut self, _: &Call, _: u32) -> Result<Answer, String> {
+            unreachable!()
+        }
+        fn unload(&mut self) {}
+    }
+    let replies = exercise(&[CallKind::Load], false, &mut Sealed, |_| {});
+    assert!(
+        matches!(replies.as_slice(), [Message::Final(f)] if f.outcome() == Outcome::Refused),
+        "{replies:?}"
+    );
 }

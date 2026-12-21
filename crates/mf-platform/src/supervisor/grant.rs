@@ -1,7 +1,5 @@
 use mf_os::ReadHandle;
-#[cfg(all(test, target_os = "macos"))]
-use mf_types::ObjectType;
-use mf_types::{ObjectId, RequestId};
+use mf_types::{ObjectId, ObjectType, RequestId};
 use mf_wire::{
     Codec, Frame, Message,
     record::{Assignment, Grant, Lease, Right, Setting},
@@ -21,6 +19,8 @@ pub struct Permit {
 }
 pub struct Input {
     pub id: ObjectId,
+    /// The type which the store catalog records for this object. The ID covers it.
+    pub kind: ObjectType,
     pub file: ReadHandle,
 }
 
@@ -77,7 +77,7 @@ impl Permit {
         let mut files = BTreeMap::new();
         let denied = io::ErrorKind::PermissionDenied;
         for item in inputs {
-            if files.insert(item.id, item.file).is_some() {
+            if files.insert(item.id, (item.kind, item.file)).is_some() {
                 return Err(denied.into());
             }
         }
@@ -104,8 +104,9 @@ impl Permit {
             .values()
             .try_fold(disk, |remaining, len| remaining.checked_sub(*len))
             .ok_or(denied)?;
-        for (id, file) in files {
-            file.copy_blob(id, required[&id], File::create_new(dir.join(id.to_hex()))?)?;
+        for (id, (kind, file)) in files {
+            let staged = File::create_new(dir.join(id.to_hex()))?;
+            file.copy_object(kind, id, required[&id], staged)?;
         }
         Ok(())
     }
@@ -164,6 +165,7 @@ mod tests {
         std::fs::write(&path, b"abc").unwrap();
         let handle = || Input {
             id,
+            kind: ObjectType::BLOB,
             file: ReadHandle::new(File::open(&path).unwrap()).unwrap(),
         };
         assert!(permit.validate(&a, 0).is_ok());
@@ -181,6 +183,12 @@ mod tests {
         assert!(permit.stage(&a, vec![handle()], &dir).is_err());
         std::fs::remove_file(dir.join(id.to_hex())).unwrap();
         std::fs::write(&path, b"abc").unwrap();
+        let other = Input {
+            kind: ObjectType::AIR_SEGMENT,
+            ..handle()
+        };
+        assert!(permit.stage(&a, vec![other], &dir).is_err());
+        std::fs::remove_file(dir.join(id.to_hex())).unwrap();
         a.inputs.push(NamedObject {
             name: Some("alias".into()),
             ..a.inputs[0].clone()

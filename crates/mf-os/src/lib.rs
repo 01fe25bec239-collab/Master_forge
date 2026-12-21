@@ -126,9 +126,10 @@ impl ReadHandle {
     }
 
     /// Writes before verification finishes. Discard the entire destination
-    /// on any error, including a length or digest mismatch.
-    pub fn copy_blob(
+    /// on any error, including a type, length or digest mismatch.
+    pub fn copy_object(
         mut self,
+        kind: mf_types::ObjectType,
         id: mf_types::ObjectId,
         len: u64,
         mut dest: impl io::Write,
@@ -138,7 +139,7 @@ impl ReadHandle {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.0.rewind()?;
-        let mut hash = mf_types::ObjectIdHasher::new(mf_types::ObjectType::BLOB, len);
+        let mut hash = mf_types::ObjectIdHasher::new(kind, len);
         let mut buf = [0; 8192];
         let mut input = self.0.take(len);
         loop {

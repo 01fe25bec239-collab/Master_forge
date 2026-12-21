@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 //! Packaged child of a sandboxed parent. Exercise a checked object length
 //! through the common loop, with no additional file or network entitlement.
-use mf_worker::{Answer, Call, Worker};
+use mf_worker::{Answer, Call, ObjectType, Worker};
 
 #[derive(Default)]
 struct LengthWorker(u64);
 
 impl Worker for LengthWorker {
+    const ARTIFACT: ObjectType = ObjectType::BLOB;
     fn load(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
         self.0 = bytes.len() as u64;
         Ok(Vec::new())
