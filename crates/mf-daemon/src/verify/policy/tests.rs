@@ -604,24 +604,29 @@ fn check_retry_reason(g: &ObligationGraph, id: &str, mode: Mode, expected: &str)
     }
 }
 
+fn check_missing_consent(g: &ObligationGraph) {
+    let id = "x/sign_off";
+    check_retry_reason(
+        g,
+        id,
+        Mode::Researcher,
+        "Missing signed review. Obtain the researcher's signature.",
+    );
+    check_retry_reason(
+        g,
+        id,
+        Mode::Agent,
+        "Missing agent sign-off. Record the connection grant as agent-made.",
+    );
+}
+
 #[test]
 fn unsigned_receipts_explain_the_missing_actor_even_after_replay() {
     let id = "x/sign_off";
     for reason in [Reason::Budget, Reason::EngineError] {
         let mut g = sample(Frontier);
         put(&mut g, id, State::Inconclusive(reason), Evidence::Review);
-        check_retry_reason(
-            &g,
-            id,
-            Mode::Researcher,
-            "Missing signed review. Obtain the researcher's signature.",
-        );
-        check_retry_reason(
-            &g,
-            id,
-            Mode::Agent,
-            "Missing agent sign-off. Record the connection grant as agent-made.",
-        );
+        check_missing_consent(&g);
     }
 }
 
@@ -900,17 +905,36 @@ fn explicit_consent_review_finishes_even_with_an_interruption_label() {
             Schedule::Finished
         );
         assert_eq!(g.checks()[id].interruption(), None);
-        check_retry_reason(
-            &g,
-            id,
-            Mode::Researcher,
-            "Missing signed review. Obtain the researcher's signature.",
-        );
-        check_retry_reason(
-            &g,
-            id,
-            Mode::Agent,
-            "Missing agent sign-off. Record the connection grant as agent-made.",
-        );
+        check_missing_consent(&g);
+    }
+}
+
+#[test]
+fn sign_off_confirmation_preserves_the_interrupted_dispatch() {
+    let id = "x/sign_off";
+    let n = Node::new("x", Kind::Token, 4, 4, vec![]);
+    for reason in [Reason::Budget, Reason::EngineError] {
+        let mut g = sample(Frontier);
+        interrupt(&mut g, id, reason);
+        let confirmation = Receipt::test(&g, id, State::Inconclusive(reason), Evidence::Review);
+        for _ in 0..2 {
+            g.record(id, confirmation.clone()).unwrap();
+            assert_eq!(g.status(id), Some(&State::Inconclusive(reason)));
+            for mode in [Mode::Researcher, Mode::Agent] {
+                check_retry_reason(&g, id, mode, remedy(reason));
+            }
+            let replay = reverify(&g, &n).unwrap();
+            for graph in [&g, &replay] {
+                assert_eq!(
+                    graph.checks()[id].receipts(),
+                    std::slice::from_ref(&confirmation)
+                );
+            }
+        }
+        // The dispatcher can finish a review with the same receipt content.
+        let finished = Attempt::Finished(Box::new(confirmation));
+        assert_eq!(dispatch_one(&mut g, id, finished), Schedule::Finished);
+        assert_eq!(g.checks()[id].interruption(), None);
+        check_missing_consent(&g);
     }
 }

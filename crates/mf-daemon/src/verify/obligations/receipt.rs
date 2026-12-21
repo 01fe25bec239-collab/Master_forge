@@ -319,8 +319,10 @@ impl ObligationGraph {
         let report = r.reported_interruption();
         let interruption = report.filter(|_| !review);
         if let Some(reason) = interruption {
-            // The scheduler records its own stops, including reports from dispatch.
-            if !dispatched {
+            // A delivered report cannot replace an outstanding consent dispatch.
+            let pending_review = o.class == Class::SignOff
+                && matches!(o.attempt, AttemptStatus::Interrupted(_, Source::Dispatch));
+            if !dispatched && !pending_review {
                 o.attempt = AttemptStatus::Interrupted(reason, source);
             }
         } else if r.state != State::Unverified || review {
