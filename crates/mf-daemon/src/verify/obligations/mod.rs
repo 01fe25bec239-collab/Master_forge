@@ -122,8 +122,20 @@ impl Node {
             (Kind::Region, [body]) if self.air.is_some() => y == body.output,
             (Kind::Region | Kind::Call { .. }, [body]) => x == body.input && y == body.output,
             (Kind::Residual, [body]) => x == y && x == body.input && y == body.output,
-            (Kind::Scan { width, start, .. }, [body]) => {
-                x == y && x == width && x == body.input && y == body.output && start == 0
+            (
+                Kind::Scan {
+                    steps,
+                    width,
+                    start,
+                },
+                [body],
+            ) => {
+                steps > 0
+                    && x == y
+                    && x == width
+                    && x == body.input
+                    && y == body.output
+                    && start == 0
             }
             _ => false,
         }
@@ -163,11 +175,15 @@ pub struct Obligation {
     /// None denotes the local template.
     pub baseline: Option<&'static str>,
     pub diagnostic: Option<&'static str>,
+    selectors: Vec<String>,
     premises: bool,
     state: State,
     receipts: Vec<Receipt>,
 }
 impl Obligation {
+    pub fn selectors(&self) -> &[String] {
+        &self.selectors
+    }
     pub fn failed_rule(&self) -> bool {
         self.state == State::Inconclusive(Reason::SufficientConditionFailed)
     }
@@ -179,6 +195,7 @@ impl Obligation {
             edge: None,
             baseline: None,
             diagnostic: None,
+            selectors: vec![],
             premises: true,
             state: State::Unverified,
             receipts: vec![],
@@ -273,6 +290,15 @@ impl ObligationGraph {
             ),
             signature,
         )?;
+        if n.kind == Kind::Unknown {
+            return Ok(Summary {
+                subject,
+                gradient,
+                flow: Some(shape.clone()),
+                shape,
+                sufficient: false,
+            });
+        }
         let mut local = vec![shape.clone()];
         let extra = match n.kind {
             Kind::Scan { .. } => Some(("termination_step", Route::Kernel)),
@@ -292,11 +318,15 @@ impl ObligationGraph {
             && n.kind != Kind::Reverse
             && children.iter().all(|c| c.sufficient && c.flow.is_some());
         let mut flow = missing.then(|| shape.clone());
+        let fixed = local.clone();
         let mut carry = None;
-        for clause in clauses.into_iter().flatten() {
-            if *clause == Clause::Shape {
-                continue;
-            }
+        // State premises precede consumers regardless of selector spelling.
+        let entries = clauses.into_iter().flatten();
+        let carries = entries.clone().filter(|c| matches!(c, Clause::Carry(_)));
+        let resets = entries.clone().filter(|c| matches!(c, Clause::Reset(_)));
+        let consumers =
+            entries.filter(|c| !matches!(c, Clause::Shape | Clause::Carry(_) | Clause::Reset(_)));
+        for clause in carries.chain(resets).chain(consumers) {
             let (mut name, selector) = clause.parts();
             let state_only = matches!(clause, Clause::Carry(_) | Clause::Reset(_));
             let (port, problem) = match selector {
@@ -314,7 +344,7 @@ impl ObligationGraph {
                 Clause::Gradient(_) => (Class::Gradient, Route::Kernel),
                 Clause::Cost(_) => (Class::Cost, Route::Solver),
             };
-            let mut o = Obligation::new(class, route, &local);
+            let mut o = Obligation::new(class, route, if state_only { &fixed } else { &local });
             if let Some(reason) = problem {
                 o.route = Route::Unresolved;
                 o.diagnostic = Some(reason);
@@ -343,19 +373,31 @@ impl ObligationGraph {
             } else {
                 subject
             };
-            let mut id = self.add(bound, format!("{}.{port}/{name}", n.id), o)?;
+            let id = format!("{}.{port}/{name}", n.id);
+            // On a single-output node, "*" and "out" name the same
+            // claim. Keep both consumer selectors on the shared check.
+            if let Some(existing) = self.checks.get_mut(&id) {
+                existing.selectors.push(selector.into());
+                let whole = format!("{}.{port}/whole_causality", n.id);
+                if let Some(whole) = self.checks.get_mut(&whole) {
+                    whole.selectors.push(selector.into());
+                }
+                continue;
+            }
+            o.selectors.push(selector.into());
+            let mut id = self.add(bound, id, o)?;
             if fallback {
-                id = self.add(
-                    subject,
-                    format!("{}.{port}/whole_causality", n.id),
-                    Obligation::new(Class::Causality, Route::Unresolved, &local),
-                )?;
+                let mut whole = Obligation::new(Class::Causality, Route::Unresolved, &local);
+                whole.selectors.push(selector.into());
+                id = self.add(subject, format!("{}.{port}/whole_causality", n.id), whole)?;
             }
             if state_only {
                 if matches!(clause, Clause::Carry(_)) && problem.is_none() {
                     carry = Some(id.clone());
                 }
-                local.push(id);
+                if problem.is_none() {
+                    local.push(id);
+                }
             } else if class == Class::Causality && port == "out" {
                 flow = Some(id);
             }

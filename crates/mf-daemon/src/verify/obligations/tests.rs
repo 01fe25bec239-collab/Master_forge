@@ -475,3 +475,147 @@ fn nesting_limit_and_cleanup() {
         .unwrap();
     assert!(status.success());
 }
+
+fn with_contract(n: &Node, c: Contract) -> ObligationGraph {
+    let mut db = Contracts::default();
+    let key = db.put_contract(c).unwrap();
+    db.attach(n.subject(), key).unwrap();
+    for child in &n.children {
+        let key = db.put_contract(Contract::standard(false)).unwrap();
+        db.attach(child.subject(), key).unwrap();
+    }
+    obligations(n, &db, Preset::Balanced).unwrap()
+}
+fn scan(steps: u32, width: u32, start: u32) -> Node {
+    Node::new(
+        "s",
+        Kind::Scan {
+            steps,
+            width,
+            start,
+        },
+        4,
+        4,
+        vec![Node::new("b", Kind::Token, 4, 4, vec![])],
+    )
+}
+#[test]
+fn independent_state_selectors() {
+    for bad in ["cache", "zcache"] {
+        let mut c = Contract::standard(true);
+        c.clauses.insert(Clause::Carry(bad.into()));
+        c.clauses.insert(Clause::Reset(bad.into()));
+        let mut g = with_contract(&scan(3, 4, 0), c);
+        assert_eq!(
+            g.checks["s.state/carry"].deps,
+            ["s/shape", "s/termination_step"]
+        );
+        assert_eq!(g.checks["s.state/reset"].deps, ["s.state/carry"]);
+        assert!(
+            g.checks["s.out/causality"]
+                .deps
+                .iter()
+                .all(|x| !x.contains(bad))
+        );
+        let id = "s.state/carry";
+        let r = Receipt::test(
+            &g,
+            id,
+            State::Proven,
+            Evidence::Kernel {
+                g1_to_g4: true,
+                six_kernels: false,
+                workload: false,
+                numerical: false,
+            },
+        );
+        g.record(id, r).unwrap();
+        assert_eq!(g.status(id), Some(&State::Proven));
+    }
+    let mut c = Contract::standard(true);
+    for i in 0..1024 {
+        c.clauses.insert(Clause::Carry(format!("extra{i}")));
+    }
+    let g = with_contract(&scan(3, 4, 0), c);
+    assert_eq!(
+        g.checks
+            .values()
+            .filter(|o| o.diagnostic == Some("MissingPort"))
+            .count(),
+        1024
+    );
+    for (id, o) in g.checks() {
+        if id.ends_with("/carry") {
+            assert_eq!(o.deps.len(), 2);
+        }
+    }
+}
+#[test]
+fn alias_selectors_share_the_exact_claim() {
+    let mut c = Contract::standard(false);
+    c.clauses.insert(Clause::Causality("*".into()));
+    let g = with_contract(&Node::new("x", Kind::Token, 4, 4, vec![]), c);
+    assert_eq!(g.checks.len(), 2);
+    assert_eq!(g.checks["x.out/causality"].deps, ["x/shape"]);
+    assert_eq!(g.checks["x.out/causality"].selectors(), ["*", "out"]);
+}
+#[test]
+fn check_concrete_signatures_before_credit() {
+    for (n, id, valid) in [
+        (scan(1, 4, 0), "s/shape", true),
+        (scan(1, 5, 0), "s/shape", false),
+        (scan(1, 4, 1), "s/shape", false),
+        (scan(0, 4, 0), "s/shape", false),
+        (
+            Node::new("x", Kind::Width { factor: 2 }, 4, 4, vec![]),
+            "x/tile_divisibility",
+            true,
+        ),
+        (
+            Node::new("x", Kind::Width { factor: 2 }, 4, 5, vec![]),
+            "x/tile_divisibility",
+            false,
+        ),
+    ] {
+        let mut g = generate(&n).unwrap();
+        let result = g.record(
+            id,
+            Receipt::test(&g, id, State::Proven, Evidence::Enumeration),
+        );
+        assert_eq!(result.is_ok(), valid, "{:?}", n.kind);
+        assert_eq!(
+            g.status(id),
+            Some(if valid {
+                &State::Proven
+            } else {
+                &State::Unverified
+            })
+        );
+    }
+}
+#[test]
+fn missing_template_or_shape_cannot_earn_credit() {
+    let mut c = Contract::standard(false);
+    let token = Node::new("x", Kind::Token, 4, 4, vec![]);
+    let known = with_contract(&token, c.clone());
+    assert!(known.checks.contains_key("x/shape"));
+    let unknown = with_contract(&Node::new("x", Kind::Unknown, 4, 4, vec![]), c.clone());
+    assert_eq!(
+        unknown.checks.keys().collect::<Vec<_>>(),
+        ["x/ContractMissing"]
+    );
+    c.clauses.remove(&Clause::Shape);
+    let mut missing = with_contract(&token, c);
+    assert_eq!(missing.checks["x/ContractMissing"].route, Route::Unresolved);
+    let r = Receipt::test(
+        &missing,
+        "x/ContractMissing",
+        State::Proven,
+        Evidence::Replay,
+    );
+    assert!(missing.record("x/ContractMissing", r).is_err());
+    assert_eq!(
+        missing.status("x/ContractMissing"),
+        Some(&State::Unverified)
+    );
+}

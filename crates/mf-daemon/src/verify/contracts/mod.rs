@@ -33,7 +33,13 @@ mod tests {
         c.clauses.insert(Clause::Numeric("out".into()));
         let b = db.put_contract(c).unwrap();
         assert_ne!(a, b);
-        assert_eq!(db.diff(a, b).unwrap(), vec![&Clause::Numeric("out".into())]);
+        assert_eq!(
+            db.diff(a, b).unwrap(),
+            vec![
+                Change::Added(&Clause::Numeric("out".into())),
+                Change::Supersedes(None, Some(a))
+            ]
+        );
         db.attach(subject.clone(), b).unwrap();
         assert_eq!(db.attach(subject, a), Err(Error::StaleVersion));
     }
@@ -212,11 +218,66 @@ impl Contracts {
     pub fn applicability(&self, subject: &Subject) -> Option<ObjectId> {
         self.attached.get(subject).copied()
     }
-    pub fn diff(&self, a: ObjectId, b: ObjectId) -> Result<Vec<&Clause>, Error> {
-        Ok(self
-            .get(a)?
+    pub fn diff(&self, a: ObjectId, b: ObjectId) -> Result<Vec<Change<'_>>, Error> {
+        let (a, b) = (self.get(a)?, self.get(b)?);
+        let mut changes: Vec<_> = a
             .clauses
-            .symmetric_difference(&self.get(b)?.clauses)
-            .collect())
+            .difference(&b.clauses)
+            .map(Change::Removed)
+            .chain(b.clauses.difference(&a.clauses).map(Change::Added))
+            .collect();
+        if a.domain != b.domain {
+            changes.push(Change::Domain(a.domain, b.domain));
+        }
+        if a.guarantee != b.guarantee {
+            changes.push(Change::Guarantee(a.guarantee, b.guarantee));
+        }
+        if a.preserve != b.preserve {
+            changes.push(Change::Preserve(a.preserve, b.preserve));
+        }
+        if a.supersedes != b.supersedes {
+            changes.push(Change::Supersedes(a.supersedes, b.supersedes));
+        }
+        Ok(changes)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change<'a> {
+    Added(&'a Clause),
+    Removed(&'a Clause),
+    Domain((u32, u32), (u32, u32)),
+    Guarantee((u32, u32), (u32, u32)),
+    Preserve(bool, bool),
+    Supersedes(Option<ObjectId>, Option<ObjectId>),
+}
+
+#[test]
+fn diff_includes_non_clause_changes() {
+    let mut db = Contracts::default();
+    let c = Contract::standard(false);
+    let a = db.put_contract(c.clone()).unwrap();
+    assert!(db.diff(a, a).unwrap().is_empty());
+    for change in [
+        Contract {
+            domain: (1, 3),
+            ..c.clone()
+        },
+        Contract {
+            guarantee: (2, 4),
+            ..c.clone()
+        },
+        Contract {
+            preserve: true,
+            ..c.clone()
+        },
+        Contract {
+            supersedes: Some(a),
+            ..c.clone()
+        },
+    ] {
+        let b = db.put_contract(change).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(db.diff(a, b).unwrap().len(), 1);
     }
 }
