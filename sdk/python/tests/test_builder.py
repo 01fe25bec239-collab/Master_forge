@@ -30,8 +30,7 @@ def model(b, case):
         key = b.input(b.key("threefry2x32", 1), 41)
         b.region([], [ys, saved, key])
     elif case == 3:
-        b.guard(v, 2)
-        flag = b.input(b.scalar("bool", None), 1)
+        flag = b.guard(v, 2)
         z = b.param(v, 0)
         inc = b.op("add", v, 0, [z, b.constant(v, 1.0)])
         yes = b.region([v], [inc])
@@ -63,19 +62,28 @@ class Cases(unittest.TestCase):
             b.region([], [b.op("add", ty, 0, [b.input(ty, 0), b.input(ty, 1)])])
             self.assertEqual(b.validate()["root"], "41d7325edb042d6981b035e69cf0ef42e903ae7e7708ef6103c60a9c30592c52")
 
+    def check_manifest(self, builder, case, edited):
+        command = ["cargo", "run", "--offline", "--locked", "-q", "-p", "mf-sdk",
+                   "--example", "design", "--", str(case), "--verify"]
+        if edited:
+            command.append("--edit")
+        rust = subprocess.run(command, cwd=ROOT, capture_output=True)
+        self.assertEqual(rust.returncode, 0, rust.stderr)
+        # Each process starts a new request sequence. Replay the edited
+        # design in a fresh helper so the envelopes can also be compared.
+        with Builder() as draft:
+            draft.reopen(builder.regenerate())
+            self.assertEqual(draft.submit(), rust.stdout)
+            self.assertEqual(draft.validate(), builder.validate())
+
     def test_routes(self):
         for case in range(1, 6):
             with self.subTest(case=case), Builder() as b:
                 v = model(b, case)
+                self.check_manifest(b, case, False)
                 original = b.validate()
                 self.assertIsNone(original["root"])
                 self.assertIn("no root", original["note"])
-                rust = subprocess.run(
-                    ["cargo", "run", "--offline", "--locked", "-q", "-p", "mf-sdk",
-                     "--example", "design", "--", str(case)],
-                    cwd=ROOT, capture_output=True, check=True,
-                )
-                self.assertEqual(b.submit(), rust.stdout)
                 base = b.regenerate()
                 b.annotate(0, 'x")\nraise Exception() #', "comment\nnext", "5,1")
                 self.assertEqual(b.diff(base), {"semantic": False, "editorial": True, "floors": []})
@@ -93,6 +101,7 @@ class Cases(unittest.TestCase):
                     b.floor(v[1], "f32")
                 self.assertNotEqual(original["form"], b.validate()["form"])
                 self.assertTrue(b.diff(base)["floors"])
+                self.check_manifest(b, case, True)
                 b.withdraw()
                 with self.assertRaisesRegex(Refused, "cancel"):
                     b.submit()
@@ -103,8 +112,10 @@ class Cases(unittest.TestCase):
             flag = b.scalar("bool", None)
             yes = b.region([], [b.input(a, 1)])
             no = b.region([], [b.input(flag, 2)])
+            out = b.branch(a, yes, no, [b.input(flag, 0)])
+            b.region([], [out])
             with self.assertRaisesRegex(Refused, "branch join"):
-                b.branch(a, yes, no, [b.input(flag, 0)])
+                b.validate()
 
     def test_boundaries(self):
         class Special(int):
@@ -129,6 +140,7 @@ class Cases(unittest.TestCase):
             with Builder() as b:
                 model(b, 1)
                 # JOIN recorded service refusal, no activation.
+                b.submit()
                 frame = (ROOT / "schemas" / "recorded" / (name + ".bin")).read_bytes()
                 with self.assertRaisesRegex(Refused, reason):
                     b.answer(frame)
@@ -158,3 +170,35 @@ class Cases(unittest.TestCase):
                     self.assertIn(entry["reference"], source)
                     b.reopen(source, lang)
                     self.assertEqual(b.validate(), original)
+
+    def test_exact_constant(self):
+        import struct
+        payload = struct.unpack(">d", bytes.fromhex("7ff8000000000001"))[0]
+        for bad in (10000000, "+1+2+3+4", 1e300, payload):
+            with self.subTest(bad=bad), Builder() as b:
+                t = b.tensor("f32", None, [])
+                with self.assertRaises(Refused):
+                    b.constant(t, bad)
+        with Builder() as b:
+            t = b.tensor("f32", None, [])
+            b.region([], [b.constant(t, "7fc00001")])
+            b.validate()
+
+    def test_helper_framing(self):
+        import io
+        from unittest.mock import patch, Mock
+        for reply in [b'{"ok":"99"}', b'{"ok":', b'{}\n', b'[]\n', b'\xff\n', b'{"ok":"not-a-number"}\n']:
+            process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"ok":["count"]}\n' + reply))
+            with self.subTest(reply=reply), patch("subprocess.Popen",return_value=process):
+                b = Builder()
+                with self.assertRaises(Refused):
+                    b.count(9)
+                process.wait.assert_called_once()
+        with Builder() as b:
+            with self.assertRaises(Refused):
+                b.tuple([0] * 4300000)
+
+    def test_bound_guard(self):
+        with Builder() as b:
+            t = b.tensor("f32", "f16", [b.literal(2)])
+            self.assertIsInstance(b.guard(t, 2), int)

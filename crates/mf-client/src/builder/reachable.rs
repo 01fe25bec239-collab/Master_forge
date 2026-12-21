@@ -2,35 +2,44 @@
 use super::*;
 
 #[derive(Default)]
-struct Keep(Vec<Option<u32>>);
+struct Keep {
+    remap: Vec<Option<u32>>,
+    visits: Vec<u32>,
+}
 impl Keep {
     fn new(n: usize) -> Self {
-        Self(vec![None; n])
+        Self {
+            remap: vec![None; n],
+            visits: vec![],
+        }
     }
     fn mark(&mut self, id: u32) -> Result<bool, Reason> {
-        Ok(self
-            .0
-            .get_mut(id as usize)
-            .ok_or(Reason::Malformed)?
-            .replace(0)
-            .is_none())
+        let mark = self.remap.get_mut(id as usize).ok_or(Reason::Malformed)?;
+        if mark.is_some() {
+            return Ok(false);
+        }
+        *mark = Some(self.visits.len() as u32);
+        self.visits.push(id);
+        Ok(true)
     }
-    fn compact<T>(&mut self, rows: &mut Vec<T>) {
-        let mut i = 0;
-        let mut marks = self.0.iter_mut();
-        rows.retain(|_| {
-            if let Some(idx) = marks.next().expect("one mark per row") {
-                *idx = i;
-                i += 1;
-                true
-            } else {
-                false
-            }
-        })
+    fn compact<T: Default>(&mut self, rows: &mut Vec<T>, order: Order) {
+        if matches!(order, Order::Wire) {
+            // Construction order preserves the backward-only type and dimension references.
+            self.visits.sort_unstable();
+        }
+        *rows = self
+            .visits
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| {
+                self.remap[old as usize] = Some(new as u32);
+                std::mem::take(&mut rows[old as usize])
+            })
+            .collect()
     }
     fn rewrite(&self, id: &mut u32) -> Result<(), Reason> {
         *id = self
-            .0
+            .remap
             .get(*id as usize)
             .copied()
             .flatten()
@@ -39,7 +48,19 @@ impl Keep {
     }
 }
 
-pub(super) fn compact(p: &mut Proposal) -> Result<(), Reason> {
+pub(super) struct LiveIds {
+    pub nodes: Vec<Option<u32>>,
+    pub types: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Order {
+    Wire,
+    // For internal comparison only: assign IDs by first encounter from
+    // ordered roots and ports, independently of scratch allocation order.
+    Comparison,
+}
+pub(super) fn compact(p: &mut Proposal, order: Order) -> Result<LiveIds, Reason> {
     let mut nodes = Keep::new(p.nodes.len());
     let mut regions = Keep::new(p.regions.len());
     let mut types = Keep::new(p.types.len());
@@ -53,6 +74,7 @@ pub(super) fn compact(p: &mut Proposal) -> Result<(), Reason> {
                 .chain(l.updates.iter().filter_map(|u| u.rule))
                 .map(|r| (true, r)),
         );
+        stack.extend(l.signals.iter().map(|s| (false, s.node())));
         for t in l
             .signals
             .iter()
@@ -85,33 +107,35 @@ pub(super) fn compact(p: &mut Proposal) -> Result<(), Reason> {
             stack.extend(n.operands.iter().map(|&j| (false, j)));
         }
     }
-    for (i, t) in p.types.iter().enumerate().rev() {
-        if types.0[i].is_some() {
-            for &j in &t.parts {
-                if j as usize >= i {
-                    return Err(Reason::Malformed);
-                }
-                types.mark(j)?;
+    let mut next = 0;
+    while let Some(&i) = types.visits.get(next) {
+        next += 1;
+        let t = &p.types[i as usize];
+        for &j in &t.parts {
+            if j >= i {
+                return Err(Reason::Malformed);
             }
-            for &d in &t.dimensions {
-                dims.mark(d)?;
-            }
+            types.mark(j)?;
+        }
+        for &d in &t.dimensions {
+            dims.mark(d)?;
         }
     }
-    for (i, d) in p.dimensions.iter().enumerate().rev() {
-        if dims.0[i].is_some() {
-            for j in d.left.into_iter().chain(d.right) {
-                if j as usize >= i {
-                    return Err(Reason::Malformed);
-                }
-                dims.mark(j)?;
+    next = 0;
+    while let Some(&i) = dims.visits.get(next) {
+        next += 1;
+        let d = &p.dimensions[i as usize];
+        for j in d.left.into_iter().chain(d.right) {
+            if j >= i {
+                return Err(Reason::Malformed);
             }
+            dims.mark(j)?;
         }
     }
-    nodes.compact(&mut p.nodes);
-    regions.compact(&mut p.regions);
-    types.compact(&mut p.types);
-    dims.compact(&mut p.dimensions);
+    nodes.compact(&mut p.nodes, order);
+    regions.compact(&mut p.regions, order);
+    types.compact(&mut p.types, order);
+    dims.compact(&mut p.dimensions, order);
     for d in &mut p.dimensions {
         for i in d.left.iter_mut().chain(&mut d.right) {
             dims.rewrite(i)?
@@ -163,5 +187,8 @@ pub(super) fn compact(p: &mut Proposal) -> Result<(), Reason> {
             types.rewrite(c.r#type.as_mut().ok_or(Reason::Missing)?)?
         }
     }
-    Ok(())
+    Ok(LiveIds {
+        nodes: nodes.remap,
+        types: types.visits,
+    })
 }

@@ -93,17 +93,32 @@ impl Builder {
         &self.annotations
     }
     pub fn diff(&self, other: &Self) -> Delta {
-        Delta {
-            semantic: self.proposal != other.proposal,
-            editorial: self.annotations != other.annotations,
-            floors: self
-                .proposal
-                .types
+        let live = |b: &Builder| {
+            let mut p = b.proposal.clone();
+            let reachable::LiveIds { nodes, types } =
+                reachable::compact(&mut p, reachable::Order::Comparison).ok()?;
+            let annotations = b
+                .annotations
                 .iter()
-                .zip(&other.proposal.types)
-                .enumerate()
-                .filter_map(|(i, (a, b))| {
-                    (a.floor != b.floor).then_some((Ty(i as u32), a.floor, b.floor))
+                .filter_map(|(&i, a)| Some((nodes[i as usize]?, a.clone())))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            Some((p, annotations, types))
+        };
+        let (Some((a, labels, ids)), Some((b, other_labels, _))) = (live(self), live(other)) else {
+            return Delta {
+                semantic: self.proposal != other.proposal,
+                editorial: self.annotations != other.annotations,
+                floors: vec![],
+            };
+        };
+        Delta {
+            semantic: a != b,
+            editorial: labels != other_labels,
+            floors: ids
+                .into_iter()
+                .zip(a.types.iter().zip(&b.types))
+                .filter_map(|(id, (a, b))| {
+                    (a.floor != b.floor).then_some((Ty(id), a.floor, b.floor))
                 })
                 .collect(),
         }

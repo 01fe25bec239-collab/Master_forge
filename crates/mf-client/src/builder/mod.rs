@@ -19,10 +19,19 @@ pub struct Builder {
     calls: Vec<Value>,
     error: Option<&'static str>,
     withdrawn: bool,
+    pending: Pending,
     origins: Vec<Mechanism>,
     annotations: std::collections::BTreeMap<u32, Annotation>,
 }
 
+// Cloning a draft never duplicates an outstanding request.
+#[derive(Default, Debug)]
+struct Pending(Option<RequestId>);
+impl Clone for Pending {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 fn push<T>(rows: &mut Vec<T>, row: T) -> u32 {
     let id = u32::try_from(rows.len()).unwrap_or(u32::MAX);
     rows.push(row);
@@ -35,6 +44,7 @@ macro_rules! calls {
         pub const CALLS:&[&str]=&[$(stringify!($name)),*];
         impl Builder{
             $( $(#[$meta])* pub fn $name(&mut $b,$($arg:<$ty as Field>::View<'_>),*)->$ret{
+                $b.pending.0=None;
                 $b.calls.push(Value::Array(vec![Value::from(stringify!($name)),$(<$ty>::write($arg)),*]));
                 $body
             })*
@@ -103,7 +113,7 @@ impl Builder {
         if self.error.is_some() {
             return Err(Reason::Malformed);
         }
-        reachable::compact(&mut self.proposal)?;
+        reachable::compact(&mut self.proposal, reachable::Order::Wire)?;
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])?.encode(Frame {
             request: RequestId::from_raw(1),
             body: Message::Proposal(self.proposal.clone()),
@@ -115,6 +125,7 @@ impl Builder {
 calls! {
     fn annotate(self, port:Port, name:String, comment:String, layout:String) -> () {
         if self.proposal.nodes.get(port.0 as usize).is_none(){self.error=Some("unknown annotation port");return}
+        if [name,comment,layout].iter().any(|s|s.len()>mf_wire::MAX_TEXT){self.error=Some("annotation too long");return}
         self.annotations.insert(port.0,Annotation{name:name.into(),comment:comment.into(),layout:layout.into()});
     }
     fn mechanism(self,name:String,reference:[u8;32],licence:String) -> Block {
@@ -253,18 +264,27 @@ calls! {
             self.error = Some("implementation resolution: unknown ABI")
         }
     }
-    fn guard(self, ty: Ty, width: u32) -> () {
+    fn guard(self, ty: Ty, width: u32) -> Port {
         let last = self
             .proposal
             .types
             .get(ty.0 as usize)
             .and_then(|v| v.dimensions.last())
             .and_then(|d| self.proposal.dimensions.get(*d as usize));
-        if last.and_then(|d| d.number) != Some(width.into())
+        if width==0 || last.and_then(|d| d.number) != Some(width.into())
             || !last.is_some_and(|d| d.kind() == DimensionKind::Literal)
         {
-            self.error = Some("guard declaration: wrong width")
+            self.error = Some("guard declaration: wrong width");
+            return Port(u32::MAX)
         }
+        // The frozen profile has a positive literal length. Materialize the
+        // predicate in the graph, with no independent flag input.
+        let length=last.unwrap().number() as u32;
+        let integer=self.value(ValueKind::Scalar,ElementType::U32,None,&[]);
+        let boolean=self.value(ValueKind::Scalar,ElementType::Bool,None,&[]);
+        let bound=self.node("const",integer,width,&[]);
+        let n=self.node("const",integer,length,&[]);
+        self.node("ge",boolean,0,&[bound,n])
     }
     fn floor(self, ty: Ty, element: ElementType) -> () {
         if let Some(t) = self.proposal.types.get_mut(ty.0 as usize) {
@@ -348,22 +368,7 @@ calls! {
         p
     }
     fn branch(self, ty: Ty, yes: Block, no: Block, args: Vec<Port>) -> Port {
-        let outputs = |r: Block| {
-            self.proposal.regions.get(r.0 as usize).map(|r| {
-                r.results
-                    .iter()
-                    .map(|&p| {
-                        self.proposal
-                            .nodes
-                            .get(p as usize)
-                            .and_then(|n| self.proposal.types.get(n.r#type() as usize))
-                    })
-                    .collect::<Vec<_>>()
-            })
-        };
-        if outputs(yes) != outputs(no) {
-            self.error = Some("branch join: incompatible results")
-        }
+        // The AIR join resolves dimension expressions and constraints.
         let p = self.node("cond", ty, 0, args);
         self.edit(p, |n| {
             n.regions = vec![yes.0, no.0];
@@ -436,11 +441,9 @@ calls! {
     }
     fn learning(self, model: Block, objective: Option<Block>) -> () {
         self.proposal.root = Some(model.0);
-        self.proposal.learning = Some(Learning {
-            model: Some(model.0),
-            objective: objective.map(|r| r.0),
-            ..Default::default()
-        })
+        let record=self.proposal.learning.get_or_insert_default();
+        record.model=Some(model.0);
+        record.objective=objective.map(|r|r.0);
     }
     fn signal(self, kind: SignalKind, node: Port, port: u32, ty: Ty) -> u32 {
         push(
@@ -514,25 +517,36 @@ pub fn scan(
 
 impl Builder {
     pub fn withdraw(&mut self) {
+        self.pending.0 = None;
         self.withdrawn = true
     }
-    pub fn submit(&self, output: &mut impl std::io::Write) -> Result<(), String> {
+    pub fn submit(&mut self, output: &mut impl std::io::Write) -> Result<(), String> {
         if self.withdrawn {
             return Err("draft canceled".into());
         }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // JOIN recorded service refusals use 7 for the first request.
+        static NEXT: AtomicU64 = AtomicU64::new(7);
+        self.pending.0 = None;
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| "request IDs exhausted")?;
+        let request = RequestId::from_raw(id.into());
         let proposal = self.clone().finish().map_err(|e| e.to_string())?;
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])
             .map_err(|e| e.to_string())?
             .send(
                 output,
                 Frame {
-                    request: RequestId::from_raw(7),
+                    request,
                     body: Message::Proposal(proposal),
                 },
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.pending.0 = Some(request);
+        Ok(())
     }
-    pub fn answer(&self, mut bytes: &[u8]) -> Result<mf_wire::record::ProposalAnswer, String> {
+    pub fn answer(&mut self, mut bytes: &[u8]) -> Result<mf_wire::record::ProposalAnswer, String> {
         if self.withdrawn {
             return Err("draft canceled".into());
         }
@@ -541,9 +555,10 @@ impl Builder {
             .receive(&mut bytes)
             .map_err(|e| e.to_string())?
             .ok_or("missing answer")?;
-        if frame.request != RequestId::from_raw(7) || !bytes.is_empty() {
+        if Some(frame.request) != self.pending.0 || !bytes.is_empty() {
             return Err("wrong request or trailing answer".into());
         }
+        self.pending.0 = None;
         match frame.body {
             Message::Failure { code, detail } => Err(format!("{}: {detail}", code.get())),
             Message::ProposalAnswer(a) => Ok(a),

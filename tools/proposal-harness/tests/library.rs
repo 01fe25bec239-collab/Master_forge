@@ -46,3 +46,96 @@ fn every_mechanism_is_pinned_and_reopens() {
         assert!(bad.finish().is_err());
     }
 }
+
+// Independent ordered equations from the public contracts. Parameters name
+// region positions. Settings on projections and axis operations are explicit.
+#[test]
+fn ordered_library_equations() {
+    for (name, expected) in [
+        ("empty", "p0"),
+        ("residual", "add(p0,p1)"),
+        ("affine", "matmul(p0,p1,p2)"),
+        (
+            "two_tap",
+            "proj0(scan[p1,div(add(mul(3,p1),p0),4)](0,p0)),proj1(scan[p1,div(add(mul(3,p1),p0),4)](0,p0))",
+        ),
+        (
+            "previous",
+            "proj0(scan[p1,p0](0,p0)),proj1(scan[p1,p0](0,p0))",
+        ),
+        (
+            "cyclic",
+            "add(add(div(p0,2),div(p1,4)),div(mul(p1,roll256(p0)),8))",
+        ),
+        ("leaky", "div(add(p0,p1),2)"),
+        ("diagonal", "add(mul(p2,p0),mul(p3,p1))"),
+        (
+            "gated",
+            "add(p0,mul(div(1,add(1,exp(neg(p2)))),sub(p1,p0)))",
+        ),
+        (
+            "delta",
+            "add(p0,matmul(mul(broadcast3(p3),sub(p2,matmul(p0,p1,0))),transpose1(p1),0))",
+        ),
+        (
+            "linear_attention",
+            "add(p0,matmul(p2,transpose1(p3),0)),add(p1,p2),div(matmul(transpose1(p4),add(p0,matmul(p2,transpose1(p3),0)),0),broadcast131072(matmul(transpose1(p4),add(p1,p2),0)))",
+        ),
+        (
+            "causal_attention",
+            "matmul(div(exp(sub(div(matmul(p0,transpose1(p1),0),2),broadcast3(reduce_max3(div(matmul(p0,transpose1(p1),0),2))))),broadcast3(reduce_sum3(exp(sub(div(matmul(p0,transpose1(p1),0),2),broadcast3(reduce_max3(div(matmul(p0,transpose1(p1),0),2))))),0))),p2,0)",
+        ),
+        (
+            "rms",
+            "div(p0,broadcast1(sqrt(div(reduce_sum1(square(p0),0),4))))",
+        ),
+        (
+            "channel_mix",
+            "matmul(p2,square(mul(ge(matmul(p1,p0,0),0),matmul(p1,p0,0))),0)",
+        ),
+        ("threshold", "ge(p0,p1)"),
+        ("squared_error", "square(sub(p0,p1))"),
+        (
+            "prediction",
+            "div(reduce_sum1(square(sub(p0,stop_gradient(p1))),0),4)",
+        ),
+    ] {
+        let mut b = Builder::default();
+        let entry = library().find(|e| e.name == name).unwrap();
+        b.mechanism(name, entry.reference, entry.licence);
+        let p = b.finish().unwrap();
+        let mut expressions = Vec::<String>::new();
+        let ports = |expressions: &[String], ids: &[u32]| {
+            ids.iter()
+                .map(|&i| expressions[i as usize].as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for n in &p.nodes {
+            let word = n.setting();
+            let text = match n.operation() {
+                "param" => format!("p{word}"),
+                "const" => f32::from_bits(word.try_into().unwrap()).to_string(),
+                op => {
+                    let mut tag = op.to_owned();
+                    if word != 0 || op == "proj" {
+                        tag.push_str(&word.to_string());
+                    }
+                    for &r in &n.regions {
+                        tag.push_str(&format!(
+                            "[{}]",
+                            ports(&expressions, &p.regions[r as usize].results)
+                        ));
+                    }
+                    format!("{tag}({})", ports(&expressions, &n.operands))
+                }
+            };
+            expressions.push(text);
+        }
+        assert_eq!(
+            ports(&expressions, &p.regions[p.root() as usize].results),
+            expected,
+            "{name}"
+        );
+    }
+}

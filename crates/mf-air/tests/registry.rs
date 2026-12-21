@@ -169,3 +169,46 @@ fn project_only_reachable_dependencies() {
         assert_eq!(deps.get(&(name.into(), 1)), lookup(name, 1));
     }
 }
+
+#[test]
+fn numeric_conversion_preserves_unit() {
+    use DType::*;
+    let ty = |requested, unit: &str| {
+        Type::Scalar(Precision {
+            requested,
+            floor: None,
+            unit: Some(unit.into()),
+        })
+    };
+    for (a, b, u, ok) in [
+        (F32, Bool, "m", false),
+        (Bool, U32, "m", false),
+        (F32, F32, "s", false),
+        (F32, U32, "m", true),
+    ] {
+        let mut g = AirBuilder::new();
+        let x = g.op(Op::builtin("input", ty(a, "m"), 0), &[]);
+        let y = g.op(
+            Op::new(lookup("convert", 1).unwrap().clone(), ty(b, u), [0, 0]),
+            &[x],
+        );
+        assert_eq!(g.validate(y).is_ok(), ok);
+    }
+}
+#[test]
+fn forged_selection_and_overlapping_broadcast() {
+    use DType::*;
+    assert!(
+        Selection {
+            request: F16,
+            floor: Some(F32),
+            selected: F16
+        }
+        .check_lowering(F32)
+        .is_err()
+    );
+    assert_eq!(
+        validate("broadcast", [1 | (1 << 16), 0], &[&[]], &[2]),
+        Err(Error::Invalid("SettingInvalid"))
+    );
+}

@@ -335,6 +335,9 @@ impl AirBuilder {
         if op.external || op.opaque.is_some() {
             return Err(Error::Binding);
         }
+        if !valid && name == "cond" {
+            return Err(Error::Invalid("branch join: incompatible ports"));
+        }
         if !valid {
             return Err(Error::Invalid(
                 "match operand types, arity and result ports",

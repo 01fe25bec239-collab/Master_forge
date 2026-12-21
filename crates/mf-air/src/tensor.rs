@@ -70,7 +70,13 @@ impl Entry {
         };
         let valid = match self.check {
             "float" => p.requested.floating() && equal(x, out),
-            "copy" | "cast" => equal(x, out),
+            "copy" => equal(x, out),
+            "cast" => {
+                p.requested != crate::DType::Bool
+                    && q.requested != crate::DType::Bool
+                    && p.unit == q.unit
+                    && equal(x, out)
+            }
             "shift" => {
                 let axis = x.get((w & 255) as usize).ok_or(Invalid("AxisMissing"))?;
                 if axis.equivalent(&Dim::Lit(0)) {

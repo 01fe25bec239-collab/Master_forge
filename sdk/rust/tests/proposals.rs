@@ -22,8 +22,21 @@ fn exact_counts_and_inactive_refusals() {
         let file = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../schemas/recorded/{name}.bin"));
         let bytes = std::fs::read(file).unwrap();
+        let codec =
+            mf_wire::Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::DESIGNS])
+                .unwrap();
+        let mut submission = vec![];
+        b.submit(&mut submission).unwrap();
+        let mut answer = codec.receive(&mut &bytes[..]).unwrap().unwrap();
+        answer.request = codec
+            .receive(&mut &submission[..])
+            .unwrap()
+            .unwrap()
+            .request;
+        let mut reply = vec![];
+        codec.send(&mut reply, answer).unwrap();
         assert!(
-            b.answer(&bytes)
+            b.answer(&reply)
                 .unwrap_err()
                 .starts_with(&why.code().get().to_string())
         );
@@ -39,15 +52,9 @@ fn exact_counts_and_inactive_refusals() {
     let mut bad = b.clone();
     bad.implementation(99);
     cases.push(bad);
-    let mut bad = b.clone();
-    let other = bad.scalar(ElementType::Bool, None);
-    let flag = bad.input(other, 1);
-    let no = bad.region(&[], &[flag]);
-    bad.branch(v, Block(0), no, &[flag]);
-    cases.push(bad);
     b.withdraw();
     cases.push(b);
-    for invalid in cases {
+    for mut invalid in cases {
         let mut frame = vec![];
         assert!(invalid.submit(&mut frame).is_err());
         assert!(frame.is_empty());

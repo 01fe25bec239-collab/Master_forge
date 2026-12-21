@@ -97,3 +97,154 @@ fn source_round_trip_keeps_editorial_data() {
         assert_eq!(regenerate(&b, lang), Err("Unsupported"))
     }
 }
+
+#[test]
+fn join_compares_resolved_types() {
+    let mut b = Builder::default();
+    let d = b.literal(2);
+    let a = b.tensor(ElementType::F32, None, &[d]);
+    let d2 = b.literal(2);
+    let c = b.tensor(ElementType::F32, None, &[d2]);
+    let z = b.param(a, 0);
+    let yes = b.region(&[a], &[z]);
+    let y = b.param(c, 0);
+    let no = b.region(&[c], &[y]);
+    let flag = b.scalar(ElementType::Bool, None);
+    let f = b.input(flag, 1);
+    let x = b.input(a, 0);
+    let branch = b.branch(a, yes, no, &[f, x]);
+    b.region(&[], &[branch]);
+    proposal_harness::check(&b.finish().unwrap()).unwrap();
+}
+
+#[test]
+fn answers_are_single_use_and_revision_bound() {
+    use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
+    let mut b = Builder::default();
+    let ty = b.tensor(ElementType::F32, None, &[]);
+    let x = b.input(ty, 0);
+    b.region(&[], &[x]);
+    let submit = |b: &mut Builder| {
+        let mut out = vec![];
+        b.submit(&mut out).unwrap();
+        let codec = Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS]).unwrap();
+        let f = codec.receive(&mut &out[..]).unwrap().unwrap();
+        let body = proposal_harness::answer(f.body);
+        assert!(matches!(body, Message::ProposalAnswer(_)));
+        let mut reply = vec![];
+        codec
+            .send(
+                &mut reply,
+                Frame {
+                    request: f.request,
+                    body,
+                },
+            )
+            .unwrap();
+        reply
+    };
+    let old = submit(&mut b);
+    let y = b.op("square", ty, 0, &[x]);
+    b.region(&[], &[y]);
+    assert!(b.answer(&old).is_err());
+    let new = submit(&mut b);
+    assert!(b.answer(&old).is_err());
+    b.answer(&new).unwrap();
+    assert!(b.answer(&new).is_err());
+    let last = submit(&mut b);
+    b.withdraw();
+    assert!(b.answer(&last).is_err());
+}
+
+#[test]
+fn diff_uses_live_handles() {
+    let build = |scratch: bool| {
+        let mut b = Builder::default();
+        if scratch {
+            let unused = b.scalar(ElementType::F64, Some(ElementType::F64));
+            b.input(unused, 99);
+        }
+        let t = b.tensor(ElementType::F32, None, &[]);
+        let x = b.input(t, 0);
+        b.region(&[], &[x]);
+        b.annotate(x, "x", "", "");
+        (b, t)
+    };
+    let (a, _) = build(false);
+    let (mut b, t) = build(true);
+    assert_eq!(
+        a.diff(&b),
+        Delta {
+            semantic: false,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+    b.floor(t, ElementType::F32);
+    assert_eq!(
+        a.diff(&b).floors,
+        vec![(Ty(0), None, Some(ElementType::F32 as i32))]
+    );
+}
+
+#[test]
+fn exact_hex() {
+    assert!(unhex("+1+2+3+4").is_none());
+    assert!(unhex(&"+0".repeat(32)).is_none());
+}
+#[test]
+fn annotation_bounds() {
+    for i in 0..3 {
+        for size in [mf_wire::MAX_TEXT, mf_wire::MAX_TEXT + 1] {
+            let mut b = Builder::default();
+            let t = b.tensor(ElementType::F32, None, &[]);
+            let p = b.input(t, 0);
+            b.region(&[], &[p]);
+            let text = "x".repeat(size);
+            let mut fields = [""; 3];
+            fields[i] = &text;
+            b.annotate(p, fields[0], fields[1], fields[2]);
+            assert_eq!(
+                regenerate(&b, Lang::Rust).and_then(|s| s.reopen()).is_ok(),
+                size <= mf_wire::MAX_TEXT
+            );
+            assert_eq!(b.finish().is_ok(), size <= mf_wire::MAX_TEXT);
+        }
+    }
+}
+
+#[test]
+fn diff_follows_ports_across_table_permutations() {
+    let build = |reverse: bool| {
+        let mut b = Builder::default();
+        let mut ports = vec![];
+        for i in if reverse { [1, 0] } else { [0, 1] } {
+            let d = b.literal(i + 1);
+            let ty = b.tensor(
+                ElementType::F32,
+                Some(if i == 0 {
+                    ElementType::F16
+                } else {
+                    ElementType::F32
+                }),
+                &[d],
+            );
+            let x = b.input(ty, i);
+            b.annotate(x, &i.to_string(), "", "");
+            ports.push(x);
+        }
+        if reverse {
+            ports.reverse();
+        }
+        b.region(&[], &ports);
+        b
+    };
+    assert_eq!(
+        build(false).diff(&build(true)),
+        Delta {
+            semantic: false,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+}

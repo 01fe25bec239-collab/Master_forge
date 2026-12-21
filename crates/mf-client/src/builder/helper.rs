@@ -73,24 +73,32 @@ fn main() -> io::Result<()> {
     let mut b = Builder::default();
     let mut used = 0;
     loop {
-        let mut line = String::new();
+        let mut data = Vec::new();
         if input
             .by_ref()
             .take(MAX_BYTES as u64 + 1)
-            .read_line(&mut line)?
+            .read_until(b'\n', &mut data)?
             == 0
         {
             return Ok(());
         }
-        if line.len() > MAX_BYTES || !line.ends_with('\n') {
+        if data.len() > MAX_BYTES || !data.ends_with(b"\n") {
             writeln!(output, "{}", json!({"error":"invalid or oversized line"}))?;
             return Ok(());
         }
-        let reply = match request(&mut b, &line, &mut used) {
+        let request = std::str::from_utf8(&data)
+            .map_err(|_| String::from("invalid UTF-8"))
+            .and_then(|line| request(&mut b, line, &mut used));
+        let reply = match request {
             Ok(value) => json!({"ok":value}),
             Err(reason) => json!({"error":reason}),
         };
-        writeln!(output, "{reply}")?;
+        let text = reply.to_string();
+        if text.len() >= MAX_BYTES {
+            writeln!(output, "{}", json!({"error":"oversized response"}))?;
+            return Ok(());
+        }
+        writeln!(output, "{text}")?;
         output.flush()?;
     }
 }

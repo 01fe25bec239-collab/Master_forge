@@ -237,3 +237,238 @@ fn a_gradient_cannot_skip_an_unsupported_forward_operation() {
     });
     assert!(check(&p).unwrap_err().detail.contains("derivative"));
 }
+
+#[test]
+fn nested_partition_and_closed_reads() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let w = b.weight(t, 7, 0);
+    let child = b.region(&[], &[w]);
+    let call = b.call(t, child, 0, &[]);
+    let m = b.region(&[], &[call]);
+    b.learning(m, None);
+    b.signal(SignalKind::Tap, call, 0, t);
+    assert_eq!(
+        check(&b.clone().finish().unwrap()).unwrap_err().code,
+        LEARNING
+    );
+    b.part(7, 0, PartGroup::Frozen);
+    let mut p = b.finish().unwrap();
+    check(&p).unwrap();
+    p.nodes[0].setting = Some(23);
+    assert_eq!(check(&p).unwrap_err().code, LEARNING);
+}
+
+#[test]
+fn no_implicit_parameters() {
+    let mut p = local();
+    p.nodes[1].setting = Some(23);
+    assert_eq!(check(&p).unwrap_err().code, LEARNING);
+    for objective in [false, true] {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, None, &[]);
+        let w = b.weight(t, 7, 0);
+        let m = b.region(&[], &[w]);
+        let other = b.weight(t, 50, 0);
+        let body = b.region(&[t], &[other]);
+        b.learning(m, objective.then_some(body));
+        let slot = b.part(
+            7,
+            0,
+            if objective {
+                PartGroup::Frozen
+            } else {
+                PartGroup::Local
+            },
+        );
+        if !objective {
+            b.update(body, &[], &[slot], &[], None);
+        }
+        assert_eq!(check(&b.finish().unwrap()).unwrap_err().code, LEARNING);
+    }
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let w = b.op("weight", t, 7, &[]);
+    let m = b.region(&[], &[w]);
+    b.learning(m, None);
+    b.signal(SignalKind::Tap, w, 0, t);
+    assert_eq!(check(&b.finish().unwrap()).unwrap_err().code, LEARNING);
+}
+
+#[test]
+fn state_only_in_rules() {
+    for scope in [Scope::Model, Scope::Objective] {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, None, &[]);
+        let x = b.input(t, 0);
+        let m = b.region(&[], &[x]);
+        let state = b.param(t, u32::from(scope == Scope::Objective));
+        b.role(state, RoleKind::RuleState, "");
+        let one = b.constant(t, "3f800000");
+        let add = b.op("add", t, 0, &[state, one]);
+        if scope == Scope::Model {
+            let m = b.region(&[t], &[x, add]);
+            b.learning(m, None);
+        } else {
+            let o = b.region(&[t, t], &[add]);
+            b.learning(m, Some(o));
+        }
+        b.signal(SignalKind::Tap, x, 0, t);
+        b.context("rate", scope, t);
+        assert_eq!(check(&b.finish().unwrap()).unwrap_err().code, LEARNING);
+    }
+}
+
+#[test]
+fn derivative_domains() {
+    for (op, bits, ok) in [
+        ("div", "80000000", false),
+        ("div", "00000000", false),
+        ("div", "bf800000", true),
+        ("sqrt", "bf800000", false),
+        ("sqrt", "00000000", false),
+        ("sqrt", "3f800000", true),
+    ] {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, None, &[]);
+        let x = b.input(t, 0);
+        let c = b.constant(t, bits);
+        let y = if op == "div" {
+            b.op(op, t, 0, &[x, c])
+        } else {
+            b.op(op, t, 0, &[c])
+        };
+        let m = b.region(&[], &[y]);
+        let p = b.param(t, 0);
+        b.role(p, RoleKind::Objective, "");
+        let o = b.region(&[t], &[p]);
+        b.learning(m, Some(o));
+        b.signal(SignalKind::Gradient, y, 0, t);
+        assert_eq!(check(&b.finish().unwrap()).is_ok(), ok, "{op} {bits}");
+    }
+}
+
+#[test]
+fn only_live_gradient_ports() {
+    for nested in [false, true] {
+        for route in ["first", "stop", "both"] {
+            let mut b = Builder::default();
+            let t = b.tensor(F32, None, &[]);
+            let x = b.input(t, 0);
+            let a = if nested { b.param(t, 0) } else { x };
+            let bad = b.op("bitcast", t, 0, &[a]);
+            let (first, second) = if nested {
+                let child = b.region(&[t], &[a, bad]);
+                let pair = b.tuple(&[t, t]);
+                let call = b.call(pair, child, 0, &[x]);
+                (b.op("proj", t, 0, &[call]), b.op("proj", t, 1, &[call]))
+            } else {
+                (x, bad)
+            };
+            let m = b.region(&[], &[first, second]);
+            let y = b.param(t, 0);
+            let z = b.param(t, 1);
+            let loss = if route == "first" {
+                y
+            } else {
+                let v = if route == "stop" {
+                    b.op("stop_gradient", t, 0, &[z])
+                } else {
+                    z
+                };
+                b.op("add", t, 0, &[y, v])
+            };
+            b.role(loss, RoleKind::Objective, "");
+            let o = b.region(&[t, t], &[loss]);
+            b.learning(m, Some(o));
+            b.signal(SignalKind::Gradient, x, 0, t);
+            assert_eq!(
+                check(&b.finish().unwrap()).is_ok(),
+                route != "both",
+                "{nested} {route}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tap_only_site_preserves_primal() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let x = b.input(t, 0);
+    let y = b.op("square", t, 0, &[x]);
+    let m = b.region(&[], &[x]);
+    let primal = check(&b.clone().finish().unwrap()).unwrap();
+    b.learning(m, None);
+    b.signal(SignalKind::Tap, y, 0, t);
+    let mut p = b.finish().unwrap();
+    assert_eq!(p.regions[0].results, vec![0]);
+    let tapped = check(&p).unwrap();
+    assert_eq!(primal.test_root, tapped.test_root);
+    p.nodes[1].operation = Some("neg".into());
+    assert_ne!(check(&p).unwrap().test_form, tapped.test_form);
+}
+#[test]
+fn learning_preserves_early_declarations() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let w = b.weight(t, 7, 0);
+    let m = b.region(&[], &[w]);
+    b.signal(SignalKind::Tap, w, 0, t);
+    b.part(7, 0, PartGroup::Frozen);
+    b.learning(m, None);
+    let p = b.finish().unwrap();
+    assert_eq!(p.learning.as_ref().unwrap().signals.len(), 1);
+    check(&p).unwrap();
+}
+
+#[test]
+fn shared_rule_and_independent_writer_check() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let w = b.weight(t, 7, 0);
+    let m = b.region(&[], &[w]);
+    let mut x = b.param(t, 0);
+    for _ in 0..128 {
+        x = b.op("neg", t, 0, &[x]);
+    }
+    let rule = b.region(&[t], &[x]);
+    b.learning(m, None);
+    let slot = b.part(7, 0, PartGroup::Local);
+    let first = b.update(rule, &[], &[slot], &[], None);
+    let second = b.update(rule, &[], &[slot], &[], None);
+    assert_eq!(
+        check(&b.clone().finish().unwrap()).unwrap_err().code,
+        LEARNING
+    );
+    for i in second..255 {
+        b.update(rule, &[], &[slot], &[], Some(i));
+    }
+    let mut p = b.finish().unwrap();
+    p.learning.as_mut().unwrap().updates[1].after = Some(first);
+    let d = proposal_harness::Design::build(&p).unwrap();
+    use mf_air::learning::{Body, Group, Learning, Update};
+    let body = |idx| Body {
+        graph: &d.parts[&idx].graph,
+        root: d.parts[&idx].at,
+    };
+    let l = Learning {
+        model: body(0),
+        objective: None,
+        signals: vec![],
+        contexts: vec![],
+        parts: vec![((7, 0), Group::Local)],
+        updates: (0usize..256)
+            .map(|i| Update {
+                body: body(1),
+                writes: vec![0],
+                signals: vec![],
+                contexts: vec![],
+                after: i.checked_sub(1),
+            })
+            .collect(),
+    };
+    let text = l.check().unwrap();
+    assert_eq!(text.matches("name: \"neg\"").count(), 128);
+    assert!(text.len() < mf_wire::MAX_BYTES);
+}
