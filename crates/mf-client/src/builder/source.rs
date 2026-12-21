@@ -97,20 +97,31 @@ impl Builder {
                 || other.error.is_some()
                 || self.ordered_root.is_none()
                 || self.ordered_root != other.ordered_root,
-            editorial: self.annotations != other.annotations,
+            editorial: self.annotations() != other.annotations(),
             floors: Vec::new(),
         }
     }
 
-    pub fn annotations(&self) -> &std::collections::BTreeMap<u32, Annotation> {
-        &self.annotations
+    /// Labels by occurrence in the current design. As in submission, scratch
+    /// nodes have no position. Their labels remain in regenerated source and
+    /// reappear here if a later edit makes those nodes reachable.
+    pub fn annotations(&self) -> std::collections::BTreeMap<Position, &Annotation> {
+        let mut labels = std::collections::BTreeMap::new();
+        if !self.source_labels.is_empty() {
+            occurrence::visit(&self.proposal, |port, position| {
+                if let Some(label) = self.source_labels.get(&port.0) {
+                    labels.insert(position, label);
+                }
+            });
+        }
+        labels
     }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Delta {
     /// The ordered roots differ or at least one revision needs checking.
     pub semantic: bool,
-    /// The source annotation tables differ, including their local port keys.
+    /// The labels at reachable occurrence positions differ.
     pub editorial: bool,
     /// Reserved for compatibility. air-se/2 cannot attribute individual floor changes.
     pub floors: Vec<(Ty, Option<i32>, Option<i32>)>,

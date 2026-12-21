@@ -192,9 +192,9 @@ fn diff_prunes_scratch_before_validation() {
     };
     let (a, _) = build(false);
     let (mut b, t) = build(true);
-    assert_delta(&a, &b, false, true);
+    assert_delta(&a, &b, false, false);
     b.floor(t, ElementType::F32);
-    assert_delta(&a, &b, true, true);
+    assert_delta(&a, &b, true, false);
 }
 
 #[test]
@@ -224,6 +224,26 @@ fn annotation_bounds() {
 }
 
 #[test]
+fn input_labels_follow_operand_positions_across_allocations() {
+    let build = |reverse, moved| {
+        let mut b = Builder::default();
+        let t = b.tensor(ElementType::F32, None, &[]);
+        let mut inputs = [0, 1].map(|slot| b.input(t, if reverse { 1 - slot } else { slot }));
+        if reverse {
+            inputs.reverse();
+        }
+        b.annotate(inputs[usize::from(moved)], "image", "source", "5,1");
+        let sum = b.op("add", t, 0, &inputs);
+        b.region(&[], &[sum]);
+        b
+    };
+    let original = build(false, false);
+    assert_delta(&original, &build(true, false), false, false);
+    // The same allocation number now refers to the other input.
+    assert_delta(&original, &build(true, true), false, true);
+}
+
+#[test]
 fn diff_distinguishes_source_annotations_from_the_ordered_graph() {
     let build = |reverse: bool| {
         let mut b = Builder::default();
@@ -241,8 +261,8 @@ fn diff_distinguishes_source_annotations_from_the_ordered_graph() {
         b.region(&[], &ports);
         b
     };
-    // The same outputs have the same root. The source labels moved to other local ports.
-    assert_delta(&build(false), &build(true), false, true);
+    // Neither the ordered root nor label positions depend on creation order.
+    assert_delta(&build(false), &build(true), false, false);
 }
 
 #[test]
@@ -259,9 +279,9 @@ fn new_output_has_no_prior_label_or_floor() {
         let y = b.input(other, 1);
         let results = if prepend { [y, x] } else { [x, y] };
         b.region(&[], &results);
-        assert_delta(&a, &b, true, false);
+        assert_delta(&a, &b, true, prepend);
         b.floor(t, Bf16);
-        assert_delta(&a, &b, true, false);
+        assert_delta(&a, &b, true, prepend);
         b.annotate(x, "changed", "", "");
         assert!(a.diff(&b).editorial);
     }
@@ -354,7 +374,7 @@ fn diff_preserves_call_scopes_on_insertion() {
     let new = b.call(t2, body, 0, &[y]);
     for results in [[new, old], [old, new]] {
         b.region(&[], &results);
-        assert_delta(&a, &b, true, false);
+        assert_delta(&a, &b, true, results[0] == new);
     }
 }
 
@@ -371,9 +391,9 @@ fn diff_preserves_equal_constant_occurrences() {
     a.region(&[], &[x, y]);
     let mut b = a.clone();
     b.region(&[], &[y, x]);
-    assert_delta(&a, &b, true, false);
+    assert_delta(&a, &b, true, true);
     b.floor(t, Bf16);
-    assert_delta(&a, &b, true, false);
+    assert_delta(&a, &b, true, true);
 }
 
 #[test]
@@ -425,9 +445,9 @@ fn diff_rechecks_floors_after_pruning() {
     a.region(&[], &[x, y]);
     let mut b = regenerate(&a, Lang::Python).unwrap().reopen().unwrap();
     b.region(&[], &[y]);
-    assert_delta(&a, &b, true, false);
+    assert_delta(&a, &b, true, true);
     b.floor(u, Bf16);
-    assert_delta(&a, &b, true, false);
+    assert_delta(&a, &b, true, true);
 }
 
 #[test]
@@ -447,7 +467,7 @@ fn diff_rechecks_floors_with_unreachable_repeated_declarations() {
         b.region(&[], &[x, y]);
         b
     };
-    assert_delta(&build(false), &build(true), true, true);
+    assert_delta(&build(false), &build(true), true, false);
 }
 
 #[test]
@@ -485,7 +505,7 @@ fn diff_rechecks_independent_floor_bearing_rows() {
         let first = proposal_harness::check(&a.clone().finish().unwrap()).unwrap();
         let second = proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
         assert_eq!(first == second, !reorder_outputs);
-        assert_delta(&a, &b, true, true);
+        assert_delta(&a, &b, true, reorder_outputs);
         b.annotate(site, "updated", "", "");
         assert!(a.diff(&b).editorial);
         b.floor(u, Bf16);
@@ -512,9 +532,9 @@ fn diff_rechecks_replacements_on_reopen() {
         assert_delta(&a, &b, true, false);
         // Now the survivor has also moved to a different output.
         b.region(&[], &[y, z]);
-        assert_delta(&a, &b, true, false);
+        assert_delta(&a, &b, true, true);
         b.floor(u, Bf16);
-        assert_delta(&a, &b, true, false);
+        assert_delta(&a, &b, true, true);
         b.annotate(y, "changed", "", "");
         assert!(a.diff(&b).editorial);
     }
@@ -540,9 +560,9 @@ fn diff_rechecks_unsupported_saved_scopes() {
         proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
         proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
     );
-    assert_delta(&a, &b, true, true);
+    assert_delta(&a, &b, true, false);
     b.floor(u, F32);
-    assert_delta(&a, &b, true, true);
+    assert_delta(&a, &b, true, false);
 }
 
 #[test]
@@ -571,9 +591,9 @@ fn diff_rechecks_reordered_floor_bearing_saves() {
     let (a, _) = build(false, false, false);
     for (count, scratch) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut b, u) = build(count, scratch, true);
-        assert_delta(&a, &b, true, scratch);
+        assert_delta(&a, &b, true, true);
         b.floor(u, Bf16);
-        assert_delta(&a, &b, true, scratch);
+        assert_delta(&a, &b, true, true);
     }
 }
 
@@ -634,9 +654,9 @@ fn diff_rechecks_ambiguous_groups_without_inventing_individual_edits() {
     };
     let (a, _) = build(false);
     let (mut b, u) = build(true);
-    assert_delta(&a, &b, true, false);
+    assert_delta(&a, &b, true, true);
     b.floor(u, Bf16);
-    assert_delta(&a, &b, true, false);
+    assert_delta(&a, &b, true, true);
 }
 
 #[test]
@@ -1048,7 +1068,9 @@ fn diff_rechecks_colliding_saves_and_former_child_scopes() {
             proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
             proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
         );
-        assert_delta(&a, &b, true, true);
+        // Swapping both labels and outputs preserves the labels at
+        // each position, including the shared constant in the child.
+        assert_delta(&a, &b, true, false);
     }
 }
 
