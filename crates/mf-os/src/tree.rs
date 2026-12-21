@@ -283,6 +283,7 @@ thread_local! { static STOP_CALLS: std::cell::Cell<usize> = const {std::cell::Ce
 pub struct Tree {
     queue: OwnedFd,
     unresolved: HashSet<Pid>,
+    witnessed: HashSet<Pid>,
     lifetime: UnixStream,
     killed: bool,
     root: Identity,
@@ -326,6 +327,7 @@ impl Tree {
             queue,
             lifetime,
             unresolved: HashSet::new(),
+            witnessed: HashSet::new(),
             known: HashMap::from([(root, 0)]),
             exit: None,
             uncertain: false,
@@ -350,7 +352,7 @@ impl Tree {
     fn scan(&mut self) -> Result<HashSet<Identity>> {
         let mut todo = self.identities();
         let mut live = HashSet::new();
-        let mut parents = HashSet::new();
+
         if let Some((id, _, _)) = info(self.root.pid)?
             && id != self.root
         {
@@ -365,17 +367,22 @@ impl Tree {
             }
         }
         while let Some(id) = todo.pop() {
-            if live.contains(&id) || !id.present()? {
+            if live.contains(&id) {
+                continue;
+            }
+            let Some((current, parent, _)) = info(id.pid)? else {
+                continue;
+            };
+            if current != id {
                 continue;
             }
             live.insert(id);
             if let std::collections::hash_map::Entry::Vacant(slot) = self.known.entry(id) {
                 slot.insert(0);
-                if let Some((current, parent, _)) = info(id.pid)?
-                    && current == id
-                    && let Some(parent) = Pid::from_raw(parent as i32)
+                if let Some(parent) = Pid::from_raw(parent as i32)
+                    && !self.unresolved.remove(&parent)
                 {
-                    parents.insert(parent);
+                    self.witnessed.insert(parent);
                 }
                 if track(&self.queue, id.pid).is_err() || !id.present()? {
                     self.uncertain = true;
@@ -404,19 +411,20 @@ impl Tree {
             }?;
             Ok(())
         })?;
-        // A fork can arrive during enumeration. Give it one full scan,
-        // then latch uncertainty so a later sibling cannot erase the gap.
-        self.uncertain |= !self.unresolved.is_subset(&parents);
-        self.unresolved.clear();
+        // Fork notices and the child list are independent snapshots. Match
+        // each notice once in either order. Never reuse a previous match.
         for event in events {
             if event.flags().contains(EventFlags::ERROR) {
                 self.uncertain = true;
             }
-            if let EventFilter::Proc { pid, flags } = event.filter()
-                && flags.contains(ProcessEvents::FORK)
-                && (!parents.contains(&pid) || flags.contains(ProcessEvents::EXIT))
-            {
-                self.unresolved.insert(pid);
+            if let EventFilter::Proc { pid, flags } = event.filter() {
+                if flags.contains(ProcessEvents::FORK) && !self.witnessed.remove(&pid) {
+                    // Two distinct notifications require distinct observations.
+                    self.uncertain |= !self.unresolved.insert(pid);
+                }
+                if flags.contains(ProcessEvents::EXIT) {
+                    self.witnessed.remove(&pid);
+                }
             }
         }
         Ok(live)
@@ -714,4 +722,26 @@ fn detached_child_holds_tree() {
         fs::remove_dir_all(dir).unwrap();
         assert!(alive && !gone, "{mode} live={alive}, gone={gone}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn child_visible_before_fork_notice() {
+    let mut tree = Tree::spawn(
+        &std::env::current_exe().unwrap(),
+        &std::env::current_dir().unwrap(),
+        &["--exact", "tests::sleeper"],
+        &[("SLEEPER", "yes"), ("PARENT", "yes")],
+    )
+    .unwrap();
+    let until = Instant::now() + CLEANUP;
+    // Hold back the root's queue until proc_listpids has seen the child.
+    let delayed = std::mem::replace(&mut tree.queue, kqueue().unwrap());
+    while tree.sample().unwrap().processes != 2 {
+        assert!(Instant::now() < until);
+        thread::sleep(POLL);
+    }
+    let _child_queue = std::mem::replace(&mut tree.queue, delayed);
+    assert_eq!(tree.sample().unwrap().processes, 2);
+    assert!(tree.stop(until));
 }
