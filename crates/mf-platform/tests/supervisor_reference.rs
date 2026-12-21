@@ -15,17 +15,28 @@ const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn worker() -> PathBuf {
     // A test of this package may not depend on a worker, so build it by name.
+    // Take the program that this very build names, whatever the profile is.
     let tests = std::env::current_exe().unwrap();
-    let debug = tests.parent().unwrap().parent().unwrap();
+    let target = tests.ancestors().nth(3).unwrap();
     let built = Command::new(std::env::var("CARGO").unwrap_or("cargo".into()))
         .args(["build", "-p", "mf-reference", "--offline", "--locked"])
+        .args(["--message-format", "json-render-diagnostics"])
         .arg("--target-dir")
-        .arg(debug.parent().unwrap())
+        .arg(target)
         .current_dir(REPOSITORY)
-        .status()
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .unwrap();
-    assert!(built.success());
-    debug.join("mf-reference")
+    assert!(built.status.success());
+    let messages = String::from_utf8(built.stdout).unwrap();
+    let program = messages
+        .lines()
+        .filter_map(|line| line.split_once("\"executable\":\"")?.1.split_once('"'))
+        .map(|(path, _)| PathBuf::from(path))
+        .next_back()
+        .expect("the build names its program");
+    assert_eq!(program.file_name(), Some("mf-reference".as_ref()));
+    program
 }
 
 fn value(name: &str, x: f32) -> Value {
