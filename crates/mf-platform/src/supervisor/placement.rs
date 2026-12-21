@@ -64,7 +64,8 @@ pub struct Refused {
 pub struct Row {
     pub control: Control,
     pub needed: bool,
-    /// This system can offer a mechanism for the control.
+    /// This system can offer a mechanism for the control, as far as its kind
+    /// and version tell.
     pub candidate: bool,
     /// The mechanism was seen or seen to be missing on this computer.
     pub observed: Option<bool>,
@@ -96,6 +97,7 @@ pub fn table(host: Host, tier: Tier, needs: &[Control], seen: &Observation) -> V
             WallTime | OutputSize | HandleScope | EmptyEnvironment
         );
         let candidate = tier == Tier::Process
+            && seen.offered.get(&control) != Some(&false)
             && match host {
                 Host::Mac => base,
                 Host::Linux => {

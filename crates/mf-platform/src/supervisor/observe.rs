@@ -2,7 +2,7 @@
 //! a test and never opens a route.
 use super::Host;
 use mf_wire::record::Control;
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path, process::Command};
 
 #[derive(Debug, Default)]
 pub struct Observation {
@@ -11,6 +11,18 @@ pub struct Observation {
     /// Controls whose mechanism was seen or seen to be missing. A control
     /// outside this map could not be observed.
     pub controls: BTreeMap<Control, bool>,
+    /// What the version of the system allows, without a look at a mechanism.
+    pub offered: BTreeMap<Control, bool>,
+}
+
+/// Two conditions of one mechanism. One known failure settles the answer, and
+/// an unknown condition never counts as met or as missing.
+fn both(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
 }
 
 impl Observation {
@@ -65,40 +77,61 @@ impl Observation {
             // Without this path the group lies outside the visible hierarchy.
             if !own.is_some_and(|path| path.split('/').any(|part| part == "..")) {
                 let dir = own.map(|path| root.join("sys/fs/cgroup").join(path));
-                let dir = dir.filter(|dir| {
-                    ["", "cgroup.procs", "cgroup.subtree_control"]
-                        .iter()
-                        .all(|name| mf_os::writable(&dir.join(name)))
+                // No unified hierarchy means no such limit. A group that
+                // cannot be looked at gives no answer.
+                let divisible = dir.as_ref().map_or(Some(false), |dir| {
+                    let mut all = Some(true);
+                    for name in ["", "cgroup.procs", "cgroup.subtree_control"] {
+                        let path = dir.join(name);
+                        if fs::metadata(&path).is_err() {
+                            all = all.filter(|known| !known);
+                        } else if !mf_os::writable(&path) {
+                            all = Some(false);
+                        }
+                    }
+                    all
                 });
                 let offered = dir
                     .as_ref()
-                    .and_then(|dir| fs::read_to_string(dir.join("cgroup.controllers")).ok())
-                    .unwrap_or_default();
+                    .and_then(|dir| fs::read_to_string(dir.join("cgroup.controllers")).ok());
+                let kill = dir.map_or(Some(false), |dir| {
+                    dir.is_dir()
+                        .then(|| dir.join("cgroup.kill").try_exists().ok())?
+                });
                 for (control, name) in [
                     (Control::HardMemory, "memory"),
                     (Control::ProcessCount, "pids"),
                     (Control::CpuTime, "cpu"),
                 ] {
-                    let found = offered.split_whitespace().any(|word| word == name);
-                    seen.controls.insert(control, found);
+                    let listed = offered
+                        .as_ref()
+                        .map(|text| text.split_whitespace().any(|word| word == name));
+                    seen.note(control, both(divisible, listed));
                 }
-                let kill = dir.is_some_and(|dir| dir.join("cgroup.kill").exists());
-                seen.controls.insert(Control::TreeStop, kill);
+                seen.note(Control::TreeStop, both(divisible, kill));
             }
         }
 
         // Distributions restrict unprivileged user namespaces in several ways.
         let number = |path: &str| read(path)?.trim().parse::<u64>().ok();
-        let namespace = |kind: &str| {
-            let users = number("proc/sys/user/max_user_namespaces")?;
-            let own = number(&format!("proc/sys/user/max_{kind}_namespaces"))?;
-            let refused = number("proc/sys/kernel/unprivileged_userns_clone") == Some(0)
-                || number("proc/sys/kernel/apparmor_restrict_unprivileged_userns") == Some(1);
-            Some(users > 0 && own > 0 && !refused)
+        // A kernel without the setting has no such restriction. A setting that
+        // is there and cannot be read leaves the answer open.
+        let free = |path: &str, refused: u64| match fs::read_to_string(root.join(path)) {
+            Ok(text) => text.trim().parse::<u64>().ok().map(|v| v != refused),
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(true),
+            Err(_) => None,
         };
-        if let Some(found) = namespace("net") {
-            seen.controls.insert(Control::NoNetwork, found);
-        }
+        let namespace = |kind: &str| {
+            [
+                number("proc/sys/user/max_user_namespaces").map(|n| n > 0),
+                number(&format!("proc/sys/user/max_{kind}_namespaces")).map(|n| n > 0),
+                free("proc/sys/kernel/unprivileged_userns_clone", 0),
+                free("proc/sys/kernel/apparmor_restrict_unprivileged_userns", 1),
+            ]
+            .into_iter()
+            .fold(Some(true), both)
+        };
+        seen.note(Control::NoNetwork, namespace("net"));
         let landlock = read("sys/kernel/security/lsm")
             .map(|modules| modules.trim().split(',').any(|name| name == "landlock"));
         let files = match (landlock, namespace("mnt")) {
@@ -106,14 +139,19 @@ impl Observation {
             (Some(false), Some(false)) => Some(false),
             _ => None,
         };
-        if let Some(found) = files {
-            seen.controls.insert(Control::FileScope, found);
-        }
+        seen.note(Control::FileScope, files);
         seen
     }
 
+    fn note(&mut self, control: Control, found: Option<bool>) {
+        if let Some(found) = found {
+            self.controls.insert(control, found);
+        }
+    }
+
     /// Read the answer of `ver`. Nested Job Objects and AppContainer arrived
-    /// together in version 6.2.
+    /// together in version 6.2. The version says what the system can offer.
+    /// No mechanism was looked at, so nothing counts as observed.
     pub fn windows(ver: &str) -> Self {
         let mut seen = Self::default();
         let number = ver
@@ -132,7 +170,7 @@ impl Observation {
                 Control::ProcessCount,
                 Control::FileScope,
             ] {
-                seen.controls.insert(control, (major, minor) >= (6, 2));
+                seen.offered.insert(control, (major, minor) >= (6, 2));
             }
         }
         seen
