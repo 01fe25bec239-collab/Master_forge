@@ -284,7 +284,15 @@ impl Monitor<'_> {
     }
 }
 impl Watch {
-    fn watch(mut self, rx: mpsc::Receiver<Action>) -> UsageReport {
+    fn watch(self, rx: mpsc::Receiver<Action>) -> UsageReport {
+        self.watch_with_stop_clock(rx, Instant::now)
+    }
+
+    fn watch_with_stop_clock(
+        mut self,
+        rx: mpsc::Receiver<Action>,
+        mut stop_now: impl FnMut() -> Instant,
+    ) -> UsageReport {
         let mut monitor = Monitor {
             limits: &self.limits,
             work: &self.folder.work,
@@ -370,8 +378,8 @@ impl Watch {
                     ..Default::default()
                 };
                 if let Ok(bytes) = encode(Message::Call(stop), self.a.attempt()) {
-                    let until = deadline.min(Instant::now() + COOPERATE);
-                    while Instant::now() < until {
+                    let until = deadline.min(stop_now() + COOPERATE);
+                    while stop_now() < until {
                         if !monitor.report.stop_sent {
                             let pending = if index < seq {
                                 &self.frames[index]
@@ -394,7 +402,7 @@ impl Watch {
                         {
                             break;
                         }
-                        thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
+                        thread::sleep(POLL.min(until.saturating_duration_since(stop_now())));
                     }
                 }
             }
@@ -584,22 +592,11 @@ fn restart_holds_uncertain_attempt() {
 }
 
 #[cfg(test)]
-#[test]
-fn short_parent_cannot_release_a_live_writer() {
-    use std::{
-        env,
-        os::fd::OwnedFd,
-        process::{Command, Stdio},
-        time::Duration,
-    };
-    if env::var_os("MF_STREAM_HOLDER").is_some() {
-        thread::sleep(Duration::from_millis(450));
-        std::process::exit(0);
-    }
-    let root = env::current_dir()
+fn test_watch(name: &str, test: &str, env: &[(&str, &str)]) -> (std::path::PathBuf, Watch) {
+    let root = std::env::current_dir()
         .unwrap()
         .join("../../target")
-        .join(format!("stream-{}", std::process::id()));
+        .join(format!("{name}-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let a = Assignment {
         attempt: Some(33),
@@ -613,37 +610,8 @@ fn short_parent_cannot_release_a_live_writer() {
     let bytes = encode(Message::Assignment(a.clone()), a.attempt()).unwrap();
     let mut folder = Folder::prepare(&root, &a, &bytes).unwrap();
     folder.hold = true;
-    let work = folder.work.clone();
-    let exe = env::current_exe().unwrap();
-    let mut tree = Tree::spawn(
-        &exe,
-        &work,
-        &["--exact", "supervisor::job::mac::tests::drain_queued_data"],
-        &[],
-    )
-    .unwrap();
-    let deadline = Instant::now() + CLEANUP;
-    while tree.try_exit().unwrap().is_none() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(POLL)
-    }
-    // Reproduce the socket state of an unobserved descendant deterministically:
-    // a separately reaped, bounded helper still owns the worker's output.
-    let (reader, writer) = UnixStream::pair().unwrap();
-    reader.set_nonblocking(true).unwrap();
-    tree.output = reader;
-    let (input, _reader) = UnixStream::pair().unwrap();
-    tree.input = input;
-    let mut holder = Command::new(exe)
-        .env_clear()
-        .env("MF_STREAM_HOLDER", "1")
-        .args([
-            "--exact",
-            "supervisor::job::mac::short_parent_cannot_release_a_live_writer",
-        ])
-        .stdout(Stdio::from(OwnedFd::from(writer)))
-        .spawn()
-        .unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let tree = Tree::spawn(&exe, &folder.work, &["--exact", test], env).unwrap();
     let watch = Watch {
         tree,
         folder,
@@ -660,6 +628,118 @@ fn short_parent_cannot_release_a_live_writer() {
         frames: vec![bytes],
         start: Instant::now(),
     };
+    (root, watch)
+}
+
+#[cfg(test)]
+#[test]
+fn cooperative_stop_accounts_for_final() {
+    use mf_wire::record::{Final, Outcome};
+    let reply = Message::Final(Final {
+        attempt: Some(33),
+        sequence: Some(1),
+        outcome: Some(Outcome::Stopped as i32),
+        reason: Some("stopped".into()),
+        outputs: vec![],
+    });
+    if std::env::var_os("MF_STOP_WORKER").is_some() {
+        let mut input = std::io::stdin().lock();
+        let assignment = codec().receive(&mut input).unwrap().unwrap();
+        assert!(matches!(assignment.body, Message::Assignment(_)));
+        let call = codec().receive(&mut input).unwrap().unwrap();
+        assert!(
+            matches!(call.body, Message::Call(c) if c.kind() == CallKind::Stop
+            && c.attempt() == 33 && c.sequence() == 1)
+        );
+        fs::write("last", [1; 2048]).unwrap();
+        codec()
+            .send(
+                &mut std::io::stdout(),
+                Frame {
+                    request: assignment.request,
+                    body: reply,
+                },
+            )
+            .unwrap();
+        std::process::exit(0);
+    }
+    let (root, watch) = test_watch(
+        "cooperate",
+        "supervisor::job::mac::cooperative_stop_accounts_for_final",
+        &[("MF_STOP_WORKER", "1")],
+    );
+    // Stop before the first poll. The worker must read the assignment and
+    // Stop in order. Only EOF or exit should end the cooperative exchange.
+    let (tx, rx) = mpsc::channel();
+    let start = Instant::now();
+    let deadline = start + CLEANUP;
+    tx.send(Action::Stop(deadline)).unwrap();
+    // Freeze just the protocol timer. Real time still bounds a stuck test
+    // and measures usage through the last poll.
+    let mut last_poll = start;
+    let r = watch.watch_with_stop_clock(rx, || {
+        last_poll = Instant::now();
+        assert!(last_poll < deadline, "worker never closed its streams");
+        start
+    });
+    assert!(u128::from(r.usage.wall) >= last_poll.duration_since(start).as_nanos());
+    assert!(r.stop_sent, "{r:?}");
+    assert!(
+        r.output.raw().ends_with(&encode(reply, 33).unwrap()),
+        "{r:?}"
+    );
+    assert!(!r.output.accepted(33));
+    assert_eq!(r.reason, Some("Stop requested"));
+    assert_eq!(r.limit, Some(Meter::DiskBytes));
+    assert_eq!(r.usage.disk, 2048);
+    assert_eq!(r.facts.tree.certainty(), Certainty::Confirmed);
+    assert_eq!(r.facts.mount.certainty(), Certainty::Confirmed);
+    fs::remove_dir(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn short_parent_cannot_release_a_live_writer() {
+    use std::{
+        env,
+        os::fd::OwnedFd,
+        process::{Command, Stdio},
+    };
+    if env::var_os("MF_STREAM_HOLDER").is_some() {
+        // The parent closes stdin on wait, after checking the held folder.
+        assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0);
+        std::process::exit(0);
+    }
+    let (root, mut watch) = test_watch(
+        "stream",
+        "supervisor::job::mac::tests::drain_queued_data",
+        &[],
+    );
+    let work = watch.folder.work.clone();
+    let tree = &mut watch.tree;
+    let deadline = Instant::now() + CLEANUP;
+    while tree.try_exit().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(POLL)
+    }
+    // Reproduce the socket state of an unobserved descendant deterministically:
+    // a separately reaped, bounded helper still owns the worker's output.
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    tree.output = reader;
+    let (input, _reader) = UnixStream::pair().unwrap();
+    tree.input = input;
+    let mut holder = Command::new(env::current_exe().unwrap())
+        .env_clear()
+        .env("MF_STREAM_HOLDER", "1")
+        .args([
+            "--exact",
+            "supervisor::job::mac::short_parent_cannot_release_a_live_writer",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .spawn()
+        .unwrap();
     let (tx, rx) = mpsc::channel();
     tx.send(Action::Finish).unwrap();
     let r = watch.watch(rx);

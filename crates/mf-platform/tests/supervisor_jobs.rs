@@ -19,31 +19,10 @@ fn child(mode: &str) {
     match mode {
         "output" => std::io::stdout().write_all(&[1; 8192]).unwrap(),
         "disk" => fs::write("data", [1; 2048]).unwrap(),
-        "stop" => {
-            let call = codec.receive(&mut input).unwrap().unwrap();
-            assert!(
-                matches!(call.body,Message::Call(c) if c.kind()==CallKind::Stop && c.sequence()==1)
-            );
-            thread::sleep(Duration::from_millis(15));
-            fs::write("last", [1; 2048]).unwrap();
-            codec
-                .send(
-                    &mut std::io::stdout(),
-                    mf_wire::Frame {
-                        request: frame.request,
-                        body: Message::Final(Final {
-                            attempt: Some(1),
-                            sequence: Some(1),
-                            outcome: Some(Outcome::Stopped as i32),
-                            reason: Some("stopped".into()),
-                            outputs: vec![],
-                        }),
-                    },
-                )
-                .unwrap();
-            std::process::exit(0);
-        }
-        _ => {}
+        // Stay alive until the supervisor escalates. The cooperative case
+        // controls the protocol clock in cooperative_stop_accounts_for_final.
+        "stop" | "wall" => {}
+        _ => panic!("unexpected worker mode"),
     }
     thread::sleep(Duration::from_secs(8));
 }
@@ -173,15 +152,15 @@ fn live_job_controls() {
     }
     let h = launch(job(1, "stop"), placement(), 12).unwrap();
     let until = Instant::now() + Duration::from_secs(4);
-    while !h.work_dir().join("ready").exists() && Instant::now() < until {
-        thread::sleep(Duration::from_millis(2))
+    while !h.work_dir().join("ready").exists() {
+        assert!(Instant::now() < until, "worker did not read its assignment");
+        thread::sleep(Duration::from_millis(2));
     }
-    let r = h.stop(until).unwrap();
-    assert!(r.stop_sent);
-    assert!(r.output.raw().windows(7).any(|w| w == b"stopped"), "{r:?}");
+    let r = h.stop(Instant::now() + Duration::from_secs(4)).unwrap();
+    assert!(r.stop_sent, "{r:?}");
     assert_eq!(r.reason, Some("Stop requested"));
-    assert_eq!(r.limit, Some(Meter::DiskBytes));
-    assert!(r.usage.disk > 2048);
-    assert!(r.usage.wall >= 15_000_000);
+    assert_eq!(r.facts.tree.certainty(), Certainty::Confirmed);
+    assert_eq!(r.facts.mount.certainty(), Certainty::Confirmed);
+    assert!(!r.output.accepted(1));
     fs::remove_dir(root).unwrap();
 }
