@@ -1,6 +1,6 @@
 CREATE TABLE writer_scope (
  id INTEGER PRIMARY KEY CHECK(id=1), domain INTEGER NOT NULL, project INTEGER NOT NULL, incarnation INTEGER NOT NULL,
- policy INTEGER NOT NULL, evidence INTEGER NOT NULL
+ policy INTEGER NOT NULL, evidence INTEGER NOT NULL, identity BLOB NOT NULL
 ) STRICT;
 CREATE TABLE permission (
  id BLOB PRIMARY KEY, actor BLOB NOT NULL, rights INTEGER NOT NULL,
@@ -48,6 +48,7 @@ CREATE TABLE ledger_node (
 CREATE TABLE ledger_op (
  node INTEGER, lease INTEGER, generation INTEGER, operation INTEGER, attempt INTEGER,
  deadline INTEGER NOT NULL, covered INTEGER, status TEXT NOT NULL, waiting INTEGER, disputed INTEGER NOT NULL, watermark INTEGER,
+ cancelled_waiter INTEGER NOT NULL CHECK(cancelled_waiter IN (0,1)),
  PRIMARY KEY(node,lease,generation,operation,attempt)
 ) STRICT;
 CREATE TABLE ledger_post (

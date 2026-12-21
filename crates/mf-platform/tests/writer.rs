@@ -3,43 +3,50 @@
 use mf_platform::{authority::*, broker::*, store::Config};
 use mf_types::{Bytes, DomainId, ObjectType, ProjectId, RequestId};
 use std::{fs, path::PathBuf};
-struct Dir(PathBuf);
+struct Dir(PathBuf, u128);
 impl Dir {
     fn new() -> Self {
         static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "writer-{}-{}",
-            std::process::id(),
-            ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("writer-{}-{id}", std::process::id()));
         fs::create_dir(&path).unwrap();
         for dir in ["control", "catalog", "project", "backup"] {
             fs::create_dir(path.join(dir)).unwrap();
         }
-        Self(path)
+        // Independent installations must have distinct store identities.
+        Self(path, id as u128 + 1)
     }
     fn open(&self) -> Broker {
         self.connect(!self.0.join("catalog/catalog.sqlite").exists())
             .unwrap()
     }
+    fn scope(&self) -> Scope {
+        Scope {
+            domain: DomainId::from_raw(1),
+            project: ProjectId::from_raw(2),
+            incarnation: 3,
+        }
+    }
+    fn local(&self) -> Local {
+        Local {
+            control: self.0.join("control"),
+            project: self.0.join("project"),
+            backup: self.0.join("backup"),
+            key: [0x42; 32],
+            store_id: self.1,
+            generation: 1,
+        }
+    }
     fn connect(&self, create: bool) -> Result<Broker> {
+        self.connect_as(create, self.scope(), self.local())
+    }
+    fn connect_as(&self, create: bool, scope: Scope, local: Local) -> Result<Broker> {
         let open = if create { Broker::create } else { Broker::open };
         open(
             &self.0.join("catalog"),
-            Scope {
-                domain: DomainId::from_raw(1),
-                project: ProjectId::from_raw(2),
-                incarnation: 3,
-            },
+            scope,
             Config::new(Some(30.), Bytes::new(4096), Bytes::new(65536)).unwrap(),
-            Local {
-                control: self.0.join("control"),
-                project: self.0.join("project"),
-                backup: self.0.join("backup"),
-                key: [0x42; 32],
-                store_id: 1,
-                generation: 1,
-            },
+            local,
         )
     }
 }
@@ -63,7 +70,9 @@ fn call() -> Call {
     }
 }
 fn setup() -> (Dir, Broker) {
-    let dir = Dir::new();
+    setup_at(Dir::new())
+}
+fn setup_at(dir: Dir) -> (Dir, Broker) {
     let mut b = dir.open();
     b.grant(
         call(),
@@ -299,7 +308,10 @@ fn budget(n: u64) -> Amounts {
     .into()
 }
 fn running() -> (Dir, Broker) {
-    let (d, mut b) = setup();
+    running_at(Dir::new())
+}
+fn running_at(dir: Dir) -> (Dir, Broker) {
+    let (d, mut b) = setup_at(dir);
     b.fund(call(), budget(10)).unwrap();
     let mut upper = budget(8);
     upper.insert(Meter::Fuel, 1);
@@ -772,7 +784,9 @@ fn stale_and_forked_files() {
     assert_eq!(b.position(), tip);
     assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
     drop(b);
-    let (other, mut second) = setup();
+    let mut fork_dir = Dir::new();
+    fork_dir.1 = d.1;
+    let (other, mut second) = setup_at(fork_dir);
     second
         .grant(
             Call {
@@ -943,8 +957,11 @@ fn verified_watermark() {
 }
 #[test]
 fn conflicts_bind_prefix() {
+    let identity = Dir::new().1;
     let position = |value| {
-        let (d, mut b) = running();
+        let mut dir = Dir::new();
+        dir.1 = identity;
+        let (d, mut b) = running_at(dir);
         b.settle(call(), key(), packet(1, 2)).unwrap();
         assert_eq!(
             b.settle(call(), key(), packet(1, value)),
@@ -1645,20 +1662,44 @@ fn durable_confirmation_retires_local_stop() {
     assert!(pending(&second).is_empty());
 }
 
+fn assert_delivery(d: &Dir, node: u64, expected: &str) {
+    let b = d.open();
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    let outcome: String = db
+        .query_row(
+            "SELECT outcome FROM stop_delivery WHERE node=?",
+            [node as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(outcome, expected);
+    assert_eq!(pending(&b).contains(&node), expected == "Pending");
+}
+
 #[test]
 fn waiting_stop_has_an_outcome() {
-    let (d, mut b) = setup();
-    b.fund(call(), budget(10)).unwrap();
-    let mut child = budget(8);
-    child.insert(Meter::Fuel, 1);
-    assert_eq!(b.delegate(call(), 0, 1, child), Ok(Answer::Opened));
-    let k = wait_for_capacity(&mut b);
-    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
-    assert_eq!(pending(&b), [0]);
-    let h = b.ack_quiesced(call(), stop_fact(k.attempt)).unwrap();
-    assert_eq!((h.money, h.occupancy), (0, Occupancy::default()));
-    drop(b);
-    assert!(pending(&d.open()).is_empty());
+    for confirmed_first in [false, true] {
+        let (d, mut b) = setup();
+        b.fund(call(), budget(10)).unwrap();
+        let mut child = budget(8);
+        child.insert(Meter::Fuel, 1);
+        assert_eq!(b.delegate(call(), 0, 1, child), Ok(Answer::Opened));
+        let k = wait_for_capacity(&mut b);
+        if confirmed_first {
+            b.ack_quiesced(call(), stop_fact(k.attempt)).unwrap();
+            drop(b);
+            b = d.open();
+        }
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        if !confirmed_first {
+            assert_delivery(&d, 0, "Pending");
+            let mut b = d.open();
+            let h = b.ack_quiesced(call(), stop_fact(k.attempt)).unwrap();
+            assert_eq!((h.money, h.occupancy), (0, Occupancy::default()));
+        }
+        assert_delivery(&d, 0, "Confirmed");
+    }
 }
 
 #[test]
@@ -1667,7 +1708,7 @@ fn empty_stop_has_an_outcome() {
     assert_eq!(b.stop(call(), 1), Ok(Answer::Stopped));
     assert_eq!(b.close_budget(call(), 1, true), Ok(Answer::Closed));
     drop(b);
-    assert!(pending(&d.open()).is_empty());
+    assert_delivery(&d, 1, "NoWork");
 }
 
 #[test]
@@ -1681,6 +1722,8 @@ fn stop_counts_prior_confirmation() {
     let h = b.resolve(call(), key()).unwrap();
     assert!(h.stopped);
     assert_eq!((h.money, h.occupancy.plain), (8, 200));
+    drop(b);
+    assert_delivery(&d, 0, "Confirmed");
 }
 
 #[test]
@@ -1761,4 +1804,155 @@ fn local_no_work_commits_before_unfencing() {
     assert!(pending(&b).is_empty());
     assert!(b.budget_state(call(), 1).unwrap().stopped);
     b.submit(call(), 5, key()).unwrap();
+    drop(b);
+    assert_delivery(&d, 1, "NoWork");
+}
+
+#[test]
+fn reused_catalog_path_does_not_transfer_stops() {
+    for (project, incarnation, new_store, generation) in [
+        (4, 3, false, 1),
+        (2, 4, false, 1),
+        (2, 3, true, 1),
+        (2, 3, false, 2),
+    ] {
+        let (d, mut b) = running();
+        let path = control_file(&d);
+        let record = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        let catalog = d.0.join("catalog");
+        let prior = d.0.join("prior");
+        fs::rename(&catalog, &prior).unwrap();
+        fs::create_dir(&catalog).unwrap();
+        let mut local = d.local();
+        if new_store {
+            local.store_id = u128::MAX;
+        }
+        local.generation = generation;
+        let scope = Scope {
+            project: ProjectId::from_raw(project),
+            incarnation,
+            ..d.scope()
+        };
+        let mut fresh = d.connect_as(true, scope, local).unwrap();
+        assert!(pending(&fresh).is_empty());
+        fresh.grant(call(), permit(&[Right::Read])).unwrap();
+        drop(fresh);
+        fs::rename(&catalog, d.0.join("replacement")).unwrap();
+        fs::rename(prior, catalog).unwrap();
+        fs::write(&path, record).unwrap();
+        let mut original = d.open();
+        assert_eq!(pending(&original), [0]);
+        assert_eq!(original.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+    }
+}
+
+#[test]
+fn wrong_store_does_not_share_fence() {
+    let (d, mut b) = running();
+    fs::remove_file(control_file(&d)).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    for (store_id, generation) in [(u128::MAX, 1), (d.1, 2)] {
+        let local = Local {
+            store_id,
+            generation,
+            ..d.local()
+        };
+        assert!(matches!(
+            d.connect_as(false, d.scope(), local),
+            Err(Error::NotFound)
+        ));
+    }
+    assert_eq!(pending(&d.open()), [0]);
+}
+
+#[test]
+fn budget_refusal_needs_no_cancellation() {
+    for local in [false, true] {
+        let (d, mut b) = setup();
+        b.fund(call(), budget(10)).unwrap();
+        let request = Request {
+            key: key(),
+            upper: [(Meter::Money, 11)].into(),
+            deadline: 80,
+            covered_by: None,
+        };
+        assert_eq!(
+            b.reserve(call(), 0, request, Occupancy::default()),
+            Ok(Answer::Stopped)
+        );
+        drop(b);
+        let mut b = d.open();
+        if local {
+            let path = control_file(&d);
+            let record = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+            drop(b);
+            fs::write(&path, record).unwrap();
+            b = d.open();
+            assert_eq!(pending(&b), [0]);
+        }
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        assert_delivery(&d, 0, "NoWork");
+        let s = d.open().budget_state(call(), 0).unwrap();
+        assert_eq!(s.ops[&key()], Answer::Stopped);
+        assert_eq!(s.meters[&Meter::Fuel].spent, 0);
+        assert_eq!(s.meters[&Meter::Money].reserved, 0);
+    }
+}
+
+#[test]
+fn delivery_tracks_cancelled_work_beside_a_refusal() {
+    let (d, mut b) = running();
+    let waiter = wait_for_capacity(&mut b);
+    let refused = Key {
+        attempt: 43,
+        ..key()
+    };
+    let request = Request {
+        key: refused,
+        upper: [(Meter::Money, 11)].into(),
+        deadline: 80,
+        covered_by: None,
+    };
+    assert_eq!(
+        b.reserve(call(), 0, request, Occupancy::default()),
+        Ok(Answer::Stopped)
+    );
+    drop(b);
+    let mut b = d.open();
+    let state = b.budget_state(call(), 0).unwrap();
+    assert_eq!(state.ops[&waiter], Answer::Stopped);
+    assert_eq!(state.ops[&refused], Answer::Stopped);
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+    drop(b);
+    assert_delivery(&d, 0, "Pending");
+    let mut b = d.open();
+    b.ack_quiesced(call(), stop_fact(waiter.attempt)).unwrap();
+    drop(b);
+    assert_delivery(&d, 0, "Confirmed");
+    let h = d.open().resolve(call(), key()).unwrap();
+    assert_eq!((h.money, h.occupancy.plain), (8, 200));
+}
+
+#[test]
+fn fence_follows_identity_when_control_directory_moves() {
+    let (d, mut b) = running();
+    let original = d.0.join("control");
+    let moved = d.0.join("moved-control");
+    fs::rename(&original, &moved).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    drop(b);
+    let local = Local {
+        control: moved,
+        ..d.local()
+    };
+    let mut b = d.connect_as(false, d.scope(), local).unwrap();
+    assert_eq!(pending(&b), [0]);
+    assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
 }

@@ -33,6 +33,7 @@ impl From<mf_types::Diagnostic> for Error {
 pub struct Broker {
     store: Store,
     scope: Scope,
+    stops: control::LocalStops,
     cache: Option<(ObjectId, std::ops::Range<u64>, Vec<u8>)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -119,15 +120,16 @@ impl Broker {
     ) -> Result<Self> {
         let control = control::Control::new(root, scope, local)?;
         let mut store = Store::managed(root, scope.domain, config)?;
-        let ids = [
+        let ids = params![
             scope.domain.raw() as i64,
             scope.project.raw() as i64,
             scope.incarnation as i64,
+            control.identity,
         ];
         if create {
             let tx = store.db.transaction()?;
             if tx.execute(
-                "INSERT OR IGNORE INTO writer_scope VALUES(1,?,?,?,1,1)",
+                "INSERT OR IGNORE INTO writer_scope VALUES(1,?,?,?,1,1,?)",
                 ids,
             )? != 1
             {
@@ -137,7 +139,7 @@ impl Broker {
             control.initialize(tx)?;
         } else if !store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM writer_scope WHERE domain=? AND project=? AND
-            incarnation=?)",
+            incarnation=? AND identity=?)",
             ids,
             |r| r.get::<_, bool>(0),
         )? {
@@ -145,17 +147,22 @@ impl Broker {
         } else if control.verify(&store.db).is_ok() {
             control.clean_staging()?;
         }
+        let stops = control.process_stops();
         store.control = Some(control);
         Ok(Self {
             store,
             scope,
+            stops,
             cache: None,
         })
+    }
+    fn local_stops(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u64>> {
+        self.stops.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// JOIN: pending supervisor requests. Without verified authority, only
     /// process-local fences are available and ordinary use remains blocked.
     pub fn recovery_stops(&self) -> impl Iterator<Item = (Scope, u64)> + '_ {
-        let mut pending = self.store.local_stops().clone();
+        let mut pending = self.local_stops().clone();
         if let Some(control) = &self.store.control
             && let Ok(nodes) = control.deliveries(&self.store.db)
         {
@@ -164,7 +171,7 @@ impl Broker {
         pending.into_iter().map(|n| (self.scope, n))
     }
     fn ready(&self) -> Result<()> {
-        if self.store.stop_only || !self.store.local_stops().is_empty() {
+        if self.store.stop_only || !self.local_stops().is_empty() {
             return Err(Error::RecoveryOnly);
         }
         self.store
@@ -429,7 +436,7 @@ impl Broker {
     ) -> Result<T> {
         self.ready()?;
         // Serialize issue with a cancellation even when authority is missing.
-        let local = self.store.local_stops();
+        let local = self.local_stops();
         if !local.is_empty() {
             return Err(Error::RecoveryOnly);
         }

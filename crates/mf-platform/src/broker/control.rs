@@ -7,8 +7,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::PathBuf,
+    sync::{Arc, Mutex},
 };
 type Digest = [u8; 32];
+pub(super) type LocalStops = Arc<Mutex<std::collections::BTreeSet<u64>>>;
 #[derive(Clone)]
 pub struct Local {
     pub control: PathBuf,
@@ -26,7 +28,7 @@ pub struct Position {
 pub(crate) struct Control {
     path: PathBuf,
     key: Digest,
-    identity: Digest,
+    pub(super) identity: Digest,
     confirmed: Slot<Option<Position>>,
     blocked: Slot<bool>,
 }
@@ -111,6 +113,17 @@ impl Control {
             confirmed: Slot::new(None),
             blocked: Slot::new(false),
         })
+    }
+    // The catalog lock follows the directory. Process fences follow the
+    // checked scope, incarnation, store and generation at this authority.
+    pub(super) fn process_stops(&self) -> LocalStops {
+        static STOPS: Mutex<BTreeMap<Digest, LocalStops>> = Mutex::new(BTreeMap::new());
+        let mut scopes = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+        scopes.retain(|_, stops| {
+            Arc::strong_count(stops) > 1
+                || !stops.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        });
+        scopes.entry(self.identity).or_default().clone()
     }
     fn read(&self) -> Result<(Position, bool)> {
         let meta = self.path.symlink_metadata()?;

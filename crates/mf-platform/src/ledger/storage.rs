@@ -44,7 +44,7 @@ impl Ledger {
             save(db, "limit", n as i64, &node.limit)?;
             for (&k, op) in &node.records {
                 db.execute(
-                    "INSERT INTO ledger_op VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO ledger_op VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     params![
                         n as i64,
                         k.lease as i64,
@@ -56,7 +56,8 @@ impl Ledger {
                         format!("{:?}", s.ops[&k]),
                         s.waiting.iter().position(|&w| w == k).map(|i| i as i64),
                         op.dispute,
-                        op.close.map(|v| v as i64)
+                        op.close.map(|v| v as i64),
+                        op.cancelled_waiter
                     ],
                 )?;
                 let owner = db.last_insert_rowid();
@@ -115,7 +116,7 @@ impl Ledger {
             ledger.now = r.get::<_, i64>(4)? as u64;
             let mut stmt = db.prepare(
                 "SELECT rowid, lease, generation, operation, attempt, deadline, covered,
-            status, disputed, watermark FROM ledger_op WHERE node=? ORDER BY waiting",
+            status, disputed, watermark, cancelled_waiter FROM ledger_op WHERE node=? ORDER BY waiting",
             )?;
             let mut ops = stmt.query([id])?;
             while let Some(o) = ops.next()? {
@@ -155,6 +156,7 @@ impl Ledger {
                     request,
                     posts: BTreeMap::new(),
                     dispute: o.get(8)?,
+                    cancelled_waiter: o.get(10)?,
                     conflicts: vec![],
                     challenged_bill: amounts(db, "challenged", owner)?,
                     adjustment: amounts(db, "adjustment", owner)?,

@@ -106,6 +106,8 @@ pub struct State {
 #[derive(Clone)]
 struct Operation {
     request: Request,
+    // Stopped also represents a budget refusal that never needed cancellation.
+    cancelled_waiter: bool,
     posts: BTreeMap<u64, Posting>,
     // Preserve the original evidence even after an exact late reconciliation.
     conflicts: Vec<Posting>,
@@ -207,6 +209,10 @@ impl Node {
             })
             .max()
             .unwrap_or(0)
+    }
+    fn cancel_waiter(&mut self, k: Key) {
+        self.records.get_mut(&k).unwrap().cancelled_waiter = true;
+        self.status(k, Stopped);
     }
     fn status(&mut self, k: Key, answer: Answer) {
         self.state.ops.insert(k, answer);
@@ -364,6 +370,7 @@ impl Ledger {
             k,
             Operation {
                 request,
+                cancelled_waiter: false,
                 posts: BTreeMap::new(),
                 conflicts: vec![],
                 challenged_bill: Amounts::new(),
@@ -431,12 +438,12 @@ impl Ledger {
         for id in ids {
             let node = self.nodes.get_mut(&id).unwrap();
             node.state.stopped |= id == n;
-            node.state.waiting.clear();
+            for k in std::mem::take(&mut node.state.waiting) {
+                node.cancel_waiter(k);
+            }
             for status in node.state.ops.values_mut() {
-                *status = match *status {
-                    Waits => Stopped,
-                    Admitted => CancelRequested,
-                    other => other,
+                if *status == Admitted {
+                    *status = CancelRequested;
                 }
             }
         }
@@ -650,6 +657,15 @@ impl Ledger {
 mod storage;
 
 impl Ledger {
+    pub(crate) fn cancel_attempt(&mut self, n: u64, k: Key) {
+        if let Some(node) = self.nodes.get_mut(&n)
+            && node.state.ops.get(&k) == Some(&Waits)
+        {
+            node.cancel_waiter(k);
+        } else {
+            self.fence(n, k);
+        }
+    }
     pub(crate) fn fence(&mut self, n: u64, k: Key) {
         if let Some(node) = self.nodes.get_mut(&n) {
             match node.state.ops.get(&k) {
@@ -746,9 +762,12 @@ impl Ledger {
         self.nodes
             .iter()
             .filter(move |(id, _)| self.path(**id).any(|n| n == node))
-            .flat_map(|(_, n)| n.state.ops.iter())
-            .filter_map(|(&k, status)| {
-                matches!(status, Admitted | CancelRequested | Released | Stopped).then_some(k)
+            .flat_map(|(_, n)| {
+                n.state.ops.iter().filter_map(move |(&k, status)| {
+                    (matches!(status, Admitted | CancelRequested | Released)
+                        || n.records[&k].cancelled_waiter)
+                        .then_some(k)
+                })
             })
     }
     pub(crate) fn stopped(&self, node: u64) -> bool {

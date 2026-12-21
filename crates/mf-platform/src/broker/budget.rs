@@ -142,7 +142,7 @@ impl Broker {
         let db = &self.store.db;
         check(db, c, Right::Cancel)?;
         let control = self.store.control.as_ref().ok_or(Error::RecoveryOnly)?;
-        let mut local = self.store.local_stops();
+        let mut local = self.local_stops();
         if control.verify(db).is_err() {
             // JOIN: fence this running writer and request supervisor cancellation.
             // No durable claim can be made without the original authority.
@@ -319,7 +319,7 @@ impl Broker {
             self.ready()?;
             Right::Execute
         };
-        let mut local = self.store.local_stops();
+        let mut local = self.local_stops();
         if !stopping && !local.is_empty() {
             return Err(Error::RecoveryOnly);
         }
@@ -337,7 +337,7 @@ impl Broker {
                         record_stop(db, &mut ledger, node, true)?;
                     }
                 }
-                ledger.fence(n, k);
+                ledger.cancel_attempt(n, k);
             }
             if !recovery {
                 ledger.advance(c.now);
