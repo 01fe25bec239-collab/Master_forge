@@ -166,26 +166,54 @@ pub enum Class {
     Gradient,
     Cost,
 }
+/// A detached copy cannot be relabelled as another class.
+///
+/// ```compile_fail
+/// use mf_daemon::mf_verify::obligations::{Obligation,Class};
+/// fn relabel(mut o:Obligation){o.class=Class::Structural;}
+/// ```
 #[derive(Debug, Clone)]
 pub struct Obligation {
-    pub class: Class,
-    pub route: Route,
-    pub deps: Vec<String>,
-    pub edge: Option<(u32, u32)>,
+    class: Class,
+    route: Route,
+    deps: Vec<String>,
+    edge: Option<(u32, u32)>,
     /// None denotes the local template.
-    pub baseline: Option<&'static str>,
-    pub diagnostic: Option<&'static str>,
+    baseline: Option<&'static str>,
+    diagnostic: Option<&'static str>,
     selectors: Vec<String>,
+    failed_rule: bool,
     premises: bool,
     state: State,
     receipts: Vec<Receipt>,
 }
 impl Obligation {
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+    pub fn class(&self) -> Class {
+        self.class
+    }
+    pub fn route(&self) -> Route {
+        self.route
+    }
+    pub fn deps(&self) -> &[String] {
+        &self.deps
+    }
+    pub fn edge(&self) -> Option<(u32, u32)> {
+        self.edge
+    }
+    pub fn baseline(&self) -> Option<&'static str> {
+        self.baseline
+    }
+    pub fn diagnostic(&self) -> Option<&'static str> {
+        self.diagnostic
+    }
     pub fn selectors(&self) -> &[String] {
         &self.selectors
     }
     pub fn failed_rule(&self) -> bool {
-        self.state == State::Inconclusive(Reason::SufficientConditionFailed)
+        self.failed_rule
     }
     fn new(class: Class, route: Route, deps: &[String]) -> Self {
         Self {
@@ -196,6 +224,7 @@ impl Obligation {
             baseline: None,
             diagnostic: None,
             selectors: vec![],
+            failed_rule: false,
             premises: true,
             state: State::Unverified,
             receipts: vec![],
@@ -357,6 +386,7 @@ impl ObligationGraph {
                 o.deps
                     .extend(children.iter().filter_map(|c| c.flow.clone()));
                 if !children.is_empty() && !sufficient {
+                    o.failed_rule = true;
                     o.state = State::Inconclusive(Reason::SufficientConditionFailed);
                 }
             } else if matches!(clause, Clause::Reset(_)) {

@@ -12,7 +12,7 @@ pub enum Preset {
 mod tests;
 
 use super::obligations::{
-    Class, Condition, Evidence, Obligation, ObligationGraph, Receipt, Route, State,
+    Class, Condition, Evidence, Obligation, ObligationGraph, Reason, Receipt, Route, State,
 };
 use std::collections::BTreeMap;
 
@@ -168,56 +168,160 @@ pub struct Report {
     pub outcomes: BTreeMap<String, Outcome>,
 }
 
-fn admits(p: Preset, rule: Rule, class: Class, mode: Mode, r: &Receipt) -> bool {
-    match (rule, r.evidence(), r.state()) {
-        (Rule::Signed, Evidence::SignedReview, _) => mode == Mode::Researcher,
-        (Rule::Signed, Evidence::AgentGrant, _) => mode == Mode::Agent,
-        (Rule::Structural, Evidence::Enumeration | Evidence::Replay, State::Proven) => true,
-        (
-            Rule::Workload,
-            Evidence::Eve {
-                workload: true,
-                numerical,
-            },
-            State::EmpiricallyValidated,
-        ) => class != Class::Numerical || numerical,
-        (
-            Rule::Kernel | Rule::TrustedKernel | Rule::Structural | Rule::Workload,
-            Evidence::Kernel {
-                g1_to_g4: true,
-                six_kernels,
-                workload,
-                numerical,
-            },
-            state,
-        ) => {
-            (p != Preset::Strict || six_kernels)
-                && (rule != Rule::Workload
-                    || (workload && (class != Class::Numerical || numerical)))
-                && match state {
-                    State::Proven => true,
-                    State::ConditionallyProven(a) => {
-                        rule == Rule::TrustedKernel
-                            && !a.is_empty()
-                            && a.iter().all(|x| {
-                                matches!(
-                                    x,
-                                    Condition::NativeEval
-                                        | Condition::Solver
-                                        | Condition::AssumedContract
-                                        | Condition::Realizable
-                                )
-                            })
-                    }
-                    _ => false,
-                }
+fn remedy(reason: Reason) -> &'static str {
+    match reason {
+        Reason::FailedProofChecks => "Required proof checks failed. Repeat the kernel checks.",
+        Reason::MissingWorkload => {
+            "Missing declared workload. Bind the comparison to the full workload."
         }
-        _ => false,
+        Reason::MissingNumericalReceipt => {
+            "Missing numerical receipt. Supply the number checker's result for this observation."
+        }
+        Reason::UnsupportedAssumption => {
+            "Unsupported assumptions. Remove custom axioms and record every permitted condition."
+        }
+        Reason::InsufficientEvidence => {
+            "Wrong evidence kind for this claim. Use its designated checker."
+        }
+        Reason::UncheckedRefutation => {
+            "Unchecked solver refutation. Replay the witness or supply a checked proof."
+        }
+        Reason::UnjustifiedNotApplicable => {
+            "Invalid exemption. Identify the subject and record a justified reason."
+        }
+        Reason::Budget => "Budget exhausted. Retry the interrupted check with sufficient budget.",
+        Reason::EngineError => "Engine failed. Correct the engine error and retry.",
+        Reason::SufficientConditionFailed => "Sufficient rule failed. Check the whole subject.",
+        Reason::Conflict => "Conflicting evidence. Request independent review.",
+        Reason::UnboundedFamily => "Unbounded family. Specify a bounded domain.",
+    }
+}
+fn admits(
+    p: Preset,
+    rule: Rule,
+    class: Class,
+    mode: Mode,
+    r: &Receipt,
+) -> Result<(), &'static str> {
+    if rule == Rule::Signed {
+        return match (mode, r.evidence()) {
+            (Mode::Researcher, Evidence::SignedReview) | (Mode::Agent, Evidence::AgentGrant) => {
+                Ok(())
+            }
+            (Mode::Researcher, _) => {
+                Err("Missing signed review. Obtain the researcher's signature.")
+            }
+            (Mode::Agent, _) => {
+                Err("Missing agent sign-off. Record the connection grant as agent-made.")
+            }
+        };
+    }
+    let state = r.checked_label(class).map_err(remedy)?;
+    match state {
+        State::Inconclusive(reason) => return Err(remedy(*reason)),
+        State::Unverified => return Err("Check not attempted. Run the designated checker."),
+        State::NotApplicable { .. } => {
+            return Err("An exemption alone supplies no evidence. Check the applicable claims.");
+        }
+        State::Disproven => return Err("Refuted claim. Review the checked counterexample."),
+        _ => {}
+    }
+    match r.evidence() {
+        Evidence::Enumeration | Evidence::Replay if rule == Rule::Structural => Ok(()),
+        Evidence::Eve { .. } if rule == Rule::Workload => Ok(()),
+        Evidence::Kernel {
+            six_kernels,
+            workload,
+            ..
+        } => {
+            if p == Preset::Strict && !six_kernels {
+                return Err("Strict proof checks are incomplete. Replay with all six kernels.");
+            }
+            if rule == Rule::Workload && !workload {
+                return Err(remedy(Reason::MissingWorkload));
+            }
+            match state {
+                State::Proven => Ok(()),
+                State::ConditionallyProven(a)
+                    if rule == Rule::TrustedKernel
+                        && a.iter().all(|x| {
+                            matches!(
+                                x,
+                                Condition::NativeEval
+                                    | Condition::Solver
+                                    | Condition::AssumedContract
+                                    | Condition::Realizable
+                            )
+                        }) =>
+                {
+                    Ok(())
+                }
+                _ => Err("Conditional proof is insufficient. Discharge the remaining assumptions."),
+            }
+        }
+        _ => Err("Wrong evidence kind for this gate. Supply a kernel proof."),
     }
 }
 
-pub fn explain(p: Preset, request: Request, o: &Obligation) -> Outcome {
-    let req = required(p, request.action, o.class);
+fn qualifies(p: Preset, rule: Rule, mode: Mode, o: &Obligation) -> Result<(), String> {
+    let mut errors = std::collections::BTreeSet::new();
+    for r in o.receipts() {
+        match admits(p, rule, o.class(), mode, r) {
+            Ok(()) => return Ok(()),
+            Err(reason) => {
+                errors.insert(reason);
+            }
+        }
+    }
+    if errors.is_empty() {
+        return Err(match rule {
+            Rule::Signed if mode == Mode::Agent => "Record the agent-made connection grant.".into(),
+            Rule::Signed => "Obtain a signed review from the researcher.".into(),
+            _ => format!(
+                "Missing evidence from {:?}. Obtain a checked receipt.",
+                o.route()
+            ),
+        });
+    }
+    Err(errors.into_iter().collect::<Vec<_>>().join(" "))
+}
+
+/// Verification covers all requested actions. Without an actor a sign-off
+/// cannot stand in for a later request by a different principal.
+pub(super) fn retained(p: Preset, o: &Obligation) -> bool {
+    if o.class() == Class::SignOff || o.receipts().is_empty() || o.state() == &State::Disproven {
+        return false;
+    }
+    let mut active = false;
+    for row in ROWS.iter().filter(|row| row.class == o.class()) {
+        if let Requirement::Required(rule) | Requirement::Optional(rule) =
+            required(p, row.action, row.class)
+        {
+            active = true;
+            if qualifies(p, rule, Mode::Researcher, o).is_err() {
+                return false;
+            }
+        }
+    }
+    active
+        || o.receipts()
+            .iter()
+            .any(|r| r.checked_label(o.class()) == Ok(&State::Proven))
+}
+
+pub fn explain(p: Preset, g: &ObligationGraph, request: Request, id: &str) -> Outcome {
+    let deny = |reason: &str| Outcome {
+        decision: Decision::Deny,
+        satisfied: false,
+        reason: reason.into(),
+    };
+    if p != g.preset() {
+        return deny("Policy changed. Regenerate checks under the current preset.");
+    }
+    let Some(o) = g.checks().get(id) else {
+        return deny("Unknown check. Select an obligation from the current design.");
+    };
+    let req = required(p, request.action, o.class());
     let rule = match req {
         Requirement::Absent | Requirement::Disabled => {
             return Outcome {
@@ -233,33 +337,28 @@ pub fn explain(p: Preset, request: Request, o: &Obligation) -> Outcome {
         }
         Requirement::Required(r) | Requirement::Optional(r) => r,
     };
-    let reason = if o.route == Route::Unresolved {
+    let reason = if o.route() == Route::Unresolved {
         format!(
-            "Missing route for {:?} ({})",
-            o.class,
-            o.diagnostic.unwrap_or("unresolved")
+            "Missing route for {:?} ({}). Resolve the template or provide a qualifying checker.",
+            o.class(),
+            o.diagnostic().unwrap_or("unresolved")
         )
     } else if o.failed_rule() {
-        "Sufficient rule failed. Check the whole subject.".into()
-    } else if o.receipts().iter().any(|r| r.state() == &State::Disproven) {
-        "Refuted claim. Review the counterexample.".into()
-    } else if o
-        .receipts()
-        .iter()
-        .any(|r| admits(p, rule, o.class, request.mode, r))
+        remedy(Reason::SufficientConditionFailed).into()
+    } else if o.state() == &State::Disproven {
+        "Refuted claim. Review the checked counterexample.".into()
+    } else if let State::Inconclusive(reason) = o.state()
+        && o.receipts().is_empty()
     {
+        remedy(*reason).into()
+    } else if let Err(reason) = qualifies(p, rule, request.mode, o) {
+        reason
+    } else {
         return Outcome {
             decision: Decision::Allow,
             satisfied: true,
             reason: "Matching evidence".into(),
         };
-    } else if o.receipts().is_empty() {
-        format!(
-            "Missing evidence from {:?}. Obtain a checked receipt.",
-            o.route
-        )
-    } else {
-        format!("Evidence does not meet {rule:?}. Recheck this claim.")
     };
     Outcome {
         decision: if matches!(req, Requirement::Required(_)) {
@@ -273,19 +372,11 @@ pub fn explain(p: Preset, request: Request, o: &Obligation) -> Outcome {
 }
 
 pub fn gate(p: Preset, g: &ObligationGraph, request: Request) -> Report {
-    let mut outcomes = BTreeMap::new();
-    for (id, o) in g.checks() {
-        let outcome = if p == g.preset() {
-            explain(p, request, o)
-        } else {
-            Outcome {
-                decision: Decision::Deny,
-                satisfied: false,
-                reason: "Regenerate checks under the current policy.".into(),
-            }
-        };
-        outcomes.insert(id.clone(), outcome);
-    }
+    let outcomes: BTreeMap<_, _> = g
+        .checks()
+        .keys()
+        .map(|id| (id.clone(), explain(p, g, request, id)))
+        .collect();
     let decision = outcomes
         .values()
         .map(|o| o.decision)

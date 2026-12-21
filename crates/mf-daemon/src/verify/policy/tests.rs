@@ -249,3 +249,227 @@ fn wrong_or_weak_evidence_cannot_meet_a_required_floor() {
         assert_eq!(vote(&g, Compile), Decision::Deny);
     }
 }
+
+fn kernel(workload: bool, numerical: bool) -> Evidence {
+    Evidence::Kernel {
+        g1_to_g4: true,
+        six_kernels: true,
+        workload,
+        numerical,
+    }
+}
+fn train() -> Request {
+    Request {
+        action: Train,
+        mode: Mode::Researcher,
+    }
+}
+#[test]
+fn numerical_needs_workload_and_receipt_for_status_and_gate() {
+    for (workload, numerical) in [(true, false), (false, true), (true, true)] {
+        for (kind, state) in [
+            (kernel(workload, numerical), State::Proven),
+            (
+                Evidence::Eve {
+                    workload,
+                    numerical,
+                },
+                State::EmpiricallyValidated,
+            ),
+        ] {
+            let mut g = sample(Balanced);
+            let id = "x.out/numeric";
+            put(&mut g, id, state.clone(), kind);
+            let report = gate(Balanced, &g, train());
+            let outcome = &report.outcomes[id];
+            if workload && numerical {
+                assert_eq!(g.status(id), Some(&state));
+                assert!(outcome.satisfied);
+            } else {
+                assert!(matches!(g.status(id), Some(State::Inconclusive(_))));
+                assert!(!outcome.satisfied);
+                assert!(
+                    outcome.reason.contains(if !workload {
+                        "workload"
+                    } else {
+                        "numerical receipt"
+                    }),
+                    "{}",
+                    outcome.reason
+                );
+            }
+        }
+    }
+}
+#[test]
+fn attempted_claims_and_unchecked_refutations() {
+    use super::super::obligations::Reason;
+    let mut g = sample(Balanced);
+    let shape = "x/shape";
+    let flow = "x.out/causality";
+    put(&mut g, shape, State::Proven, Evidence::Solver);
+    assert!(matches!(g.status(shape), Some(State::Inconclusive(_))));
+    put(&mut g, shape, State::Proven, Evidence::Replay);
+    assert_eq!(g.status(shape), Some(&State::Proven));
+    put(&mut g, flow, State::Disproven, Evidence::Solver);
+    assert_eq!(
+        g.status(flow),
+        Some(&State::Inconclusive(Reason::UncheckedRefutation))
+    );
+    put(&mut g, flow, State::Proven, kernel(false, false));
+    assert_eq!(g.status(flow), Some(&State::Proven));
+    assert_eq!(vote(&g, Execute), Decision::Allow);
+    put(&mut g, flow, State::Disproven, Evidence::Counterexample);
+    assert_eq!(g.status(flow), Some(&State::Disproven));
+    assert_eq!(vote(&g, Execute), Decision::AllowWithWarning);
+}
+#[test]
+fn rejected_axioms_do_not_raise_status() {
+    let mut g = sample(Frontier);
+    let flow = "x.out/causality";
+    let support = State::ConditionallyProven([Condition::NativeEval].into());
+    put(
+        &mut g,
+        flow,
+        State::ConditionallyProven(
+            [Condition::NativeEval, Condition::CustomAxiom("a".into())].into(),
+        ),
+        kernel(false, false),
+    );
+    assert!(matches!(g.status(flow), Some(State::Inconclusive(_))));
+    put(&mut g, flow, support.clone(), kernel(false, false));
+    assert_eq!(g.status(flow), Some(&support));
+}
+#[test]
+fn inadequate_results_do_not_suppress_dispatch() {
+    use super::super::obligations::{Attempt, Schedule, verify};
+    let mut g = sample(Strict);
+    let shape = "x/shape";
+    let number = "x.out/numeric";
+    put(&mut g, shape, State::Proven, Evidence::Replay);
+    put(&mut g, number, State::Proven, kernel(true, false));
+    assert_eq!(vote(&g, Compile), Decision::Deny);
+    let proof = Receipt::test(&g, shape, State::Proven, kernel(false, false));
+    let numeric = Receipt::test(
+        &g,
+        number,
+        State::EmpiricallyValidated,
+        Evidence::Eve {
+            workload: true,
+            numerical: true,
+        },
+    );
+    let report = verify(&mut g, |id, route, _| match id {
+        "x/shape" => {
+            assert_eq!(route, Route::Kernel);
+            Attempt::Finished(Box::new(proof.clone()))
+        }
+        "x.out/numeric" => Attempt::Finished(Box::new(numeric.clone())),
+        _ => Attempt::Unavailable,
+    });
+    for id in [shape, number] {
+        assert_eq!(report[id], Schedule::Finished);
+        assert_eq!(g.checks()[id].receipts().len(), 2);
+    }
+    assert_eq!(vote(&g, Compile), Decision::Allow);
+    let report = verify(&mut g, |_, _, _| Attempt::Unavailable);
+    for id in [shape, number] {
+        assert_eq!(report[id], Schedule::Retained);
+    }
+}
+#[test]
+fn explanations_identify_the_missing_condition() {
+    for (id, s, k, expected) in [
+        ("x/shape", State::Proven, Evidence::External, "kind"),
+        (
+            "x/shape",
+            State::Proven,
+            Evidence::Kernel {
+                g1_to_g4: false,
+                six_kernels: true,
+                workload: false,
+                numerical: false,
+            },
+            "proof checks",
+        ),
+        (
+            "x/shape",
+            State::NotApplicable {
+                known: false,
+                reason: "missing".into(),
+            },
+            Evidence::Review,
+            "exemption",
+        ),
+        ("x/sign_off", State::Unverified, Evidence::Review, "signed"),
+        (
+            "x.out/numeric",
+            State::Proven,
+            kernel(true, false),
+            "numerical receipt",
+        ),
+        (
+            "x.out/numeric",
+            State::Proven,
+            kernel(false, true),
+            "workload",
+        ),
+    ] {
+        let mut g = sample(Frontier);
+        put(&mut g, id, s, k);
+        let report = gate(Frontier, &g, train());
+        let reason = &report.outcomes[id].reason;
+        assert!(reason.contains(expected), "{reason}");
+    }
+}
+#[test]
+fn explanation_checks_the_graph_policy() {
+    let mut g = sample(Strict);
+    put(&mut g, "x/shape", State::Proven, Evidence::Replay);
+    assert!(!explain(Balanced, &g, train(), "x/shape").satisfied);
+    assert!(!gate(Balanced, &g, train()).outcomes["x/shape"].satisfied);
+    assert_eq!(
+        explain(Strict, &g, train(), "missing").decision,
+        Decision::Deny
+    );
+    put(&mut g, "x/shape", State::Proven, kernel(false, false));
+    assert!(explain(Strict, &g, train(), "x/shape").satisfied);
+    assert_eq!(
+        gate(Balanced, &g, train()).outcomes["x/shape"].decision,
+        Decision::Deny
+    );
+}
+
+#[test]
+fn a_conflicting_claim_does_not_qualify_for_reuse() {
+    use super::super::obligations::{Attempt, Schedule, verify};
+    let mut g = sample(Balanced);
+    put(&mut g, "x/shape", State::Proven, Evidence::Replay);
+    put(
+        &mut g,
+        "x/shape",
+        State::Disproven,
+        Evidence::Counterexample,
+    );
+    assert_eq!(vote(&g, Compile), Decision::Deny);
+    assert_eq!(
+        verify(&mut g, |_, _, _| Attempt::Unavailable)["x/shape"],
+        Schedule::NoRoute
+    );
+}
+#[test]
+fn kernel_equivalence_still_needs_the_declared_workload() {
+    use super::super::obligations::Rewrite;
+    let n = Node::new("x", Kind::Token, 4, 4, vec![])
+        .with_rewrites(vec![Rewrite::Insert])
+        .unwrap();
+    let mut db = Contracts::default();
+    let key = db.put_contract(Contract::standard(false)).unwrap();
+    db.attach(n.subject(), key).unwrap();
+    let mut g = obligations(&n, &db, Balanced).unwrap();
+    let id = "x.out/equivalence.insert_identity";
+    put(&mut g, id, State::Proven, kernel(false, false));
+    assert!(!explain(Balanced, &g, train(), id).satisfied);
+    put(&mut g, id, State::Proven, kernel(true, false));
+    assert!(explain(Balanced, &g, train(), id).satisfied);
+}

@@ -43,7 +43,7 @@ pub fn verify(
             Schedule::FailedRule
         } else if o.route == Route::Unresolved {
             Schedule::NoRoute
-        } else if matches!(o.state, State::Proven | State::Disproven) {
+        } else if super::super::policy::retained(g.preset(), o) {
             Schedule::Retained
         } else if stopped {
             Schedule::NotStartedBudget

@@ -109,14 +109,16 @@ impl ObligationGraph {
         next.scope = scope;
         for (id, o) in &self.checks {
             if self.binding(id) == next.binding(id) {
+                for r in o.receipts() {
+                    next.record(id, r.clone())?;
+                }
+                // A later interrupted retry is not a receipt. Restore it
+                // after replaying the evidence it followed.
                 if let State::Inconclusive(reason) = o.state {
                     next.checks
                         .get_mut(id)
                         .expect("exact match")
                         .interrupted(reason);
-                }
-                for r in o.receipts() {
-                    next.record(id, r.clone())?;
                 }
             }
         }
@@ -152,26 +154,71 @@ pub struct Receipt {
     test_only: bool,
 }
 impl Receipt {
-    /// An engine report may be too weak even to carry its claimed label.
-    /// Keep it for diagnostics without crediting the label.
-    fn supports_label(&self) -> bool {
+    /// Check the state independently of a preset. A gate may still require
+    /// stronger evidence for this action (e.g. six kernels under Strict).
+    pub(in crate::mf_verify) fn checked_label(&self, class: Class) -> Result<&State, Reason> {
+        use Evidence::{Counterexample, Enumeration, Eve, Kernel, Replay, Solver};
+        use State::{
+            ConditionallyProven, Disproven, EmpiricallyValidated, Inconclusive, NotApplicable,
+            Proven, Unverified,
+        };
         match (&self.state, self.evidence) {
+            (Unverified | Inconclusive(_), _) => {}
             (
-                State::Proven,
-                Evidence::Kernel { g1_to_g4: true, .. } | Evidence::Enumeration | Evidence::Replay,
-            ) => true,
-            (State::ConditionallyProven(a), Evidence::Kernel { g1_to_g4: true, .. }) => {
-                !a.is_empty() && !a.iter().any(|c| matches!(c, Condition::CustomAxiom(_)))
+                NotApplicable {
+                    known: true,
+                    reason,
+                },
+                _,
+            ) if !reason.trim().is_empty() => {}
+            (NotApplicable { .. }, _) => return Err(Reason::UnjustifiedNotApplicable),
+            (Disproven, Solver) => return Err(Reason::UncheckedRefutation),
+            _ if class == Class::SignOff => return Err(Reason::InsufficientEvidence),
+            (
+                _,
+                Kernel {
+                    g1_to_g4: false, ..
+                },
+            ) => return Err(Reason::FailedProofChecks),
+            (
+                _,
+                Eve {
+                    workload: false, ..
+                },
+            ) => return Err(Reason::MissingWorkload),
+            (
+                _,
+                Kernel {
+                    workload: false, ..
+                },
+            ) if class == Class::Numerical => return Err(Reason::MissingWorkload),
+            (
+                _,
+                Kernel {
+                    numerical: false, ..
+                }
+                | Eve {
+                    numerical: false, ..
+                },
+            ) if class == Class::Numerical => return Err(Reason::MissingNumericalReceipt),
+            (Proven | Disproven, Kernel { .. }) => {}
+            (ConditionallyProven(a), Kernel { .. }) => {
+                if a.is_empty() || a.iter().any(|c| matches!(c, Condition::CustomAxiom(_))) {
+                    return Err(Reason::UnsupportedAssumption);
+                }
             }
-            (State::EmpiricallyValidated, Evidence::Eve { workload: true, .. }) => true,
-            (State::Disproven | State::NotApplicable { .. } | State::Inconclusive(_), _) => true,
-            _ => false,
+            (Proven | Disproven, Enumeration | Replay) if class == Class::Structural => {}
+            (EmpiricallyValidated | Disproven, Eve { .. }) => {}
+            (Disproven, Counterexample) if class != Class::Numerical => {}
+            _ => return Err(Reason::InsufficientEvidence),
         }
+        Ok(&self.state)
     }
     // Keep each alternative intact. Choose a deterministic representative
     // for display only. The gate still evaluates every receipt separately.
-    fn prefer(&self, current: &State) -> bool {
-        match (&self.state, current) {
+    fn prefer(candidate: &State, current: &State) -> bool {
+        match (candidate, current) {
+            (State::Unverified, _) => false,
             (State::Disproven, _) => true,
             (State::ConditionallyProven(a), State::ConditionallyProven(b)) => {
                 (a.len(), a) < (b.len(), b)
@@ -193,7 +240,7 @@ impl Receipt {
             ) => !reason.trim().is_empty() && reason < old,
             (State::NotApplicable { .. }, _) => false,
             (_, State::NotApplicable { .. }) => true,
-            _ => self.state.dominates(current),
+            _ => candidate.dominates(current),
         }
     }
 
@@ -228,6 +275,9 @@ impl ObligationGraph {
         if o.route == Route::Unresolved || o.failed_rule() {
             return Err("Resolve the missing route or use the whole claim");
         }
+        if r.state == State::Inconclusive(Reason::SufficientConditionFailed) {
+            return Err("Only a generated flow rule can fail its sufficient condition");
+        }
         if !o.premises
             && matches!(
                 r.state,
@@ -237,8 +287,12 @@ impl ObligationGraph {
             return Err("Correct the signature or bind a claim on a valid domain");
         }
         if !o.receipts.contains(&r) {
-            if r.supports_label() && r.prefer(&o.state) {
-                o.state = r.state.clone();
+            let candidate = r
+                .checked_label(o.class)
+                .cloned()
+                .unwrap_or_else(State::Inconclusive);
+            if Receipt::prefer(&candidate, &o.state) {
+                o.state = candidate;
             }
             o.receipts.push(r);
         }

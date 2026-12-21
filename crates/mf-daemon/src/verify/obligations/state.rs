@@ -18,6 +18,11 @@ pub enum Reason {
     UncheckedRefutation,
     Conflict,
     UnboundedFamily,
+    FailedProofChecks,
+    MissingWorkload,
+    MissingNumericalReceipt,
+    UnsupportedAssumption,
+    InsufficientEvidence,
 }
 
 /// A report value, never an input to the checker cache.

@@ -619,3 +619,112 @@ fn missing_template_or_shape_cannot_earn_credit() {
         Some(&State::Unverified)
     );
 }
+
+#[test]
+fn generated_failure_is_not_an_engine_result() {
+    let root = Node::new("x", Kind::Token, 4, 4, vec![]);
+    for proof_first in [false, true] {
+        let mut g = generate(&root).unwrap();
+        let id = "x/shape";
+        let proof = Receipt::test(&g, id, State::Proven, Evidence::Replay);
+        if proof_first {
+            g.record(id, proof.clone()).unwrap();
+        }
+        let wrong = Receipt::test(
+            &g,
+            id,
+            State::Inconclusive(Reason::SufficientConditionFailed),
+            Evidence::Solver,
+        );
+        assert!(g.record(id, wrong).is_err());
+        if !proof_first {
+            g.record(id, proof).unwrap();
+        }
+        assert!(!g.checks[id].failed_rule());
+        assert_eq!(
+            reverify(&g, &root).unwrap().status(id),
+            Some(&State::Proven)
+        );
+    }
+}
+#[test]
+fn reverify_preserves_latest_interruption() {
+    let root = Node::new("x", Kind::Token, 4, 4, vec![]);
+    let mut g = generate(&root).unwrap();
+    let id = "x/shape";
+    let r = Receipt::test(
+        &g,
+        id,
+        State::Inconclusive(Reason::Budget),
+        Evidence::Solver,
+    );
+    g.record(id, r).unwrap();
+    verify(&mut g, |_, _, _| Attempt::EngineError);
+    assert_eq!(
+        g.status(id),
+        Some(&State::Inconclusive(Reason::EngineError))
+    );
+    let next = reverify(&g, &root).unwrap();
+    assert_eq!(next.status(id), g.status(id));
+}
+#[test]
+fn executable_claims_rebind_every_input() {
+    let n = Node::new("x", Kind::Token, 4, 4, vec![])
+        .with_rewrites(vec![Rewrite::Insert])
+        .unwrap();
+    let mut db = Contracts::default();
+    let mut c = Contract::standard(false);
+    c.clauses.insert(Clause::Numeric("out".into()));
+    let key = db.put_contract(c).unwrap();
+    db.attach(n.subject(), key).unwrap();
+    let mut g = obligations(&n, &db, Preset::Frontier).unwrap();
+    let claims = [
+        "x.out/numeric",
+        "x.out/equivalence.insert_identity",
+        "x/sign_off",
+    ];
+    for id in claims {
+        let r = if id == "x/sign_off" {
+            Receipt::test(&g, id, State::Unverified, Evidence::SignedReview)
+        } else {
+            Receipt::test(
+                &g,
+                id,
+                State::EmpiricallyValidated,
+                Evidence::Eve {
+                    workload: true,
+                    numerical: true,
+                },
+            )
+        };
+        g.record(id, r).unwrap();
+    }
+    let same = reverify(&g, &n).unwrap();
+    for id in claims {
+        assert_eq!(same.checks[id].receipts().len(), 1);
+    }
+    let x = ObjectType::BLOB.id_of(b"new/1");
+    let base = Scope::default();
+    for scope in [
+        Scope {
+            executable: x,
+            ..base
+        },
+        Scope {
+            workload: x,
+            ..base
+        },
+        Scope {
+            reference: x,
+            ..base
+        },
+        Scope { oracle: x, ..base },
+    ] {
+        let next = g.rebind(&n, &db, Preset::Frontier, scope).unwrap();
+        for id in claims {
+            assert!(next.checks[id].receipts().is_empty());
+            assert_eq!(next.status(id), Some(&State::Unverified));
+        }
+        assert_eq!(next.binding("x/shape"), g.binding("x/shape"));
+    }
+}
