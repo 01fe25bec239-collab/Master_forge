@@ -1056,7 +1056,8 @@ fn control_file(d: &Dir) -> PathBuf {
 fn recovery_stop_only() {
     let (d, b) = running();
     drop(b);
-    fs::remove_file(control_file(&d)).unwrap();
+    let original = control_file(&d);
+    fs::remove_file(&original).unwrap();
     let mut b = d.open();
     assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
     assert_eq!(b.stop(Call { now: 100, ..call() }, 0), Err(Error::NotFound));
@@ -1068,7 +1069,9 @@ fn recovery_stop_only() {
     assert_eq!(b.ack_quiesced(call(), fact(BILL)), Err(Error::RecoveryOnly));
     assert_eq!(b.submit(call(), 1, key()), Err(Error::RecoveryOnly));
     assert_eq!(b.position(), None);
-    assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
+    assert!(!original.exists());
+    drop(b);
+    assert_eq!(d.open().recovery_stops().count(), 1);
 }
 #[test]
 fn stale_control_temp() {
@@ -1125,4 +1128,270 @@ fn resolve_current_fence() {
     b.grant(reader, permit(&[Right::Read])).unwrap();
     b.revoke(call().grant).unwrap();
     assert!(b.resolve(reader, key()).unwrap().stopped);
+}
+
+fn stop_fact(attempt: u32) -> Fact {
+    Fact {
+        attempt: Some(attempt.into()),
+        kind: Some(FactKind::StopAsked as i32),
+        ..fact(GONE)
+    }
+}
+
+#[test]
+fn recovery_stop_survives_restart() {
+    for pin in [true, false] {
+        let (d, mut b) = running();
+        let path = if pin {
+            let p = proposal(1, Cell::default(), 9);
+            b.review(call(), &p).unwrap();
+            let digest = ObjectType::BLOB.id_of(&p.evidence).to_hex();
+            d.0.join("catalog/domains/1/b3-v1/objects")
+                .join(&digest[..2])
+                .join(&digest)
+        } else {
+            control_file(&d)
+        };
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        assert!(!path.exists());
+        fs::write(&path, bytes).unwrap();
+        for _ in 0..2 {
+            let mut b = d.open();
+            assert_eq!(
+                b.recovery_stops().map(|(_, node)| node).collect::<Vec<_>>(),
+                [0]
+            );
+            assert!(b.submit(call(), 5, key()).is_err());
+        }
+        let mut b = d.open();
+        let held = b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+        assert!(held.stopped);
+        assert_eq!((held.money, held.occupancy.plain), (8, 200));
+        drop(b);
+        let mut b = d.open();
+        assert_eq!(b.recovery_stops().count(), 0);
+        assert!(b.submit(call(), 5, key()).is_err());
+        assert!(b.budget_state(call(), 0).unwrap().stopped);
+    }
+}
+#[test]
+fn cancel_pending_before_admission() {
+    let (d, mut b) = running();
+    let k = Key {
+        attempt: 42,
+        ..key()
+    };
+    let r = Request {
+        key: k,
+        deadline: 60,
+        covered_by: None,
+        upper: [(Meter::Money, 5)].into(),
+    };
+    assert_eq!(
+        b.reserve(
+            call(),
+            0,
+            r.clone(),
+            Occupancy {
+                cpu: 1,
+                plain: 100,
+                shared: 50
+            }
+        ),
+        Ok(Answer::Waits)
+    );
+    let stop = stop_fact(k.attempt);
+    let h = b.ack_quiesced(call(), stop.clone()).unwrap();
+    assert_eq!(
+        (h.money, h.stopped, h.occupancy),
+        (0, true, Occupancy::default())
+    );
+    drop(b);
+    let mut b = d.open();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    assert_eq!(b.ack_quiesced(call(), stop), Ok(h));
+    assert_eq!(b.resolve(call(), k), Ok(h));
+    assert_eq!(b.submit(call(), 5, k), Err(Error::Conflict));
+    let state = b.budget_state(call(), 0).unwrap();
+    assert!(matches!(state.ops[&k], Answer::Refused | Answer::Stopped));
+    assert_eq!(
+        (
+            state.meters[&Meter::Money].reserved,
+            state.meters[&Meter::Fuel].spent
+        ),
+        (0, 1)
+    );
+}
+#[test]
+fn cumulative_does_not_consume_packet_identity() {
+    for prior in [true, false] {
+        let (d, mut b) = running();
+        if prior {
+            assert_eq!(
+                b.settle(
+                    call(),
+                    key(),
+                    Posting {
+                        measurement: 0,
+                        ..packet(1, 1)
+                    }
+                ),
+                Ok(Answer::Posted)
+            );
+        }
+        assert!(b.ack_quiesced(call(), fact(BILL)).unwrap().billed);
+        drop(b);
+        let mut b = d.open();
+        let late = Posting {
+            measurement: if prior { 1 } else { 7 },
+            reconciled: true,
+            ..packet(if prior { 3 } else { 1 }, 4)
+        };
+        assert_eq!(b.settle(call(), key(), late.clone()), Ok(Answer::Posted));
+        drop(b);
+        let mut b = d.open();
+        assert_eq!(b.settle(call(), key(), late.clone()), Ok(Answer::Replay));
+        assert!(b.ack_quiesced(call(), fact(BILL)).unwrap().billed);
+        let m = b.budget_state(call(), 0).unwrap().meters[&Meter::Money];
+        assert_eq!((m.spent, m.reserved), (6, 0));
+        assert_eq!(
+            b.settle(
+                call(),
+                key(),
+                Posting {
+                    delta: [(Meter::Money, 9)].into(),
+                    ..late
+                }
+            ),
+            Ok(Answer::SettlementConflict)
+        );
+    }
+}
+fn final_second() -> Posting {
+    let mut p = packet(2, 1);
+    p.final_packet = true;
+    p.delta.insert(Meter::WallNanoseconds, 2_000_000_000);
+    p
+}
+#[test]
+fn bill_waits_for_gap() {
+    for uncertain in [false, true] {
+        let mut outcomes = Vec::new();
+        for early in [false, true] {
+            let (d, mut b) = running();
+            if uncertain {
+                b.ack_quiesced(call(), fact(UNKNOWN)).unwrap();
+            }
+            b.settle(call(), key(), final_second()).unwrap();
+            if early {
+                let h = b.ack_quiesced(call(), fact(BILL)).unwrap();
+                assert!(!h.billed);
+                assert_eq!(h.money, 7);
+                assert!(b.budget_state(call(), 0).unwrap().frozen);
+            }
+            drop(b);
+            let mut b = d.open();
+            assert_eq!(b.settle(call(), key(), packet(1, 1)), Ok(Answer::Posted));
+            if !early {
+                b.ack_quiesced(call(), fact(BILL)).unwrap();
+            }
+            drop(b);
+            let mut b = d.open();
+            let h = b.resolve(call(), key()).unwrap();
+            let mut again = fact(BILL);
+            again.sequence = Some(again.sequence() + 1);
+            assert_eq!(b.ack_quiesced(call(), again), Ok(h));
+            let s = b.budget_state(call(), 0).unwrap();
+            let m = s.meters[&Meter::Money];
+            assert_eq!(
+                (m.spent, m.reserved, s.frozen, h.billed),
+                (2, if uncertain { 6 } else { 0 }, uncertain, !uncertain)
+            );
+            outcomes.push((h, s));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+    }
+}
+
+#[test]
+fn delivery_waits_for_each_attempt() {
+    let (d, mut b) = running();
+    let second = Key {
+        attempt: 42,
+        ..key()
+    };
+    let request = Request {
+        key: second,
+        upper: [(Meter::Money, 1)].into(),
+        deadline: 80,
+        covered_by: None,
+    };
+    assert_eq!(
+        b.reserve(call(), 0, request, Occupancy::default()),
+        Ok(Answer::Admitted)
+    );
+    let path = control_file(&d);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    drop(b);
+    fs::write(path, bytes).unwrap();
+    let mut b = d.open();
+    for _ in 0..2 {
+        assert!(
+            b.ack_quiesced(call(), stop_fact(key().attempt))
+                .unwrap()
+                .stopped
+        );
+    }
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.recovery_stops().count(), 1);
+    let h = b.resolve(call(), second).unwrap();
+    assert!(h.stopped);
+    assert_eq!(h.money, 1);
+    let mut uncertain = stop_fact(second.attempt);
+    uncertain.certainty = Some(Certainty::Unknown as i32);
+    b.ack_quiesced(call(), uncertain).unwrap();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.recovery_stops().count(), 1);
+    let h = b.ack_quiesced(call(), stop_fact(second.attempt)).unwrap();
+    assert!(h.stopped && h.quarantined);
+    assert_eq!(h.money, 1);
+    drop(b);
+    assert_eq!(d.open().recovery_stops().count(), 0);
+}
+#[test]
+fn invalid_delivery_never_allows_issue() {
+    let (d, mut b) = running();
+    let path = control_file(&d);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    drop(b);
+    let request = control_file(&d);
+    let mut body = fs::read(&request).unwrap();
+    body[0] ^= 1;
+    fs::write(&request, body).unwrap();
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(d.connect(false), Err(Error::RecoveryOnly)));
+}
+#[test]
+fn conflicting_total_survives_gap_closure() {
+    let (d, mut b) = running();
+    b.settle(call(), key(), final_second()).unwrap();
+    b.ack_quiesced(call(), fact(BILL)).unwrap();
+    b.ack_quiesced(call(), changed_bill(17)).unwrap();
+    drop(b);
+    let mut b = d.open();
+    b.settle(call(), key(), packet(1, 1)).unwrap();
+    let h = b.resolve(call(), key()).unwrap();
+    assert!(h.quarantined && !h.billed);
+    let s = b.budget_state(call(), 0).unwrap();
+    let m = s.meters[&Meter::Money];
+    assert_eq!((m.spent, m.reserved, s.frozen), (2, 15, true));
 }

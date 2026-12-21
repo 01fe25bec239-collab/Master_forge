@@ -64,7 +64,7 @@ CREATE TABLE assignment (
  quarantined INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(attempt,epoch), UNIQUE(lease,operation,attempt)
 ) STRICT;
 CREATE TABLE supervisor_fact (
- attempt INTEGER, epoch INTEGER, kind INTEGER, seq INTEGER, body BLOB NOT NULL,
+ attempt INTEGER, epoch INTEGER, kind INTEGER, seq INTEGER, body BLOB NOT NULL, confirmed INTEGER NOT NULL,
  PRIMARY KEY(attempt,epoch,kind,seq,body)
 ) STRICT;
 CREATE TABLE issued (

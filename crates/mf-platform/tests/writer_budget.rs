@@ -246,7 +246,7 @@ fn coverage_lifetime() {
     assert_eq!(l.admit_op(0, covered(2, 1, 1)), Admitted);
     assert_eq!(l.admit_op(0, covered(3, 1, 3)), Waits);
     assert_eq!(l.close(1), Closed);
-    assert_ne!(l.admit(0, key(3)), Admitted);
+    assert_eq!(l.admit(0, key(3)), Admitted);
     assert_eq!(l.admit_op(0, covered(2, 1, 1)), Admitted);
     assert_eq!(l.admit_op(0, covered(4, 1, 1)), Invalid);
     assert!(!l.state(0).unwrap().ops.contains_key(&key(4)));
@@ -294,4 +294,47 @@ fn dispute_reaches_open_ancestor_as_excess() {
     let m = l.balance(0, Money);
     assert_eq!((m.held, m.reserved, m.excess, m.inclusive), (4, 0, 9, 2));
     assert!(l.state(0).unwrap().frozen);
+}
+
+#[test]
+fn registered_cover_expires_without_invalidating_request() {
+    for older in [false, true] {
+        let mut l = blocked();
+        if older {
+            assert_eq!(l.admit_op(0, req(1, 6)), Waits);
+        }
+        let request = Request {
+            covered_by: Some(1),
+            ..req(2, 4)
+        };
+        assert_eq!(l.admit_op(0, request.clone()), Waits);
+        assert_eq!(l.close(1), Closed);
+        assert_eq!(l.admit_op(0, request), if older { Waits } else { Admitted });
+        assert_eq!(l.balance(0, Money).reserved, if older { 6 } else { 4 });
+    }
+}
+#[test]
+fn retry_loses_only_the_exemption() {
+    let mut l = Ledger::new(0, money(10)).unwrap();
+    assert_eq!(l.open(0, 1, money(4)), Opened);
+    assert_eq!(l.open(0, 2, money(5)), Opened);
+    l.admit_op(1, req(1, 2));
+    l.settle(1, key(1), post(1, 2));
+    l.release(1, key(1), 1);
+    assert_eq!(l.admit_op(0, req(2, 6)), Waits);
+    assert_eq!(
+        l.admit_op(
+            0,
+            Request {
+                covered_by: Some(1),
+                ..req(3, 2)
+            }
+        ),
+        Waits
+    );
+    l.close(1);
+    assert_eq!(l.balance(0, Money).exposure(), 7);
+    assert_eq!(l.admit(0, key(3)), Waits);
+    l.expire(0, key(2));
+    assert_eq!(l.admit(0, key(3)), Admitted);
 }

@@ -4,6 +4,7 @@ use super::*;
 use rusqlite::{Transaction, types::ValueRef};
 use std::{
     cell::Cell as Slot,
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -160,7 +161,55 @@ impl Control {
         body.extend(pos.digest);
         body.push(pending.is_some() as u8);
         body.extend(pending.unwrap_or_default());
-        let tag = blake3::keyed_hash(&self.key, &body);
+        self.publish(&self.path, &body, create)?;
+        self.confirmed.set(Some(pos));
+        Ok(())
+    }
+
+    // A pending cancellation can only subtract authority. It must survive
+    // removal of the position file without ever becoming a replacement tip.
+    fn outbox(&self) -> PathBuf {
+        self.path.with_extension("stops")
+    }
+    pub(super) fn pending_stops(&self) -> Result<BTreeSet<u64>> {
+        let path = self.outbox();
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Ok(m) if m.is_file() => (),
+            _ => return Err(Error::RecoveryOnly),
+        }
+        let bytes = fs::read(path)?;
+        let tag_at = bytes.len().checked_sub(32).ok_or(Error::RecoveryOnly)?;
+        let (body, tag) = bytes.split_at(tag_at);
+        if blake3::keyed_hash(&self.key, body) != *tag {
+            return Err(Error::RecoveryOnly);
+        }
+        let payload = body
+            .strip_prefix(self.identity.as_slice())
+            .and_then(|b| b.strip_prefix(b"stop"))
+            .ok_or(Error::RecoveryOnly)?;
+        let (nodes, extra) = payload.as_chunks::<8>();
+        if !extra.is_empty() || nodes.is_empty() {
+            return Err(Error::RecoveryOnly);
+        }
+        Ok(nodes.iter().copied().map(u64::from_le_bytes).collect())
+    }
+    pub(super) fn save_stops(&self, stops: &BTreeSet<u64>) -> Result<()> {
+        let path = self.outbox();
+        if stops.is_empty() {
+            fs::remove_file(path)?;
+            File::open(self.path.parent().unwrap())?.sync_all()?;
+            return Ok(());
+        }
+        let mut body = self.identity.to_vec();
+        body.extend(b"stop");
+        for node in stops {
+            body.extend(node.to_le_bytes());
+        }
+        self.publish(&path, &body, false)
+    }
+    fn publish(&self, path: &Path, body: &[u8], create: bool) -> Result<()> {
+        let tag = blake3::keyed_hash(&self.key, body);
         let temp = self
             .path
             .with_extension(format!("{}.next", crate::store::upload_uuid()?));
@@ -172,22 +221,21 @@ impl Control {
             options.mode(0o600);
         }
         let mut file = options.open(&temp)?;
-        file.write_all(&body)?;
+        file.write_all(body)?;
         file.write_all(tag.as_bytes())?;
         file.sync_all()?;
         drop(file);
         if create {
-            fs::hard_link(&temp, &self.path)?;
+            fs::hard_link(&temp, path)?;
             fs::remove_file(temp)?;
         } else {
-            fs::rename(temp, &self.path)?;
+            fs::rename(temp, path)?;
         }
         File::open(self.path.parent().unwrap())?.sync_all()?;
-        self.confirmed.set(Some(pos));
         Ok(())
     }
     pub(super) fn initialize(&self, tx: Transaction<'_>) -> Result<()> {
-        if self.path.try_exists()? {
+        if self.path.try_exists()? || !self.pending_stops()?.is_empty() {
             return Err(Error::Conflict);
         }
         let state = snapshot(&tx)?;

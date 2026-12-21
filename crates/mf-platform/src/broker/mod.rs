@@ -146,13 +146,18 @@ impl Broker {
         } else if control.verify(&store.db).is_ok() {
             control.clean_staging()?;
         }
+        let recovery_stops = control.pending_stops()?;
         store.control = Some(control);
-        Ok(Self {
+        let mut broker = Self {
             store,
             scope,
-            recovery_stops: Default::default(),
+            recovery_stops,
             cache: None,
-        })
+        };
+        if !broker.recovery_stops.is_empty() && broker.verified().is_ok() {
+            broker.install_stops()?;
+        }
+        Ok(broker)
     }
     /// JOIN: the trusted supervisor consumes these cancellation requests while
     /// the catalog is held. They never attest quiescence or settle a charge.
@@ -160,9 +165,19 @@ impl Broker {
         self.recovery_stops.iter().map(|&n| (self.scope, n))
     }
     fn ready(&self) -> Result<()> {
-        if !self.recovery_stops.is_empty() {
-            return Err(Error::RecoveryOnly);
+        self.verified()?;
+        for node in &self.recovery_stops {
+            if !self.store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ledger_node WHERE node=? AND stopped)",
+                [*node as i64],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(Error::RecoveryOnly);
+            }
         }
+        Ok(())
+    }
+    fn verified(&self) -> Result<()> {
         self.store
             .control
             .as_ref()

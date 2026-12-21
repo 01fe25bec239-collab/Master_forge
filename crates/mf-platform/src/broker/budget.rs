@@ -97,6 +97,15 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
         .state(n)
         .and_then(|s| s.ops.get(&k))
         .ok_or(Error::NotFound)?;
+    if matches!(status, Answer::Refused | Answer::Stopped) && has(db, k, FactKind::StopAsked)? {
+        return Ok(Holds {
+            occupancy: Occupancy::default(),
+            money: 0,
+            stopped: true,
+            billed: false,
+            quarantined,
+        });
+    }
     if !matches!(
         status,
         Answer::Admitted | Answer::Released | Answer::CancelRequested
@@ -124,11 +133,76 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
     })
 }
 impl Broker {
+    // Import only after the original prefix and pins verify. Keep the
+    // independent delivery pending across every cut, including after commit.
+    pub(super) fn install_stops(&mut self) -> Result<()> {
+        let mut ledger = Ledger::load(&self.store.db)?;
+        let mut changed = false;
+        for &node in &self.recovery_stops {
+            if !ledger.state(node).is_some_and(|s| s.stopped) {
+                if ledger.stop(node) != Answer::Stopped {
+                    return Err(Error::RecoveryOnly);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            let tx = self.store.db.transaction()?;
+            ledger.save(&tx)?;
+            self.store
+                .control
+                .as_ref()
+                .ok_or(Error::RecoveryOnly)?
+                .commit(tx, b"stop")?;
+        }
+        self.finish_deliveries()
+    }
+    fn finish_deliveries(&mut self) -> Result<()> {
+        let db = &self.store.db;
+        let ledger = Ledger::load(db)?;
+        let mut pending = self.recovery_stops.clone();
+        for &node in &self.recovery_stops {
+            let mut confirmed = true;
+            for k in ledger.stop_targets(node) {
+                if !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM supervisor_fact WHERE attempt=? AND epoch=?
+                     AND kind=? AND confirmed)",
+                    params![k.attempt, k.generation as i64, FactKind::StopAsked as i32],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    confirmed = false;
+                    break;
+                }
+            }
+            if confirmed {
+                pending.remove(&node);
+            }
+        }
+        if pending != self.recovery_stops {
+            self.store
+                .control
+                .as_ref()
+                .ok_or(Error::RecoveryOnly)?
+                .save_stops(&pending)?;
+            self.recovery_stops = pending;
+        }
+        Ok(())
+    }
     pub fn stop(&mut self, c: Call, node: u64) -> Result<Answer> {
         if self.ready() == Err(Error::RecoveryOnly) {
             // No catalog mutation, refund or new authority from a held scope.
             check(&self.store.db, c, Right::Cancel)?;
-            self.recovery_stops.insert(node);
+            if Ledger::load(&self.store.db)?.stop(node) != Answer::Stopped {
+                return Ok(Answer::Refused);
+            }
+            let mut pending = self.recovery_stops.clone();
+            pending.insert(node);
+            self.store
+                .control
+                .as_ref()
+                .ok_or(Error::RecoveryOnly)?
+                .save_stops(&pending)?;
+            self.recovery_stops = pending;
             return Ok(Answer::Stopped);
         }
         self.write(c, Right::Cancel, b"stop", |db| {
@@ -286,14 +360,21 @@ impl Broker {
         } else {
             Right::Execute
         };
-        self.write(c, right, &body, |db| {
+        let result = self.write(c, right, &body, |db| {
             let mut ledger = fenced_ledger(db, c.now)?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
             if f.kind() == FactKind::StopAsked {
                 ledger.fence(n, k);
             }
             ledger.advance(c.now);
-            let _ = holds(db, &ledger, k)?;
+            if f.kind() != FactKind::StopAsked
+                && !matches!(
+                    ledger.state(n).and_then(|s| s.ops.get(&k)),
+                    Some(Answer::Admitted | Answer::CancelRequested | Answer::Released)
+                )
+            {
+                return Err(Error::Conflict);
+            }
             let mut prior = db.prepare(
                 "SELECT body FROM supervisor_fact WHERE attempt=? AND epoch=? AND kind=?",
             )?;
@@ -323,19 +404,20 @@ impl Broker {
             }
             if !duplicate {
                 db.execute(
-                    "INSERT INTO supervisor_fact VALUES(?,?,?,?,?)",
+                    "INSERT INTO supervisor_fact VALUES(?,?,?,?,?,?)",
                     params![
                         attempt,
                         f.epoch() as i64,
                         f.kind() as i32,
                         f.sequence() as i64,
-                        body
+                        body,
+                        f.certainty() == Certainty::Confirmed
                     ],
                 )?;
                 if f.kind() == FactKind::BillFinal {
                     // Occupancy uncertainty must not suppress a verified spend.
                     if !confirmed_bill && f.certainty() == Certainty::Confirmed {
-                        conflict |= ledger.bill(n, k, charges(&f)) != Answer::Released;
+                        conflict |= ledger.bill(n, k, charges(&f)) == Answer::SettlementConflict;
                     }
                     if conflict {
                         ledger.challenge_bill(n, k, charges(&f));
@@ -351,7 +433,14 @@ impl Broker {
             }
             ledger.save(db)?;
             holds(db, &ledger, k)
-        })
+        })?;
+        if !self.recovery_stops.is_empty()
+            && f.kind() == FactKind::StopAsked
+            && f.certainty() == Certainty::Confirmed
+        {
+            self.finish_deliveries()?;
+        }
+        Ok(result)
     }
 }
 fn charges(f: &Fact) -> Amounts {

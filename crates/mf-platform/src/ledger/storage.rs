@@ -62,6 +62,10 @@ impl Ledger {
                 let owner = db.last_insert_rowid();
                 save(db, "upper", owner, &op.request.upper)?;
                 save(db, "challenged", owner, &op.challenged_bill)?;
+                save(db, "adjustment", owner, &op.adjustment)?;
+                if let Some(total) = &op.pending_bill {
+                    save(db, "pending_bill", owner, total)?;
+                }
                 for (p, conflict) in op
                     .posts
                     .values()
@@ -153,6 +157,11 @@ impl Ledger {
                     dispute: o.get(8)?,
                     conflicts: vec![],
                     challenged_bill: amounts(db, "challenged", owner)?,
+                    adjustment: amounts(db, "adjustment", owner)?,
+                    pending_bill: {
+                        let total = amounts(db, "pending_bill", owner)?;
+                        (!total.is_empty()).then_some(total)
+                    },
                     close: o.get::<_, Option<i64>>(9)?.map(|v| v as u64),
                 };
                 let mut stmt = db.prepare(

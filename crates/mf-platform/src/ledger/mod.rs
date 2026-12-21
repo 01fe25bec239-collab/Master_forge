@@ -110,6 +110,9 @@ struct Operation {
     // Preserve the original evidence even after an exact late reconciliation.
     conflicts: Vec<Posting>,
     challenged_bill: Amounts,
+    // Cumulative charges have no external packet identity.
+    adjustment: Amounts,
+    pending_bill: Option<Amounts>,
     dispute: bool,
     close: Option<u64>,
 }
@@ -126,11 +129,12 @@ impl Operation {
         })
     }
     fn disputed(&self) -> bool {
-        self.dispute || self.unresolved().next().is_some()
+        self.dispute || self.pending_bill.is_some() || self.unresolved().next().is_some()
     }
     fn amounts(&self, m: Meter) -> (u128, u128) {
         let delta = |p: &Posting| u128::from(p.delta.get(&m).copied().unwrap_or(0));
-        let spent = self.posts.values().map(delta).sum::<u128>();
+        let spent = self.posts.values().map(delta).sum::<u128>()
+            + u128::from(self.adjustment.get(&m).copied().unwrap_or(0));
         if self.close.is_some() && !self.disputed() {
             return (spent, 0);
         }
@@ -152,6 +156,7 @@ impl Operation {
             .upper
             .get(&m)
             .max(self.challenged_bill.get(&m))
+            .max(self.pending_bill.as_ref().and_then(|bill| bill.get(&m)))
             .copied()
             .unwrap_or(0);
         (
@@ -362,6 +367,8 @@ impl Ledger {
                 posts: BTreeMap::new(),
                 conflicts: vec![],
                 challenged_bill: Amounts::new(),
+                adjustment: Amounts::new(),
+                pending_bill: None,
                 dispute: false,
                 close: None,
             },
@@ -375,8 +382,6 @@ impl Ledger {
         let mut answer = Admitted;
         if req.deadline <= self.now {
             answer = DeadlinePassed
-        } else if req.covered_by.is_some() && !self.covered(n, req) {
-            answer = Invalid;
         } else if !self.live(n) {
             answer = if retry { Waits } else { Refused }
         } else {
@@ -392,7 +397,7 @@ impl Ledger {
                     limit,
                     upper,
                     node.protected(m, Some(k)),
-                    req.covered_by.is_some(),
+                    self.covered(n, req),
                     false,
                 ) {
                     Overflow => {
@@ -513,6 +518,9 @@ impl Ledger {
             }
         } else {
             op.posts.insert(p.measurement, p);
+            if let Some(total) = op.pending_bill.take() {
+                self.bill(n, k, total);
+            }
         }
         self.recheck();
         if conflict { SettlementConflict } else { Posted }
@@ -532,7 +540,7 @@ impl Ledger {
         // A verified watermark can arrive during supervisor quarantine.
         // Record the same close in either order. amounts() keeps the liability
         // until all disputes clear, independently of the verified watermark.
-        if op.unresolved().next().is_some() {
+        if op.pending_bill.is_some() || op.unresolved().next().is_some() {
             return Held;
         }
         if let Some(w) = op.close {
@@ -669,59 +677,56 @@ impl Ledger {
         self.dispute(n, k);
     }
     pub(crate) fn bill(&mut self, n: u64, k: Key, total: Amounts) -> Answer {
-        let op = &self.nodes[&n].records[&k];
-        if op.close.is_some()
-            || op
-                .request
-                .upper
-                .iter()
-                .any(|(&m, &x)| m != Meter::Fuel && x != 0 && !total.contains_key(&m))
-        {
-            return Held;
-        }
-        let mut delta = total;
-        for p in op.posts.values() {
-            for (&m, &amount) in &p.delta {
-                if amount == 0 {
-                    continue;
-                }
-                let Some(left) = delta.get_mut(&m) else {
-                    return Held;
-                };
-                let Some(value) = left.checked_sub(amount) else {
-                    return Held;
-                };
-                *left = value;
-            }
+        let node = self.nodes.get_mut(&n).unwrap();
+        let op = node.records.get_mut(&k).unwrap();
+        if op.close.is_some() {
+            return Replay;
         }
         let watermark = op.posts.len() as u64;
+        // Uniqueness and positive sequences are checked by settle. A missing
+        // packet keeps the original total pending, including across restart.
         if op.posts.values().any(|p| p.sequence > watermark) {
+            op.pending_bill = Some(total);
+            self.refresh();
             return Held;
         }
-        if op.posts.values().any(|p| p.final_packet) {
-            return if delta.values().all(|&x| x == 0) {
-                self.release(n, k, watermark)
-            } else {
-                Held
-            };
-        }
-        let seq = watermark + 1;
-        let Some(measurement) = (0..=watermark).find(|v| !op.posts.contains_key(v)) else {
-            return Held;
+        let Some(delta) = op.adjustment_for(&total, &node.limit) else {
+            self.challenge_bill(n, k, total);
+            return SettlementConflict;
         };
-        let posting = Posting {
-            measurement,
-            delta,
-            sequence: seq,
-            unit_version: 1,
-            scale: 1,
-            final_packet: true,
-            reconciled: false,
-        };
-        if self.settle(n, k, posting) != Posted {
-            return Held;
+        op.adjustment = delta;
+        op.close = Some(watermark);
+        node.status(k, Released);
+        self.recheck();
+        Released
+    }
+}
+impl Operation {
+    fn adjustment_for(&self, total: &Amounts, limits: &Amounts) -> Option<Amounts> {
+        if self
+            .request
+            .upper
+            .iter()
+            .any(|(&m, &x)| m != Meter::Fuel && x != 0 && !total.contains_key(&m))
+            || total
+                .iter()
+                .any(|(m, &x)| !limits.contains_key(m) || (*m == Meter::Fuel && x != 0))
+        {
+            return None;
         }
-        self.release(n, k, seq)
+        let mut delta = total.clone();
+        for p in self.posts.values() {
+            for (m, &amount) in &p.delta {
+                if amount != 0 {
+                    let remaining = delta.get_mut(m)?;
+                    *remaining = remaining.checked_sub(amount)?;
+                }
+            }
+        }
+        if self.posts.values().any(|p| p.final_packet) && delta.values().any(|&x| x != 0) {
+            return None;
+        }
+        Some(delta)
     }
 }
 impl Ledger {
@@ -733,6 +738,15 @@ impl Ledger {
     }
 }
 impl Ledger {
+    pub(crate) fn stop_targets(&self, node: u64) -> impl Iterator<Item = Key> + '_ {
+        self.nodes
+            .iter()
+            .filter(move |(id, _)| self.path(**id).any(|n| n == node))
+            .flat_map(|(_, n)| n.state.ops.iter())
+            .filter_map(|(&k, status)| {
+                matches!(status, Admitted | CancelRequested | Released).then_some(k)
+            })
+    }
     pub(crate) fn stopped(&self, node: u64) -> bool {
         self.path(node).any(|id| self.nodes[&id].state.stopped)
     }
