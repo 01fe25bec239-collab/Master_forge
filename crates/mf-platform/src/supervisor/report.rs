@@ -134,7 +134,7 @@ impl Output {
                 Message::Capture(c) if c.attempt() == attempt && c.sequence() == seq => {
                     if matches!(
                         c.refusal.as_deref(),
-                        Some("WrongArithmetic" | "OutputTooLarge" | "NotLoaded" | "AlreadyLoaded")
+                        Some("WrongArithmetic" | "ZeroRepeats" | "NotLoaded" | "AlreadyLoaded")
                     ) || !c.outputs.iter().all(|v| {
                         v.name()
                             .strip_prefix("out.")

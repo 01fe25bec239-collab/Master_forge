@@ -220,10 +220,7 @@ fn supervisor_loss() {
         time::{Duration, Instant},
     };
     if std::env::var_os("MF_LIFETIME").is_some() {
-        monitor_supervisor().unwrap();
-        io::stdout().write_all(b"watching").unwrap();
-        io::stdout().flush().unwrap();
-        thread::sleep(Duration::from_secs(5));
+        stdio(&mut Echo).unwrap();
         return;
     }
     let (mut parent, child) = UnixStream::pair().unwrap();
@@ -234,11 +231,50 @@ fn supervisor_loss() {
         .args(["--exact", "tests::supervisor_loss"])
         .env_clear()
         .env("MF_LIFETIME", "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(OwnedFd::from(child)))
         .spawn()
         .unwrap();
+    let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS]).unwrap();
+    let request = RequestId::from_raw(1);
+    let mut input = worker.stdin.take().unwrap();
+    for body in [
+        Message::Assignment(Assignment {
+            attempt: Some(41),
+            epoch: Some(3),
+            lease: Some(12),
+            grant: Some(vec![1; 16]),
+            program: Some(vec![2; 32]),
+            deadline_ms: Some(u64::MAX),
+            ..Default::default()
+        }),
+        Message::Call(Call {
+            attempt: Some(41),
+            sequence: Some(1),
+            kind: Some(CallKind::Report as i32),
+            ..Default::default()
+        }),
+    ] {
+        codec.send(&mut input, Frame { request, body }).unwrap();
+    }
+    // The harness prints a banner before the worker starts. Keep stdin
+    // open so that only the loss of the supervisor can interrupt serve.
+    let mut heartbeat = vec![];
+    codec
+        .send(
+            &mut heartbeat,
+            Frame {
+                request,
+                body: Message::Heartbeat(Heartbeat {
+                    attempt: Some(41),
+                    sequence: Some(1),
+                    used: vec![],
+                }),
+            },
+        )
+        .unwrap();
     let mut data = Vec::new();
-    while !data.ends_with(b"watching") {
+    while !data.ends_with(&heartbeat) {
         let mut b = [0];
         parent.read_exact(&mut b).unwrap();
         data.push(b[0]);
@@ -252,4 +288,64 @@ fn supervisor_loss() {
         worker.kill().unwrap();
     }
     assert_eq!(worker.wait().unwrap().code(), Some(1));
+}
+
+#[test]
+fn repeat_outcomes() {
+    use CallKind::*;
+    struct Mixed(&'static str);
+    impl Worker for Mixed {
+        fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn unload(&mut self) {}
+        fn run(&mut self, _: &Call, repeat: u32) -> Result<Answer, String> {
+            if repeat == 1 {
+                return Ok(Answer::default());
+            }
+            if self.0 != "encoded" {
+                return Err(self.0.into());
+            }
+            Ok(Answer {
+                outputs: vec![Value {
+                    name: Some("out.0".into()),
+                    element: Some(mf_wire::record::ElementType::U8 as i32),
+                    shape: vec![mf_wire::MAX_BYTES as _],
+                    words: Some(vec![0; mf_wire::MAX_BYTES]),
+                }],
+                blobs: vec![("discard".into(), vec![1])],
+                ..Default::default()
+            })
+        }
+    }
+    for reason in ["OutputTooLarge", "encoded"] {
+        let r = exercise(&[Load, Run], false, &mut Mixed(reason), |_| {});
+        assert!(
+            matches!(r.as_slice(), [Message::Capture(a), Message::Capture(b), Message::Final(f)]
+            if a.sequence()==1 && a.repeat()==0 && a.refusal()=="OutputTooLarge"
+            && a.outputs.is_empty() && a.state.is_empty()
+            && b.sequence()==2 && b.repeat()==1 && b.refusal.is_none()
+            && f.sequence()==3 && f.outcome()==Outcome::Complete && f.outputs.is_empty()),
+            "{reason}"
+        );
+    }
+    for (name, outcome) in [
+        ("WrongArithmetic", Outcome::Failed),
+        ("NotLoaded", Outcome::Refused),
+        ("AlreadyLoaded", Outcome::Refused),
+        ("ZeroRepeats", Outcome::Refused),
+    ] {
+        let r = exercise(&[Load, Run], false, &mut Mixed(name), |_| {});
+        assert!(
+            matches!(r.as_slice(),[Message::Final(f)] if f.outcome()==outcome && f.reason()==name)
+        );
+    }
+    let r = exercise(&[Load, Run], false, &mut Echo, |c| {
+        if c.kind() == Run {
+            c.repeats = Some(0)
+        }
+    });
+    assert!(
+        matches!(r.as_slice(),[Message::Final(f)] if f.outcome()==Outcome::Refused && f.reason()=="ZeroRepeats")
+    );
 }

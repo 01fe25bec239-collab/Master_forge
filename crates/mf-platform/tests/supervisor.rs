@@ -211,7 +211,14 @@ fn exact_replies() {
     };
     assert!(check("out.0", "state.h", "", 0, 1));
     assert!(check("", "", "OperationError", 0, 1));
-    assert!(!check("", "", "WrongArithmetic", 0, 1));
+    for reason in [
+        "WrongArithmetic",
+        "NotLoaded",
+        "AlreadyLoaded",
+        "ZeroRepeats",
+    ] {
+        assert!(!check("", "", reason, 0, 1));
+    }
     for n in ["bogus", "out.9", "out.00"] {
         assert!(!check(n, "", "", 0, 1))
     }
@@ -220,4 +227,61 @@ fn exact_replies() {
     }
     assert!(!check("out.0", "", "", 1, 0));
     assert!(!check("out.0", "", "", 0, 5));
+}
+
+#[test]
+fn refused_repeat_then_success() {
+    use mf_wire::record::{Call, CallKind, Capture};
+    let calls = [
+        Call {
+            attempt: Some(41),
+            sequence: Some(1),
+            kind: Some(CallKind::Load as i32),
+            artifact: Some(vec![1; 32]),
+            ..Default::default()
+        },
+        Call {
+            attempt: Some(41),
+            sequence: Some(2),
+            kind: Some(CallKind::Run as i32),
+            seed: Some(9),
+            repeats: Some(2),
+            ..Default::default()
+        },
+    ];
+    let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS]).unwrap();
+    let mut bytes = vec![];
+    let mut send = |body| {
+        codec
+            .send(
+                &mut bytes,
+                Frame {
+                    request: RequestId::from_raw(41),
+                    body,
+                },
+            )
+            .unwrap()
+    };
+    for repeat in 0..2 {
+        send(Message::Capture(Capture {
+            attempt: Some(41),
+            sequence: Some(u64::from(repeat) + 1),
+            design: calls[0].artifact.clone(),
+            case: Some(0),
+            repeat: Some(repeat),
+            seed: Some(9),
+            nonfinite: Some(0),
+            refusal: (repeat == 0).then(|| "OutputTooLarge".into()),
+            ..Default::default()
+        }));
+    }
+    send(Message::Final(Final {
+        attempt: Some(41),
+        sequence: Some(3),
+        outcome: Some(Outcome::Complete as i32),
+        ..Default::default()
+    }));
+    let mut out = Output::default();
+    out.append(&bytes);
+    assert!(out.matches_calls(41, &calls));
 }

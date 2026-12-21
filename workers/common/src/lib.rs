@@ -127,17 +127,19 @@ pub fn serve(
                 let Some((design, names)) = &loaded else {
                     break refuse("NotLoaded");
                 };
-                if c.repeats() == 0
-                    || c.inputs
-                        .iter()
-                        .map(|v| v.name().to_owned())
-                        .collect::<BTreeSet<_>>()
-                        != *names
+                if c.repeats() == 0 {
+                    break refuse("ZeroRepeats");
+                }
+                if c.inputs
+                    .iter()
+                    .map(|v| v.name().to_owned())
+                    .collect::<BTreeSet<_>>()
+                    != *names
                 {
-                    break refuse("Invalid inputs or repeat count");
+                    break refuse("Invalid inputs");
                 }
                 for repeat in 0..c.repeats() {
-                    let mut capture = Capture {
+                    let empty = || Capture {
                         attempt: a.attempt,
                         sequence: Some(seq),
                         design: design.clone(),
@@ -147,15 +149,16 @@ pub fn serve(
                         nonfinite: Some(0),
                         ..Default::default()
                     };
+                    let mut capture = empty();
                     let mut blobs = vec![];
                     match worker.run(&c, repeat) {
+                        Err(s) if s == "WrongArithmetic" => {
+                            break 'calls (Outcome::Failed, Some(s));
+                        }
                         Err(s)
                             if matches!(
                                 s.as_str(),
-                                "WrongArithmetic"
-                                    | "OutputTooLarge"
-                                    | "NotLoaded"
-                                    | "AlreadyLoaded"
+                                "NotLoaded" | "AlreadyLoaded" | "ZeroRepeats"
                             ) =>
                         {
                             break 'calls refuse(&s);
@@ -183,7 +186,12 @@ pub fn serve(
                     }
                     match send(Message::Capture(capture)) {
                         Err(StreamError::Refused(mf_types::Reason::Size)) => {
-                            break 'calls refuse("OutputTooLarge");
+                            // The codec checks the full record before writing any bytes.
+                            blobs.clear();
+                            send(Message::Capture(Capture {
+                                refusal: Some("OutputTooLarge".into()),
+                                ..empty()
+                            }))?;
                         }
                         Err(StreamError::Refused(reason)) => {
                             break 'calls refuse(&reason.to_string());
