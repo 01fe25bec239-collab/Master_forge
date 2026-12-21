@@ -1362,6 +1362,9 @@ fn delivery_waits_for_each_attempt() {
     drop(b);
     let mut b = d.open();
     assert_eq!(b.recovery_stops().count(), 1);
+    // Replaying a confirmed sibling must not count uncertain evidence.
+    b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+    assert_eq!(b.recovery_stops().count(), 1);
     let h = b.ack_quiesced(call(), stop_fact(second.attempt)).unwrap();
     assert!(h.stopped && h.quarantined);
     assert_eq!(h.money, 1);
@@ -1561,4 +1564,18 @@ fn delivery_set_is_bound_to_position() {
         drop(b);
         assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
     }
+}
+
+#[test]
+fn local_fence_is_shared_by_open_handles() {
+    let (d, mut first) = running();
+    let mut second = d.open();
+    let path = control_file(&d);
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(second.stop(call(), 0), Ok(Answer::Stopped));
+    drop(second);
+    fs::write(&path, original).unwrap();
+    assert_eq!(pending(&first), [0]);
+    assert_eq!(first.submit(call(), 5, key()), Err(Error::RecoveryOnly));
 }
