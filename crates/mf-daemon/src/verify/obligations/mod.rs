@@ -45,6 +45,15 @@ pub struct Node {
     pub rewrites: Vec<Rewrite>,
     air: Option<SemDigest>,
 }
+impl Drop for Node {
+    fn drop(&mut self) {
+        // Even a rejected tree may be much deeper than the verification limit.
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(mut n) = pending.pop() {
+            pending.append(&mut n.children);
+        }
+    }
+}
 impl Node {
     pub fn new(id: &str, kind: Kind, input: u32, output: u32, children: Vec<Node>) -> Self {
         Self {
@@ -322,7 +331,7 @@ impl ObligationGraph {
     }
 }
 
-// Choice: bound nested owned trees so destruction is also stack-bounded.
+// Match the AIR nesting limit.
 const MAX_DEPTH: usize = 128;
 pub fn obligations(
     root: &Node,

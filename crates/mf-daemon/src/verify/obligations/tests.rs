@@ -445,3 +445,33 @@ fn incomparable_support_is_independent_of_delivery_order() {
     }
     assert_eq!(states[0], states[1]);
 }
+
+fn nested(depth: usize) -> Node {
+    (0..depth).fold(Node::new("leaf", Kind::Token, 1, 1, vec![]), |body, i| {
+        Node::new(&format!("r{i}"), Kind::Region, 1, 1, vec![body])
+    })
+}
+#[test]
+fn nesting_limit_and_cleanup() {
+    const CHILD: &str = "MF_TREE_DROP_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        let n = nested(32766);
+        assert_eq!(
+            obligations(&n, &Contracts::default(), Preset::Balanced).unwrap_err(),
+            "Reduce design nesting"
+        );
+        drop(n);
+        return;
+    }
+    assert!(generate(&nested(128)).is_ok());
+    assert!(generate(&nested(129)).is_err());
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, "1")
+        .args([
+            "--exact",
+            "mf_verify::obligations::tests::nesting_limit_and_cleanup",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
