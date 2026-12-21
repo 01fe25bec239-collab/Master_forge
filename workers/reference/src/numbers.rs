@@ -198,6 +198,7 @@ pub(super) fn literal(e: Element, w: u32) -> Result<Number> {
     if (w as u64) >> (8 * e.width()).min(32) != 0 || e == Bool && w > 1 {
         return Err(SettingInvalid);
     }
+    supported(e, "const")?;
     Ok(match e {
         F64 | I64 | U64 => return Err(Error::Unsupported("const".into())),
         F32 => Float(f32::from_bits(w) as f64),

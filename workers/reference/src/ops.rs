@@ -62,10 +62,76 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
         return Err(ShapeMismatch);
     };
     let (e, d) = ty.array()?;
+    // Validate rank-dependent settings before dispatching on precision.
+    let mut src_axes = vec![];
+    match (name, args) {
+        ("const", []) => {
+            let value = numbers::literal(e, w)?;
+            return Ok(Tensor {
+                ty: ty.clone(),
+                data: vec![value; count(d)?].into(),
+            });
+        }
+        ("reduce_sum" | "reduce_max", [a, ..]) => {
+            let (_, ad) = a.ty.array()?;
+            if ad.len() > 32 {
+                return Err(SettingInvalid);
+            }
+            if let Some(axes) = &n.axes {
+                let mut mask = 0;
+                for &i in axes {
+                    let bit = 1u32.checked_shl(i).ok_or(AxisMissing)?;
+                    if mask & bit != 0 {
+                        return Err(AxisRepeated);
+                    }
+                    mask |= bit;
+                }
+                if mask != w {
+                    return Err(SettingInvalid);
+                }
+            }
+            check_mask(w, ad.len()).map_err(|_| AxisMissing)?;
+        }
+        ("broadcast", _) => {
+            if d.len() > 16 {
+                return Err(SettingInvalid);
+            }
+            let (new, stretch) = (w & 65535, w >> 16);
+            check_mask(new | stretch, d.len())?;
+            if new & stretch != 0 {
+                return Err(SettingInvalid);
+            }
+        }
+        ("transpose", [a]) => {
+            let (_, ad) = a.ty.array()?;
+            if ad.len() > 8 {
+                return Err(SettingInvalid);
+            }
+            check_mask(w, 4 * ad.len())?;
+            for i in 0..ad.len() {
+                let j = (w >> (4 * i) & 15) as usize;
+                if j >= ad.len() || src_axes.contains(&Some(j)) {
+                    return Err(NotPermutation);
+                }
+                src_axes.push(Some(j));
+            }
+        }
+        ("roll", [a]) => {
+            a.ty.array()?.1.get((w & 255) as usize).ok_or(AxisMissing)?;
+        }
+        _ => {}
+    }
     supported(e, name)?;
+    if e == Element::Bool
+        && matches!(
+            name,
+            "neg" | "square" | "matmul" | "reduce_sum" | "reduce_max"
+        )
+    {
+        return Err(ShapeMismatch);
+    }
     let len = count(d)?;
     let data: Vec<Number> = match (name, args) {
-        ("const", []) => vec![numbers::literal(e, w)?; len],
         ("add" | "sub" | "mul" | "div" | "lt" | "ge", [a, b]) => {
             let (src, shape) = a.ty.array()?;
             let compare = matches!(name, "lt" | "ge");
@@ -144,23 +210,6 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
         }
         ("reduce_sum", [a, _]) | ("reduce_max", [a]) => {
             let (ae, ad) = a.ty.array()?;
-            if ad.len() > 32 {
-                return Err(SettingInvalid);
-            }
-            if let Some(axes) = &n.axes {
-                let mut mask = 0;
-                for &i in axes {
-                    let bit = 1u32.checked_shl(i).ok_or(AxisMissing)?;
-                    if mask & bit != 0 {
-                        return Err(AxisRepeated);
-                    }
-                    mask |= bit;
-                }
-                if mask != w {
-                    return Err(SettingInvalid);
-                }
-            }
-            check_mask(w, ad.len()).map_err(|_| AxisMissing)?;
             let mut kept = vec![];
             for (i, &k) in ad.iter().enumerate() {
                 if w >> i & 1 == 0 {
@@ -207,7 +256,7 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
         }
         ("roll", [a]) => {
             let axis = (w & 255) as usize;
-            let &width = a.ty.array()?.1.get(axis).ok_or(AxisMissing)?;
+            let width = a.ty.array()?.1[axis];
             if width == 0 {
                 return Err(EmptyAxis);
             }
@@ -224,16 +273,9 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
         }
         ("broadcast" | "transpose", [a]) => {
             let (ae, ad) = a.ty.array()?;
-            let mut src_axes = vec![];
+
             if name == "broadcast" {
-                if d.len() > 16 {
-                    return Err(SettingInvalid);
-                }
                 let (new, stretch) = (w & 65535, w >> 16);
-                check_mask(new | stretch, d.len())?;
-                if new & stretch != 0 {
-                    return Err(SettingInvalid);
-                }
                 let mut j = 0;
                 for (i, &width) in d.iter().enumerate() {
                     if new >> i & 1 != 0 {
@@ -247,17 +289,6 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
                 }
                 same(j == ad.len())?;
             } else {
-                if ad.len() > 8 {
-                    return Err(SettingInvalid);
-                }
-                check_mask(w, 4 * ad.len())?;
-                for i in 0..ad.len() {
-                    let j = (w >> (4 * i) & 15) as usize;
-                    if j >= ad.len() || src_axes.contains(&Some(j)) {
-                        return Err(NotPermutation);
-                    }
-                    src_axes.push(Some(j));
-                }
                 same(
                     d.len() == ad.len()
                         && src_axes

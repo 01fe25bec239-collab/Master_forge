@@ -311,3 +311,48 @@ err NotExact"
         ));
     }
 }
+
+#[test]
+fn invalid_settings_precede_unsupported_types() {
+    for (node, fault) in [
+        ("const 256 -> f8e4m3[]", "SettingInvalid"),
+        ("transpose 256 x -> f8e4m3[1]", "SettingInvalid"),
+        ("broadcast 2 x -> f8e4m3[1]", "SettingInvalid"),
+        ("broadcast 65537 x -> f8e5m2[1]", "SettingInvalid"),
+        ("reduce_max 1 x -> f8e5m2[] axes=0,0", "AxisRepeated"),
+        ("reduce_max 2 x -> f8e5m2[]", "AxisMissing"),
+        ("roll 1 x -> f8e5m2[1]", "AxisMissing"),
+        ("const 255 -> f8e4m3[]", "Unsupported"),
+    ] {
+        run(&format!(
+            "settings test word 0
+region main
+node x const 0 -> f32[1]
+node y {node}
+return y
+err {fault}"
+        ));
+    }
+}
+
+#[test]
+fn boolean_arithmetic_is_a_type_error() {
+    for node in [
+        "neg 0 b -> bool[]",
+        "square 0 b -> bool[]",
+        "matmul 0 m m m -> bool[1,1]",
+        "reduce_max 1 v -> bool[]",
+        "reduce_sum 1 v b -> bool[]",
+    ] {
+        run(&format!(
+            "bool test word 0
+region main
+node b const 0 -> bool[]
+node v const 0 -> bool[1]
+node m const 0 -> bool[1,1]
+node y {node}
+return y
+err ShapeMismatch"
+        ));
+    }
+}
