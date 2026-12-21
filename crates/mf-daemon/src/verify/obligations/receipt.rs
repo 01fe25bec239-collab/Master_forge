@@ -112,14 +112,7 @@ impl ObligationGraph {
                 for r in o.receipts() {
                     next.record(id, r.clone())?;
                 }
-                // A later interrupted retry is not a receipt. Restore it
-                // after replaying the evidence it followed.
-                if let State::Inconclusive(reason) = o.state {
-                    next.checks
-                        .get_mut(id)
-                        .expect("exact match")
-                        .interrupted(reason);
-                }
+                next.checks.get_mut(id).expect("exact match").interruption = o.interruption;
             }
         }
         Ok(next)
@@ -286,6 +279,8 @@ impl ObligationGraph {
         {
             return Err("Correct the signature or bind a claim on a valid domain");
         }
+        // Even a duplicate receipt finishes the outstanding attempt.
+        o.interruption = None;
         if !o.receipts.contains(&r) {
             let candidate = r
                 .checked_label(o.class)

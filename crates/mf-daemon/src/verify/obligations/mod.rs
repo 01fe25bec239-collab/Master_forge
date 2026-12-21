@@ -219,11 +219,24 @@ pub struct Obligation {
     failed_rule: bool,
     premises: bool,
     state: State,
+    // An issued attempt can stop without contributing a receipt.
+    interruption: Option<Reason>,
     receipts: Vec<Receipt>,
 }
 impl Obligation {
     pub fn state(&self) -> &State {
+        // Keep stronger evidence visible while a retry is outstanding.
+        if matches!(self.state, State::Unverified | State::Inconclusive(_)) {
+            match self.interruption {
+                Some(Reason::Budget) => return &State::Inconclusive(Reason::Budget),
+                Some(Reason::EngineError) => return &State::Inconclusive(Reason::EngineError),
+                _ => {}
+            }
+        }
         &self.state
+    }
+    pub(super) fn interruption(&self) -> Option<Reason> {
+        self.interruption
     }
     pub fn class(&self) -> Class {
         self.class
@@ -261,6 +274,7 @@ impl Obligation {
             failed_rule: false,
             premises: true,
             state: State::Unverified,
+            interruption: None,
             receipts: vec![],
         }
     }

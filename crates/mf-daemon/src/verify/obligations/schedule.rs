@@ -21,14 +21,6 @@ pub enum Schedule {
     FailedRule,
 }
 
-impl Obligation {
-    pub(super) fn interrupted(&mut self, reason: Reason) {
-        if matches!(self.state, State::Unverified | State::Inconclusive(_)) && !self.failed_rule() {
-            self.state = State::Inconclusive(reason);
-        }
-    }
-}
-
 /// JOIN: the budget holder may report an unavailable engine. A dispatch
 /// result cannot supply a positive state without a checked receipt.
 pub fn verify(
@@ -73,10 +65,7 @@ pub fn verify(
             Schedule::Interrupted => Some(Reason::Budget),
             _ => None,
         } {
-            g.checks
-                .get_mut(&id)
-                .expect("generated claim")
-                .interrupted(reason);
+            g.checks.get_mut(&id).expect("generated claim").interruption = Some(reason);
         }
         report.insert(id, schedule);
     }

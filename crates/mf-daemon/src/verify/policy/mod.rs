@@ -275,10 +275,8 @@ fn qualifies(p: Preset, rule: Rule, mode: Mode, o: &Obligation) -> Result<(), St
         }
     }
     // A retry can be interrupted without producing a new receipt.
-    if let State::Inconclusive(reason) = o.state()
-        && (errors.is_empty() || matches!(reason, Reason::Budget | Reason::EngineError))
-    {
-        return Err(remedy(*reason).into());
+    if let Some(reason) = o.interruption() {
+        return Err(remedy(reason).into());
     }
     if errors.is_empty() {
         return Err(match rule {

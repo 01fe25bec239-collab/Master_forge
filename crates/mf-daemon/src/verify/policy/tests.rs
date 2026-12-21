@@ -1,5 +1,5 @@
 use super::super::contracts::{Clause, Contract, Contracts};
-use super::super::obligations::{Kind, Node, obligations};
+use super::super::obligations::{Attempt, Kind, Node, Schedule, obligations, reverify, verify};
 use super::*;
 use Action::{Compile, Execute, Train};
 use Class::{Causality, Equivalence, Numerical, SignOff, Structural};
@@ -342,7 +342,6 @@ fn rejected_axioms_do_not_raise_status() {
 }
 #[test]
 fn inadequate_results_do_not_suppress_dispatch() {
-    use super::super::obligations::{Attempt, Schedule, verify};
     let mut g = sample(Strict);
     let shape = "x/shape";
     let number = "x.out/numeric";
@@ -442,7 +441,6 @@ fn explanation_checks_the_graph_policy() {
 
 #[test]
 fn a_conflicting_claim_does_not_qualify_for_reuse() {
-    use super::super::obligations::{Attempt, Schedule, verify};
     let mut g = sample(Balanced);
     put(&mut g, "x/shape", State::Proven, Evidence::Replay);
     put(
@@ -519,9 +517,28 @@ fn exemptions_cannot_supply_frontier_sign_off() {
     }
 }
 
+fn dispatch_one(g: &mut ObligationGraph, id: &str, attempt: Attempt) -> Schedule {
+    let mut attempt = Some(attempt);
+    verify(g, |key, _, _| {
+        if key == id {
+            attempt.take().expect("one dispatch per check")
+        } else {
+            Attempt::Unavailable
+        }
+    })[id]
+}
+
+fn interrupt(g: &mut ObligationGraph, id: &str, reason: Reason) {
+    let attempt = match reason {
+        Reason::Budget => Attempt::Interrupted,
+        Reason::EngineError => Attempt::EngineError,
+        _ => unreachable!(),
+    };
+    dispatch_one(g, id, attempt);
+}
+
 #[test]
 fn latest_interruption_explains_the_gate_even_after_replay() {
-    use super::super::obligations::{Attempt, reverify, verify};
     let id = "x/shape";
     let n = Node::new("x", Kind::Token, 4, 4, vec![]);
     for (previous, current) in [
@@ -531,15 +548,7 @@ fn latest_interruption_explains_the_gate_even_after_replay() {
     ] {
         let mut g = sample(Balanced);
         put(&mut g, id, previous, Evidence::Solver);
-        verify(&mut g, |key, _, _| {
-            if key != id {
-                Attempt::Unavailable
-            } else if current == Reason::Budget {
-                Attempt::Interrupted
-            } else {
-                Attempt::EngineError
-            }
-        });
+        interrupt(&mut g, id, current);
         let replay = reverify(&g, &n).unwrap();
         for graph in [&g, &replay] {
             assert_eq!(graph.status(id), Some(&State::Inconclusive(current)));
@@ -549,4 +558,130 @@ fn latest_interruption_explains_the_gate_even_after_replay() {
             assert_eq!(outcome.reason, remedy(current));
         }
     }
+}
+
+fn check_retry_reason(g: &ObligationGraph, id: &str, mode: Mode, expected: &str) {
+    let replay = reverify(g, &Node::new("x", Kind::Token, 4, 4, vec![])).unwrap();
+    for graph in [g, &replay] {
+        let report = gate(
+            graph.preset(),
+            graph,
+            Request {
+                action: Train,
+                mode,
+            },
+        );
+        let result = &report.outcomes[id];
+        assert_eq!(result.decision, Decision::Deny);
+        assert!(!result.satisfied);
+        assert_eq!(result.reason, expected);
+        assert_eq!(graph.status(id), g.status(id));
+    }
+}
+
+#[test]
+fn unsigned_receipts_explain_the_missing_actor_even_after_replay() {
+    let id = "x/sign_off";
+    for reason in [Reason::Budget, Reason::EngineError] {
+        let mut g = sample(Frontier);
+        put(&mut g, id, State::Inconclusive(reason), Evidence::Review);
+        check_retry_reason(
+            &g,
+            id,
+            Mode::Researcher,
+            "Missing signed review. Obtain the researcher's signature.",
+        );
+        check_retry_reason(
+            &g,
+            id,
+            Mode::Agent,
+            "Missing agent sign-off. Record the connection grant as agent-made.",
+        );
+    }
+}
+
+#[test]
+fn finished_retries_clear_only_outstanding_interruptions() {
+    for mode in [Mode::Researcher, Mode::Agent] {
+        let unsigned = match mode {
+            Mode::Researcher => "Missing signed review. Obtain the researcher's signature.",
+            Mode::Agent => "Missing agent sign-off. Record the connection grant as agent-made.",
+        };
+        for (preset, id, state, evidence, missing) in [
+            (
+                Frontier,
+                "x/sign_off",
+                State::Unverified,
+                Evidence::Review,
+                unsigned,
+            ),
+            (
+                Balanced,
+                "x.out/numeric",
+                State::Proven,
+                kernel(true, false),
+                remedy(Reason::MissingNumericalReceipt),
+            ),
+        ] {
+            for order in [
+                [Reason::Budget, Reason::EngineError],
+                [Reason::EngineError, Reason::Budget],
+            ] {
+                let mut g = sample(preset);
+                let r = Receipt::test(&g, id, state.clone(), evidence);
+                for reason in order {
+                    interrupt(&mut g, id, reason);
+                    check_retry_reason(&g, id, mode, remedy(reason));
+                    // The second finish repeats the same receipt.
+                    let finished = Attempt::Finished(Box::new(r.clone()));
+                    assert_eq!(dispatch_one(&mut g, id, finished), Schedule::Finished);
+                    check_retry_reason(&g, id, mode, missing);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn finished_numerical_retry_explains_the_missing_receipt() {
+    let id = "x.out/numeric";
+    for reason in [Reason::Budget, Reason::EngineError] {
+        let mut g = sample(Balanced);
+        interrupt(&mut g, id, reason);
+        put(
+            &mut g,
+            id,
+            State::EmpiricallyValidated,
+            Evidence::Eve {
+                workload: true,
+                numerical: false,
+            },
+        );
+        check_retry_reason(
+            &g,
+            id,
+            Mode::Researcher,
+            remedy(Reason::MissingNumericalReceipt),
+        );
+        assert_eq!(
+            g.status(id),
+            Some(&State::Inconclusive(Reason::MissingNumericalReceipt))
+        );
+    }
+}
+
+#[test]
+fn active_interruption_respects_actor_and_binding() {
+    let id = "x/sign_off";
+    let mut g = sample(Frontier);
+    put(&mut g, id, State::Unverified, Evidence::SignedReview);
+    interrupt(&mut g, id, Reason::EngineError);
+    check_retry_reason(&g, id, Mode::Agent, remedy(Reason::EngineError));
+    let same = reverify(&g, &Node::new("x", Kind::Token, 4, 4, vec![])).unwrap();
+    for graph in [&g, &same] {
+        assert!(explain(Frontier, graph, train(), id).satisfied);
+    }
+    let changed = reverify(&g, &Node::new("x", Kind::Token, 5, 5, vec![])).unwrap();
+    assert_eq!(changed.status(id), Some(&State::Unverified));
+    assert!(!explain(Frontier, &changed, train(), id).satisfied);
 }

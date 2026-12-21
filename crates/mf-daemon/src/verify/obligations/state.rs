@@ -103,6 +103,6 @@ pub fn conjunction(claims: &[&State]) -> Assessment {
 
 impl ObligationGraph {
     pub fn status(&self, id: &str) -> Option<&State> {
-        self.checks.get(id).map(|o| &o.state)
+        self.checks.get(id).map(Obligation::state)
     }
 }
