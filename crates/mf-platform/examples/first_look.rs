@@ -2,8 +2,9 @@
 //! Print what this computer offers. The kit reads and changes no setting, and
 //! it leaves the placement policy alone.
 mod fixtures;
-#[path = "fixtures/host.rs"]
-mod host;
+mod host {
+    include!("fixtures/host.rs");
+}
 use mf_platform::supervisor::{Host, Observation, Tier, table};
 
 fn inventory(title: &str, host: Host, seen: &Observation) {

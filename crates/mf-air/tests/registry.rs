@@ -210,10 +210,7 @@ fn a_flow_only_change_is_a_different_dependency() {
         .collect();
     assert_ne!(changed, recorded);
     assert_eq!(open(&changed).err(), Some(Error::Binding));
-    assert_eq!(
-        changed.iter().map(register).collect::<Result<(), _>>(),
-        Err(Error::Binding)
-    );
+    assert_eq!(changed.iter().try_for_each(register), Err(Error::Binding));
 }
 
 #[test]

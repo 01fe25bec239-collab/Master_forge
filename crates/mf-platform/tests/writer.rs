@@ -1957,7 +1957,8 @@ fn fence_follows_identity_when_control_directory_moves() {
     assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
 }
 
-fn entries(d: &Dir) -> Vec<(Vec<u8>, Vec<u8>, String, [u8; 32])> {
+type Entry = (Vec<u8>, Vec<u8>, String, [u8; 32]);
+fn entries(d: &Dir) -> Vec<Entry> {
     let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
     let mut query = db
         .prepare("SELECT request,body,outcome,state FROM prefix ORDER BY seq")
