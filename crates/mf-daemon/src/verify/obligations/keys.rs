@@ -78,3 +78,15 @@ fn kind(r: &mut Record, k: Kind) {
         r.field(v.to_le_bytes());
     }
 }
+
+// AIR ordered identity covers primal semantics. Extend only claims that
+// consume derivatives with the ordered closure of occurrence overrides.
+pub(super) fn gradient(n: &Node, subject: ObjectId, children: &[Summary]) -> ObjectId {
+    let mut r = Record::new("derivative-closure/1");
+    r.field(subject.as_bytes());
+    r.field(n.derivative.as_ref().map_or(&[][..], |x| x.as_bytes()));
+    for child in children {
+        r.field(child.gradient.as_bytes());
+    }
+    r.finish()
+}

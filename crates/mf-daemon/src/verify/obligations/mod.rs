@@ -35,15 +35,23 @@ pub enum Rewrite {
     Elide,
 }
 
+/// AIR-derived structure cannot be edited while keeping its identity.
+///
+/// ```compile_fail
+/// use mf_daemon::mf_verify::obligations::{Node,Kind};
+/// fn replace(n:&mut Node){ n.kind=Kind::Token; n.children.clear(); }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Node {
-    pub id: String,
-    pub kind: Kind,
-    pub input: u32,
-    pub output: u32,
-    pub children: Vec<Node>,
-    pub rewrites: Vec<Rewrite>,
+    id: String,
+    kind: Kind,
+    input: u32,
+    output: u32,
+    children: Vec<Node>,
+    rewrites: Vec<Rewrite>,
     air: Option<SemDigest>,
+    synthetic: bool,
+    derivative: Option<mf_types::MeaningDigest>,
 }
 impl Drop for Node {
     fn drop(&mut self) {
@@ -64,7 +72,35 @@ impl Node {
             children,
             rewrites: vec![],
             air: None,
+            synthetic: false,
+            derivative: None,
         }
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    pub fn input(&self) -> u32 {
+        self.input
+    }
+    pub fn output(&self) -> u32 {
+        self.output
+    }
+    pub fn children(&self) -> &[Node] {
+        &self.children
+    }
+    pub fn rewrites(&self) -> &[Rewrite] {
+        &self.rewrites
+    }
+    /// Only manually specified nodes can supply an explicit rewrite history.
+    pub fn with_rewrites(mut self, rewrites: Vec<Rewrite>) -> Result<Self, &'static str> {
+        if self.air.is_some() {
+            return Err("Read the edited AIR design again");
+        }
+        self.rewrites = rewrites;
+        Ok(self)
     }
     // Concrete premises of the fixed templates. A false premise can
     // exclude positive use, but cannot itself create a checker result.
@@ -81,6 +117,9 @@ impl Node {
             (Kind::Width { factor }, []) => factor > 0,
             (Kind::Compose, [a, b]) => x == a.input && a.output == b.input && y == b.output,
             (Kind::Cond, [a, b]) => [a, b].iter().all(|n| n.input == x && n.output == y),
+            // The AIR validator checked the parameter declaration independently
+            // of use. A constant yield need not read that parameter.
+            (Kind::Region, [body]) if self.air.is_some() => y == body.output,
             (Kind::Region | Kind::Call { .. }, [body]) => x == body.input && y == body.output,
             (Kind::Residual, [body]) => x == y && x == body.input && y == body.output,
             (Kind::Scan { width, start, .. }, [body]) => {
@@ -91,6 +130,7 @@ impl Node {
     }
     pub fn subject(&self) -> Subject {
         self.air
+            .filter(|_| !self.synthetic)
             .map_or_else(|| Subject::Local(self.id.clone()), Subject::Air)
     }
 }
@@ -156,6 +196,7 @@ pub struct ObligationGraph {
     preset: Preset,
 }
 struct Summary {
+    gradient: ObjectId,
     subject: ObjectId,
     shape: String,
     flow: Option<String>,
@@ -195,6 +236,7 @@ impl ObligationGraph {
         context: ObjectId,
     ) -> Result<Summary, &'static str> {
         let subject = keys::subject(n, context, db.applicability(&n.subject()), &children);
+        let gradient = keys::gradient(n, subject, &children);
         let scan = matches!(n.kind, Kind::Scan { .. });
         let (shape, edge) = match (n.kind, n.children.as_slice()) {
             (Kind::Compose, [a, b]) => ("edge_width", Some((a.output, b.input))),
@@ -296,7 +338,12 @@ impl ObligationGraph {
                 }
             }
             let fallback = o.failed_rule();
-            let mut id = self.add(subject, format!("{}.{port}/{name}", n.id), o)?;
+            let bound = if class == Class::Gradient {
+                gradient
+            } else {
+                subject
+            };
+            let mut id = self.add(bound, format!("{}.{port}/{name}", n.id), o)?;
             if fallback {
                 id = self.add(
                     subject,
@@ -323,6 +370,7 @@ impl ObligationGraph {
             self.add(subject, format!("{}.out/equivalence.{name}", n.id), o)?;
         }
         Ok(Summary {
+            gradient,
             subject,
             shape,
             flow,
@@ -377,7 +425,7 @@ pub fn obligations(
     }
     if preset == Preset::Frontier {
         g.add(
-            results[&root.id].subject,
+            results[&root.id].gradient,
             format!("{}/sign_off", root.id),
             Obligation::new(Class::SignOff, Route::Person, &[]),
         )?;
