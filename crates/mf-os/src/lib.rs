@@ -233,6 +233,16 @@ pub fn free_bytes(_: &std::path::Path) -> io::Result<u64> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Whether this user may write to `path`. This asks and writes nothing.
+#[cfg(unix)]
+pub fn writable(path: &std::path::Path) -> bool {
+    rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok()
+}
+#[cfg(not(unix))]
+pub fn writable(_: &std::path::Path) -> bool {
+    false
+}
+
 pub fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match op() {

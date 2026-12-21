@@ -9,7 +9,19 @@ use std::{
     process::Command,
 };
 
-struct Fixture(PathBuf);
+pub struct Fixture(pub PathBuf);
+impl Fixture {
+    /// A fresh throw-away folder beside this program.
+    pub fn new(name: &str) -> io::Result<Self> {
+        let program = env::current_exe()?;
+        let root = program
+            .parent()
+            .ok_or(io::ErrorKind::NotFound)?
+            .join(format!("{name}-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        Ok(Self(root))
+    }
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -24,12 +36,7 @@ pub fn run() -> io::Result<()> {
     let digest = *mf_types::ObjectType::BLOB
         .id_of(&fs::read(&program)?)
         .as_bytes();
-    let root = program
-        .parent()
-        .ok_or(io::ErrorKind::NotFound)?
-        .join(format!("fixtures-{}", std::process::id()));
-    fs::create_dir(&root)?;
-    let root = Fixture(root);
+    let root = Fixture::new("fixtures")?;
     let work = root.0.join("work");
     fs::create_dir(&work)?;
     let sibling = root.0.join("synthetic");
