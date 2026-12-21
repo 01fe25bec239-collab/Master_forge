@@ -17,8 +17,7 @@ pub use source::*;
 pub struct Builder {
     proposal: Proposal,
     calls: Vec<Value>,
-    // Source call count and number of allocated ports at each saved region or signal.
-    revisions: Vec<(usize, usize)>,
+    history: delta::History,
     error: Option<&'static str>,
     withdrawn: bool,
     pending: Pending,
@@ -73,10 +72,6 @@ macro_rules! calls {
 }
 
 impl Builder {
-    fn record_revision(&mut self) {
-        self.revisions
-            .push((self.calls.len(), self.proposal.nodes.len()));
-    }
     fn node(&mut self, name: &str, ty: Ty, word: u32, inputs: &[Port]) -> Port {
         Port(push(
             &mut self.proposal.nodes,
@@ -135,6 +130,7 @@ calls! {
     fn annotate(self, port:Port, name:String, comment:String, layout:String) -> () {
         if self.proposal.nodes.get(port.0 as usize).is_none(){self.error=Some("unknown annotation port");return}
         if [name,comment,layout].iter().any(|s|s.len()>mf_wire::MAX_TEXT){self.error=Some("annotation too long");return}
+        self.history.annotate(port.0,self.proposal.regions.len(),self.annotations.get(&port.0));
         self.annotations.insert(port.0,Annotation{name:name.into(),comment:comment.into(),layout:layout.into()});
     }
     fn mechanism(self,name:String,reference:[u8;32],licence:String) -> Block {
@@ -144,12 +140,9 @@ calls! {
         };
         self.origins.push(entry);
         let keep=self.calls.len();
-        let prior=self.revisions.len();
         let block=self.build_entry(name);
         // Regeneration replays the pinned library call once.
         self.calls.truncate(keep);
-        self.revisions.truncate(prior);
-        self.record_revision();
         block
     }
     fn variable(self, name: String) -> Dim {
@@ -300,6 +293,7 @@ calls! {
     }
     fn floor(self, ty: Ty, element: ElementType) -> () {
         if let Some(t) = self.proposal.types.get_mut(ty.0 as usize) {
+            self.history.floor(ty.0,self.proposal.regions.len(), t.floor);
             t.floor = Some(element as i32)
         } else {
             self.error = Some("unknown type")
@@ -449,7 +443,6 @@ calls! {
             },
         );
         self.proposal.root = Some(id);
-        self.record_revision();
         Block(id)
     }
     fn learning(self, model: Block, objective: Option<Block>) -> () {
@@ -459,7 +452,6 @@ calls! {
         record.objective=objective.map(|r|r.0);
     }
     fn signal(self, kind: SignalKind, node: Port, port: u32, ty: Ty) -> u32 {
-        self.record_revision();
         push(
             &mut self.proposal.learning.get_or_insert_default().signals,
             Signal {

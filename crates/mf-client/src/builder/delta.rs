@@ -52,132 +52,30 @@ fn resolve(p: &mut Proposal) -> Option<()> {
     Some(())
 }
 
-struct View {
-    graph: Proposal,
-    labels: BTreeSet<u32>,
-}
+mod scope;
+pub(super) use scope::History;
 
-fn view(b: &Builder) -> Option<View> {
+fn view(b: &Builder) -> Option<(Proposal, reachable::LiveIds)> {
     let mut graph = b.proposal.clone();
     let live = reachable::compact(&mut graph, reachable::Order::Wire).ok()?;
     resolve(&mut graph)?;
     reachable::compact(&mut graph, reachable::Order::Comparison).ok()?;
-    let labels = b
-        .annotations
-        .keys()
-        .copied()
-        .filter(|&id| live.nodes[id as usize].is_some())
-        .collect();
-    Some(View { graph, labels })
-}
-
-// A clone or a replay of the same source revision keeps its draft port
-// handles. Comparing the common command prefix also covers two edits that
-// diverged after that revision. Independently allocated handles have no
-// meaning outside their own draft.
-fn shared_ports(a: &Builder, b: &Builder) -> usize {
-    let prefix = a
-        .calls
-        .iter()
-        .zip(&b.calls)
-        .take_while(|(x, y)| x == y)
-        .count();
-    a.revisions
-        .iter()
-        .rev()
-        .find(|(end, _)| *end <= prefix)
-        .map_or(0, |&(_, n)| n)
-}
-
-// Walk one lexical scope in ordered first-use order, emitting operands
-// before users. Child bodies are paired only through corresponding calls.
-fn local(p: &Proposal, region: u32) -> Vec<u32> {
-    let mut stack = Vec::new();
-    if region == p.root()
-        && let Some(l) = &p.learning
-    {
-        stack.extend(l.signals.iter().rev().map(|s| (s.node(), false)));
-    }
-    stack.extend(
-        p.regions[region as usize]
-            .results
-            .iter()
-            .rev()
-            .map(|&i| (i, false)),
-    );
-    let mut seen = BTreeSet::new();
-    let mut rows = Vec::new();
-    while let Some((i, done)) = stack.pop() {
-        if done {
-            rows.push(i);
-        } else if seen.insert(i) {
-            stack.push((i, true));
-            stack.extend(
-                p.nodes[i as usize]
-                    .operands
-                    .iter()
-                    .rev()
-                    .map(|&j| (j, false)),
-            );
-        }
-    }
-    rows
-}
-
-fn corresponding(a: &Proposal, b: &Proposal, i: u32, j: u32, shared: usize) -> BTreeMap<u32, u32> {
-    let old = local(a, i);
-    let new = local(b, j);
-    let known = |id: u32| (id as usize) < shared;
-    let mut matched = BTreeMap::new();
-    let mut retained = BTreeSet::new();
-    // An operand key always uses the right draft's bound handles. Repeated
-    // evaluations with the same bindings remain distinct ordered uses.
-    let mut available = HashMap::<_, VecDeque<_>>::new();
-    for y in new {
-        if known(y) {
-            retained.insert(y);
-        } else {
-            let n = &b.nodes[y as usize];
-            available
-                .entry((n.operation(), n.setting, &n.role, n.operands.clone()))
-                .or_default()
-                .push_back(y);
-        }
-    }
-    for x in old {
-        if known(x) {
-            if retained.contains(&x) {
-                matched.insert(x, x);
-            }
-            continue;
-        }
-        let n = &a.nodes[x as usize];
-        let Some(inputs) = n
-            .operands
-            .iter()
-            .map(|o| matched.get(o).copied())
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        let key = (n.operation(), n.setting, &n.role, inputs);
-        if let Some(y) = available.get_mut(&key).and_then(VecDeque::pop_front) {
-            matched.insert(x, y);
-        }
-    }
-    matched
+    Some((graph, live))
 }
 
 impl Builder {
     pub fn diff(&self, other: &Self) -> Delta {
-        let (Some(mut a), Some(mut b)) = (view(self), view(other)) else {
+        let (Some((a, live_a)), Some((b, live_b))) = (view(self), view(other)) else {
             return Delta {
                 semantic: self.proposal != other.proposal,
                 editorial: self.annotations != other.annotations,
                 floors: vec![],
             };
         };
-        let shared = shared_ports(self, other);
+        let mut index = scope::Index::default();
+        let old_scopes = index.scopes(self, &live_a);
+        let new_scopes = index.scopes(other, &live_b);
+        let mut semantic = a != b;
         let mut matches = HashMap::new();
         let mut editorial = false;
         let mut pairs = Vec::new();
@@ -226,12 +124,12 @@ impl Builder {
             if !compared.insert((i, j)) {
                 continue;
             }
-            for (x, y) in corresponding(left, right, i, j, shared) {
+            let (paired, ambiguous) = old_scopes.corresponding(&new_scopes, i, j);
+            semantic |= ambiguous;
+            for (x, y) in paired {
                 if i == left.root() && j == right.root() {
                     matches.insert(x, y);
                 }
-                a.labels.remove(&x);
-                b.labels.remove(&y);
                 editorial |= self.annotations.get(&x) != other.annotations.get(&y);
                 let (old, new) = (&left.nodes[x as usize], &right.nodes[y as usize]);
                 pairs.push((old.r#type(), new.r#type()));
@@ -245,7 +143,6 @@ impl Builder {
                     .zip(right.regions[j as usize].parameters.iter().copied()),
             );
         }
-        editorial |= !a.labels.is_empty() || !b.labels.is_empty();
         if let (Some(x), Some(y)) = (&left.learning, &right.learning) {
             let mut signals = HashMap::<_, VecDeque<_>>::new();
             for s in &y.signals {
@@ -280,7 +177,7 @@ impl Builder {
             pairs.extend(x.parts.iter().copied().zip(y.parts.iter().copied()));
         }
         Delta {
-            semantic: a.graph != b.graph,
+            semantic: semantic || !floors.is_empty(),
             editorial,
             floors: floors.into_iter().map(|(i, x, y)| (Ty(i), x, y)).collect(),
         }

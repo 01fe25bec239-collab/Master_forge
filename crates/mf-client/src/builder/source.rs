@@ -1,7 +1,7 @@
 //! Generated SDK programs can be read back without running user code.
 use super::*;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Annotation {
     pub name: String,
     pub comment: String,
@@ -95,7 +95,10 @@ impl Builder {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Delta {
+    /// Recheck the design if semantics changed or occurrence identity is ambiguous.
     pub semantic: bool,
+    /// A label, comment or layout changed on a confirmed pair of sites.
     pub editorial: bool,
+    /// Confirmed floor edits, keyed by the type handle in the original draft.
     pub floors: Vec<(Ty, Option<i32>, Option<i32>)>,
 }
