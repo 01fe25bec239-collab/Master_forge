@@ -89,16 +89,29 @@ impl SourceArtifact {
     }
 }
 impl Builder {
+    /// Compare the ordered roots received by `answer`. A missing or partial
+    /// root asks for a whole-design recheck, even for two identical drafts.
+    pub fn diff(&self, other: &Self) -> Delta {
+        Delta {
+            semantic: self.error.is_some()
+                || other.error.is_some()
+                || self.ordered_root.is_none()
+                || self.ordered_root != other.ordered_root,
+            editorial: self.annotations != other.annotations,
+            floors: Vec::new(),
+        }
+    }
+
     pub fn annotations(&self) -> &std::collections::BTreeMap<u32, Annotation> {
         &self.annotations
     }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Delta {
-    /// Recheck the design if semantics changed or occurrence identity is ambiguous.
+    /// The ordered roots differ or at least one revision needs checking.
     pub semantic: bool,
-    /// A label, comment or layout changed on a confirmed pair of sites.
+    /// The source annotation tables differ, including their local port keys.
     pub editorial: bool,
-    /// Confirmed floor edits, keyed by the type handle in the original draft.
+    /// Reserved for compatibility. air-se/2 cannot attribute individual floor changes.
     pub floors: Vec<(Ty, Option<i32>, Option<i32>)>,
 }

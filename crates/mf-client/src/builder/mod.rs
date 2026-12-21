@@ -5,7 +5,6 @@ pub use mf_wire::record::{ElementType, PartGroup, RoleKind, Scope, SignalKind};
 use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
 use serde_json::Value;
 mod args;
-mod delta;
 mod library;
 pub use library::{Mechanism, library};
 mod reachable;
@@ -17,7 +16,8 @@ pub use source::*;
 pub struct Builder {
     proposal: Proposal,
     calls: Vec<Value>,
-    history: delta::History,
+    // In-memory comparison only. The service owns persistent identities.
+    ordered_root: Option<[u8; 32]>,
     error: Option<&'static str>,
     withdrawn: bool,
     pending: Pending,
@@ -27,7 +27,7 @@ pub struct Builder {
 
 // Cloning a draft never duplicates an outstanding request.
 #[derive(Default, Debug)]
-struct Pending(Option<RequestId>);
+struct Pending(Option<(RequestId, bool)>);
 impl Clone for Pending {
     fn clone(&self) -> Self {
         Self::default()
@@ -49,6 +49,9 @@ macro_rules! calls {
         impl Builder{
             $( $(#[$meta])* pub fn $name(&mut $b,$($arg:<$ty as Field>::View<'_>),*)->$ret{
                 $b.pending.0=None;
+                if !matches!(stringify!($name), "annotate" | "count") {
+                    $b.ordered_root=None;
+                }
                 $b.calls.push(Value::Array(vec![Value::from(stringify!($name)),$(<$ty>::write($arg)),*]));
                 $body
             })*
@@ -103,12 +106,6 @@ impl Builder {
             },
         ))
     }
-    fn revise(&mut self, p: Port, f: impl FnOnce(&mut Node)) {
-        if let Some(n) = self.proposal.nodes.get(p.0 as usize) {
-            self.history.node(p.0, self.proposal.regions.len(), n);
-        }
-        self.edit(p, f)
-    }
     fn edit(&mut self, p: Port, f: impl FnOnce(&mut Node)) {
         if let Some(n) = self.proposal.nodes.get_mut(p.0 as usize) {
             f(n)
@@ -123,7 +120,7 @@ impl Builder {
         if self.error.is_some() {
             return Err(Reason::Malformed);
         }
-        reachable::compact(&mut self.proposal, reachable::Order::Wire)?;
+        reachable::compact(&mut self.proposal)?;
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])?.encode(Frame {
             request: RequestId::from_raw(1),
             body: Message::Proposal(self.proposal.clone()),
@@ -136,7 +133,6 @@ calls! {
     fn annotate(self, port:Port, name:String, comment:String, layout:String) -> () {
         if self.proposal.nodes.get(port.0 as usize).is_none(){self.error=Some("unknown annotation port");return}
         if [name,comment,layout].iter().any(|s|s.len()>mf_wire::MAX_TEXT){self.error=Some("annotation too long");return}
-        self.history.annotate(port.0,self.proposal.regions.len(),self.annotations.get(&port.0));
         self.annotations.insert(port.0,Annotation{name:name.into(),comment:comment.into(),layout:layout.into()});
     }
     fn mechanism(self,name:String,reference:[u8;32],licence:String) -> Block {
@@ -299,7 +295,6 @@ calls! {
     }
     fn floor(self, ty: Ty, element: ElementType) -> () {
         if let Some(t) = self.proposal.types.get_mut(ty.0 as usize) {
-            self.history.floor(ty.0,self.proposal.regions.len(), t.floor);
             t.floor = Some(element as i32)
         } else {
             self.error = Some("unknown type")
@@ -336,10 +331,10 @@ calls! {
         self.node(name, ty, setting, inputs)
     }
     fn bind(self, port: Port, derivative: [u8; 32]) -> () {
-        self.revise(port, |n| n.derivative = Some(derivative.to_vec()))
+        self.edit(port, |n| n.derivative = Some(derivative.to_vec()))
     }
     fn role(self, port: Port, role: RoleKind, name: String) -> () {
-        self.revise(port, |n| {
+        self.edit(port, |n| {
             n.role = Some(Role {
                 kind: Some(role as i32),
                 name: (!name.is_empty()).then(|| name.into()),
@@ -530,6 +525,7 @@ pub fn scan(
 impl Builder {
     pub fn withdraw(&mut self) {
         self.pending.0 = None;
+        self.ordered_root = None;
         self.withdrawn = true
     }
     pub fn submit(&mut self, output: &mut impl std::io::Write) -> Result<(), String> {
@@ -544,12 +540,17 @@ impl Builder {
         static SESSION: LazyLock<RandomState> = LazyLock::new(RandomState::new);
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.pending.0 = None;
+        self.ordered_root = None;
         let id = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "request IDs exhausted")?;
         let session = SESSION.hash_one(std::process::id());
         let request = RequestId::from_raw((u128::from(session) << 64) | u128::from(id));
         let proposal = self.clone().finish().map_err(|e| e.to_string())?;
+        // The ordered primal does not bind the learning record or explicit
+        // derivatives. Check the compact proposal so scratch has no effect.
+        let covers_design = proposal.learning.is_none()
+            && proposal.nodes.iter().all(|node| node.derivative.is_none());
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])
             .map_err(|e| e.to_string())?
             .send(
@@ -560,7 +561,7 @@ impl Builder {
                 },
             )
             .map_err(|e| e.to_string())?;
-        self.pending.0 = Some(request);
+        self.pending.0 = Some((request, covers_design));
         Ok(())
     }
     pub fn answer(&mut self, mut bytes: &[u8]) -> Result<mf_wire::record::ProposalAnswer, String> {
@@ -572,13 +573,20 @@ impl Builder {
             .receive(&mut bytes)
             .map_err(|e| e.to_string())?
             .ok_or("missing answer")?;
-        if Some(frame.request) != self.pending.0 || !bytes.is_empty() {
+        let (request, covers_design) = self.pending.0.ok_or("wrong request or trailing answer")?;
+        if frame.request != request || !bytes.is_empty() {
             return Err("wrong request or trailing answer".into());
         }
         self.pending.0 = None;
         match frame.body {
             Message::Failure { code, detail } => Err(format!("{}: {detail}", code.get())),
-            Message::ProposalAnswer(a) => Ok(a),
+            Message::ProposalAnswer(a) => {
+                if covers_design {
+                    self.ordered_root =
+                        a.test_root.as_deref().and_then(|root| root.try_into().ok());
+                }
+                Ok(a)
+            }
             _ => Err("expected proposal answer".into()),
         }
     }

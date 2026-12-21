@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Bounded line adapter for a single draft. Never launches a service.
+use mf_client::builder::Field;
 use mf_client::builder::{Builder, call_results, hex, unhex};
-use mf_client::builder::{ElementType, Field};
 use mf_client::builder::{Lang, SourceArtifact, regenerate};
 use mf_types::RequestId;
 use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message, record::ProposalAnswer};
@@ -15,6 +15,8 @@ fn schema() -> &'static Value {
         for name in ["source", "submit", "answer", "diff", "library"] {
             schema[name] = Value::from(name);
         }
+        schema["diff_submit"] = Value::from("submit");
+        schema["diff_answer"] = Value::from("diff");
         for name in ["reopen", "withdraw"] {
             schema[name] = Value::from("unit");
         }
@@ -69,21 +71,7 @@ fn check(kind: &str, v: &Value) -> Option<()> {
             }
             v.get("semantic")?.as_bool()?;
             v.get("editorial")?.as_bool()?;
-            for change in v.get("floors")?.as_array()? {
-                let [ty, a, b] = change.as_array()?.as_slice() else {
-                    return None;
-                };
-                u32::read(ty)?;
-                for floor in [a, b] {
-                    if let Some(tag) = Option::<u32>::read(floor)? {
-                        let element = ElementType::try_from(i32::try_from(tag).ok()?).ok()?;
-                        if element == ElementType::Unspecified {
-                            return None;
-                        }
-                    }
-                }
-            }
-            Some(())
+            v.get("floors")?.as_array()?.is_empty().then_some(())
         }
         "library" => (v == &library_reply()).then_some(()),
         "source" => v.as_str().map(|_| ()),
@@ -94,13 +82,23 @@ fn check(kind: &str, v: &Value) -> Option<()> {
     }
 }
 
-fn request(b: &mut Builder, line: &str, used: &mut usize) -> Result<Value, String> {
+fn difference(old: &Builder, current: &Builder) -> Value {
+    let delta = old.diff(current);
+    json!({"semantic":delta.semantic, "editorial":delta.editorial, "floors":[]})
+}
+
+fn request(
+    b: &mut Builder,
+    baseline: &mut Option<Builder>,
+    line: &str,
+    used: &mut usize,
+) -> Result<Value, String> {
     let fields: Vec<Value> = serde_json::from_str(line).map_err(|_| "expected one JSON array")?;
     let name = fields
         .first()
         .and_then(Value::as_str)
         .ok_or("missing call")?;
-    let value = execute(b, line, used, &fields)?;
+    let value = execute(b, baseline, line, used, &fields)?;
     let kind = if name == "describe" {
         "describe"
     } else {
@@ -112,6 +110,7 @@ fn request(b: &mut Builder, line: &str, used: &mut usize) -> Result<Value, Strin
 
 fn execute(
     b: &mut Builder,
+    baseline: &mut Option<Builder>,
     line: &str,
     used: &mut usize,
     fields: &[Value],
@@ -126,23 +125,35 @@ fn execute(
             Ok(Value::String(regenerate(b, language(lang)?)?.text))
         }
         [Value::String(s), Value::String(lang), Value::String(text)]
-            if s == "reopen" || s == "diff" =>
+            if matches!(s.as_str(), "reopen" | "diff" | "diff_submit") =>
         {
-            let other = SourceArtifact {
+            let mut other = SourceArtifact {
                 language: language(lang)?,
                 text: text.clone(),
             }
             .reopen()?;
-            if s == "diff" {
-                let delta = other.diff(b);
-                Ok(
-                    json!({"semantic":delta.semantic,"editorial":delta.editorial,"floors":delta.floors.into_iter().map(|(ty,a,c)|(ty.0.to_string(),a.map(|n|n.to_string()),c.map(|n|n.to_string()))).collect::<Vec<_>>()}),
-                )
-            } else {
-                *b = other;
-                *used = text.len();
-                Ok(Value::Null)
+            *baseline = None;
+            match s.as_str() {
+                "diff" => Ok(difference(&other, b)),
+                "diff_submit" => {
+                    // The baseline has its own request. Checking it must not
+                    // consume a pending answer for the current draft.
+                    let mut bytes = vec![];
+                    other.submit(&mut bytes)?;
+                    *baseline = Some(other);
+                    Ok(Value::String(hex(&bytes)))
+                }
+                _ => {
+                    *b = other;
+                    *used = text.len();
+                    Ok(Value::Null)
+                }
             }
+        }
+        [Value::String(s), Value::String(data)] if s == "diff_answer" => {
+            let mut other = baseline.take().ok_or("no comparison pending")?;
+            other.answer(&unhex(data).ok_or("invalid frame")?)?;
+            Ok(difference(&other, b))
         }
         [Value::String(s)] if s == "library" => Ok(library_reply()),
         [Value::String(s)] if s == "describe" => Ok(schema().clone()),
@@ -193,6 +204,7 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let mut b = Builder::default();
+    let mut baseline = None;
     let mut used = 0;
     loop {
         let mut data = Vec::new();
@@ -210,7 +222,7 @@ fn main() -> io::Result<()> {
         }
         let request = std::str::from_utf8(&data)
             .map_err(|_| String::from("invalid UTF-8"))
-            .and_then(|line| request(&mut b, line, &mut used));
+            .and_then(|line| request(&mut b, &mut baseline, line, &mut used));
         let reply = match request {
             Ok(value) => json!({"ok":value}),
             Err(reason) => json!({"error":reason}),

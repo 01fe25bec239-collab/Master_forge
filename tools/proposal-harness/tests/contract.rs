@@ -117,32 +117,52 @@ fn join_compares_resolved_types() {
     proposal_harness::check(&b.finish().unwrap()).unwrap();
 }
 
+fn submit(b: &mut Builder) -> Vec<u8> {
+    use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
+    let mut out = vec![];
+    b.submit(&mut out).unwrap();
+    let codec = Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS]).unwrap();
+    let f = codec.receive(&mut &out[..]).unwrap().unwrap();
+    let body = proposal_harness::answer(f.body);
+    assert!(matches!(body, Message::ProposalAnswer(_)), "{body:?}");
+    let mut reply = vec![];
+    codec
+        .send(
+            &mut reply,
+            Frame {
+                request: f.request,
+                body,
+            },
+        )
+        .unwrap();
+    reply
+}
+
+fn validate(b: &mut Builder) -> Option<Vec<u8>> {
+    let reply = submit(b);
+    b.answer(&reply).unwrap().test_root
+}
+
+// Exercise both directions through the same revision-bound wire API as the SDK.
+fn assert_delta(a: &Builder, b: &Builder, semantic: bool, editorial: bool) {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    validate(&mut a);
+    validate(&mut b);
+    let expected = Delta {
+        semantic,
+        editorial,
+        floors: vec![],
+    };
+    assert_eq!(a.diff(&b), expected);
+    assert_eq!(b.diff(&a), expected);
+}
+
 #[test]
 fn answers_are_single_use_and_revision_bound() {
-    use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
     let mut b = Builder::default();
     let ty = b.tensor(ElementType::F32, None, &[]);
     let x = b.input(ty, 0);
     b.region(&[], &[x]);
-    let submit = |b: &mut Builder| {
-        let mut out = vec![];
-        b.submit(&mut out).unwrap();
-        let codec = Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS]).unwrap();
-        let f = codec.receive(&mut &out[..]).unwrap().unwrap();
-        let body = proposal_harness::answer(f.body);
-        assert!(matches!(body, Message::ProposalAnswer(_)));
-        let mut reply = vec![];
-        codec
-            .send(
-                &mut reply,
-                Frame {
-                    request: f.request,
-                    body,
-                },
-            )
-            .unwrap();
-        reply
-    };
     let old = submit(&mut b);
     let y = b.op("square", ty, 0, &[x]);
     b.region(&[], &[y]);
@@ -157,7 +177,7 @@ fn answers_are_single_use_and_revision_bound() {
 }
 
 #[test]
-fn diff_uses_live_handles() {
+fn diff_prunes_scratch_before_validation() {
     let build = |scratch: bool| {
         let mut b = Builder::default();
         if scratch {
@@ -172,19 +192,9 @@ fn diff_uses_live_handles() {
     };
     let (a, _) = build(false);
     let (mut b, t) = build(true);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: false,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, false, true);
     b.floor(t, ElementType::F32);
-    assert_eq!(
-        a.diff(&b).floors,
-        vec![(Ty(0), None, Some(ElementType::F32 as i32))]
-    );
+    assert_delta(&a, &b, true, true);
 }
 
 #[test]
@@ -214,21 +224,13 @@ fn annotation_bounds() {
 }
 
 #[test]
-fn diff_follows_ports_across_table_permutations() {
+fn diff_distinguishes_source_annotations_from_the_ordered_graph() {
     let build = |reverse: bool| {
         let mut b = Builder::default();
         let mut ports = vec![];
         for i in if reverse { [1, 0] } else { [0, 1] } {
             let d = b.literal(i + 1);
-            let ty = b.tensor(
-                ElementType::F32,
-                Some(if i == 0 {
-                    ElementType::F16
-                } else {
-                    ElementType::F32
-                }),
-                &[d],
-            );
+            let ty = b.tensor(ElementType::F32, None, &[d]);
             let x = b.input(ty, i);
             b.annotate(x, &i.to_string(), "", "");
             ports.push(x);
@@ -239,14 +241,8 @@ fn diff_follows_ports_across_table_permutations() {
         b.region(&[], &ports);
         b
     };
-    assert_eq!(
-        build(false).diff(&build(true)),
-        Delta {
-            semantic: false,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    // The same outputs have the same root. The source labels moved to other local ports.
+    assert_delta(&build(false), &build(true), false, true);
 }
 
 #[test]
@@ -263,26 +259,16 @@ fn new_output_has_no_prior_label_or_floor() {
         let y = b.input(other, 1);
         let results = if prepend { [y, x] } else { [x, y] };
         b.region(&[], &results);
-        assert_eq!(
-            a.diff(&b),
-            Delta {
-                semantic: true,
-                editorial: false,
-                floors: vec![]
-            }
-        );
+        assert_delta(&a, &b, true, false);
         b.floor(t, Bf16);
-        assert_eq!(
-            a.diff(&b).floors,
-            vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
-        );
+        assert_delta(&a, &b, true, false);
         b.annotate(x, "changed", "", "");
         assert!(a.diff(&b).editorial);
     }
 }
 
 #[test]
-fn diff_resolves_shared_type_values() {
+fn diff_rechecks_unsupported_tuple_types() {
     use ElementType::*;
     let build = |shared: bool| {
         let mut b = Builder::default();
@@ -306,14 +292,7 @@ fn diff_resolves_shared_type_values() {
         proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
         proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
     );
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: false,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, true, false);
 }
 
 #[test]
@@ -328,10 +307,11 @@ fn diff_includes_a_separately_declared_signal_type() {
     a.signal(SignalKind::Tap, x, 0, signal);
     let mut b = a.clone();
     b.floor(signal, F32);
-    assert_eq!(
-        a.diff(&b).floors,
-        vec![(signal, Some(F16 as i32), Some(F32 as i32))]
-    );
+    validate(&mut a);
+    let err = proposal_harness::check(&b.clone().finish().unwrap()).unwrap_err();
+    assert_eq!(err.code, proposal_harness::LEARNING);
+    assert!(a.diff(&b).semantic);
+    assert!(a.diff(&b).floors.is_empty());
 }
 
 #[test]
@@ -352,14 +332,7 @@ fn diff_keeps_scan_labels_when_dimension_ids_shift() {
         b.annotate(Port(i as u32), "history", "", "");
         b
     };
-    assert_eq!(
-        build(false).diff(&build(true)),
-        Delta {
-            semantic: false,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&build(false), &build(true), true, false);
 }
 
 #[test]
@@ -381,14 +354,7 @@ fn diff_preserves_call_scopes_on_insertion() {
     let new = b.call(t2, body, 0, &[y]);
     for results in [[new, old], [old, new]] {
         b.region(&[], &results);
-        assert_eq!(
-            a.diff(&b),
-            Delta {
-                semantic: true,
-                editorial: false,
-                floors: vec![]
-            }
-        );
+        assert_delta(&a, &b, true, false);
     }
 }
 
@@ -405,23 +371,13 @@ fn diff_preserves_equal_constant_occurrences() {
     a.region(&[], &[x, y]);
     let mut b = a.clone();
     b.region(&[], &[y, x]);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, true, false);
     b.floor(t, Bf16);
-    assert_eq!(
-        a.diff(&b).floors,
-        vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
-    );
+    assert_delta(&a, &b, true, false);
 }
 
 #[test]
-fn diff_tracks_repeated_taps_in_order() {
+fn diff_rechecks_either_repeated_tap() {
     use ElementType::*;
     let mut a = Builder::default();
     let t = a.tensor(F32, Some(F16), &[]);
@@ -437,10 +393,11 @@ fn diff_tracks_repeated_taps_in_order() {
     for ty in taps {
         let mut b = a.clone();
         b.floor(ty, F32);
-        assert_eq!(
-            a.diff(&b).floors,
-            vec![(ty, Some(F16 as i32), Some(F32 as i32))]
-        );
+        validate(&mut a);
+        let err = proposal_harness::check(&b.clone().finish().unwrap()).unwrap_err();
+        assert_eq!(err.code, proposal_harness::LEARNING);
+        assert!(a.diff(&b).semantic);
+        assert!(a.diff(&b).floors.is_empty());
     }
 }
 
@@ -453,18 +410,11 @@ fn diff_prunes_before_type_resolution() {
     let mut scratch = b.clone();
     scratch.tuple(&[Ty(999999)]);
     assert_eq!(scratch.clone().finish(), b.clone().finish());
-    assert_eq!(
-        b.diff(&scratch),
-        Delta {
-            semantic: false,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&b, &scratch, false, false);
 }
 
 #[test]
-fn diff_retains_the_surviving_declaration_after_pruning() {
+fn diff_rechecks_floors_after_pruning() {
     use ElementType::*;
     let mut a = Builder::default();
     let t = a.tensor(F32, Some(F16), &[]);
@@ -475,23 +425,13 @@ fn diff_retains_the_surviving_declaration_after_pruning() {
     a.region(&[], &[x, y]);
     let mut b = regenerate(&a, Lang::Python).unwrap().reopen().unwrap();
     b.region(&[], &[y]);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, true, false);
     b.floor(u, Bf16);
-    assert_eq!(
-        a.diff(&b).floors,
-        vec![(u, Some(F32 as i32), Some(Bf16 as i32))]
-    );
+    assert_delta(&a, &b, true, false);
 }
 
 #[test]
-fn diff_ignores_unreachable_repeated_declarations() {
+fn diff_rechecks_floors_with_unreachable_repeated_declarations() {
     use ElementType::*;
     let build = |scratch| {
         let mut b = Builder::default();
@@ -507,18 +447,11 @@ fn diff_ignores_unreachable_repeated_declarations() {
         b.region(&[], &[x, y]);
         b
     };
-    assert_eq!(
-        build(false).diff(&build(true)),
-        Delta {
-            semantic: false,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&build(false), &build(true), true, true);
 }
 
 #[test]
-fn diff_pairs_independent_rows_by_binding_and_use() {
+fn diff_rechecks_independent_floor_bearing_rows() {
     use ElementType::*;
     let build = |reverse: bool, same_input: bool, reorder_outputs: bool| {
         let mut b = Builder::default();
@@ -547,31 +480,21 @@ fn diff_pairs_independent_rows_by_binding_and_use() {
         (b, t, sites[0])
     };
     for (same_input, reorder_outputs) in [(false, false), (false, true), (true, false)] {
-        let (a, t, _) = build(false, same_input, false);
+        let (a, _, _) = build(false, same_input, false);
         let (mut b, u, site) = build(true, same_input, reorder_outputs);
         let first = proposal_harness::check(&a.clone().finish().unwrap()).unwrap();
         let second = proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
         assert_eq!(first == second, !reorder_outputs);
-        assert_eq!(
-            a.diff(&b),
-            Delta {
-                semantic: reorder_outputs,
-                editorial: false,
-                floors: vec![]
-            }
-        );
+        assert_delta(&a, &b, true, true);
         b.annotate(site, "updated", "", "");
         assert!(a.diff(&b).editorial);
         b.floor(u, Bf16);
-        assert_eq!(
-            a.diff(&b).floors,
-            vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
-        );
+        assert_delta(&a, &b, true, true);
     }
 }
 
 #[test]
-fn diff_preserves_survivors_when_replacing_an_output() {
+fn diff_rechecks_replacements_on_reopen() {
     use ElementType::*;
     let mut a = Builder::default();
     let t = a.tensor(F32, Some(F16), &[]);
@@ -586,36 +509,19 @@ fn diff_preserves_survivors_when_replacing_an_output() {
     ] {
         let z = b.constant(t, "00000000");
         b.region(&[], &[z, y]);
-        assert_eq!(
-            a.diff(&b),
-            Delta {
-                semantic: false,
-                editorial: false,
-                floors: vec![]
-            }
-        );
+        assert_delta(&a, &b, true, false);
         // Now the survivor has also moved to a different output.
         b.region(&[], &[y, z]);
-        assert_eq!(
-            a.diff(&b),
-            Delta {
-                semantic: true,
-                editorial: false,
-                floors: vec![]
-            }
-        );
+        assert_delta(&a, &b, true, false);
         b.floor(u, Bf16);
-        assert_eq!(
-            a.diff(&b).floors,
-            vec![(u, Some(F32 as i32), Some(Bf16 as i32))]
-        );
+        assert_delta(&a, &b, true, false);
         b.annotate(y, "changed", "", "");
         assert!(a.diff(&b).editorial);
     }
 }
 
 #[test]
-fn diff_reserves_only_live_rows_in_a_saved_scope() {
+fn diff_rechecks_unsupported_saved_scopes() {
     use ElementType::*;
     let build = |reuse: bool| {
         let mut b = Builder::default();
@@ -628,33 +534,19 @@ fn diff_reserves_only_live_rows_in_a_saved_scope() {
         b.region(&[], &[current]);
         (b, t)
     };
-    let (a, t) = build(true);
+    let (a, _) = build(true);
     let (mut b, u) = build(false);
     assert_eq!(
         proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
         proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
     );
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: false,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, true, true);
     b.floor(u, F32);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![(t, Some(F16 as i32), Some(F32 as i32))]
-        }
-    );
+    assert_delta(&a, &b, true, true);
 }
 
 #[test]
-fn diff_ignores_count_and_scratch_in_saved_revisions() {
+fn diff_rechecks_reordered_floor_bearing_saves() {
     use ElementType::*;
     let build = |count: bool, scratch: bool, swap: bool| {
         let mut b = Builder::default();
@@ -676,27 +568,17 @@ fn diff_ignores_count_and_scratch_in_saved_revisions() {
         }
         (b, t)
     };
-    let (a, t) = build(false, false, false);
+    let (a, _) = build(false, false, false);
     for (count, scratch) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut b, u) = build(count, scratch, true);
-        assert_eq!(
-            a.diff(&b),
-            Delta {
-                semantic: true,
-                editorial: false,
-                floors: vec![]
-            }
-        );
+        assert_delta(&a, &b, true, scratch);
         b.floor(u, Bf16);
-        assert_eq!(
-            a.diff(&b).floors,
-            vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
-        );
+        assert_delta(&a, &b, true, scratch);
     }
 }
 
 #[test]
-fn diff_matches_calls_by_their_closed_bodies() {
+fn diff_rechecks_calls_with_unsupported_types() {
     use ElementType::*;
     let build = |reverse: bool| {
         let mut b = Builder::default();
@@ -722,21 +604,11 @@ fn diff_matches_calls_by_their_closed_bodies() {
         proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
         (b, neg.unwrap())
     };
-    let (a, t) = build(false);
+    let (a, _) = build(false);
     let (mut b, u) = build(true);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, true, true);
     b.floor(u, Bf16);
-    assert_eq!(
-        a.diff(&b).floors,
-        vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
-    );
+    assert_delta(&a, &b, true, true);
 }
 
 #[test]
@@ -760,29 +632,15 @@ fn diff_rechecks_ambiguous_groups_without_inventing_individual_edits() {
         b.region(&[], &outputs);
         (b, other)
     };
-    let (a, t) = build(false);
+    let (a, _) = build(false);
     let (mut b, u) = build(true);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, true, false);
     b.floor(u, Bf16);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
-        }
-    );
+    assert_delta(&a, &b, true, false);
 }
 
 #[test]
-fn diff_ambiguous_labels_require_a_recheck_even_with_equal_graphs() {
+fn diff_repeated_operations_keep_labels_editorial() {
     let build = |names: [&str; 2]| {
         let mut b = Builder::default();
         let t = b.tensor(ElementType::F32, None, &[]);
@@ -798,18 +656,11 @@ fn diff_ambiguous_labels_require_a_recheck_even_with_equal_graphs() {
     let a = build(["one", "two"]);
     let b = build(["two", "one"]);
     assert_eq!(a.clone().finish(), b.clone().finish());
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, false, true);
 }
 
 #[test]
-fn diff_keeps_live_ids_when_floor_edits_cancel_an_output_reorder() {
+fn diff_rechecks_when_floor_edits_cancel_an_output_reorder() {
     use ElementType::*;
     let mut a = Builder::default();
     let t = a.tensor(F32, Some(F16), &[]);
@@ -821,17 +672,7 @@ fn diff_keeps_live_ids_when_floor_edits_cancel_an_output_reorder() {
     b.floor(t, F32);
     b.floor(u, F16);
     b.region(&[], &[y, x]);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![
-                (t, Some(F16 as i32), Some(F32 as i32)),
-                (u, Some(F32 as i32), Some(F16 as i32))
-            ]
-        }
-    );
+    assert_delta(&a, &b, true, false);
 }
 
 #[test]
@@ -877,14 +718,7 @@ fn diff_follows_scan_bodies_and_ordered_operand_uses() {
     };
     let (a, _) = build(false);
     let (b, sites) = build(true);
-    assert_eq!(
-        a.diff(&b),
-        Delta {
-            semantic: true,
-            editorial: false,
-            floors: vec![]
-        }
-    );
+    assert_delta(&a, &b, true, true);
     for port in sites {
         let mut edited = b.clone();
         edited.annotate(port, "changed", "", "");
@@ -893,7 +727,7 @@ fn diff_follows_scan_bodies_and_ordered_operand_uses() {
 }
 
 #[test]
-fn diff_preserves_editable_fields_at_the_save_boundary() {
+fn diff_rechecks_reopened_binding_and_role_edits() {
     use ElementType::*;
     for bindings in [true, false] {
         let mut a = Builder::default();
@@ -921,23 +755,12 @@ fn diff_preserves_editable_fields_at_the_save_boundary() {
             proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
             proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
         );
-        assert_eq!(
-            a.diff(&b),
-            Delta {
-                semantic: true,
-                editorial: false,
-                floors: vec![
-                    (t, Some(F16 as i32), Some(F32 as i32)),
-                    (u, Some(F32 as i32), Some(F16 as i32))
-                ]
-            },
-            "bindings={bindings}"
-        );
+        assert_delta(&a, &b, true, false);
     }
 }
 
 #[test]
-fn diff_rechecks_one_sided_use_groups() {
+fn diff_compares_equal_operands_by_ordered_root() {
     let mut base = Builder::default();
     let t = base.tensor(ElementType::F32, None, &[]);
     let x = base.constant(t, "00000000");
@@ -961,21 +784,12 @@ fn diff_rechecks_one_sided_use_groups() {
             proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
             proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
         );
-        for delta in [a.diff(&b), b.diff(&a)] {
-            assert_eq!(
-                delta,
-                Delta {
-                    semantic: true,
-                    editorial: false,
-                    floors: vec![]
-                }
-            );
-        }
+        assert_delta(&a, &b, false, true);
     }
 }
 
 #[test]
-fn diff_rejects_replacements_on_different_retained_operands() {
+fn diff_rechecks_replacements_on_different_operands() {
     use ElementType::*;
     let mut base = Builder::default();
     let t = base.tensor(F32, Some(F16), &[]);
@@ -983,29 +797,29 @@ fn diff_rejects_replacements_on_different_retained_operands() {
     let x = base.constant(t, "00000000");
     let y = base.constant(u, "00000000");
     base.region(&[], &[x, y]);
-    let make = |ty, operand, label: &str| {
+    let make = |ty, operand, label: &str, sub: bool| {
         let mut b = base.clone();
-        let z = b.op("neg", ty, 0, &[operand]);
-        b.annotate(z, label, "", "");
+        let z = if sub {
+            let rhs = b.constant(ty, "00000000");
+            b.annotate(rhs, label, "", "");
+            b.op("sub", ty, 0, &[operand, rhs])
+        } else {
+            let z = b.op("neg", ty, 0, &[operand]);
+            b.annotate(z, label, "", "");
+            z
+        };
         b.region(&[], &[x, y, z]);
         proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
         b
     };
-    let (a, b) = (make(t, x, "one"), make(u, y, "two"));
-    for delta in [a.diff(&b), b.diff(&a)] {
-        assert_eq!(
-            delta,
-            Delta {
-                semantic: true,
-                editorial: false,
-                floors: vec![]
-            }
-        );
+    for sub in [false, true] {
+        let (a, b) = (make(t, x, "one", sub), make(u, y, "two", sub));
+        assert_delta(&a, &b, true, true);
     }
 }
 
 #[test]
-fn diff_preserves_operand_sharing_in_structural_pairs() {
+fn diff_hash_cons_equal_operands() {
     let make = |shared| {
         let mut b = Builder::default();
         let t = b.tensor(ElementType::F32, None, &[]);
@@ -1019,20 +833,11 @@ fn diff_preserves_operand_sharing_in_structural_pairs() {
         b
     };
     let (a, b) = (make(true), make(false));
-    for delta in [a.diff(&b), b.diff(&a)] {
-        assert_eq!(
-            delta,
-            Delta {
-                semantic: true,
-                editorial: false,
-                floors: vec![]
-            }
-        );
-    }
+    assert_delta(&a, &b, false, true);
 }
 
 #[test]
-fn diff_matches_reordered_writers_by_body_and_bound_signal() {
+fn diff_rechecks_reordered_writers() {
     use ElementType::*;
     let make = |reverse: bool, same_body: bool, same_signal: bool, edit: bool| {
         let mut b = Builder::default();
@@ -1081,16 +886,8 @@ fn diff_matches_reordered_writers_by_body_and_bound_signal() {
         let a = make(false, body, signal, false);
         let b = make(true, body, signal, false);
         let edited = make(true, body, signal, true);
-        assert_eq!(a.diff(&edited).editorial, !(body && signal));
-        assert_eq!(
-            a.diff(&b),
-            Delta {
-                semantic: true,
-                editorial: false,
-                floors: vec![]
-            },
-            "same body {body}, same signal {signal}"
-        );
+        assert_delta(&b, &edited, true, true);
+        assert_delta(&a, &b, true, true);
     }
 }
 
@@ -1111,12 +908,173 @@ fn diff_rechecks_binding_edits_even_when_floors_stay_equal() {
         proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
         proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
     );
+    assert_delta(&a, &b, true, false);
+}
+
+#[test]
+fn diff_requires_a_current_ordered_root() {
+    let mut a = Builder::default();
+    let t = a.tensor(ElementType::F32, None, &[]);
+    let x = a.input(t, 0);
+    a.region(&[], &[x]);
+    assert!(a.diff(&a).semantic);
+    let root = validate(&mut a).unwrap();
+    assert!(!a.diff(&a).semantic);
+    let mut pending = a.clone();
+    let reply = submit(&mut pending);
+    assert!(a.diff(&pending).semantic);
+    let mut invalid = reply.clone();
+    invalid.push(0);
+    assert!(pending.answer(&invalid).is_err());
+    assert!(a.diff(&pending).semantic);
+    pending.answer(&reply).unwrap();
+    assert!(!a.diff(&pending).semantic);
+    let mut b = a.clone();
+    b.annotate(x, "left", "note", "(1,2)");
     assert_eq!(
         a.diff(&b),
         Delta {
-            semantic: true,
-            editorial: false,
+            semantic: false,
+            editorial: true,
             floors: vec![]
         }
     );
+    let mut reopened = regenerate(&b, Lang::Rust).unwrap().reopen().unwrap();
+    assert!(b.diff(&reopened).semantic);
+    assert_eq!(validate(&mut reopened).unwrap(), root);
+    assert!(!b.diff(&reopened).semantic);
+    let y = b.op("neg", t, 0, &[x]);
+    b.region(&[], &[y]);
+    assert!(a.diff(&b).semantic);
+    assert_ne!(validate(&mut b).unwrap(), root);
+    assert!(a.diff(&b).semantic && a.diff(&b).editorial);
+    reopened.withdraw();
+    assert!(a.diff(&reopened).semantic);
+}
+
+#[test]
+fn diff_orders_operands_and_child_bodies_not_declarations() {
+    let make = |reverse_declarations, reverse_inputs, op: &str| {
+        let mut b = Builder::default();
+        let t = b.tensor(ElementType::F32, None, &[]);
+        let param = b.param(t, 0);
+        let out = b.op(op, t, 0, &[param]);
+        let body = b.region(&[t], &[out]);
+        let mut args = if reverse_declarations {
+            let y = b.input(t, 1);
+            [b.input(t, 0), y]
+        } else {
+            [b.input(t, 0), b.input(t, 1)]
+        };
+        if reverse_inputs {
+            args.reverse();
+        }
+        let sum = b.op("add", t, 0, &args);
+        let callee = b.call(t, body, 0, &[sum]);
+        b.region(&[], &[callee]);
+        b
+    };
+    let a = make(false, false, "square");
+    assert_delta(&a, &make(true, false, "square"), false, false);
+    assert_delta(&a, &make(false, true, "square"), true, false);
+    assert_delta(&a, &make(false, false, "neg"), true, false);
+}
+
+#[test]
+fn diff_rechecks_outside_the_primal_digest() {
+    let mut a = Builder::default();
+    let t = a.tensor(ElementType::F32, None, &[]);
+    let x = a.input(t, 0);
+    let root = a.region(&[], &[x]);
+    let digest = validate(&mut a).unwrap();
+    let mut bound = a.clone();
+    bound.bind(x, [1; 32]);
+    let mut learning = a.clone();
+    learning.learning(root, None);
+    learning.signal(SignalKind::Tap, x, 0, t);
+    for mut b in [bound, learning] {
+        assert_eq!(validate(&mut b).unwrap(), digest);
+        assert!(b.diff(&b).semantic);
+        assert!(a.diff(&b).semantic);
+    }
+    let mut scratch = a.clone();
+    let dead = scratch.constant(t, "00000000");
+    scratch.bind(dead, [3; 32]);
+    assert_delta(&a, &scratch, false, false);
+    let mut floor = a.clone();
+    floor.floor(t, ElementType::F16);
+    assert!(validate(&mut floor).is_none());
+    assert!(floor.diff(&floor).semantic);
+    assert!(a.diff(&floor).semantic);
+    assert!(a.diff(&floor).floors.is_empty());
+}
+
+#[test]
+fn diff_rechecks_colliding_saves_and_former_child_scopes() {
+    use ElementType::*;
+    for child in [false, true] {
+        let mut a = Builder::default();
+        let t = a.tensor(F32, Some(F16), &[]);
+        let u = a.tensor(F32, Some(F16), &[]);
+        let x = a.constant(t, "00000000");
+        let y = a.constant(u, "00000000");
+        let old = a.region(&[], &[x]);
+        let next = a.region(&[], &[y]);
+        a.floor(u, F32);
+        a.annotate(x, "one", "", "");
+        a.annotate(y, "two", "", "");
+        a.bind(x, [1; 32]);
+        a.bind(y, [2; 32]);
+        if child {
+            let call = a.call(t, old, 0, &[]);
+            a.region(&[], &[x, y, call]);
+        } else {
+            a.region(&[], &[x, y]);
+        }
+        let mut b = regenerate(&a, Lang::Python).unwrap().reopen().unwrap();
+        b.floor(t, F32);
+        b.floor(u, F16);
+        b.annotate(x, "two", "", "");
+        b.annotate(y, "one", "", "");
+        b.bind(x, [2; 32]);
+        b.bind(y, [1; 32]);
+        if child {
+            let call = b.call(u, next, 0, &[]);
+            b.region(&[], &[y, x, call]);
+        } else {
+            b.region(&[], &[y, x]);
+        }
+        assert_eq!(
+            proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
+            proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
+        );
+        assert_delta(&a, &b, true, true);
+    }
+}
+
+#[test]
+fn diff_uses_only_the_checked_root_after_many_saves() {
+    for growing in [false, true] {
+        let mut a = Builder::default();
+        let t = a.tensor(ElementType::F32, None, &[]);
+        let x = a.input(t, 0);
+        let mut y = x;
+        for _ in 0..384 {
+            y = a.op("neg", t, 0, &[y]);
+            if growing {
+                a.region(&[], &[y]);
+            }
+        }
+        if !growing {
+            for _ in 0..384 {
+                a.region(&[], &[y]);
+            }
+            a.region(&[], &[x]);
+        }
+        let mut b = regenerate(&a, Lang::Rust).unwrap().reopen().unwrap();
+        assert_eq!(validate(&mut a).unwrap(), validate(&mut b).unwrap());
+        let start = std::time::Instant::now();
+        assert!(!a.diff(&b).semantic);
+        eprintln!("384 saves, growing {growing}, diff {:?}", start.elapsed());
+    }
 }

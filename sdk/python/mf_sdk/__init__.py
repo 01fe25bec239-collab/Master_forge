@@ -161,12 +161,12 @@ class Builder:
     def answer(self, frame):
         return self._send(["answer", frame.hex()])
 
+    @staticmethod
+    def _exchange(harness, frame):
+        return subprocess.run([harness], input=frame, capture_output=True, check=True).stdout
+
     def validate(self, harness=None):
-        reply = subprocess.run(
-            [harness or os.environ["MF_PROPOSAL_HARNESS"]],
-            input=self.submit(), capture_output=True, check=True,
-        )
-        return self.answer(reply.stdout)
+        return self.answer(self._exchange(harness or os.environ["MF_PROPOSAL_HARNESS"], self.submit()))
 
     def withdraw(self):
         self._send(["withdraw"])
@@ -180,8 +180,16 @@ class Builder:
     def reopen(self, source, lang="python"):
         self._send(["reopen", lang, source])
 
-    def diff(self, source, lang="python"):
-        return self._send(["diff", lang, source])
+    def diff(self, source, lang="python", harness=None):
+        """Compare with a checked source. Validate the current draft first.
+
+        Without an ordered root on both sides the design needs a recheck.
+        """
+        harness = harness or os.environ.get("MF_PROPOSAL_HARNESS")
+        if not harness:
+            return self._send(["diff", lang, source])
+        frame = self._send(["diff_submit", lang, source])
+        return self._send(["diff_answer", self._exchange(harness, frame).hex()])
 
     def library(self):
         return self._send(["library"])

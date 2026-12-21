@@ -22,11 +22,9 @@ impl Keep {
         self.visits.push(id);
         Ok(true)
     }
-    fn compact<T: Default>(&mut self, rows: &mut Vec<T>, order: Order) {
-        if matches!(order, Order::Wire) {
-            // Construction order preserves the backward-only type and dimension references.
-            self.visits.sort_unstable();
-        }
+    fn compact<T: Default>(&mut self, rows: &mut Vec<T>) {
+        // Construction order preserves the backward-only type and dimension references.
+        self.visits.sort_unstable();
         *rows = self
             .visits
             .iter()
@@ -48,34 +46,12 @@ impl Keep {
     }
 }
 
-pub(super) struct LiveIds {
-    pub regions: Vec<Option<u32>>,
-    pub types: Vec<Option<u32>>,
-    pub dims: Vec<Option<u32>>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Order {
-    Wire,
-    // For internal comparison only: assign IDs by first encounter from
-    // ordered roots and ports, independently of scratch allocation order.
-    Comparison,
-}
-pub(super) fn compact(p: &mut Proposal, order: Order) -> Result<LiveIds, Reason> {
-    compact_with_roots(p, order, &[])
-}
-
-pub(super) fn compact_with_roots(
-    p: &mut Proposal,
-    order: Order,
-    roots: &[u32],
-) -> Result<LiveIds, Reason> {
+pub(super) fn compact(p: &mut Proposal) -> Result<(), Reason> {
     let mut nodes = Keep::new(p.nodes.len());
     let mut regions = Keep::new(p.regions.len());
     let mut types = Keep::new(p.types.len());
     let mut dims = Keep::new(p.dimensions.len());
     let mut stack = vec![(true, p.root.ok_or(Reason::Missing)?)];
-    stack.extend(roots.iter().map(|&r| (true, r)));
     if let Some(l) = &p.learning {
         stack.extend(
             l.model
@@ -142,10 +118,10 @@ pub(super) fn compact_with_roots(
             dims.mark(j)?;
         }
     }
-    nodes.compact(&mut p.nodes, order);
-    regions.compact(&mut p.regions, order);
-    types.compact(&mut p.types, order);
-    dims.compact(&mut p.dimensions, order);
+    nodes.compact(&mut p.nodes);
+    regions.compact(&mut p.regions);
+    types.compact(&mut p.types);
+    dims.compact(&mut p.dimensions);
     for d in &mut p.dimensions {
         for i in d.left.iter_mut().chain(&mut d.right) {
             dims.rewrite(i)?
@@ -197,9 +173,5 @@ pub(super) fn compact_with_roots(
             types.rewrite(c.r#type.as_mut().ok_or(Reason::Missing)?)?
         }
     }
-    Ok(LiveIds {
-        regions: regions.remap,
-        types: types.remap,
-        dims: dims.remap,
-    })
+    Ok(())
 }

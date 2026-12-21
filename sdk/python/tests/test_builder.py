@@ -2,7 +2,7 @@ import datetime
 import io
 import json
 from contextlib import contextmanager
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import subprocess
 import unittest
 from pathlib import Path
@@ -76,6 +76,44 @@ class Cases(unittest.TestCase):
             b.region([], [b.op("add", ty, 0, [b.input(ty, 0), b.input(ty, 1)])])
             self.assertEqual(b.validate()["root"], "41d7325edb042d6981b035e69cf0ef42e903ae7e7708ef6103c60a9c30592c52")
 
+    def test_diff_uses_the_ordered_root(self):
+        with Builder() as b:
+            t = b.tensor("f32", None, [])
+            x = b.input(t, 0)
+            b.region([], [x])
+            base = b.regenerate()
+            self.assertTrue(b.diff(base)["semantic"])
+            b.validate()
+            self.assertEqual(b.diff(base), {"semantic": False, "editorial": False, "floors": []})
+            b.annotate(x, "label", "note", "layout")
+            self.assertEqual(b.diff(base), {"semantic": False, "editorial": True, "floors": []})
+            b.region([], [b.op("neg", t, 0, [x])])
+            b.validate()
+            self.assertEqual(b.diff(base), {"semantic": True, "editorial": True, "floors": []})
+            b.reopen(base)
+            self.assertTrue(b.diff(base)["semantic"])
+            b.validate()
+            self.assertFalse(b.diff(base)["semantic"])
+            b.floor(t, "f16")
+            self.assertIsNone(b.validate()["root"])
+            self.assertEqual(b.diff(base), {"semantic": True, "editorial": False, "floors": []})
+
+    def test_diff_does_not_consume_a_pending_validation(self):
+        import os
+        with Builder() as b:
+            t = b.tensor("f32", None, [])
+            b.region([], [b.input(t, 0)])
+            source = b.regenerate("rust")
+            harness = os.environ["MF_PROPOSAL_HARNESS"]
+            reply = subprocess.run([harness], input=b.submit(), capture_output=True, check=True)
+            self.assertTrue(b.diff(source, "rust")["semantic"])
+            self.assertIsNotNone(b.answer(reply.stdout)["root"])
+            with patch.dict(os.environ, {"MF_PROPOSAL_HARNESS": ""}):
+                self.assertTrue(b.diff(source, "rust")["semantic"])
+                self.assertFalse(b.diff(source, "rust", harness)["semantic"])
+            with self.assertRaisesRegex(Refused, "no comparison pending"):
+                b._send(["diff_answer", reply.stdout.hex()])
+
     def re_envelope(self, frame, submission):
         # Only the 16-byte request ID changes between sessions.
         for record in (frame, submission):
@@ -103,7 +141,8 @@ class Cases(unittest.TestCase):
                 self.assertIn("no root", original["note"])
                 base = b.regenerate()
                 b.annotate(0, 'x")\nraise Exception() #', "comment\nnext", "5,1")
-                self.assertEqual(b.diff(base), {"semantic": False, "editorial": True, "floors": []})
+                # Unencodable types require a recheck even with identical proposals.
+                self.assertEqual(b.diff(base), {"semantic": True, "editorial": True, "floors": []})
                 for lang in ("rust", "python"):
                     source = b.regenerate(lang)
                     b.reopen(source, lang)
@@ -117,7 +156,7 @@ class Cases(unittest.TestCase):
                         b.validate()
                     b.floor(v[1], "f32")
                 self.assertNotEqual(original["form"], b.validate()["form"])
-                self.assertTrue(b.diff(base)["floors"])
+                self.assertEqual(b.diff(base), {"semantic": True, "editorial": True, "floors": []})
                 self.check_manifest(b, case, True)
                 b.withdraw()
                 with self.assertRaisesRegex(Refused, "cancel"):
@@ -275,7 +314,8 @@ class Cases(unittest.TestCase):
             (lambda b: b.submit(), damaged.hex()),
             (lambda b: b.answer(b""), {"form": "0"*64, "root": None, "note": "z"*4097}),
             (lambda b: b.answer(b""), {"form": "0"*64, "root": None, "note": "\ud800"}),
-            (lambda b: b.diff(""), {"semantic": True, "editorial": False, "floors": [["0", "999999999", "14"]]}),
+            (lambda b: b._send(["diff", "python", ""]), {"semantic": True, "editorial": False, "floors": [["0", "999999999", "14"]]}),
+            (lambda b: b._send(["diff_answer", ""]), {"semantic": True, "editorial": False, "floors": [["0", "12", "14"]]}),
             (lambda b: b.library(), [dict(entries[0], equivalents=[None])] + entries[1:]),
         ]:
             line = json.dumps({"ok": value}).encode() + b"\n"
