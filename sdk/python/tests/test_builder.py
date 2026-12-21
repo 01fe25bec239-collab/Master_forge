@@ -62,6 +62,12 @@ class Cases(unittest.TestCase):
             b.region([], [b.op("add", ty, 0, [b.input(ty, 0), b.input(ty, 1)])])
             self.assertEqual(b.validate()["root"], "41d7325edb042d6981b035e69cf0ef42e903ae7e7708ef6103c60a9c30592c52")
 
+    def re_envelope(self, frame, submission):
+        # Only the 16-byte request ID changes between sessions.
+        for record in (frame, submission):
+            self.assertEqual(record[4:8], bytes.fromhex("08011210"))
+        return frame[:8] + submission[8:24] + frame[24:]
+
     def check_manifest(self, builder, case, edited):
         command = ["cargo", "run", "--offline", "--locked", "-q", "-p", "mf-sdk",
                    "--example", "design", "--", str(case), "--verify"]
@@ -69,12 +75,9 @@ class Cases(unittest.TestCase):
             command.append("--edit")
         rust = subprocess.run(command, cwd=ROOT, capture_output=True)
         self.assertEqual(rust.returncode, 0, rust.stderr)
-        # Each process starts a new request sequence. Replay the edited
-        # design in a fresh helper so the envelopes can also be compared.
-        with Builder() as draft:
-            draft.reopen(builder.regenerate())
-            self.assertEqual(draft.submit(), rust.stdout)
-            self.assertEqual(draft.validate(), builder.validate())
+        submission = builder.submit()
+        self.assertNotEqual(submission[8:24], rust.stdout[8:24])
+        self.assertEqual(submission, self.re_envelope(rust.stdout, submission))
 
     def test_routes(self):
         for case in range(1, 6):
@@ -140,10 +143,10 @@ class Cases(unittest.TestCase):
             with Builder() as b:
                 model(b, 1)
                 # JOIN recorded service refusal, no activation.
-                b.submit()
+                submission = b.submit()
                 frame = (ROOT / "schemas" / "recorded" / (name + ".bin")).read_bytes()
                 with self.assertRaisesRegex(Refused, reason):
-                    b.answer(frame)
+                    b.answer(self.re_envelope(frame, submission))
         for name, args, why in [
             ("guard", [0, 5], "guard declaration"),
             ("dimension", ["mod", 0, None, 0], "dimension expression"),
@@ -188,7 +191,7 @@ class Cases(unittest.TestCase):
         import io
         from unittest.mock import patch, Mock
         for reply in [b'{"ok":"99"}', b'{"ok":', b'{}\n', b'[]\n', b'\xff\n', b'{"ok":"not-a-number"}\n']:
-            process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"ok":["count"]}\n' + reply))
+            process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"ok":{"count":"u32"}}\n' + reply))
             with self.subTest(reply=reply), patch("subprocess.Popen",return_value=process):
                 b = Builder()
                 with self.assertRaises(Refused):
@@ -202,3 +205,55 @@ class Cases(unittest.TestCase):
         with Builder() as b:
             t = b.tensor("f32", "f16", [b.literal(2)])
             self.assertIsInstance(b.guard(t, 2), int)
+
+    def test_isolated_requests(self):
+        import os
+
+        def submit(b, square):
+            t = b.tensor("f32", None, [])
+            x = b.input(t, 0)
+            b.region([], [b.op("square", t, 0, [x]) if square else x])
+            return subprocess.run([os.environ["MF_PROPOSAL_HARNESS"]],
+                                  input=b.submit(), capture_output=True, check=True).stdout
+
+        with Builder() as a, Builder() as b:
+            first = submit(a, False)
+            second = submit(b, True)
+            with self.assertRaisesRegex(Refused, "wrong request"):
+                b.answer(first)
+            self.assertNotEqual(a.answer(first)["root"], b.answer(second)["root"])
+        with Builder() as restarted:
+            current = submit(restarted, False)
+            with self.assertRaisesRegex(Refused, "wrong request"):
+                restarted.answer(first)
+            restarted.answer(current)
+
+    def test_invalid_reply_values(self):
+        import io
+        from unittest.mock import patch, Mock
+
+        digest = b"0" * 64
+        for call, reply in [
+            (lambda b: b.count(9), b'{"ok":"4294967296"}'),
+            (lambda b: b.count(9), b'{"ok":"0009"}'),
+            (lambda b: b.count(9), b'{"ok":null}'),
+            (lambda b: b.count(9), b'{"ok":"11","ok":"10"}'),
+            (lambda b: b.count(9), b'{"ok":"11","ok":"9"}'),
+            (lambda b: b.literal(1), b'{"ok":"00"}'),
+            (lambda b: b.literal(1), b'{"ok":"4294967296"}'),
+            (lambda b: b.literal(1), b'{"ok":null}'),
+            (lambda b: b.count(9), b'{"ok":"10"}'),
+            (lambda b: b.submit(), b'{"ok":""}'),
+            (lambda b: b.submit(), b'{"ok":"0100000001"}'),
+            (lambda b: b.answer(b""), b'{"ok":{"root":"ok"}}'),
+            (lambda b: b.answer(b""), b'{"ok":{"form":"00","root":null,"note":null}}'),
+            (lambda b: b.answer(b""), b'{"ok":{"form":"%s","root":null,"note":null}}' % digest),
+            (lambda b: b.answer(b""), b'{"ok":{"form":"%s","root":"%s","note":"why"}}' % (digest, digest)),
+            (lambda b: b.answer(b""), b'{"ok":{"form":"%s","root":"%s","note":null,"note":null}}' % (digest, digest)),
+            (lambda b: b.floor(0, "f32"), b'{"ok":"1"}'),
+        ]:
+            process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"ok":{"count":"u32","floor":"unit","literal":"u32"}}\n' + reply + b'\n'))
+            with self.subTest(reply=reply), patch("subprocess.Popen", return_value=process):
+                with Builder() as b:
+                    with self.assertRaises(Refused):
+                        call(b)

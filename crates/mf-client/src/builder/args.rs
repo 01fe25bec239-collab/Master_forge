@@ -31,10 +31,23 @@ macro_rules! integer {
 integer!(u32, u64, i64);
 scalar!(bool, Value::as_bool, Value::Bool);
 scalar!((), |_: &Value| Some(()), |_| Value::Null);
+// Only these Field types may be returned by a builder call. The line
+// adapter advertises the same return representation to each client.
+pub(super) trait Reply: Field {
+    const KIND: &'static str;
+}
+impl Reply for () {
+    const KIND: &'static str = "unit";
+}
+impl Reply for u32 {
+    const KIND: &'static str = "u32";
+}
+
 macro_rules! handle {
     ($($t:ident),*)=>{$(
         #[derive(Clone,Copy,Debug,PartialEq,Eq)]
         pub struct $t(pub u32);
+        impl Reply for $t { const KIND:&'static str=<u32 as Reply>::KIND; }
         scalar!($t,|v|u32::read(v).map(Self),|x:$t|u32::write(x.0));
     )*};
 }

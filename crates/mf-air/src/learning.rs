@@ -148,23 +148,32 @@ fn floating(t: &Type) -> bool {
 }
 
 impl<'a> Body<'a> {
-    // Partition traversal follows child regions too. Local site numbering
-    // deliberately stops at the boundary of each child.
+    // A row can be reused as a formal in several lexical regions. Visit
+    // each binding, even when the storage for the row is shared.
+    fn scoped_rows(self) -> Result<BTreeSet<(usize, usize)>, Error> {
+        let mut stack = vec![(self.root, self.root)];
+        let mut seen = BTreeSet::new();
+        while let Some((owner, i)) = stack.pop() {
+            if !seen.insert((owner, i)) {
+                continue;
+            }
+            let row = self.graph.rows().get(i).ok_or(WIRING)?;
+            let (children, args) = row.links.split_at_checked(row.regions).ok_or(WIRING)?;
+            stack.extend(children.iter().map(|&r| (r, r)));
+            stack.extend(args.iter().map(|&j| (owner, j)));
+        }
+        Ok(seen)
+    }
+
     fn reads(self, scope: Scope, context_count: usize) -> Result<BTreeMap<Slot, &'a Type>, Error> {
         self.graph.validate(self.root)?;
         let (params, _) = self.signature()?;
         let offset = params.len().checked_sub(context_count).ok_or(WIRING)?;
-        let mut stack = vec![self.root];
-        let mut seen = BTreeSet::new();
         let mut slots = BTreeMap::new();
-        let local = self.order()?;
-        while let Some(i) = stack.pop() {
-            if !seen.insert(i) {
+        for (owner, i) in self.scoped_rows()? {
+            let Kind::Op(op) = &self.graph.rows()[i].kind else {
                 continue;
-            }
-            let row = &self.graph.rows()[i];
-            stack.extend(&row.links);
-            let Kind::Op(op) = &row.kind else { continue };
+            };
             let name = op.def.name.as_str();
             if scope != Scope::Model && matches!(name, "weight" | "input" | "state_in") {
                 return Err(WRITER);
@@ -172,7 +181,7 @@ impl<'a> Body<'a> {
             if op.role == Role::RuleState
                 && (scope != Scope::Rule
                     || name != "param"
-                    || !local.contains_key(&i)
+                    || owner != self.root
                     || (op.words[0] as usize) < offset)
             {
                 return Err(WIRING);
@@ -259,10 +268,24 @@ impl Learning<'_> {
                     extended.rows[self.model.root].links.push(signal.site);
                 }
             }
-            Body {
+            let augmented = Body {
                 graph: &extended,
                 root: self.model.root,
+            };
+            // Check scope before validating added roots. A child formal
+            // must never be interpreted as a model formal, even temporarily.
+            let scoped = augmented.scoped_rows()?;
+            for &(region, i) in &scoped {
+                if region != augmented.root
+                    && scoped.contains(&(augmented.root, i))
+                    && !primary.contains_key(&i)
+                {
+                    return Err(Error::Unsupported(
+                        "child signal needs an explicit call path",
+                    ));
+                }
             }
+            augmented
         } else {
             self.model
         };
@@ -319,7 +342,7 @@ impl Learning<'_> {
                 if losses.len() != 1 {
                     return Err(Error::Invalid("gradient needs one objective loss"));
                 }
-                let required = o.gradients(&[(losses[0], 0)], &mut form)?;
+                let required = o.gradients(&[(losses[0], Vec::new())], &mut form)?;
                 let outputs = &self.model.graph.rows()[self.model.root].links[..n];
                 let roots = required
                     .into_iter()

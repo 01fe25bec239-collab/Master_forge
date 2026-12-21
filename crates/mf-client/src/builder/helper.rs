@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Bounded line adapter for a single draft. Never launches a service.
-use mf_client::builder::{Builder, CALLS, hex, unhex};
+use mf_client::builder::{Builder, call_results, hex, unhex};
 use mf_client::builder::{Lang, SourceArtifact, regenerate};
 use mf_wire::MAX_BYTES;
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ fn request(b: &mut Builder, line: &str, used: &mut usize) -> Result<Value, Strin
             json!({"name":e.name,"version":e.version.to_string(),"reference":hex(&e.reference),
               "contract":e.contract,"paper":e.paper,"licence":e.licence,"equivalents":e.equivalents})
         ).collect())),
-        [Value::String(s)] if s == "describe" => Ok(json!(CALLS)),
+        [Value::String(s)] if s == "describe" => Ok(call_results()),
         [Value::String(s)] if s == "withdraw" => {
             b.withdraw();
             Ok(Value::Null)

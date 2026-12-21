@@ -3,8 +3,10 @@
 use super::*;
 use crate::{Control, DType};
 
-type Port = (usize, usize);
-type Query = (usize, usize); // region and demanded output
+// The last component is selected first, so projections push and tuple
+// constructors pop. An empty path demands the value as a whole.
+type Port = (usize, Vec<usize>);
+type Query = usize; // index of the summary for a region and selection path
 #[derive(Default)]
 struct Summary {
     inputs: BTreeSet<Port>,
@@ -17,30 +19,33 @@ impl Body<'_> {
         roots: &[Port],
         form: &mut Text,
     ) -> Result<BTreeSet<Port>, Error> {
-        let entry = (self.root, usize::MAX);
+        let mut work = roots.iter().cloned().map(|p| (0, p)).collect::<Vec<_>>();
         let rows = self.graph.rows();
-        let mut work = roots.iter().map(|&p| (entry, p)).collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
-        let mut queries = BTreeMap::<Query, Summary>::new();
+        let mut queries = BTreeMap::new();
+        let mut summaries = vec![Summary::default()];
         let forward = |work: &mut Vec<(Query, Port)>,
                        (parent, call): (Query, usize),
-                       (arg, port): Port|
+                       (arg, path): &Port|
          -> Result<(), Error> {
+            let arg = *arg;
             let row = &rows[call];
             let Kind::Op(op) = &row.kind else {
                 return Err(WIRING);
             };
             let shift = usize::from(op.def.name == "cond");
             let at = *row.links.get(row.regions + shift + arg).ok_or(WIRING)?;
-            work.push((parent, (at, port)));
+            work.push((parent, (at, path.clone())));
             if arg < carry(&op.control) {
                 // A loop input can come from an earlier iteration.
-                work.push((parent, (call, arg)));
+                let mut selection = path.clone();
+                selection.push(arg);
+                work.push((parent, (call, selection)));
             }
             Ok(())
         };
-        while let Some((query, (i, port))) = work.pop() {
-            if !visited.insert((query, i, port)) {
+        while let Some((query, (i, mut path))) = work.pop() {
+            if !visited.insert((query, i, path.clone())) {
                 continue;
             }
             let row = &rows[i];
@@ -53,21 +58,26 @@ impl Body<'_> {
             let (children, args) = row.links.split_at(row.regions);
             match name {
                 "param" => {
-                    let input = (op.words[0] as usize, port);
-                    let summary = queries.entry(query).or_default();
-                    if summary.inputs.insert(input) {
+                    let input = (op.words[0] as usize, path);
+                    let summary = &mut summaries[query];
+                    if summary.inputs.insert(input.clone()) {
                         for &caller in &summary.callers {
-                            forward(&mut work, caller, input)?
+                            forward(&mut work, caller, &input)?
                         }
                     }
                     continue;
                 }
                 "proj" => {
-                    work.push((query, (args[0], op.words[0] as usize)));
+                    path.push(op.words[0] as usize);
+                    work.push((query, (args[0], path)));
                     continue;
                 }
                 "tuple" => {
-                    work.push((query, (*args.get(port).ok_or(WIRING)?, 0)));
+                    if let Some(port) = path.pop() {
+                        work.push((query, (*args.get(port).ok_or(WIRING)?, path)));
+                    } else {
+                        work.extend(args.iter().map(|&a| (query, (a, Vec::new()))));
+                    }
                     continue;
                 }
                 "const" => continue,
@@ -82,24 +92,35 @@ impl Body<'_> {
                     }
                 }
                 "yes for a and b, none for c" => {
-                    work.extend(args[1..].iter().map(|&a| (query, (a, port))));
+                    work.extend(args[1..].iter().map(|&a| (query, (a, path.clone()))));
                     continue;
                 }
                 "read from the region" if !children.is_empty() && row.derivative.is_none() => {
+                    // Calls expose the child yields as their outer ports.
+                    // Keep the rest of the selection in the summary key.
+                    if path.is_empty() && matches!(op.ty, Type::Tuple(_)) {
+                        let body = *children.last().ok_or(WIRING)?;
+                        work.extend((0..rows[body].links.len()).map(|j| (query, (i, vec![j]))));
+                        continue;
+                    }
+                    let port = path.pop().unwrap_or(0);
                     if port < carry(&op.control) {
-                        work.push((query, (*args.get(port).ok_or(WIRING)?, 0)));
+                        work.push((query, (*args.get(port).ok_or(WIRING)?, path.clone())));
                     }
                     for &child in &children[usize::from(name == "while")..] {
-                        let key = (child, port);
-                        let summary = queries.entry(key).or_default();
+                        let key = (child, port, path.clone());
+                        let target = *queries.entry(key).or_insert_with(|| {
+                            summaries.push(Summary::default());
+                            summaries.len() - 1
+                        });
+                        let summary = &mut summaries[target];
                         let caller = (query, i);
                         if summary.callers.insert(caller) {
-                            for &p in &summary.inputs {
+                            for p in &summary.inputs {
                                 forward(&mut work, caller, p)?
                             }
-                            let yields = &rows[child].links;
-                            let result = *yields.get(port).ok_or(WIRING)?;
-                            work.push((key, (result, 0)));
+                            let result = *rows[child].links.get(port).ok_or(WIRING)?;
+                            work.push((target, (result, path.clone())));
                         }
                     }
                     continue;
@@ -123,9 +144,9 @@ impl Body<'_> {
                 "read from the region" | "pass-through" | "yes" | "identity" => (),
                 _ => return Err(DERIVATIVE),
             }
-            work.extend(args.iter().map(|&arg| (query, (arg, 0))));
+            work.extend(args.iter().map(|&arg| (query, (arg, Vec::new()))));
         }
-        Ok(queries.remove(&entry).unwrap_or_default().inputs)
+        Ok(summaries.swap_remove(0).inputs)
     }
 }
 

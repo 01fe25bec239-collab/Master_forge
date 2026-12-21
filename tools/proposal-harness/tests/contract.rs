@@ -248,3 +248,116 @@ fn diff_follows_ports_across_table_permutations() {
         }
     );
 }
+
+#[test]
+fn new_output_has_no_prior_label_or_floor() {
+    use ElementType::*;
+    let mut a = Builder::default();
+    let t = a.tensor(F32, Some(F16), &[]);
+    let x = a.input(t, 0);
+    a.annotate(x, "name", "", "");
+    a.region(&[], &[x]);
+    for prepend in [false, true] {
+        let mut b = a.clone();
+        let other = b.tensor(F32, Some(F32), &[]);
+        let y = b.input(other, 1);
+        let results = if prepend { [y, x] } else { [x, y] };
+        b.region(&[], &results);
+        assert_eq!(
+            a.diff(&b),
+            Delta {
+                semantic: true,
+                editorial: false,
+                floors: vec![]
+            }
+        );
+        b.floor(t, Bf16);
+        assert_eq!(
+            a.diff(&b).floors,
+            vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
+        );
+        b.annotate(x, "changed", "", "");
+        assert!(a.diff(&b).editorial);
+    }
+}
+
+#[test]
+fn diff_resolves_shared_type_values() {
+    use ElementType::*;
+    let build = |shared: bool| {
+        let mut b = Builder::default();
+        let d = b.literal(2);
+        let v = b.tensor(F32, Some(F16), &[d]);
+        let t = if shared {
+            v
+        } else {
+            let another = b.literal(2);
+            b.tensor(F32, Some(F16), &[another])
+        };
+        let x = b.input(v, 0);
+        let y = b.input(t, 1);
+        let pair = b.tuple(&[v, t]);
+        let out = b.op("tuple", pair, 0, &[x, y]);
+        b.region(&[], &[out]);
+        b
+    };
+    let (a, b) = (build(false), build(true));
+    assert_eq!(
+        proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
+        proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
+    );
+    assert_eq!(
+        a.diff(&b),
+        Delta {
+            semantic: false,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+}
+
+#[test]
+fn diff_includes_a_separately_declared_signal_type() {
+    use ElementType::*;
+    let mut a = Builder::default();
+    let t = a.tensor(F32, Some(F16), &[]);
+    let signal = a.tensor(F32, Some(F16), &[]);
+    let x = a.input(t, 0);
+    let m = a.region(&[], &[x]);
+    a.learning(m, None);
+    a.signal(SignalKind::Tap, x, 0, signal);
+    let mut b = a.clone();
+    b.floor(signal, F32);
+    assert_eq!(
+        a.diff(&b).floors,
+        vec![(signal, Some(F16 as i32), Some(F32 as i32))]
+    );
+}
+
+#[test]
+fn diff_keeps_scan_labels_when_dimension_ids_shift() {
+    let build = |scratch| {
+        let mut b = Builder::default();
+        if scratch {
+            b.literal(9);
+        }
+        let entry = library().find(|e| e.name == "previous").unwrap();
+        b.mechanism(entry.name, entry.reference, entry.licence);
+        let i = b
+            .inspect()
+            .nodes
+            .iter()
+            .position(|n| n.operation() == "scan")
+            .unwrap();
+        b.annotate(Port(i as u32), "history", "", "");
+        b
+    };
+    assert_eq!(
+        build(false).diff(&build(true)),
+        Delta {
+            semantic: false,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+}

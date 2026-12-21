@@ -5,6 +5,7 @@ pub use mf_wire::record::{ElementType, PartGroup, RoleKind, Scope, SignalKind};
 use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
 use serde_json::Value;
 mod args;
+mod delta;
 mod library;
 pub use library::{Mechanism, library};
 mod reachable;
@@ -42,6 +43,9 @@ fn push<T>(rows: &mut Vec<T>, row: T) -> u32 {
 macro_rules! calls {
     ($( $(#[$meta:meta])* fn $name:ident($b:ident $(,$arg:ident:$ty:ty)* $(,)?) -> $ret:ty $body:block)*)=>{
         pub const CALLS:&[&str]=&[$(stringify!($name)),*];
+        pub fn call_results()->Value{
+            Value::Object([$( (stringify!($name).into(),Value::from(<$ret as args::Reply>::KIND)) ),*].into_iter().collect())
+        }
         impl Builder{
             $( $(#[$meta])* pub fn $name(&mut $b,$($arg:<$ty as Field>::View<'_>),*)->$ret{
                 $b.pending.0=None;
@@ -524,14 +528,19 @@ impl Builder {
         if self.withdrawn {
             return Err("draft canceled".into());
         }
+        use std::hash::{BuildHasher, RandomState};
+        use std::sync::LazyLock;
         use std::sync::atomic::{AtomicU64, Ordering};
-        // JOIN recorded service refusals use 7 for the first request.
-        static NEXT: AtomicU64 = AtomicU64::new(7);
+        // A process session and a non-wrapping sequence identify replies.
+        // This is a correlation ID only. It carries no authority.
+        static SESSION: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         self.pending.0 = None;
         let id = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "request IDs exhausted")?;
-        let request = RequestId::from_raw(id.into());
+        let session = SESSION.hash_one(std::process::id());
+        let request = RequestId::from_raw((u128::from(session) << 64) | u128::from(id));
         let proposal = self.clone().finish().map_err(|e| e.to_string())?;
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])
             .map_err(|e| e.to_string())?

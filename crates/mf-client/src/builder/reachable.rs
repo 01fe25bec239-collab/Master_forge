@@ -50,7 +50,6 @@ impl Keep {
 
 pub(super) struct LiveIds {
     pub nodes: Vec<Option<u32>>,
-    pub types: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +92,7 @@ pub(super) fn compact(p: &mut Proposal, order: Order) -> Result<LiveIds, Reason>
             for &t in &r.parameters {
                 types.mark(t)?;
             }
-            stack.extend(r.results.iter().map(|&j| (false, j)));
+            stack.extend(r.results.iter().rev().map(|&j| (false, j)));
         } else {
             if !nodes.mark(i)? {
                 continue;
@@ -103,8 +102,8 @@ pub(super) fn compact(p: &mut Proposal, order: Order) -> Result<LiveIds, Reason>
             if let Some(d) = n.flow.as_ref().and_then(|f| f.steps) {
                 dims.mark(d)?;
             }
-            stack.extend(n.regions.iter().map(|&j| (true, j)));
-            stack.extend(n.operands.iter().map(|&j| (false, j)));
+            stack.extend(n.regions.iter().rev().map(|&j| (true, j)));
+            stack.extend(n.operands.iter().rev().map(|&j| (false, j)));
         }
     }
     let mut next = 0;
@@ -187,8 +186,5 @@ pub(super) fn compact(p: &mut Proposal, order: Order) -> Result<LiveIds, Reason>
             types.rewrite(c.r#type.as_mut().ok_or(Reason::Missing)?)?
         }
     }
-    Ok(LiveIds {
-        nodes: nodes.remap,
-        types: types.visits,
-    })
+    Ok(LiveIds { nodes: nodes.remap })
 }

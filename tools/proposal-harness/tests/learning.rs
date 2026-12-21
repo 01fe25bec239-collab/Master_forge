@@ -472,3 +472,133 @@ fn shared_rule_and_independent_writer_check() {
     assert_eq!(text.matches("name: \"neg\"").count(), 128);
     assert!(text.len() < mf_wire::MAX_BYTES);
 }
+
+#[test]
+fn child_taps_need_a_call_path() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let outer = b.param(t, 0);
+    let mut results = vec![outer];
+    let mut sites = vec![];
+    for slot in [1, 2] {
+        let param = b.param(t, 0);
+        let square = b.op("square", t, 0, &[param]);
+        sites.push(square);
+        let child = b.region(&[t], &[square]);
+        let x = b.input(t, slot);
+        results.push(b.call(t, child, slot, &[x]));
+    }
+    let m = b.region(&[t], &results);
+    b.learning(m, None);
+    for site in sites {
+        let mut draft = b.clone();
+        draft.signal(SignalKind::Tap, site, 0, t);
+        let err = check(&draft.finish().unwrap()).unwrap_err();
+        assert_eq!(err.code, LEARNING);
+        assert!(err.detail.contains("call path"), "{err:?}");
+    }
+    b.signal(SignalKind::Tap, results[1], 0, t);
+    check(&b.finish().unwrap()).unwrap();
+}
+
+#[test]
+fn rule_state_is_lexically_bound() {
+    for variant in ["plain", "shared", "separate"] {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, None, &[]);
+        let w = b.weight(t, 7, 0);
+        let m = b.region(&[], &[w]);
+        let prior = b.param(t, 0);
+        let state = b.param(t, 1);
+        b.role(state, RoleKind::RuleState, "");
+        let inner = if variant == "shared" {
+            state
+        } else {
+            b.param(t, 1)
+        };
+        if variant == "separate" {
+            b.role(inner, RoleKind::RuleState, "");
+        }
+        let child = b.region(&[t, t], &[inner]);
+        let output = b.call(t, child, 0, &[state, prior]);
+        let rule = b.region(&[t, t], &[output, state]);
+        b.learning(m, None);
+        let slot = b.part(7, 0, PartGroup::Local);
+        let ctx = b.context("moment", Scope::Rule, t);
+        b.update(rule, &[], &[slot], &[ctx], None);
+        assert_eq!(
+            check(&b.finish().unwrap()).is_ok(),
+            variant == "plain",
+            "{variant}"
+        );
+    }
+}
+
+#[test]
+fn nested_projection_paths() {
+    for route in ["local", "call", "formal", "objective"] {
+        for live in [true, false] {
+            let mut b = Builder::default();
+            let t = b.tensor(F32, None, &[]);
+            let pair = b.tuple(&[t, t]);
+            let nested = b.tuple(&[pair, t]);
+            let x = b.input(t, 0);
+            let a = if route == "call" { b.param(t, 0) } else { x };
+            let bad = b.op("bitcast", t, 0, &[a]);
+            let fields = if live { [a, bad] } else { [bad, a] };
+            let inner = b.op("tuple", pair, 0, &fields);
+            let mut value = if route == "call" {
+                let child = b.region(&[t], &[inner, a]);
+                b.call(nested, child, 0, &[x])
+            } else {
+                b.op("tuple", nested, 0, &[inner, a])
+            };
+            let tuple = value;
+            if route == "formal" || route == "objective" {
+                value = b.param(nested, 0);
+            }
+            let first = b.op("proj", pair, 0, &[value]);
+            let y = b.op("proj", t, 1, &[first]);
+            let (model, objective) = if route == "objective" {
+                let model = b.region(&[], &[tuple]);
+                b.role(y, RoleKind::Objective, "");
+                (model, b.region(&[nested], &[y]))
+            } else {
+                let output = if route == "formal" {
+                    let child = b.region(&[nested], &[y]);
+                    b.call(t, child, 0, &[tuple])
+                } else {
+                    y
+                };
+                let model = b.region(&[], &[output]);
+                let loss = b.param(t, 0);
+                b.role(loss, RoleKind::Objective, "");
+                (model, b.region(&[t], &[loss]))
+            };
+            b.learning(model, Some(objective));
+            b.signal(SignalKind::Gradient, x, 0, t);
+            let answer = check(&b.finish().unwrap());
+            if live {
+                assert_eq!(answer.unwrap_err().code, LEARNING, "{route}");
+            } else {
+                answer.unwrap_or_else(|e| panic!("{route}: {e:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_child_formal_cannot_be_appended_to_a_closed_model() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let formal = b.param(t, 0);
+    let child = b.region(&[t], &[formal]);
+    let x = b.input(t, 0);
+    let y = b.call(t, child, 1, &[x]);
+    let m = b.region(&[], &[y]);
+    b.learning(m, None);
+    b.signal(SignalKind::Tap, formal, 0, t);
+    let err = check(&b.finish().unwrap()).unwrap_err();
+    assert_eq!(err.code, LEARNING);
+    assert!(err.detail.contains("call path"), "{err:?}");
+}
