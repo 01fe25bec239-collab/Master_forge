@@ -64,7 +64,8 @@ CREATE TABLE assignment (
  quarantined INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(attempt,epoch), UNIQUE(lease,operation,attempt)
 ) STRICT;
 CREATE TABLE stop_delivery (
- node INTEGER PRIMARY KEY
+ node INTEGER PRIMARY KEY,
+ outcome TEXT NOT NULL DEFAULT 'Pending' CHECK(outcome IN ('Pending','Confirmed','NoWork'))
 ) STRICT;
 CREATE TABLE supervisor_fact (
  attempt INTEGER, epoch INTEGER, kind INTEGER, seq INTEGER, body BLOB NOT NULL, confirmed INTEGER NOT NULL,

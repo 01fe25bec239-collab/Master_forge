@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, Weak};
 // A concurrent process launch can briefly duplicate the descriptor until
 // exec. Release the lock explicitly when this writer closes, including on
 // open errors. Closing the file remains the fallback if unlock fails.
-struct WriterLock(File, Mutex<std::collections::BTreeSet<u64>>);
+struct WriterLock(File);
+type LocalStops = Arc<Mutex<std::collections::BTreeSet<u64>>>;
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
@@ -22,6 +23,7 @@ impl Drop for WriterLock {
 /// and catalog commit, including orphan collection.
 pub(super) struct Files {
     _lock: Arc<WriterLock>,
+    stops: LocalStops,
     pub(super) domain: DomainId,
     pub(super) objects: PathBuf,
     incoming: PathBuf,
@@ -144,7 +146,7 @@ impl Files {
     }
 
     pub(super) fn local_stops(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u64>> {
-        self._lock.1.lock().unwrap_or_else(|e| e.into_inner())
+        self.stops.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // A second local broker may submit cancellations to the same writer.
@@ -152,6 +154,7 @@ impl Files {
     pub(super) fn managed(root: &Path, grant: Grant) -> Result<(Self, bool)> {
         struct Lease {
             lock: Weak<WriterLock>,
+            stops: LocalStops,
             objects: PathBuf,
             incoming: PathBuf,
         }
@@ -159,13 +162,23 @@ impl Files {
             Mutex::new(std::collections::BTreeMap::new());
         let key = (root.canonicalize().map_err(io_error)?, grant.domain);
         let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        writers.retain(|_, lease| lease.lock.strong_count() != 0);
+        // Closing the last file handle releases the OS lock, never a process
+        // fence. Keep that catalog's requests until a verified outcome commits.
+        writers.retain(|_, lease| {
+            lease.lock.strong_count() != 0
+                || !lease
+                    .stops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+        });
         if let Some(lease) = writers.get(&key)
             && let Some(lock) = lease.lock.upgrade()
         {
             return Ok((
                 Self {
                     _lock: lock,
+                    stops: lease.stops.clone(),
                     domain: grant.domain,
                     objects: lease.objects.clone(),
                     incoming: lease.incoming.clone(),
@@ -173,11 +186,15 @@ impl Files {
                 true,
             ));
         }
-        let files = Self::open(root, grant)?;
+        let mut files = Self::open(root, grant)?;
+        if let Some(lease) = writers.get(&key) {
+            files.stops = lease.stops.clone();
+        }
         writers.insert(
             key,
             Lease {
                 lock: Arc::downgrade(&files._lock),
+                stops: files.stops.clone(),
                 objects: files.objects.clone(),
                 incoming: files.incoming.clone(),
             },
@@ -212,7 +229,7 @@ impl Files {
                 "Cannot lock the catalog. Close the other writer and retry.",
             )
         })?;
-        let lock = Arc::new(WriterLock(lock, Mutex::default()));
+        let lock = Arc::new(WriterLock(lock));
         let domains = directory(&root, "domains")?;
         let domain = directory(&domains, &grant.domain.raw().to_string())?;
         let incoming = directory(&domain, "incoming")?;
@@ -231,6 +248,7 @@ impl Files {
         let objects = directory(&directory(&domain, "b3-v1")?, "objects")?;
         Ok(Self {
             _lock: lock,
+            stops: LocalStops::default(),
             domain: grant.domain,
             objects,
             incoming,

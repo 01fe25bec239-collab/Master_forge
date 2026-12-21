@@ -227,7 +227,7 @@ impl Control {
         let _guard = self.lock()?;
         self.verify_locked(db)?;
         Ok(db
-            .prepare("SELECT node FROM stop_delivery")?
+            .prepare("SELECT node FROM stop_delivery WHERE outcome='Pending'")?
             .query_map([], |row| row.get::<_, i64>(0).map(|n| n as u64))?
             .collect::<rusqlite::Result<_>>()?)
     }

@@ -242,7 +242,7 @@ impl Ledger {
             .copied()
             .unwrap_or_default()
     }
-    fn path(&self, n: u64) -> impl Iterator<Item = u64> + '_ {
+    pub(crate) fn path(&self, n: u64) -> impl Iterator<Item = u64> + '_ {
         std::iter::successors(Some(n), |id| self.nodes.get(id)?.parent)
     }
     fn live(&self, n: u64) -> bool {
@@ -463,18 +463,22 @@ impl Ledger {
         self.recheck();
         DeadlinePassed
     }
-    fn recheck(&mut self) {
-        self.refresh();
-        let mut order = self.nodes.keys().copied().collect::<Vec<_>>();
-        order.sort_by_key(|n| self.nodes[n].parent.is_some());
-        for id in &order {
-            let node = self.nodes.get_mut(id).unwrap();
+    // Time can advance while cancellation or recovery forbids admissions.
+    pub(crate) fn expire_waiters(&mut self, now: u64) {
+        self.now = self.now.max(now);
+        for node in self.nodes.values_mut() {
             for k in node.state.waiting.clone() {
                 if node.records[&k].request.deadline <= self.now {
                     node.status(k, DeadlinePassed);
                 }
             }
         }
+    }
+    fn recheck(&mut self) {
+        self.expire_waiters(self.now);
+        self.refresh();
+        let mut order = self.nodes.keys().copied().collect::<Vec<_>>();
+        order.sort_by_key(|n| self.nodes[n].parent.is_some());
         for id in order {
             for k in self.nodes[&id].state.waiting.clone() {
                 self.admit(id, k);
@@ -744,7 +748,7 @@ impl Ledger {
             .filter(move |(id, _)| self.path(**id).any(|n| n == node))
             .flat_map(|(_, n)| n.state.ops.iter())
             .filter_map(|(&k, status)| {
-                matches!(status, Admitted | CancelRequested | Released).then_some(k)
+                matches!(status, Admitted | CancelRequested | Released | Stopped).then_some(k)
             })
     }
     pub(crate) fn stopped(&self, node: u64) -> bool {

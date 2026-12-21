@@ -428,6 +428,11 @@ impl Broker {
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         self.ready()?;
+        // Serialize issue with a cancellation even when authority is missing.
+        let local = self.store.local_stops();
+        if !local.is_empty() {
+            return Err(Error::RecoveryOnly);
+        }
         self.authorized_update(c, right, command, effect)
     }
     fn authorized_update<T>(
