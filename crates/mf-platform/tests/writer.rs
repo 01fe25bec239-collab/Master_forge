@@ -1071,7 +1071,10 @@ fn recovery_stop_only() {
     assert_eq!(b.position(), None);
     assert!(!original.exists());
     drop(b);
-    assert_eq!(d.open().recovery_stops().count(), 1);
+    assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
+    let mut held = d.open();
+    assert_eq!(held.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+    assert_eq!(held.stop(call(), 0), Ok(Answer::Stopped));
 }
 #[test]
 fn stale_control_temp() {
@@ -1138,44 +1141,44 @@ fn stop_fact(attempt: u32) -> Fact {
     }
 }
 
+fn pinned_path(d: &Dir, b: &mut Broker) -> PathBuf {
+    let p = proposal(1, Cell::default(), 9);
+    b.review(call(), &p).unwrap();
+    let digest = ObjectType::BLOB.id_of(&p.evidence).to_hex();
+    d.0.join("catalog/domains/1/b3-v1/objects")
+        .join(&digest[..2])
+        .join(&digest)
+}
 #[test]
 fn recovery_stop_survives_restart() {
-    for pin in [true, false] {
-        let (d, mut b) = running();
-        let path = if pin {
-            let p = proposal(1, Cell::default(), 9);
-            b.review(call(), &p).unwrap();
-            let digest = ObjectType::BLOB.id_of(&p.evidence).to_hex();
-            d.0.join("catalog/domains/1/b3-v1/objects")
-                .join(&digest[..2])
-                .join(&digest)
-        } else {
-            control_file(&d)
-        };
-        let bytes = fs::read(&path).unwrap();
-        fs::remove_file(&path).unwrap();
-        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
-        drop(b);
-        assert!(!path.exists());
-        fs::write(&path, bytes).unwrap();
-        for _ in 0..2 {
-            let mut b = d.open();
-            assert_eq!(
-                b.recovery_stops().map(|(_, node)| node).collect::<Vec<_>>(),
-                [0]
-            );
-            assert!(b.submit(call(), 5, key()).is_err());
-        }
+    let (d, mut b) = running();
+    let path = pinned_path(&d, &mut b);
+    let before = b.position().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert_eq!(b.position().unwrap().sequence, before.sequence + 1);
+    assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 1);
+    drop(b);
+    assert!(!path.exists());
+    fs::write(&path, bytes).unwrap();
+    for _ in 0..2 {
         let mut b = d.open();
-        let held = b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
-        assert!(held.stopped);
-        assert_eq!((held.money, held.occupancy.plain), (8, 200));
-        drop(b);
-        let mut b = d.open();
-        assert_eq!(b.recovery_stops().count(), 0);
+        assert_eq!(
+            b.recovery_stops().map(|(_, node)| node).collect::<Vec<_>>(),
+            [0]
+        );
         assert!(b.submit(call(), 5, key()).is_err());
-        assert!(b.budget_state(call(), 0).unwrap().stopped);
     }
+    let mut b = d.open();
+    let held = b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+    assert!(held.stopped);
+    assert_eq!((held.money, held.occupancy.plain), (8, 200));
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.recovery_stops().count(), 0);
+    assert!(b.submit(call(), 5, key()).is_err());
+    assert!(b.budget_state(call(), 0).unwrap().stopped);
 }
 #[test]
 fn cancel_pending_before_admission() {
@@ -1333,7 +1336,7 @@ fn delivery_waits_for_each_attempt() {
         b.reserve(call(), 0, request, Occupancy::default()),
         Ok(Answer::Admitted)
     );
-    let path = control_file(&d);
+    let path = pinned_path(&d, &mut b);
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
     assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
@@ -1367,18 +1370,26 @@ fn delivery_waits_for_each_attempt() {
 }
 #[test]
 fn invalid_delivery_never_allows_issue() {
-    let (d, mut b) = running();
-    let path = control_file(&d);
-    let bytes = fs::read(&path).unwrap();
-    fs::remove_file(&path).unwrap();
-    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
-    drop(b);
-    let request = control_file(&d);
-    let mut body = fs::read(&request).unwrap();
-    *body.last_mut().unwrap() ^= 1;
-    fs::write(&request, body).unwrap();
-    fs::write(&path, bytes).unwrap();
-    assert!(matches!(d.connect(false), Err(Error::RecoveryOnly)));
+    for cut in [true, false] {
+        let (d, b) = running();
+        let path = control_file(&d);
+        drop(b);
+        let mut bytes = fs::read(&path).unwrap();
+        if cut {
+            bytes.truncate(10);
+        } else {
+            *bytes.last_mut().unwrap() ^= 1;
+        }
+        fs::write(&path, &bytes).unwrap();
+        let mut held = d.open();
+        assert_eq!(held.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+        assert_eq!(held.stop(call(), 0), Ok(Answer::Stopped));
+        assert_eq!(held.recovery_stops().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 1);
+        drop(held);
+        assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+    }
 }
 #[test]
 fn conflicting_total_survives_gap_closure() {
@@ -1394,4 +1405,160 @@ fn conflicting_total_survives_gap_closure() {
     let s = b.budget_state(call(), 0).unwrap();
     let m = s.meters[&Meter::Money];
     assert_eq!((m.spent, m.reserved, s.frozen), (2, 15, true));
+}
+
+fn with_child() -> (Dir, Broker) {
+    let (d, mut b) = running();
+    assert_eq!(
+        b.delegate(
+            call(),
+            0,
+            1,
+            [
+                (Meter::Money, 1),
+                (Meter::Fuel, 1),
+                (Meter::WallNanoseconds, 0)
+            ]
+            .into()
+        ),
+        Ok(Answer::Opened)
+    );
+    (d, b)
+}
+fn pending(b: &Broker) -> Vec<u64> {
+    b.recovery_stops().map(|(_, n)| n).collect()
+}
+
+#[test]
+fn two_brokers_merge_deliveries() {
+    let (d, mut first) = with_child();
+    let k = Key {
+        attempt: 42,
+        ..key()
+    };
+    let r = Request {
+        key: k,
+        upper: [(Meter::Money, 1)].into(),
+        deadline: 70,
+        covered_by: None,
+    };
+    assert_eq!(
+        first.reserve(call(), 1, r, Occupancy::default()),
+        Ok(Answer::Admitted)
+    );
+    let path = pinned_path(&d, &mut first);
+    let bytes = fs::read(&path).unwrap();
+    let mut second = d.open();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(first.stop(call(), 1), Ok(Answer::Stopped));
+    assert_eq!(second.stop(call(), 0), Ok(Answer::Stopped));
+    assert_eq!(pending(&first), [0, 1]);
+    assert_eq!(pending(&second), [0, 1]);
+    fs::write(path, bytes).unwrap();
+    assert!(first.submit(call(), 5, key()).is_err());
+    first.ack_quiesced(call(), stop_fact(42)).unwrap();
+    assert_eq!(pending(&second), [0]);
+    drop(first);
+    drop(second);
+    let mut b = d.open();
+    assert_eq!(pending(&b), [0]);
+    b.ack_quiesced(call(), stop_fact(41)).unwrap();
+    assert!(pending(&b).is_empty());
+    drop(b);
+    assert!(pending(&d.open()).is_empty());
+}
+#[test]
+fn damaged_stop_prefix_holds_issue() {
+    for remove in [true, false] {
+        let (d, mut b) = running();
+        let pin = pinned_path(&d, &mut b);
+        let bytes = fs::read(&pin).unwrap();
+        let path = control_file(&d);
+        let earlier = fs::read(&path).unwrap();
+        fs::remove_file(&pin).unwrap();
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        drop(b);
+        fs::write(pin, bytes).unwrap();
+        if remove {
+            let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+            db.execute(
+                "DELETE FROM prefix WHERE seq=(SELECT max(seq) FROM prefix)",
+                [],
+            )
+            .unwrap();
+        } else {
+            fs::write(path, earlier).unwrap();
+        }
+        let mut b = d.open();
+        assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    }
+}
+#[test]
+fn closed_child_keeps_stop_path() {
+    let (d, mut b) = with_child();
+    assert_eq!(b.close_budget(call(), 1, true), Ok(Answer::Closed));
+    let pin = pinned_path(&d, &mut b);
+    fs::remove_file(pin).unwrap();
+    let pos = b.position().unwrap();
+    assert_eq!(b.stop(call(), 1), Ok(Answer::Stopped));
+    assert_eq!(b.position().unwrap().sequence, pos.sequence + 1);
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert!(pending(&b).contains(&0));
+}
+
+#[test]
+fn simultaneous_stop_requests() {
+    let (d, mut first) = with_child();
+    let mut second = d.open();
+    assert_eq!(second.list(call()), Err(Error::RecoveryOnly));
+    let before = first.position().unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            assert_eq!(first.stop(call(), 0), Ok(Answer::Stopped));
+        });
+        start.wait();
+        assert_eq!(second.stop(call(), 1), Ok(Answer::Stopped));
+    });
+    assert_eq!(pending(&first), [0, 1]);
+    assert_eq!(pending(&second), [0, 1]);
+    assert_eq!(first.position().unwrap().sequence, before.sequence + 2);
+}
+
+#[test]
+fn confirmed_delivery_stays_empty() {
+    let (d, mut b) = running();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+    assert!(pending(&b).is_empty());
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+    assert!(pending(&b).is_empty());
+}
+
+#[test]
+fn delivery_set_is_bound_to_position() {
+    for confirmed in [true, false] {
+        let (d, mut b) = running();
+        assert_eq!(b.stop(call(), 0), Ok(Answer::Stopped));
+        if confirmed {
+            b.ack_quiesced(call(), stop_fact(key().attempt)).unwrap();
+        }
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        let edit = if confirmed {
+            "INSERT INTO stop_delivery(node) VALUES(0)"
+        } else {
+            "DELETE FROM stop_delivery"
+        };
+        assert_eq!(db.execute(edit, []).unwrap(), 1);
+        assert_eq!(b.list(call()), Err(Error::RecoveryOnly));
+        drop(b);
+        assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+    }
 }

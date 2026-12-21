@@ -63,6 +63,9 @@ CREATE TABLE assignment (
  cpu INTEGER NOT NULL, plain INTEGER NOT NULL, shared INTEGER NOT NULL,
  quarantined INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(attempt,epoch), UNIQUE(lease,operation,attempt)
 ) STRICT;
+CREATE TABLE stop_delivery (
+ node INTEGER PRIMARY KEY
+) STRICT;
 CREATE TABLE supervisor_fact (
  attempt INTEGER, epoch INTEGER, kind INTEGER, seq INTEGER, body BLOB NOT NULL, confirmed INTEGER NOT NULL,
  PRIMARY KEY(attempt,epoch,kind,seq,body)

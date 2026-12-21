@@ -110,6 +110,9 @@ fn cut(_name: &str) {
 }
 
 impl Store {
+    pub(crate) fn local_stops(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u64>> {
+        self.files.local_stops()
+    }
     pub(crate) fn managed(
         root: &std::path::Path,
         domain: DomainId,

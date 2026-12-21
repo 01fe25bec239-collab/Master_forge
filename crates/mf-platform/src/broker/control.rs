@@ -4,7 +4,6 @@ use super::*;
 use rusqlite::{Transaction, types::ValueRef};
 use std::{
     cell::Cell as Slot,
-    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -133,8 +132,15 @@ impl Control {
             bytes[72] != 0,
         ))
     }
-    /// Called only after the managed store has acquired the catalog lock.
+    // The directory inode survives atomic replacement of the position file.
+    // Normal publication, cleanup and stop delivery share this lock.
+    fn lock(&self) -> Result<File> {
+        let directory = File::open(self.path.parent().unwrap())?;
+        directory.lock()?;
+        Ok(directory)
+    }
     pub(super) fn clean_staging(&self) -> Result<()> {
+        let _guard = self.lock()?;
         let prefix = format!("{}.", self.path.file_name().unwrap().to_string_lossy());
         let dir = self.path.parent().unwrap();
         for entry in fs::read_dir(dir)? {
@@ -166,48 +172,6 @@ impl Control {
         Ok(())
     }
 
-    // A pending cancellation can only subtract authority. It must survive
-    // removal of the position file without ever becoming a replacement tip.
-    fn outbox(&self) -> PathBuf {
-        self.path.with_extension("stops")
-    }
-    pub(super) fn pending_stops(&self) -> Result<BTreeSet<u64>> {
-        let path = self.outbox();
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-            Ok(m) if m.is_file() => (),
-            _ => return Err(Error::RecoveryOnly),
-        }
-        let bytes = fs::read(path)?;
-        let tag_at = bytes.len().checked_sub(32).ok_or(Error::RecoveryOnly)?;
-        let (body, tag) = bytes.split_at(tag_at);
-        if blake3::keyed_hash(&self.key, body) != *tag {
-            return Err(Error::RecoveryOnly);
-        }
-        let payload = body
-            .strip_prefix(self.identity.as_slice())
-            .and_then(|b| b.strip_prefix(b"stop"))
-            .ok_or(Error::RecoveryOnly)?;
-        let (nodes, extra) = payload.as_chunks::<8>();
-        if !extra.is_empty() || nodes.is_empty() {
-            return Err(Error::RecoveryOnly);
-        }
-        Ok(nodes.iter().copied().map(u64::from_le_bytes).collect())
-    }
-    pub(super) fn save_stops(&self, stops: &BTreeSet<u64>) -> Result<()> {
-        let path = self.outbox();
-        if stops.is_empty() {
-            fs::remove_file(path)?;
-            File::open(self.path.parent().unwrap())?.sync_all()?;
-            return Ok(());
-        }
-        let mut body = self.identity.to_vec();
-        body.extend(b"stop");
-        for node in stops {
-            body.extend(node.to_le_bytes());
-        }
-        self.publish(&path, &body, false)
-    }
     fn publish(&self, path: &Path, body: &[u8], create: bool) -> Result<()> {
         let tag = blake3::keyed_hash(&self.key, body);
         let temp = self
@@ -235,7 +199,8 @@ impl Control {
         Ok(())
     }
     pub(super) fn initialize(&self, tx: Transaction<'_>) -> Result<()> {
-        if self.path.try_exists()? || !self.pending_stops()?.is_empty() {
+        let _guard = self.lock()?;
+        if self.path.try_exists()? {
             return Err(Error::Conflict);
         }
         let state = snapshot(&tx)?;
@@ -255,15 +220,32 @@ impl Control {
         )
     }
     pub(super) fn verify(&self, db: &Connection) -> Result<()> {
+        let _guard = self.lock()?;
+        self.verify_locked(db)
+    }
+    pub(super) fn deliveries(&self, db: &Connection) -> Result<Vec<u64>> {
+        let _guard = self.lock()?;
+        self.verify_locked(db)?;
+        Ok(db
+            .prepare("SELECT node FROM stop_delivery")?
+            .query_map([], |row| row.get::<_, i64>(0).map(|n| n as u64))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    fn verify_locked(&self, db: &Connection) -> Result<()> {
         if self.blocked.get() {
             return Err(Error::RecoveryOnly);
         }
         self.blocked.set(true);
         let (pos, pending) = self.read()?;
-        if self.confirmed.get().is_some_and(|previous| previous != pos) {
+        // Another broker can have extended our tip. Accept that extension
+        // only if our exact prior position is still on the verified chain.
+        let prior = self.confirmed.get();
+        if prior.is_some_and(|p| p.sequence > pos.sequence) {
             return Err(Error::RecoveryOnly);
         }
-        self.confirmed.set(Some(pos));
+        if prior.is_none() {
+            self.confirmed.set(Some(pos));
+        }
         if pending {
             return Err(Error::RecoveryOnly);
         }
@@ -276,7 +258,10 @@ impl Control {
             let body: Vec<u8> = row.get(1)?;
             let next: Digest = row.get(2)?;
             previous = link(previous, i, &body, next);
-            if row.get::<_, i64>(0)? != i || previous != row.get::<_, Digest>(3)? {
+            if row.get::<_, i64>(0)? != i
+                || previous != row.get::<_, Digest>(3)?
+                || prior.is_some_and(|p| p.sequence == i && p.digest != previous)
+            {
                 return Err(Error::RecoveryOnly);
             }
             state = Some(next);
@@ -285,13 +270,32 @@ impl Control {
         if previous != pos.digest || i - 1 != pos.sequence || state != Some(snapshot(db)?) {
             return Err(Error::RecoveryOnly);
         }
+        self.confirmed.set(Some(pos));
         self.blocked.set(false);
         Ok(())
     }
     pub(super) fn position(&self) -> Option<Position> {
         self.confirmed.get()
     }
+    pub(super) fn update<T>(
+        &self,
+        db: &Connection,
+        command: &[u8],
+        effect: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        // Take SQLite's writer slot before the publication lock everywhere.
+        let tx = Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        let _guard = self.lock()?;
+        self.verify_locked(&tx)?;
+        let value = effect(&tx)?;
+        self.commit_locked(tx, command)?;
+        Ok(value)
+    }
     pub(crate) fn commit(&self, tx: Transaction<'_>, command: &[u8]) -> Result<()> {
+        let _guard = self.lock()?;
+        self.commit_locked(tx, command)
+    }
+    fn commit_locked(&self, tx: Transaction<'_>, command: &[u8]) -> Result<()> {
         let previous = self.confirmed.get().ok_or(Error::RecoveryOnly)?;
         if self.blocked.get() || self.read()? != (previous, false) {
             return Err(Error::RecoveryOnly);
@@ -302,6 +306,9 @@ impl Control {
             .ok_or(Error::RecoveryOnly)?;
         let state = snapshot(&tx)?;
         let digest = link(previous.digest, sequence, command, state);
+        if self.read()? != (previous, false) {
+            return Err(Error::RecoveryOnly);
+        }
         self.blocked.set(true);
         self.save(previous, Some(digest), false)?;
         tx.execute(

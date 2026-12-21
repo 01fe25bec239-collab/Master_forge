@@ -133,88 +133,44 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
     })
 }
 impl Broker {
-    // Import only after the original prefix and pins verify. Keep the
-    // independent delivery pending across every cut, including after commit.
-    pub(super) fn install_stops(&mut self) -> Result<()> {
-        let mut ledger = Ledger::load(&self.store.db)?;
-        let mut changed = false;
-        for &node in &self.recovery_stops {
-            if !ledger.state(node).is_some_and(|s| s.stopped) {
-                if ledger.stop(node) != Answer::Stopped {
-                    return Err(Error::RecoveryOnly);
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            let tx = self.store.db.transaction()?;
-            ledger.save(&tx)?;
-            self.store
-                .control
-                .as_ref()
-                .ok_or(Error::RecoveryOnly)?
-                .commit(tx, b"stop")?;
-        }
-        self.finish_deliveries()
-    }
-    fn finish_deliveries(&mut self) -> Result<()> {
-        let db = &self.store.db;
-        let ledger = Ledger::load(db)?;
-        let mut pending = self.recovery_stops.clone();
-        for &node in &self.recovery_stops {
-            let mut confirmed = true;
-            for k in ledger.stop_targets(node) {
-                if !db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM supervisor_fact WHERE attempt=? AND epoch=?
-                     AND kind=? AND confirmed)",
-                    params![k.attempt, k.generation as i64, FactKind::StopAsked as i32],
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    confirmed = false;
-                    break;
-                }
-            }
-            if confirmed {
-                pending.remove(&node);
-            }
-        }
-        if pending != self.recovery_stops {
-            self.store
-                .control
-                .as_ref()
-                .ok_or(Error::RecoveryOnly)?
-                .save_stops(&pending)?;
-            self.recovery_stops = pending;
-        }
-        Ok(())
-    }
     pub fn stop(&mut self, c: Call, node: u64) -> Result<Answer> {
-        if self.ready() == Err(Error::RecoveryOnly) {
-            // No catalog mutation, refund or new authority from a held scope.
-            check(&self.store.db, c, Right::Cancel)?;
-            if Ledger::load(&self.store.db)?.stop(node) != Answer::Stopped {
+        let db = &self.store.db;
+        check(db, c, Right::Cancel)?;
+        let control = self.store.control.as_ref().ok_or(Error::RecoveryOnly)?;
+        if control.verify(db).is_err() {
+            // JOIN: fence this running writer and request supervisor cancellation.
+            // No durable claim can be made without the original authority.
+            if Ledger::load(db)?.state(node).is_none() {
                 return Ok(Answer::Refused);
             }
-            let mut pending = self.recovery_stops.clone();
-            pending.insert(node);
-            self.store
-                .control
-                .as_ref()
-                .ok_or(Error::RecoveryOnly)?
-                .save_stops(&pending)?;
-            self.recovery_stops = pending;
+            self.store.local_stops().insert(node);
             return Ok(Answer::Stopped);
         }
-        self.write(c, Right::Cancel, b"stop", |db| {
+        let recovery = self.store.stop_only
+            || self.store.verify_pins().is_err()
+            || !self.store.local_stops().is_empty();
+        let mut command = b"stop".to_vec();
+        command.extend(node.to_le_bytes());
+        self.authorized_update(c, Right::Cancel, &command, |db| {
             let mut ledger = Ledger::load(db)?;
-            let result = ledger.stop(node);
-            if result != Answer::Stopped {
-                return Ok(result);
+            // A closed child may still need cancellation delivered. Preserve
+            // its verified close, and never advance other work during recovery.
+            let already_stopped = ledger.state(node).is_some_and(|s| s.stopped);
+            if ledger.stop(node) != Answer::Stopped && (!recovery || ledger.state(node).is_none()) {
+                return Ok(Answer::Refused);
             }
-            fence_issuers(db, &mut ledger, c.now)?;
-            ledger.advance(c.now);
+            if !already_stopped {
+                db.execute(
+                    "INSERT OR IGNORE INTO stop_delivery(node) VALUES(?)",
+                    [node as i64],
+                )?;
+            }
+            if !recovery {
+                fence_issuers(db, &mut ledger, c.now)?;
+                ledger.advance(c.now);
+            }
             ledger.save(db)?;
-            Ok(result)
+            Ok(Answer::Stopped)
         })
     }
     pub fn fund(&mut self, c: Call, limit: Amounts) -> Result<()> {
@@ -360,13 +316,19 @@ impl Broker {
         } else {
             Right::Execute
         };
-        let result = self.write(c, right, &body, |db| {
+        let stopping = f.kind() == FactKind::StopAsked;
+        if !stopping {
+            self.ready()?;
+        }
+        self.authorized_update(c, right, &body, |db| {
             let mut ledger = fenced_ledger(db, c.now)?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
             if f.kind() == FactKind::StopAsked {
                 ledger.fence(n, k);
             }
-            ledger.advance(c.now);
+            if !stopping {
+                ledger.advance(c.now);
+            }
             if f.kind() != FactKind::StopAsked
                 && !matches!(
                     ledger.state(n).and_then(|s| s.ops.get(&k)),
@@ -431,17 +393,43 @@ impl Broker {
                 )?;
                 ledger.dispute(n, k);
             }
+            if stopping && f.certainty() == Certainty::Confirmed {
+                finish_deliveries(db, &ledger, k)?;
+            }
             ledger.save(db)?;
             holds(db, &ledger, k)
-        })?;
-        if !self.recovery_stops.is_empty()
-            && f.kind() == FactKind::StopAsked
-            && f.certainty() == Certainty::Confirmed
-        {
-            self.finish_deliveries()?;
-        }
-        Ok(result)
+        })
     }
+}
+
+// Retire only deliveries covered by this confirmation, in the same transaction
+// as the fact. Other nodes and still-unconfirmed attempts remain pending.
+fn finish_deliveries(db: &Connection, ledger: &Ledger, confirmed: Key) -> Result<()> {
+    let nodes = db
+        .prepare("SELECT node FROM stop_delivery")?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut delivered = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_fact
+            WHERE attempt=? AND epoch=? AND kind=? AND confirmed)",
+    )?;
+    for node in nodes {
+        let mut matches = false;
+        for k in ledger.stop_targets(node as u64) {
+            matches |= k == confirmed;
+            if !delivered.query_row(
+                params![k.attempt, k.generation as i64, FactKind::StopAsked as i32],
+                |r| r.get::<_, bool>(0),
+            )? {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            db.execute("DELETE FROM stop_delivery WHERE node=?", [node])?;
+        }
+    }
+    Ok(())
 }
 fn charges(f: &Fact) -> Amounts {
     f.used.iter().map(|x| (x.meter(), x.amount())).collect()

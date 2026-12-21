@@ -122,6 +122,7 @@ fn reap_path(path: &Path) {
 
 /// One catalog writer. A reader sees the committed state as of snapshot creation.
 pub struct Store {
+    pub(crate) stop_only: bool,
     pub(crate) control: Option<crate::broker::control::Control>,
     pub(crate) db: Connection,
     pub(super) files: Files,
@@ -215,13 +216,26 @@ impl Store {
         mut config: Config,
         managed: bool,
     ) -> Result<Self> {
-        let files = Files::open(root, grant)?;
+        let (files, stop_only) = if managed {
+            Files::managed(root, grant)?
+        } else {
+            (Files::open(root, grant)?, false)
+        };
         let path = root
             .canonicalize()
             .map_err(io_error)?
             .join("catalog.sqlite");
         reap_path(&path);
-        let mut db = Connection::open(&path).map_err(sql)?;
+        let mut db = if stop_only {
+            // A second handle cannot create a catalog or run its first migration.
+            let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(sql)?;
+            db.query_row("SELECT 1 FROM writer_scope", [], |_| Ok(()))
+                .map_err(sql)?;
+            db
+        } else {
+            Connection::open(&path).map_err(sql)?
+        };
         let mode: String = db
             .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
             .map_err(sql)?;
@@ -255,6 +269,7 @@ impl Store {
         Ok(Self {
             db,
             control: None,
+            stop_only,
             files,
             path,
             config,

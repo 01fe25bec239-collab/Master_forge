@@ -33,7 +33,6 @@ impl From<mf_types::Diagnostic> for Error {
 pub struct Broker {
     store: Store,
     scope: Scope,
-    recovery_stops: std::collections::BTreeSet<u64>,
     cache: Option<(ObjectId, std::ops::Range<u64>, Vec<u8>)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,38 +145,28 @@ impl Broker {
         } else if control.verify(&store.db).is_ok() {
             control.clean_staging()?;
         }
-        let recovery_stops = control.pending_stops()?;
         store.control = Some(control);
-        let mut broker = Self {
+        Ok(Self {
             store,
             scope,
-            recovery_stops,
             cache: None,
-        };
-        if !broker.recovery_stops.is_empty() && broker.verified().is_ok() {
-            broker.install_stops()?;
-        }
-        Ok(broker)
+        })
     }
-    /// JOIN: the trusted supervisor consumes these cancellation requests while
-    /// the catalog is held. They never attest quiescence or settle a charge.
+    /// JOIN: pending supervisor requests. Without verified authority, only
+    /// process-local fences are available and ordinary use remains blocked.
     pub fn recovery_stops(&self) -> impl Iterator<Item = (Scope, u64)> + '_ {
-        self.recovery_stops.iter().map(|&n| (self.scope, n))
+        let mut pending = self.store.local_stops().clone();
+        if let Some(control) = &self.store.control
+            && let Ok(nodes) = control.deliveries(&self.store.db)
+        {
+            pending.extend(nodes);
+        }
+        pending.into_iter().map(|n| (self.scope, n))
     }
     fn ready(&self) -> Result<()> {
-        self.verified()?;
-        for node in &self.recovery_stops {
-            if !self.store.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ledger_node WHERE node=? AND stopped)",
-                [*node as i64],
-                |row| row.get::<_, bool>(0),
-            )? {
-                return Err(Error::RecoveryOnly);
-            }
+        if self.store.stop_only || !self.store.local_stops().is_empty() {
+            return Err(Error::RecoveryOnly);
         }
-        Ok(())
-    }
-    fn verified(&self) -> Result<()> {
         self.store
             .control
             .as_ref()
@@ -439,16 +428,24 @@ impl Broker {
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         self.ready()?;
+        self.authorized_update(c, right, command, effect)
+    }
+    fn authorized_update<T>(
+        &self,
+        c: Call,
+        right: Right,
+        command: &[u8],
+        effect: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         check(&self.store.db, c, right)?;
-        let tx = self.store.db.transaction()?;
-        check(&tx, c, right)?;
-        let value = effect(&tx)?;
         self.store
             .control
             .as_ref()
             .ok_or(Error::RecoveryOnly)?
-            .commit(tx, command)?;
-        Ok(value)
+            .update(&self.store.db, command, |db| {
+                check(db, c, right)?;
+                effect(db)
+            })
     }
 }
 mod budget;
