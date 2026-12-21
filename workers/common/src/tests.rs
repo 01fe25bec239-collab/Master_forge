@@ -172,10 +172,14 @@ fn capture_errors() {
                     outputs: vec![v.clone(), v],
                     ..Default::default()
                 },
-                "bad-shape" => Answer {
+                "bad-shape" | "excess-rank" => Answer {
                     outputs: vec![Value {
                         name: Some("out.0".into()),
-                        shape: vec![2],
+                        shape: if self.0 == "bad-shape" {
+                            vec![2]
+                        } else {
+                            vec![1; 33]
+                        },
                         ..v
                     }],
                     ..Default::default()
@@ -191,22 +195,29 @@ fn capture_errors() {
             })
         }
     }
-    for name in ["out.0", "state.", "bogus", "out.9", "bad-shape"] {
+    for name in [
+        "out.0",
+        "state.",
+        "bogus",
+        "out.9",
+        "bad-shape",
+        "excess-rank",
+    ] {
         let r = exercise(
             &[CallKind::Load, CallKind::Run],
             false,
             &mut Bad(name),
             |_| {},
         );
-        if name == "bad-shape" {
-            assert!(
-                matches!(r.as_slice(),[Message::Final(f)] if f.reason()==mf_types::Reason::Malformed.to_string())
-            );
+        let [Message::Final(f)] = r.as_slice() else {
+            panic!("expected a terminal refusal for {name}");
+        };
+        assert_eq!(f.outcome(), Outcome::Refused);
+        match name {
+            "bad-shape" => assert_eq!(f.reason(), Reason::Malformed.to_string()),
+            "excess-rank" => assert_eq!(f.reason(), Reason::Count.to_string()),
+            _ => assert_ne!(f.reason(), "OutputTooLarge"),
         }
-        assert!(
-            matches!(r.as_slice(),[Message::Final(f)] if f.outcome()==Outcome::Refused && f.reason()!="OutputTooLarge"),
-            "{r:?}"
-        );
     }
 }
 
@@ -348,4 +359,82 @@ fn repeat_outcomes() {
     assert!(
         matches!(r.as_slice(),[Message::Final(f)] if f.outcome()==Outcome::Refused && f.reason()=="ZeroRepeats")
     );
+}
+
+#[test]
+fn capture_entry_limits() {
+    use mf_wire::{MAX_OBJECTS, record::ElementType};
+
+    struct Lists(usize, usize);
+    impl Worker for Lists {
+        fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn unload(&mut self) {}
+        fn run(&mut self, _: &Call, repeat: u32) -> Result<Answer, String> {
+            let values = |prefix: &str, count: usize| {
+                (0..count)
+                    .map(|i| Value {
+                        name: Some(format!("{prefix}.{i}")),
+                        element: Some(ElementType::U8 as i32),
+                        shape: vec![],
+                        words: Some(vec![1]),
+                    })
+                    .collect()
+            };
+            if repeat == 1 {
+                return Ok(Answer {
+                    outputs: values("out", 1),
+                    ..Default::default()
+                });
+            }
+            Ok(Answer {
+                outputs: values("out", self.0),
+                state: values("state", self.1),
+                nonfinite: 1,
+                blobs: vec![("sample".into(), vec![42])],
+            })
+        }
+    }
+
+    // Each list has its own allowance. Only a successful capture can stage a blob.
+    let run = |outputs, state| {
+        exercise(
+            &[CallKind::Load, CallKind::Run],
+            false,
+            &mut Lists(outputs, state),
+            |_| {},
+        )
+    };
+    let valid = run(MAX_OBJECTS, MAX_OBJECTS);
+    let [
+        Message::Capture(a),
+        Message::Chunk(c),
+        Message::Capture(b),
+        Message::Final(f),
+    ] = valid.as_slice()
+    else {
+        panic!("both lists at the limit should be accepted");
+    };
+    assert_eq!((a.outputs.len(), a.state.len()), (MAX_OBJECTS, MAX_OBJECTS));
+    assert!(a.repeat() == 0 && a.refusal.is_none());
+    assert_eq!(c.data(), [42]);
+    assert!(b.repeat() == 1 && b.refusal.is_none() && b.outputs.len() == 1);
+    assert_eq!(f.outcome(), Outcome::Complete);
+    assert_eq!(f.outputs.len(), 1);
+
+    for (outputs, state) in [(MAX_OBJECTS + 1, 1), (1, MAX_OBJECTS + 1)] {
+        let result = run(outputs, state);
+        let [Message::Capture(a), Message::Capture(b), Message::Final(f)] = result.as_slice()
+        else {
+            panic!("expected two captures and no chunks for outputs={outputs}, state={state}");
+        };
+        assert_eq!((a.sequence(), b.sequence(), f.sequence()), (1, 2, 3));
+        assert_eq!(a.repeat(), 0);
+        assert_eq!(a.refusal(), "OutputTooLarge");
+        assert!(a.outputs.is_empty() && a.state.is_empty() && a.nonfinite() == 0);
+        assert!(b.repeat() == 1 && b.refusal.is_none() && b.outputs.len() == 1);
+        assert_eq!(f.outcome(), Outcome::Complete);
+        assert!(f.outputs.is_empty());
+    }
 }

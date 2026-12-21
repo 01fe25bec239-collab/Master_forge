@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use mf_types::{ObjectId, ObjectType};
+use mf_types::{ObjectId, ObjectType, Reason};
 pub use mf_wire::record::Call;
 use mf_wire::{
     Codec, Frame, Message, StreamError,
@@ -173,7 +173,7 @@ pub fn serve(
                     }
                     let names: BTreeSet<_> = capture.outputs.iter().map(Value::name).collect();
                     if names.len() != capture.outputs.len() {
-                        break 'calls refuse(&mf_types::Reason::Duplicate.to_string());
+                        break 'calls refuse(&Reason::Duplicate.to_string());
                     }
                     if !(0..names.len()).all(|i| names.contains(format!("out.{i}").as_str()))
                         || capture.state.iter().any(|v| {
@@ -184,8 +184,14 @@ pub fn serve(
                     {
                         break 'calls refuse("Invalid output or state name");
                     }
+                    // Count also covers nested fields such as a value's shape.
+                    let too_many_values = capture.outputs.len() > mf_wire::MAX_OBJECTS
+                        || capture.state.len() > mf_wire::MAX_OBJECTS;
                     match send(Message::Capture(capture)) {
-                        Err(StreamError::Refused(mf_types::Reason::Size)) => {
+                        Err(StreamError::Refused(reason))
+                            if reason == Reason::Size
+                                || (reason == Reason::Count && too_many_values) =>
+                        {
                             // The codec checks the full record before writing any bytes.
                             blobs.clear();
                             send(Message::Capture(Capture {
