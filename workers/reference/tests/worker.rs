@@ -12,11 +12,31 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("{}-{broken}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
-    fs::write(
-        root.join(id.to_hex()),
-        if broken == "digest" { &[][..] } else { SUB },
-    )
-    .unwrap();
+    let path = root.join(id.to_hex());
+    let mut length = SUB.len() as u64;
+    match broken {
+        "directory" => {
+            fs::create_dir(&path).unwrap();
+            length = fs::metadata(&path).unwrap().len();
+        }
+        #[cfg(unix)]
+        "symlink" => {
+            fs::write(root.join("target.air"), SUB).unwrap();
+            std::os::unix::fs::symlink("target.air", &path).unwrap();
+            length = fs::symlink_metadata(&path).unwrap().len();
+        }
+        "digest" => {
+            let mut changed = SUB.to_vec();
+            changed[12] ^= 1;
+            fs::write(path, changed).unwrap();
+        }
+        _ => {
+            fs::write(path, SUB).unwrap();
+            if broken == "length" {
+                length += 1;
+            }
+        }
+    }
     let codec = Codec::new(MAX_BYTES, MAX_DEPTH, ALL).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mf-reference"))
         .current_dir(&root)
@@ -46,7 +66,7 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
         inputs: vec![NamedObject {
             name: Some("design".into()),
             object: Some(id.as_bytes().to_vec()),
-            length: Some(SUB.len() as u64),
+            length: Some(length),
         }],
         ..Default::default()
     }));
@@ -166,6 +186,22 @@ fn terminal_outcomes() {
         assert!(
             matches!(r.as_slice(),[Message::Final(f)] if f.outcome()==expected && !f.reason().is_empty()),
             "{problem} {r:?}"
+        );
+    }
+}
+
+#[test]
+fn load_requires_regular_file_and_assigned_length() {
+    for problem in [
+        "length",
+        "directory",
+        #[cfg(unix)]
+        "symlink",
+    ] {
+        let replies = run(&[CallKind::Load], problem);
+        assert!(
+            matches!(replies.as_slice(), [Message::Final(f)] if f.outcome()==Outcome::Refused && f.reason()=="InvalidArtifact"),
+            "{problem} {replies:?}"
         );
     }
 }

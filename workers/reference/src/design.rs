@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 pub struct Design {
     reader: inspection::Reader,
     shapes: Vec<Vec<Option<usize>>>,
+    words: Vec<u32>,
 }
 
 impl Design {
@@ -23,11 +24,8 @@ impl Design {
         inspection::validate(&reader).map_err(|_| InvalidArtifact)?;
         // JOIN Use the same checks for new operations once their definitions are locked.
         let mut shapes = vec![];
-        // Type and Dim aren't on the inspection surface. Project only dimensions
-        // from the already canonical bytes, skipping by the validated view counts.
-        let mut cursor = bytes.get(7 + 32 + 4..).ok_or(InvalidArtifact)?;
-        for view in reader.views() {
-            skip(&mut cursor, 1)?;
+        let mut words = vec![];
+        for (index, view) in reader.views().enumerate() {
             match view.kind {
                 Kind::Op(op) => {
                     let def = &op.def;
@@ -38,33 +36,23 @@ impl Design {
                     {
                         return Err(Unsupported(name.clone()));
                     }
-                    if op.words[1] != 0 {
-                        return Err(SettingInvalid);
-                    }
-                    Node::new(name, op.words[0]).setting()?;
-                    skip(&mut cursor, 32 + 5 + 4 + 2 * def.commutative_operands.len())?;
-                    shapes.push(shape(&mut cursor)?);
-                    skip(&mut cursor, 8)?;
+                    let word = setting_word(name, op.words)?;
+                    Node::new(name, word).setting()?;
+                    words.push(word);
+                    shapes
+                        .push(inspection::dimensions(&reader, index).map_err(|_| InvalidArtifact)?);
                 }
-                Kind::Region(params) => {
-                    skip(&mut cursor, 4)?;
-                    for _ in params {
-                        shape(&mut cursor)?;
-                    }
+                Kind::Region(_) => {
+                    words.push(0);
                     shapes.push(vec![]);
                 }
             }
-            skip(
-                &mut cursor,
-                1 + 32 * usize::from(view.derivative.is_some())
-                    + 8
-                    + 4 * (view.children.len() + view.operands.len()),
-            )?;
         }
-        if !cursor.is_empty() {
-            return Err(InvalidArtifact);
-        }
-        Ok(Self { reader, shapes })
+        Ok(Self {
+            reader,
+            shapes,
+            words,
+        })
     }
 
     pub fn program(&self, inputs: &BTreeMap<String, Tensor>) -> Result<(Program, Vec<Tensor>)> {
@@ -89,7 +77,7 @@ impl Design {
             };
             let kind = op.def.name.as_str();
             if matches!(kind, "input" | "weight") || kind == "param" && top.contains(&i) {
-                let key = format!("{kind}.{}", op.words[0]);
+                let key = format!("{kind}.{}", self.words[i]);
                 let value = inputs.get(&key).ok_or(SettingInvalid)?;
                 let (e, d) = value.ty.array()?;
                 if e != Element::F32 || d.len() != self.shapes[i].len() {
@@ -134,7 +122,7 @@ impl Design {
                 let Kind::Op(op) = view.kind else {
                     return Err(InvalidArtifact);
                 };
-                let mut n = Node::new(&op.def.name, op.words[0]);
+                let mut n = Node::new(&op.def.name, self.words[i]);
                 if let Some(&index) = ports.get(&i)
                     && (id == root || n.op != "param")
                 {
@@ -169,27 +157,20 @@ impl Design {
     }
 }
 
-fn skip(cursor: &mut &[u8], n: usize) -> Result<()> {
-    *cursor = cursor.get(n..).ok_or(InvalidArtifact)?;
-    Ok(())
-}
-fn shape(cursor: &mut &[u8]) -> Result<Vec<Option<usize>>> {
-    let u32le = |c: &mut &[u8]| {
-        let (w, rest) = c.split_first_chunk::<4>().ok_or(InvalidArtifact)?;
-        *c = rest;
-        Ok::<_, Error>(u32::from_le_bytes(*w) as usize)
-    };
-    skip(cursor, 3)?;
-    let mut dims = vec![];
-    for _ in 0..u32le(cursor)? {
-        dims.push(match cursor.split_off_first() {
-            Some(1) => {
-                skip(cursor, 1)?;
-                None
-            }
-            Some(2) => Some(u32le(cursor)?),
-            _ => return Err(InvalidArtifact),
-        })
+fn setting_word(name: &str, words: [u32; 2]) -> Result<u32> {
+    match (name, words) {
+        ("call" | "scan", [0, instance]) => Ok(instance),
+        ("call" | "scan", _) => Err(SettingInvalid),
+        (_, [setting, 0]) => Ok(setting),
+        _ => Err(SettingInvalid),
     }
-    Ok(dims)
+}
+
+#[test]
+fn reserved_setting_words() {
+    for op in ["call", "scan"] {
+        assert_eq!(setting_word(op, [0, 17]), Ok(17));
+        assert_eq!(setting_word(op, [1, 0]), Err(SettingInvalid));
+    }
+    assert_eq!(setting_word("input", [0, 1]), Err(SettingInvalid));
 }

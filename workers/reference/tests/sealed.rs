@@ -32,3 +32,65 @@ fn inspected_subtract_with_dynamic_length() {
         Err(Error::InvalidArtifact)
     ));
 }
+
+#[test]
+fn supplied_id_must_match_valid_bytes() {
+    let other = ObjectType::AIR_SEGMENT.id_of(b"another segment");
+    assert!(matches!(
+        Design::decode(SUB, other),
+        Err(Error::InvalidArtifact)
+    ));
+}
+
+#[test]
+fn call_instances_survive_inspection() {
+    let input = Tensor {
+        ty: Type::Array(Element::F32, vec![]),
+        data: [Number::Float(1.)].into(),
+    };
+    let inputs = std::collections::BTreeMap::from([("input.0".into(), input)]);
+    for (instance, bytes) in [
+        (0, include_bytes!("call-0.air")),
+        (1, include_bytes!("call-1.air")),
+        (17, include_bytes!("call-17.air")),
+    ] {
+        let design = Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes)).unwrap();
+        let (program, slots) = design.program(&inputs).unwrap();
+        let call = program.regions["main"]
+            .nodes
+            .iter()
+            .find(|n| n.op == "call")
+            .unwrap();
+        assert_eq!(call.word, instance);
+        assert_eq!(
+            reference(&program, &slots).unwrap().outputs[0].data[0],
+            Number::Float(-1.)
+        );
+    }
+}
+
+#[test]
+fn inspection_projects_literal_and_variable_dimensions() {
+    use mf_air::inspection;
+    let limits = inspection::Limits {
+        bytes: SUB.len(),
+        nodes: mf_wire::MAX_NODES,
+        items: SUB.len(),
+        depth: mf_wire::MAX_DEPTH,
+    };
+    let reader = inspection::decode(
+        SUB,
+        ObjectType::AIR_SEGMENT.id_of(SUB),
+        &inspection::lock(),
+        limits,
+    )
+    .unwrap();
+    for (index, view) in reader.views().enumerate() {
+        let dims = inspection::dimensions(&reader, index);
+        match view.kind {
+            inspection::Kind::Op(_) => assert_eq!(dims.unwrap(), [None, Some(2)]),
+            inspection::Kind::Region(_) => assert!(dims.is_err()),
+        }
+    }
+    assert!(inspection::dimensions(&reader, reader.views().len()).is_err());
+}
