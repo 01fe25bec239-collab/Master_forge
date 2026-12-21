@@ -473,3 +473,80 @@ fn kernel_equivalence_still_needs_the_declared_workload() {
     put(&mut g, id, State::Proven, kernel(true, false));
     assert!(explain(Balanced, &g, train(), id).satisfied);
 }
+
+#[test]
+fn exemptions_cannot_supply_frontier_sign_off() {
+    let id = "x/sign_off";
+    for (mode, signature) in [
+        (Mode::Researcher, Evidence::SignedReview),
+        (Mode::Agent, Evidence::AgentGrant),
+    ] {
+        let request = Request {
+            action: Train,
+            mode,
+        };
+        for (known, reason, expected) in [
+            (false, "unknown", "Invalid exemption"),
+            (true, "  ", "Invalid exemption"),
+            (true, "outside scope", "An exemption alone"),
+        ] {
+            let mut g = sample(Frontier);
+            put(&mut g, "x/shape", State::Proven, Evidence::Replay);
+            put(
+                &mut g,
+                "x.out/causality",
+                State::Proven,
+                kernel(false, false),
+            );
+            put(&mut g, "x.out/numeric", State::Proven, kernel(true, true));
+            put(
+                &mut g,
+                id,
+                State::NotApplicable {
+                    known,
+                    reason: reason.into(),
+                },
+                signature,
+            );
+            let report = gate(Frontier, &g, request);
+            let outcome = &report.outcomes[id];
+            assert_eq!(report.decision, Decision::Deny);
+            assert!(!outcome.satisfied);
+            assert!(outcome.reason.starts_with(expected), "{}", outcome.reason);
+            put(&mut g, id, State::Unverified, signature);
+            assert_eq!(gate(Frontier, &g, request).decision, Decision::Allow);
+        }
+    }
+}
+
+#[test]
+fn latest_interruption_explains_the_gate_even_after_replay() {
+    use super::super::obligations::{Attempt, reverify, verify};
+    let id = "x/shape";
+    let n = Node::new("x", Kind::Token, 4, 4, vec![]);
+    for (previous, current) in [
+        (State::Unverified, Reason::Budget),
+        (State::Inconclusive(Reason::Budget), Reason::EngineError),
+        (State::Inconclusive(Reason::EngineError), Reason::Budget),
+    ] {
+        let mut g = sample(Balanced);
+        put(&mut g, id, previous, Evidence::Solver);
+        verify(&mut g, |key, _, _| {
+            if key != id {
+                Attempt::Unavailable
+            } else if current == Reason::Budget {
+                Attempt::Interrupted
+            } else {
+                Attempt::EngineError
+            }
+        });
+        let replay = reverify(&g, &n).unwrap();
+        for graph in [&g, &replay] {
+            assert_eq!(graph.status(id), Some(&State::Inconclusive(current)));
+            let report = gate(Balanced, graph, train());
+            let outcome = &report.outcomes[id];
+            assert_eq!(outcome.decision, Decision::Deny);
+            assert_eq!(outcome.reason, remedy(current));
+        }
+    }
+}

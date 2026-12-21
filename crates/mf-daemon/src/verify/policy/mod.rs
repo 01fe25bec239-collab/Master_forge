@@ -203,7 +203,8 @@ fn admits(
     mode: Mode,
     r: &Receipt,
 ) -> Result<(), &'static str> {
-    if rule == Rule::Signed {
+    // Signatures have no mathematical floor, but an exemption is not consent.
+    if rule == Rule::Signed && !matches!(r.state(), State::NotApplicable { .. }) {
         return match (mode, r.evidence()) {
             (Mode::Researcher, Evidence::SignedReview) | (Mode::Agent, Evidence::AgentGrant) => {
                 Ok(())
@@ -272,6 +273,12 @@ fn qualifies(p: Preset, rule: Rule, mode: Mode, o: &Obligation) -> Result<(), St
                 errors.insert(reason);
             }
         }
+    }
+    // A retry can be interrupted without producing a new receipt.
+    if let State::Inconclusive(reason) = o.state()
+        && (errors.is_empty() || matches!(reason, Reason::Budget | Reason::EngineError))
+    {
+        return Err(remedy(*reason).into());
     }
     if errors.is_empty() {
         return Err(match rule {
@@ -347,10 +354,6 @@ pub fn explain(p: Preset, g: &ObligationGraph, request: Request, id: &str) -> Ou
         remedy(Reason::SufficientConditionFailed).into()
     } else if o.state() == &State::Disproven {
         "Refuted claim. Review the checked counterexample.".into()
-    } else if let State::Inconclusive(reason) = o.state()
-        && o.receipts().is_empty()
-    {
-        remedy(*reason).into()
     } else if let Err(reason) = qualifies(p, rule, request.mode, o) {
         reason
     } else {
