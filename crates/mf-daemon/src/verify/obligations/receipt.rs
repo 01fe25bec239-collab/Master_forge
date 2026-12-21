@@ -112,7 +112,7 @@ impl ObligationGraph {
                 for r in o.receipts() {
                     next.record(id, r.clone())?;
                 }
-                next.checks.get_mut(id).expect("exact match").interruption = o.interruption;
+                next.checks.get_mut(id).expect("exact match").attempt = o.attempt;
             }
         }
         Ok(next)
@@ -256,11 +256,25 @@ impl Receipt {
         self.evidence
     }
 }
+
+pub(super) enum Source {
+    Delivery,
+    Dispatch,
+}
+
 impl ObligationGraph {
     pub fn preset(&self) -> Preset {
         self.preset
     }
     pub fn record(&mut self, id: &str, r: Receipt) -> Result<(), &'static str> {
+        self.accept(id, r, Source::Delivery)
+    }
+    pub(super) fn accept(
+        &mut self,
+        id: &str,
+        r: Receipt,
+        source: Source,
+    ) -> Result<(), &'static str> {
         if self.binding(id) != Some(r.binding) {
             return Err("Request a receipt for the current claim");
         }
@@ -279,9 +293,22 @@ impl ObligationGraph {
         {
             return Err("Correct the signature or bind a claim on a valid domain");
         }
-        // Even a duplicate receipt finishes the outstanding attempt.
-        o.interruption = None;
-        if !o.receipts.contains(&r) {
+        let duplicate = o.receipts.contains(&r);
+        let dispatched = matches!(source, Source::Dispatch);
+        if duplicate && !dispatched {
+            return Ok(());
+        }
+        // A dispatched review assesses consent even without a mathematical label.
+        let review = dispatched
+            && o.class == Class::SignOff
+            && matches!(
+                r.evidence,
+                Evidence::Review | Evidence::SignedReview | Evidence::AgentGrant
+            );
+        if r.state != State::Unverified || review {
+            o.attempt = AttemptStatus::Completed;
+        }
+        if !duplicate {
             let candidate = r
                 .checked_label(o.class)
                 .cloned()

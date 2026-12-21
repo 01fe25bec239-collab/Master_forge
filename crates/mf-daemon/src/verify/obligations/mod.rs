@@ -200,6 +200,15 @@ pub enum Class {
     Gradient,
     Cost,
 }
+
+// Dispatch history belongs to the exact binding, independently of evidence strength.
+#[derive(Debug, Clone, Copy)]
+enum AttemptStatus {
+    Never,
+    Interrupted(Reason),
+    Completed,
+}
+
 /// A detached copy cannot be relabelled as another class.
 ///
 /// ```compile_fail
@@ -219,24 +228,37 @@ pub struct Obligation {
     failed_rule: bool,
     premises: bool,
     state: State,
-    // An issued attempt can stop without contributing a receipt.
-    interruption: Option<Reason>,
+    attempt: AttemptStatus,
     receipts: Vec<Receipt>,
 }
 impl Obligation {
     pub fn state(&self) -> &State {
         // Keep stronger evidence visible while a retry is outstanding.
         if matches!(self.state, State::Unverified | State::Inconclusive(_)) {
-            match self.interruption {
-                Some(Reason::Budget) => return &State::Inconclusive(Reason::Budget),
-                Some(Reason::EngineError) => return &State::Inconclusive(Reason::EngineError),
+            match self.attempt {
+                AttemptStatus::Interrupted(Reason::Budget) => {
+                    return &State::Inconclusive(Reason::Budget);
+                }
+                AttemptStatus::Interrupted(Reason::EngineError) => {
+                    return &State::Inconclusive(Reason::EngineError);
+                }
+                // A finished review has no mathematical floor.
+                AttemptStatus::Completed if self.state == State::Unverified => {
+                    return &State::Inconclusive(Reason::InsufficientEvidence);
+                }
                 _ => {}
             }
         }
         &self.state
     }
     pub(super) fn interruption(&self) -> Option<Reason> {
-        self.interruption
+        match self.attempt {
+            AttemptStatus::Interrupted(reason) => Some(reason),
+            _ => None,
+        }
+    }
+    pub(super) fn attempted(&self) -> bool {
+        !matches!(self.attempt, AttemptStatus::Never)
     }
     pub fn class(&self) -> Class {
         self.class
@@ -274,7 +296,7 @@ impl Obligation {
             failed_rule: false,
             premises: true,
             state: State::Unverified,
-            interruption: None,
+            attempt: AttemptStatus::Never,
             receipts: vec![],
         }
     }

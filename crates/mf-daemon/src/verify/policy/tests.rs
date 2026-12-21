@@ -441,19 +441,39 @@ fn explanation_checks_the_graph_policy() {
 
 #[test]
 fn a_conflicting_claim_does_not_qualify_for_reuse() {
-    let mut g = sample(Balanced);
-    put(&mut g, "x/shape", State::Proven, Evidence::Replay);
-    put(
-        &mut g,
-        "x/shape",
-        State::Disproven,
-        Evidence::Counterexample,
-    );
-    assert_eq!(vote(&g, Compile), Decision::Deny);
-    assert_eq!(
-        verify(&mut g, |_, _, _| Attempt::Unavailable)["x/shape"],
-        Schedule::NoRoute
-    );
+    let id = "x/shape";
+    let n = Node::new("x", Kind::Token, 4, 4, vec![]);
+    let proof = (State::Proven, Evidence::Replay);
+    let refutation = (State::Disproven, Evidence::Counterexample);
+    for order in [[&proof, &refutation], [&refutation, &proof]] {
+        let mut g = sample(Balanced);
+        for (state, evidence) in order {
+            put(&mut g, id, state.clone(), *evidence);
+        }
+        assert_eq!(vote(&g, Compile), Decision::Deny);
+        for (attempt, expected) in [
+            (Attempt::Unavailable, Schedule::NoRoute),
+            (Attempt::Interrupted, Schedule::Interrupted),
+            (Attempt::EngineError, Schedule::EngineError),
+        ] {
+            assert_eq!(dispatch_one(&mut g, id, attempt), expected);
+            let replay = reverify(&g, &n).unwrap();
+            for graph in [&g, &replay] {
+                assert_eq!(graph.status(id), Some(&State::Disproven));
+                let report = gate(
+                    Balanced,
+                    graph,
+                    Request {
+                        action: Compile,
+                        ..train()
+                    },
+                );
+                assert_eq!(report.decision, Decision::Deny);
+                assert_eq!(report.outcomes[id].decision, Decision::Deny);
+                assert!(!report.outcomes[id].satisfied);
+            }
+        }
+    }
 }
 #[test]
 fn kernel_equivalence_still_needs_the_declared_workload() {
@@ -575,6 +595,7 @@ fn check_retry_reason(g: &ObligationGraph, id: &str, mode: Mode, expected: &str)
         assert_eq!(result.decision, Decision::Deny);
         assert!(!result.satisfied);
         assert_eq!(result.reason, expected);
+        assert_ne!(graph.status(id), Some(&State::Unverified));
         assert_eq!(graph.status(id), g.status(id));
     }
 }
@@ -684,4 +705,83 @@ fn active_interruption_respects_actor_and_binding() {
     let changed = reverify(&g, &Node::new("x", Kind::Token, 5, 5, vec![])).unwrap();
     assert_eq!(changed.status(id), Some(&State::Unverified));
     assert!(!explain(Frontier, &changed, train(), id).satisfied);
+}
+
+#[test]
+fn unverified_deliveries_cannot_erase_an_interruption() {
+    let id = "x/shape";
+    for reason in [Reason::Budget, Reason::EngineError] {
+        for duplicate in [false, true] {
+            for dispatched in [false, true] {
+                let mut g = sample(Balanced);
+                let r = Receipt::test(&g, id, State::Unverified, Evidence::Solver);
+                if duplicate {
+                    g.record(id, r.clone()).unwrap();
+                    assert_eq!(g.status(id), Some(&State::Unverified));
+                    assert!(
+                        explain(Balanced, &g, train(), id)
+                            .reason
+                            .contains("not attempted")
+                    );
+                }
+                interrupt(&mut g, id, reason);
+                if dispatched {
+                    dispatch_one(&mut g, id, Attempt::Finished(Box::new(r)));
+                } else {
+                    g.record(id, r).unwrap();
+                }
+                assert_eq!(g.checks()[id].receipts().len(), 1);
+                assert_eq!(g.status(id), Some(&State::Inconclusive(reason)));
+                check_retry_reason(&g, id, Mode::Researcher, remedy(reason));
+                let changed = reverify(&g, &Node::new("x", Kind::Token, 5, 5, vec![])).unwrap();
+                assert_eq!(changed.status(id), Some(&State::Unverified));
+            }
+        }
+    }
+}
+
+#[test]
+fn redelivery_is_not_a_completed_retry() {
+    let id = "x.out/numeric";
+    for reason in [Reason::Budget, Reason::EngineError] {
+        let mut g = sample(Balanced);
+        let r = Receipt::test(&g, id, State::Proven, kernel(true, false));
+        g.record(id, r.clone()).unwrap();
+        interrupt(&mut g, id, reason);
+        g.record(id, r.clone()).unwrap();
+        check_retry_reason(&g, id, Mode::Researcher, remedy(reason));
+        let retry = Attempt::Finished(Box::new(r));
+        assert_eq!(dispatch_one(&mut g, id, retry), Schedule::Finished);
+        check_retry_reason(
+            &g,
+            id,
+            Mode::Researcher,
+            remedy(Reason::MissingNumericalReceipt),
+        );
+        assert_eq!(g.checks()[id].receipts().len(), 1);
+    }
+}
+
+#[test]
+fn unverified_cannot_describe_a_completed_assessment() {
+    let id = "x.out/numeric";
+    for unverified_first in [false, true] {
+        let mut g = sample(Balanced);
+        let empty = Receipt::test(&g, id, State::Unverified, Evidence::Solver);
+        if unverified_first {
+            g.record(id, empty.clone()).unwrap();
+        }
+        put(&mut g, id, State::Proven, kernel(true, false));
+        g.record(id, empty).unwrap();
+        assert_eq!(
+            g.status(id),
+            Some(&State::Inconclusive(Reason::MissingNumericalReceipt))
+        );
+        check_retry_reason(
+            &g,
+            id,
+            Mode::Researcher,
+            remedy(Reason::MissingNumericalReceipt),
+        );
+    }
 }

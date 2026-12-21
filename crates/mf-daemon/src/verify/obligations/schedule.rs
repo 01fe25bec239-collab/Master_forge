@@ -42,7 +42,7 @@ pub fn verify(
         } else {
             match dispatch(&id, o.route, g.binding(&id).expect("generated binding")) {
                 Attempt::Finished(r) => {
-                    if g.record(&id, *r).is_ok() {
+                    if g.accept(&id, *r, receipt::Source::Dispatch).is_ok() {
                         Schedule::Finished
                     } else {
                         Schedule::EngineError
@@ -65,7 +65,8 @@ pub fn verify(
             Schedule::Interrupted => Some(Reason::Budget),
             _ => None,
         } {
-            g.checks.get_mut(&id).expect("generated claim").interruption = Some(reason);
+            g.checks.get_mut(&id).expect("generated claim").attempt =
+                AttemptStatus::Interrupted(reason);
         }
         report.insert(id, schedule);
     }
