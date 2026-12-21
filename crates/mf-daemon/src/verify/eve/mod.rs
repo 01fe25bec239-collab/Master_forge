@@ -2,8 +2,10 @@
 //! from finished jobs and independent publisher commitments. Restricted
 //! comparisons stay in the separately granted evaluator.
 
-use mf_check::{Context, Continuous, Group, Observation, Output, Policy, Workload};
-use std::collections::BTreeMap;
+use mf_check::{
+    Calibration, Check, Context, Continuous, Group, Observation, Output, Policy, Workload,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key {
@@ -16,6 +18,8 @@ pub enum Fault {
     Terminal(Side, End),
     InvalidPlan,
     ForgedGroup,
+    ForeignMember,
+    NoCalibratedPolicyForScope,
     RepeatedMember,
     MissingOutput(String),
     Checker,
@@ -28,7 +32,7 @@ pub struct Case {
 
 pub struct Plan {
     policy: Policy,
-    names: Vec<String>,
+    names: BTreeSet<String>,
     cases: BTreeMap<Key, Case>,
     version: u32,
     seed: u64,
@@ -43,11 +47,57 @@ impl Plan {
         seed: Option<u64>,
         count: Option<usize>,
     ) -> Result<Self, Fault> {
+        // JOIN Only the reviewed calibration store may supply this list.
+        Self::with_reviewed(id, revision, outputs, cases, (version, seed, count), &[])
+    }
+
+    fn with_reviewed(
+        id: &str,
+        revision: u64,
+        outputs: Vec<Continuous>,
+        cases: Vec<Case>,
+        (version, seed, count): (Option<u32>, Option<u64>, Option<usize>),
+        reviewed: &[Calibration],
+    ) -> Result<Self, Fault> {
         let (Some(version), Some(seed), Some(count)) = (version, seed, count) else {
             return Err(Fault::Metadata);
         };
         if version == 0 || count == 0 || count != cases.len() {
             return Err(Fault::Metadata);
+        }
+        let mut requested = BTreeMap::new();
+        for case in cases {
+            let run = &case.context.run;
+            if run.subject.is_empty()
+                || run.reference.is_empty()
+                || run.input.is_empty()
+                || run.workload.is_empty()
+                || run.workload != case.work.id
+                || run.seeds != [seed]
+            {
+                return Err(Fault::InvalidPlan);
+            }
+            for output in &outputs {
+                for check in &output.checks {
+                    let Check::EmpiricalScreen { calibration, .. } = check else {
+                        continue;
+                    };
+                    if case.work.op != "linrec"
+                        || output.candidate_dtype != case.work.dtype
+                        || mf_check::tier_p_threshold(calibration, &case.work).is_err()
+                        || !reviewed.iter().any(|record| {
+                            record.id == calibration.id
+                                && record.workload == case.work
+                                && record.threshold.to_bits() == calibration.threshold.to_bits()
+                        })
+                    {
+                        return Err(Fault::NoCalibratedPolicyForScope);
+                    }
+                }
+            }
+            if requested.insert(case.key, case).is_some() {
+                return Err(Fault::RepeatedMember);
+            }
         }
         let names = outputs.iter().map(|o| o.name.clone()).collect();
         let policy = Policy::new(
@@ -56,21 +106,6 @@ impl Plan {
             outputs.into_iter().map(Output::Continuous).collect(),
         )
         .map_err(|_| Fault::InvalidPlan)?;
-        let mut requested = BTreeMap::new();
-        for case in cases {
-            let run = &case.context.run;
-            if run.subject.is_empty()
-                || run.reference.is_empty()
-                || run.input.is_empty()
-                || run.workload != case.work.id
-                || run.seeds != [seed]
-            {
-                return Err(Fault::InvalidPlan);
-            }
-            if requested.insert(case.key, case).is_some() {
-                return Err(Fault::RepeatedMember);
-            }
-        }
         Ok(Self {
             policy,
             names,
@@ -154,7 +189,7 @@ fn index(
     }
     let mut data = BTreeMap::new();
     for c in side.captures {
-        let case = plan.cases.get(&c.key).ok_or(Fault::ForgedGroup)?;
+        let case = plan.cases.get(&c.key).ok_or(Fault::ForeignMember)?;
         let run = &case.context.run;
         if side.program
             != if role == Side::Candidate {
@@ -168,6 +203,9 @@ fn index(
         }
         let mut by_name = BTreeMap::new();
         for value in c.values {
+            if !plan.names.contains(&value.output) {
+                return Err(Fault::ForeignMember);
+            }
             if &value.run != run {
                 return Err(Fault::ForgedGroup);
             }
@@ -182,9 +220,6 @@ fn index(
                     .remove(name)
                     .ok_or_else(|| Fault::MissingOutput(name.clone()))?,
             );
-        }
-        if !by_name.is_empty() {
-            return Err(Fault::ForgedGroup);
         }
         if data.insert(c.key, values).is_some() {
             return Err(Fault::RepeatedMember);
@@ -202,7 +237,7 @@ pub fn probe(
     let mut published = BTreeMap::new();
     for commit in commits {
         if !plan.cases.contains_key(&commit.key) {
-            return Err(Fault::ForgedGroup);
+            return Err(Fault::ForeignMember);
         }
         if published.insert(commit.key, commit).is_some() {
             return Err(Fault::RepeatedMember);
@@ -232,7 +267,9 @@ pub fn probe(
         }
         for receipt in group.receipts() {
             let view = receipt.view();
-            if matches!(view.status(), "Fail" | "Disproven") {
+            if matches!(view.status(), "Fail" | "Disproven")
+                || view.reason() == "WitnessNotReplayed"
+            {
                 report
                     .first_difference
                     .get_or_insert_with(|| (key, view.output().into()));

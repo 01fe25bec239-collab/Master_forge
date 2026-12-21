@@ -1,5 +1,5 @@
 use super::*;
-use mf_check::{Check, Metric, Run, Tensor};
+use mf_check::{Metric, Run, Tensor};
 
 fn output(name: &str) -> Continuous {
     Continuous {
@@ -188,4 +188,207 @@ fn stale_capture_and_first_difference() {
     .unwrap();
     let report = probe(c, r, &p, &[Published::from_checked(key, &checked)]).unwrap();
     assert_eq!(report.first_difference, Some((key, "out.0".into())));
+}
+
+#[test]
+fn foreign_capture_keys_on_either_side() {
+    for role in [Side::Candidate, Side::Reference] {
+        let (p, mut c, mut r, commit) = fixture();
+        let side = if role == Side::Candidate {
+            &mut c
+        } else {
+            &mut r
+        };
+        let mut extra = side.captures[0].clone();
+        extra.key.case += 1;
+        side.captures.push(extra);
+        assert_eq!(
+            probe(c, r, &p, &[commit]).unwrap_err(),
+            Fault::ForeignMember
+        );
+    }
+}
+
+#[test]
+fn foreign_output_names_on_either_side() {
+    for role in [Side::Candidate, Side::Reference] {
+        let (p, mut c, mut r, commit) = fixture();
+        let side = if role == Side::Candidate {
+            &mut c
+        } else {
+            &mut r
+        };
+        let values = &mut side.captures[0].values;
+        let mut extra = values[0].clone();
+        extra.output = "out.foreign".into();
+        values.push(extra);
+        assert_eq!(
+            probe(c, r, &p, &[commit]).unwrap_err(),
+            Fault::ForeignMember
+        );
+    }
+}
+
+#[test]
+fn foreign_publication_key() {
+    let (p, c, r, commit) = fixture();
+    let extra = Published {
+        key: Key { case: 0, repeat: 1 },
+        bindings: commit.bindings.clone(),
+    };
+    assert_eq!(
+        probe(c, r, &p, &[commit, extra]).unwrap_err(),
+        Fault::ForeignMember
+    );
+}
+
+#[test]
+fn observed_miss_without_replay_is_inconclusive() {
+    let (p, mut c, r, _) = fixture();
+    let capture = &mut c.captures[0];
+    let key = capture.key;
+    capture.values[0].data = mf_check::Data::Native {
+        tensor: Tensor::new("float64", vec![1], 3f64.to_le_bytes().to_vec()),
+        mask: None,
+    };
+    let case = &p.cases[&key];
+    let checked = mf_check::check(
+        &r.captures[0].values,
+        &capture.values,
+        &p.policy,
+        &case.work,
+        &case.context,
+    )
+    .unwrap();
+    let report = probe(c, r, &p, &[Published::from_checked(key, &checked)]).unwrap();
+    let group = &report.cases[&key];
+    let receipt = group
+        .receipts()
+        .iter()
+        .map(|r| r.view())
+        .find(|v| v.output() == "out.0")
+        .unwrap();
+    assert_eq!(receipt.status(), "Inconclusive");
+    assert_eq!(receipt.reason(), "WitnessNotReplayed");
+    assert_eq!(
+        mf_check::consume(group, group.required()).status(),
+        "Unknown"
+    );
+    assert_eq!(report.first_difference, Some((key, "out.0".into())));
+}
+
+#[test]
+fn empty_workload_id_is_invalid() {
+    let (p, _, _, _) = fixture();
+    let mut cases: Vec<_> = p.cases.into_values().collect();
+    cases[0].context.run.workload.clear();
+    cases[0].work.id.clear();
+    assert!(matches!(
+        Plan::new(
+            "test",
+            1,
+            vec![output("out.0")],
+            cases,
+            Some(1),
+            Some(9),
+            Some(1)
+        ),
+        Err(Fault::InvalidPlan)
+    ));
+}
+
+fn screen_request(record: &Calibration) -> (Vec<Continuous>, Vec<Case>) {
+    let (p, _, _, _) = fixture();
+    let mut case = p.cases.into_values().next().unwrap();
+    case.work = record.workload.clone();
+    case.context.run.workload = case.work.id.clone();
+    let mut out = output("out.0");
+    out.candidate_dtype = record.workload.dtype.clone();
+    out.checks = vec![Check::EmpiricalScreen {
+        calibration: record.clone(),
+        joint: false,
+    }];
+    let mut evidence = mf_check::Evidence::new(case.context.run.clone(), "out.0");
+    evidence.tier_p_attested = Some(true);
+    case.context.evidence.push(evidence);
+    (vec![out, output("state.h")], vec![case])
+}
+
+fn recurrence() -> Calibration {
+    Calibration {
+        id: "linear-v1".into(),
+        workload: Workload {
+            id: "trace".into(),
+            op: "linrec".into(),
+            t: 1024,
+            d: 256,
+            c: 1,
+            device: "cpu".into(),
+            implementation: "seq".into(),
+            dtype: "float32".into(),
+            population: BTreeMap::from([("sigma".into(), mf_check::Population::Number(1.))]),
+        },
+        threshold: 0.0000019683837890625,
+    }
+}
+
+#[test]
+fn screen_needs_independent_review() {
+    let mut other = recurrence();
+    other.workload.op = "unregistered".into();
+    other.workload.implementation = "other".into();
+    other.workload.t = 1;
+    other.workload.d = 1;
+    other.workload.dtype = "float64".into();
+    other.threshold = 0.125;
+    for record in [recurrence(), other] {
+        let (outputs, cases) = screen_request(&record);
+        assert!(matches!(
+            Plan::new("screen", 1, outputs, cases, Some(1), Some(9), Some(1)),
+            Err(Fault::NoCalibratedPolicyForScope)
+        ));
+    }
+}
+
+#[test]
+fn reviewed_screen_matches_exact_record_and_case() {
+    let approved = recurrence();
+    let plan = |record: &Calibration, outputs: Vec<Continuous>, cases: Vec<Case>| {
+        Plan::with_reviewed(
+            "screen",
+            1,
+            outputs,
+            cases,
+            (Some(1), Some(9), Some(1)),
+            std::slice::from_ref(record),
+        )
+    };
+    let (outputs, cases) = screen_request(&approved);
+    assert!(plan(&approved, outputs, cases).is_ok());
+    let refused = |result| assert!(matches!(result, Err(Fault::NoCalibratedPolicyForScope)));
+    let mut changed = approved.clone();
+    changed.id.push('2');
+    let (outputs, cases) = screen_request(&changed);
+    refused(plan(&approved, outputs, cases));
+    let mut altered = approved.clone();
+    altered.threshold = altered.threshold.next_up();
+    let (outputs, cases) = screen_request(&altered);
+    refused(plan(&approved, outputs, cases));
+    let mut population = approved.clone();
+    population
+        .workload
+        .population
+        .insert("sigma".into(), mf_check::Population::Number(2.));
+    let (outputs, cases) = screen_request(&population);
+    refused(plan(&approved, outputs, cases));
+    let (outputs, mut cases) = screen_request(&approved);
+    cases[0].work.t += 1;
+    refused(plan(&approved, outputs, cases));
+    let (mut outputs, cases) = screen_request(&approved);
+    outputs[0].candidate_dtype = "float64".into();
+    refused(plan(&approved, outputs, cases));
+    let mut other = approved;
+    other.workload.op = "unregistered".into();
+    let (outputs, cases) = screen_request(&other);
+    refused(plan(&other, outputs, cases));
 }
