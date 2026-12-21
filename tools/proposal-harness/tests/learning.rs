@@ -931,3 +931,124 @@ fn rule_inputs_keep_signal_kinds_in_order_before_rule_state() {
     p.learning.as_mut().unwrap().updates[0].signals.reverse();
     assert_eq!(check(&p).unwrap_err().code, LEARNING);
 }
+
+#[test]
+fn unencodable_tap_only_site_refuses_learning_but_keeps_the_primal() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let x = b.input(t, 0);
+    let model = b.region(&[], &[x]);
+    let primal = check(&b.clone().finish().unwrap())
+        .unwrap()
+        .test_root
+        .unwrap();
+    let flag = b.scalar(Bool, None);
+    let extra = b.op("const", flag, 1, &[]);
+    b.learning(model, None);
+    b.signal(SignalKind::Tap, extra, 0, flag);
+    let proposal = b.finish().unwrap();
+    let design = proposal_harness::Design::build(&proposal).unwrap();
+    let part = design.root();
+    assert_eq!(
+        part.graph.ordered(part.at).unwrap().as_bytes(),
+        primal.as_slice()
+    );
+    let error = check(&proposal).unwrap_err();
+    assert_eq!(error.code, LEARNING);
+    assert!(error.detail.contains("unsupported") && error.detail.contains("tap-only"));
+}
+
+#[test]
+fn sdk_and_air_agree_on_nested_model_positions() {
+    use mf_air::learning::{Body, Learning, Mode, Signal};
+    use std::collections::BTreeMap;
+
+    let positions = |reverse: bool, copy: bool| {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, None, &[]);
+        let mut labels = BTreeMap::new();
+        let mut identity = |b: &mut Builder| {
+            let p = b.param(t, 0);
+            labels.insert(p.0, "formal");
+            b.region(&[t], &[p])
+        };
+        let first = identity(&mut b);
+        let second = if copy { identity(&mut b) } else { first };
+        let p = b.param(t, 0);
+        let inside = b.call(t, first, 0, &[p]);
+        let nested = b.region(&[t], &[inside]);
+        let x = b.input(t, 0);
+        let mut bodies = [first, second];
+        if reverse {
+            bodies.reverse();
+        }
+        let mut calls = bodies.map(|r| b.call(t, r, 0, &[x]));
+        if reverse {
+            calls.reverse();
+        }
+        let out = b.call(t, nested, 0, &[calls[0]]);
+        let model = b.region(&[], &[out, calls[1]]);
+        let extra = b.op("sub", t, 0, &[calls[1], x]);
+        b.learning(model, None);
+        b.signal(SignalKind::Tap, extra, 0, t);
+        for (port, label) in [
+            (p, "inner input"),
+            (inside, "inner call"),
+            (x, "shared"),
+            (calls[0], "first"),
+            (calls[1], "second"),
+            (out, "output"),
+            (extra, "tap"),
+        ] {
+            labels.insert(port.0, label);
+        }
+        for (&node, &label) in &labels {
+            b.annotate(Port(node), label, "", "");
+        }
+        let sdk: BTreeMap<_, _> = b
+            .annotations()
+            .into_iter()
+            .map(|(pos, a)| (pos, a.name.clone()))
+            .collect();
+        let proposal = b.clone().finish().unwrap();
+        check(&proposal).unwrap();
+        let design = proposal_harness::Design::build(&proposal).unwrap();
+        let part = design.root();
+        let site = part.nodes[&proposal.learning.as_ref().unwrap().signals[0].node()];
+        let ty = mf_air::Type::f32([]);
+        let record = Learning {
+            model: Body {
+                graph: &part.graph,
+                root: part.at,
+            },
+            objective: None,
+            signals: vec![Signal {
+                mode: Mode::Tap,
+                site,
+                port: 0,
+                ty: &ty,
+            }],
+            parts: vec![],
+            contexts: vec![],
+            updates: vec![],
+        };
+        // Every submitted node is labelled and live, so proposal node numbers
+        // are the builder handles. Use them only to look up the source label.
+        let mut air = BTreeMap::new();
+        record
+            .check_with_model_positions(|row, (region, local, port)| {
+                air.insert(row, (region as u32, local as u32, port as u32));
+            })
+            .unwrap();
+        assert_eq!(air.len(), part.nodes.len());
+        for (&node, &row) in &part.nodes {
+            assert_eq!(sdk[&air[&row]], labels[&node]);
+        }
+        assert_eq!(sdk.len(), 8);
+        sdk
+    };
+    let baseline = positions(false, false);
+    for (reverse, copy) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(positions(reverse, copy), baseline);
+    }
+}

@@ -46,7 +46,8 @@ impl Keep {
     }
 }
 
-pub(super) fn compact(p: &mut Proposal) -> Result<(), Reason> {
+/// Return the original draft handles in compact node order.
+pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, Reason> {
     let mut nodes = Keep::new(p.nodes.len());
     let mut regions = Keep::new(p.regions.len());
     let mut types = Keep::new(p.types.len());
@@ -173,5 +174,5 @@ pub(super) fn compact(p: &mut Proposal) -> Result<(), Reason> {
             types.rewrite(c.r#type.as_mut().ok_or(Reason::Missing)?)?
         }
     }
-    Ok(())
+    Ok(nodes.visits)
 }

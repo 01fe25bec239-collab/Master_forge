@@ -1129,3 +1129,40 @@ fn diff_rechecks_an_unfinished_reopened_baseline() {
         }
     );
 }
+
+#[test]
+fn copied_closed_body_keeps_later_labels_and_distinct_calls() {
+    use ElementType::*;
+    let build = |copy, moved| {
+        let mut b = Builder::default();
+        let d = b.literal(2);
+        let t = b.tensor(F32, None, &[d]);
+        let x = b.input(t, 0);
+        let p = b.param(t, 0);
+        let first = b.region(&[t], &[p]);
+        let (second, formal) = if copy {
+            let width = b.literal(2);
+            let ty = b.tensor(F32, None, &[width]);
+            let other = b.param(ty, 0);
+            (b.region(&[ty], &[other]), other)
+        } else {
+            (first, p)
+        };
+        let q = b.param(t, 0);
+        let y = b.op("neg", t, 0, &[q]);
+        let last = b.region(&[t], &[y]);
+        let a = b.call(t, first, 0, &[x]);
+        let c = b.call(t, second, 0, &[x]);
+        let z = b.call(t, last, 0, &[x]);
+        b.region(&[], &[a, c, z]);
+        b.annotate(formal, "formal", "", "");
+        b.annotate(y, "later", "", "");
+        b.annotate(if moved { a } else { c }, "call", "", "");
+        b
+    };
+    let shared = build(false, false);
+    let copied = build(true, false);
+    assert_delta(&shared, &copied, false, false);
+    assert_eq!(copied.annotations()[&(2, 0, 0)].name, "later");
+    assert_delta(&shared, &build(true, true), false, true);
+}

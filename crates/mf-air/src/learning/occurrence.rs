@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Occurrences {
     // Source rows are lookup keys only. Emit local indices and result ports.
     pub regions: BTreeMap<usize, BTreeMap<usize, usize>>,
+    pub preorder: Vec<usize>,
     pub postorder: Vec<usize>,
 }
 
@@ -24,6 +25,7 @@ impl Body<'_> {
                     continue;
                 };
                 entry.insert(BTreeMap::new());
+                map.preorder.push(owner);
             } else {
                 let local = map.regions.get_mut(&owner).ok_or(WIRING)?;
                 let next = local.len();

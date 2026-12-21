@@ -734,7 +734,7 @@ fn tap_only_node_binds_its_ordered_digest_outside_the_primal() {
     let flag = Type::boolean();
     let other = op(&mut graph, "const", flag.clone(), 1, &[]);
     let root = graph.region(&[], &[x]);
-    let record = Learning {
+    let mut record = Learning {
         model: Body {
             graph: &graph,
             root,
@@ -758,10 +758,11 @@ fn tap_only_node_binds_its_ordered_digest_outside_the_primal() {
         contexts: vec![],
         updates: vec![],
     };
+    assert!(matches!(record.check(), Err(Error::Unsupported(_))));
+    record.signals.remove(0);
     let text = record.check().unwrap();
     assert!(text.contains("roots=[0]"));
-    assert!(text.contains("site=1 ordered=unsupported"));
-    assert!(text.contains(&format!("site=2 ordered={digest}")));
+    assert!(text.contains(&format!("site=1 ordered={digest}")));
 }
 
 #[test]

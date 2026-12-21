@@ -75,7 +75,7 @@ impl<'a> Body<'a> {
         }
         self.graph.signature(self.root)
     }
-    fn normal(self, map: &Occurrences) -> Result<String, Error> {
+    fn normal(self, map: &Occurrences) -> Result<(String, BTreeMap<usize, usize>), Error> {
         let graph = self.graph;
         let mut bodies = BTreeMap::new();
         let mut table = Text::default();
@@ -121,7 +121,7 @@ impl<'a> Body<'a> {
             " root={}",
             bodies.get(&self.root).ok_or(WIRING)?
         ))?;
-        Ok(table.0)
+        Ok((table.0, bodies))
     }
 }
 fn floating(t: &Type) -> bool {
@@ -201,6 +201,15 @@ impl<'a> Body<'a> {
 }
 impl Learning<'_> {
     pub fn check(&self) -> Result<String, Error> {
+        self.check_with_model_positions(|_, _| {})
+    }
+
+    /// On success, report each model row and its (body, definition, result)
+    /// position. Body numbers follow first use of the interned content.
+    pub fn check_with_model_positions(
+        &self,
+        mut emit: impl FnMut(usize, (usize, usize, usize)),
+    ) -> Result<String, Error> {
         if self.signals.is_empty()
             && self.updates.is_empty()
             && self.objective.is_none()
@@ -286,23 +295,23 @@ impl Learning<'_> {
             return Err(WRITER);
         }
         let mut form = Text::default();
+        // Use the original yields with the extended table. Signal roots
+        // have their own kind, local index and result port below.
+        let (text, bodies) = self.model.normal(&map)?;
         form.append(format_args!(
-            "model={} partition={:?} contexts={:?}",
-            // Use the original yields with the extended table. Signal roots
-            // have their own kind, local index and result port below.
-            self.model.normal(&map)?,
-            self.parts,
-            self.contexts
+            "model={text} partition={:?} contexts={:?}",
+            self.parts, self.contexts
         ))?;
         let extra = &model.graph.rows()[model.root].links[yields..];
         if !extra.is_empty() {
             let digests = model.graph.ordered_sites(&map.postorder)?;
             for at in extra {
                 let local = sites[at];
-                match digests.get(at) {
-                    Some(digest) => form.append(format_args!(" site={local} ordered={digest}"))?,
-                    None => form.append(format_args!(" site={local} ordered=unsupported"))?,
-                }
+                // Lines 3510, 3726–3728: the primal alone cannot attest a tap.
+                let digest = digests.get(at).ok_or(Error::Unsupported(
+                    "air-se/2 cannot bind this tap-only learning site, check the primal separately",
+                ))?;
+                form.append(format_args!(" site={local} ordered={digest}"))?;
             }
         }
         for s in &self.signals {
@@ -348,7 +357,7 @@ impl Learning<'_> {
                     .collect::<Vec<_>>();
                 self.model.gradients(&map, &roots, &mut form)?;
             }
-            form.append(format_args!(" objective={}", o.normal(&objective)?))?;
+            form.append(format_args!(" objective={}", o.normal(&objective)?.0))?;
         } else if gradients || !objective_contexts.is_empty() {
             return Err(Error::Invalid("supply the objective region"));
         }
@@ -416,7 +425,7 @@ impl Learning<'_> {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     let assignments = u.body.occurrences()?;
                     u.body.reads(&assignments, Scope::Rule, selected.len())?;
-                    let text = u.body.normal(&assignments)?;
+                    let (text, _) = u.body.normal(&assignments)?;
                     let id = by_content.len();
                     let id = match by_content.entry(text) {
                         std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
@@ -454,6 +463,14 @@ impl Learning<'_> {
         }
         if states.len() != contexts(Scope::Rule).len() {
             return Err(WIRING);
+        }
+        let mut positions = BTreeMap::new();
+        for region in &map.preorder {
+            let next = positions.len();
+            let body = *positions.entry(bodies[region]).or_insert(next);
+            for (&row, &local) in &map.regions[region] {
+                emit(row, (body, local, 0));
+            }
         }
         Ok(form.0)
     }

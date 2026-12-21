@@ -106,15 +106,10 @@ impl Builder {
     /// nodes have no position. Their labels remain in regenerated source and
     /// reappear here if a later edit makes those nodes reachable.
     pub fn annotations(&self) -> std::collections::BTreeMap<Position, &Annotation> {
-        let mut labels = std::collections::BTreeMap::new();
-        if !self.source_labels.is_empty() {
-            occurrence::visit(&self.proposal, |port, position| {
-                if let Some(label) = self.source_labels.get(&port.0) {
-                    labels.insert(position, label);
-                }
-            });
+        if self.source_labels.is_empty() {
+            return Default::default();
         }
-        labels
+        occurrence::annotations(self).unwrap_or_default()
     }
 }
 #[derive(Debug, PartialEq, Eq)]
