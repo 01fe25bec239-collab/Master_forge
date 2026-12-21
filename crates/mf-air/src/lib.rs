@@ -40,6 +40,7 @@ pub use graph::*;
 pub use mf_types::{MeaningDigest, RootId, SemDigest};
 mod encoding;
 mod meaning;
+mod pruning;
 pub mod registry;
 pub use encoding::*;
 mod segment;
@@ -47,6 +48,7 @@ pub use segment::*;
 mod control;
 mod flow;
 mod ports;
+mod tensor;
 pub use ports::InfoFlow;
 mod edit;
 pub use control::*;
@@ -81,4 +83,6 @@ pub mod inspection {
 }
 mod memory;
 mod storage;
+pub use edit::{Coverage, Size};
 pub use storage::*;
+pub mod learning;

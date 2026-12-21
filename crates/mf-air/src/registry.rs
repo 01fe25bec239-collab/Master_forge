@@ -1,26 +1,74 @@
 //! Operations by name and version, read from the frozen inventory.
 use crate::meaning::derive;
-use crate::{Definition, Numerics, Op, Type};
+use crate::{Definition, Error, InfoFlow, Numerics, Op, Type};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 const INVENTORY: &str = include_str!("../../../schemas/inventory/v1.toml");
 
-static TABLE: LazyLock<BTreeMap<String, Definition>> =
+const RULES: &str = include_str!("../../../schemas/ops/v1.tsv");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub definition: Definition,
+    pub ports: &'static str,
+    pub setting: &'static str,
+    pub meaning: &'static str,
+    pub derivative: &'static str,
+    pub reference: bool,
+    pub errors: &'static str,
+    pub cost: &'static str,
+    pub state: &'static str,
+    pub flow: InfoFlow,
+    pub(crate) check: &'static str,
+}
+
+pub fn entry(name: &str, version: u32) -> Option<&'static Entry> {
+    TABLE
+        .get(name)
+        .filter(|e| u32::from(e.definition.version) == version)
+}
+
+/// This profile is closed. Only an identical declaration is idempotent.
+pub fn register(candidate: &Entry) -> Result<(), Error> {
+    let d = &candidate.definition;
+    let original = entry(&d.name, d.version.into()).ok_or(Error::Binding)?;
+    original.definition.check_registration(d)?;
+    if original != candidate {
+        return Err(Error::Binding);
+    }
+    Ok(())
+}
+
+static TABLE: LazyLock<BTreeMap<String, Entry>> =
     LazyLock::new(|| read(INVENTORY).expect("the frozen inventory keeps its form"));
 
 pub fn lookup(name: &str, version: u32) -> Option<&'static Definition> {
-    TABLE.get(name).filter(|d| u32::from(d.version) == version)
+    entry(name, version).map(|e| &e.definition)
 }
 pub fn names() -> impl Iterator<Item = &'static str> {
     TABLE.keys().map(String::as_str)
 }
 /// Every definition, for opening a sealed design.
 pub fn lock() -> Vec<Definition> {
-    TABLE.values().cloned().collect()
+    TABLE.values().map(|e| e.definition.clone()).collect()
 }
 
 /// The inventory keeps one key on each line and no escapes in its text.
-fn read(text: &str) -> Option<BTreeMap<String, Definition>> {
+fn read(text: &'static str) -> Option<BTreeMap<String, Entry>> {
+    let mut rules = BTreeMap::new();
+    for line in RULES.lines() {
+        let [name, version, check, flow, state, cost]: [&str; 6] =
+            line.split('\t').collect::<Vec<_>>().try_into().ok()?;
+        if rules
+            .insert(
+                (name, version.parse::<u16>().ok()?),
+                (check, flow, state, cost),
+            )
+            .is_some()
+        {
+            return None;
+        }
+    }
     let mut table = BTreeMap::new();
     for part in text.split("\n[[op]]\n").skip(1) {
         let fields: BTreeMap<&str, &str> = part
@@ -34,11 +82,33 @@ fn read(text: &str) -> Option<BTreeMap<String, Definition>> {
             "mf-inventory/1" => new(name, &fields)?,
             _ => return None,
         };
-        if table.insert(name.to_owned(), def).is_some() {
+        let (check, flow, state, cost) = rules.remove(&(name, def.version))?;
+        let flow = match flow {
+            "scan" => InfoFlow::ScanState,
+            "regions" => InfoFlow::DerivedFromRegions,
+            "random" => InfoFlow::Stochastic,
+            "global" => InfoFlow::Global,
+            "tokenwise" => InfoFlow::Tokenwise,
+            _ => return None,
+        };
+        let item = Entry {
+            definition: def,
+            ports: fields.get("ports")?,
+            setting: fields.get("setting")?,
+            meaning: fields.get("meaning")?,
+            derivative: fields.get("derivative")?,
+            reference: fields.get("reference")?.parse().ok()?,
+            errors: fields.get("errors").copied().unwrap_or("[]"),
+            cost,
+            state,
+            flow,
+            check,
+        };
+        if table.insert(name.to_owned(), item).is_some() {
             return None;
         }
     }
-    Some(table)
+    rules.is_empty().then_some(table)
 }
 
 fn new(name: &str, fields: &BTreeMap<&str, &str>) -> Option<Definition> {
@@ -65,4 +135,25 @@ fn new(name: &str, fields: &BTreeMap<&str, &str>) -> Option<Definition> {
             _ => return None,
         },
     })
+}
+
+impl crate::AirBuilder {
+    /// Projection of the lock used by this root, including child regions.
+    /// Keep the policy fields outside the historical meaning digest.
+    pub fn dependencies(&self, root: usize) -> Result<BTreeMap<(String, u16), Definition>, Error> {
+        let graph = self.project(root)?;
+        graph.check_graph()?;
+        let mut used = BTreeMap::new();
+        for row in graph.rows {
+            if let crate::Kind::Op(op) = row.kind {
+                let d = op.def;
+                let key = (d.name.clone(), d.version);
+                if let Some(original) = lookup(&d.name, d.version.into()) {
+                    original.check_registration(&d)?;
+                }
+                used.insert(key, d);
+            }
+        }
+        Ok(used)
+    }
 }

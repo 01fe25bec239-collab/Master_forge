@@ -25,10 +25,17 @@ pub struct Part {
 #[derive(Debug)]
 pub struct Design {
     root: u32,
+    types: Vec<Type>,
     /// By region number: the root and every region of the learning record.
     pub parts: BTreeMap<u32, Part>,
 }
 impl Design {
+    pub(crate) fn root_index(&self) -> u32 {
+        self.root
+    }
+    pub(crate) fn value_type(&self, at: u32) -> Option<&Type> {
+        self.types.get(at as usize)
+    }
     pub fn root(&self) -> &Part {
         &self.parts[&self.root]
     }
@@ -692,7 +699,38 @@ impl Design {
         let mut parts = BTreeMap::new();
         for r in regions {
             if let Entry::Vacant(place) = parts.entry(r) {
-                place.insert(Part::build(p, r, &mut t)?);
+                // Visit signal-only producers after the primal yields. They
+                // belong to the same scope, but are not model outputs.
+                let mut part = Part::build(p, r, &mut t)?;
+                if r == root
+                    && let Some(l) = &p.learning
+                {
+                    let mut extra = Vec::new();
+                    let mut seen = std::collections::BTreeSet::new();
+                    for signal in &l.signals {
+                        let n = need(signal.node, "signal")?;
+                        if !part.nodes.contains_key(&n) && seen.insert(n) {
+                            extra.push(n);
+                        }
+                    }
+                    if !extra.is_empty() {
+                        let mut extended = p.clone();
+                        let results = &mut extended.regions[r as usize].results;
+                        let count = results.len();
+                        results.extend(extra);
+                        part = Part::build(&extended, r, &mut t).map_err(|mut e| {
+                            e.code = crate::LEARNING;
+                            e
+                        })?;
+                        let row = &part.graph.rows()[part.at];
+                        let Kind::Region(params) = &row.kind else {
+                            unreachable!()
+                        };
+                        let (params, yields) = (params.clone(), row.links[..count].to_vec());
+                        part.at = part.graph.region(&params, &yields);
+                    }
+                }
+                place.insert(part);
             }
         }
         for c in p.learning.iter().flat_map(|l| &l.contexts) {
@@ -710,6 +748,10 @@ impl Design {
                 return bad(format!("{name} {at} is never used"));
             }
         }
-        Ok(Self { root, parts })
+        Ok(Self {
+            root,
+            parts,
+            types: t.types.rows.into_iter().map(|(ty, _, _)| ty).collect(),
+        })
     }
 }

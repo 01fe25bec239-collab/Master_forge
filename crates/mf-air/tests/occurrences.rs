@@ -722,3 +722,98 @@ fn a_fault_in_the_outer_loop_cannot_mask_a_new_inner_fault() {
     assert!(!edit(nested(0), &[2, 0, 0], (b, c)));
     assert!(!edit(nested(0), &[2], bounded_loop(1)));
 }
+
+#[test]
+fn tap_only_node_binds_its_ordered_digest_outside_the_primal() {
+    use learning::{Body, Learning, Mode, Signal};
+    let mut graph = AirBuilder::new();
+    let t = f();
+    let x = op(&mut graph, "input", t.clone(), 0, &[]);
+    let extra = op(&mut graph, "square", t.clone(), 0, &[x]);
+    let digest = graph.ordered(extra).unwrap();
+    let flag = Type::boolean();
+    let other = op(&mut graph, "const", flag.clone(), 1, &[]);
+    let root = graph.region(&[], &[x]);
+    let mut record = Learning {
+        model: Body {
+            graph: &graph,
+            root,
+        },
+        objective: None,
+        signals: vec![
+            Signal {
+                mode: Mode::Tap,
+                site: other,
+                port: 0,
+                ty: &flag,
+            },
+            Signal {
+                mode: Mode::Tap,
+                site: extra,
+                port: 0,
+                ty: &t,
+            },
+        ],
+        parts: vec![],
+        contexts: vec![],
+        updates: vec![],
+    };
+    assert!(matches!(record.check(), Err(Error::Unsupported(_))));
+    record.signals.remove(0);
+    let text = record.check().unwrap();
+    assert!(text.contains("roots=[0]"));
+    assert!(text.contains(&format!("site=1 ordered={digest}")));
+}
+
+#[test]
+fn gradient_diagnostics_do_not_renumber_a_tapped_definition() {
+    use learning::{Body, Learning, Mode, Signal};
+    let make = |reverse| {
+        let t = f();
+        let mut graph = AirBuilder::new();
+        let mut inputs = [0, 1];
+        if reverse {
+            inputs.reverse();
+        }
+        let xs = inputs.map(|j| op(&mut graph, "input", t.clone(), j, &[]));
+        let sqrt = Op::new(
+            registry::lookup("sqrt", 1).unwrap().clone(),
+            t.clone(),
+            [0; 2],
+        );
+        let mut ys = xs.map(|x| graph.op(sqrt.clone(), &[x]));
+        if reverse {
+            ys.reverse();
+        }
+        let root = graph.region(&[], &ys);
+        let mut objective = AirBuilder::new();
+        let mut loss = Op::builtin("param", t.clone(), 0);
+        loss.role = Role::Objective;
+        let l = objective.op(loss, &[]);
+        let o = objective.region(&[t.clone(), t.clone()], &[l]);
+        Learning {
+            model: Body {
+                graph: &graph,
+                root,
+            },
+            objective: Some(Body {
+                graph: &objective,
+                root: o,
+            }),
+            signals: [Mode::Gradient, Mode::Tap]
+                .map(|mode| Signal {
+                    mode,
+                    site: ys[0],
+                    port: 0,
+                    ty: &t,
+                })
+                .into(),
+            parts: vec![],
+            contexts: vec![],
+            updates: vec![],
+        }
+        .check()
+        .unwrap()
+    };
+    assert!(make(false) == make(true));
+}
