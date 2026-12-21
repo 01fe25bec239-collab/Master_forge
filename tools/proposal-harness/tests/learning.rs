@@ -722,3 +722,136 @@ fn tap_can_share_closed_operands_with_a_child() {
             .contains("call path")
     );
 }
+
+fn gradient_of_first_carry(
+    mut b: Builder,
+    loop_site: Port,
+    input: Port,
+    t: Ty,
+    original: bool,
+) -> Result<mf_wire::record::ProposalAnswer, proposal_harness::Refusal> {
+    let y = b.op("proj", t, 0, &[loop_site]);
+    let model = b.region(&[], &[y]);
+    let loss = b.param(t, 0);
+    b.role(loss, RoleKind::Objective, "");
+    let objective = b.region(&[t], &[loss]);
+    b.learning(model, Some(objective));
+    b.signal(SignalKind::Gradient, input, 0, t);
+    let mut proposal = b.finish().unwrap();
+    if original {
+        // The original encoding has no control metadata.
+        let node = proposal
+            .nodes
+            .iter_mut()
+            .find(|n| matches!(n.operation(), "scan" | "while"))
+            .unwrap();
+        node.flow = None;
+    }
+    check(&proposal)
+}
+
+#[test]
+fn both_scan_signatures_follow_the_same_carries() {
+    for original in [false, true] {
+        for steps in [Some(0), Some(1), Some(2), Some(3), None] {
+            for bad_slot in [0, 1] {
+                let mut b = Builder::default();
+                let one = b.literal(1);
+                let n = match steps {
+                    Some(k) => b.literal(k),
+                    None => b.variable("T"),
+                };
+                let t = b.tensor(F32, None, &[one]);
+                let seq = if original {
+                    b.tensor(F32, None, &[n])
+                } else {
+                    b.tensor(F32, None, &[n, one])
+                };
+                let x = b.input(t, 0);
+                let xs = b.input(seq, 1);
+                let mut args = [x, x, xs];
+                args[bad_slot] = b.op("bitcast", t, 0, &[x]);
+                let p = b.param(t, 0);
+                let q = b.param(t, 1);
+                let body = b.region(&[t, t, t], &[q, p]);
+                let pair = if original {
+                    let marker = b.literal(u32::MAX);
+                    b.tensor(F32, None, &[marker])
+                } else {
+                    b.tuple(&[t, t])
+                };
+                let scan = b.scan(pair, body, n, 0, false, 2, &args);
+                let answer = gradient_of_first_carry(b, scan, x, t, original);
+                // Swapping the two carries selects initial slot T modulo 2.
+                if steps.is_none_or(|k| k as usize % 2 == bad_slot) {
+                    let e = answer.expect_err(&format!("{original} {steps:?} {bad_slot}"));
+                    assert_eq!(e.code, LEARNING, "{e:?}");
+                    assert!(e.detail.contains("derivative"), "{e:?}");
+                } else {
+                    answer.unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn both_while_signatures_include_initial_and_prior_carries() {
+    for original in [false, true] {
+        // The third input reaches the first output only after two iterations.
+        for bad_slot in [None, Some(0), Some(1), Some(2)] {
+            let mut b = Builder::default();
+            let one = b.literal(1);
+            let t = b.tensor(F32, None, &[one]);
+            let x = b.input(t, 0);
+            let mut args = [x, x, x];
+            if let Some(i) = bad_slot {
+                args[i] = b.op("bitcast", t, 0, &[x]);
+            }
+            let pred_ty = if original { t } else { b.scalar(Bool, None) };
+            let a = b.param(t, 0);
+            let c = b.param(t, 1);
+            let pred = b.op("lt", pred_ty, 0, &[a, c]);
+            let test = b.region(&[t, t, t], &[pred]);
+            let p = b.param(t, 0);
+            let q = b.param(t, 1);
+            let r = b.param(t, 2);
+            let body = b.region(&[t, t, t], &[q, r, p]);
+            let pair = if original {
+                let marker = b.literal(u32::MAX);
+                b.tensor(F32, None, &[marker])
+            } else {
+                b.tuple(&[t, t, t])
+            };
+            let site = b.repeat(pair, test, body, 8, 3, &args);
+            let answer = gradient_of_first_carry(b, site, x, t, original);
+            if bad_slot.is_some() {
+                let e = answer.expect_err(&format!("{original} {bad_slot:?}"));
+                assert_eq!(e.code, LEARNING, "{e:?}");
+                assert!(e.detail.contains("derivative"), "{e:?}");
+            } else {
+                answer.unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn closed_child_site_is_distinct_from_a_model_use() {
+    let mut b = Builder::default();
+    let t = b.tensor(F32, None, &[]);
+    let c = b.constant(t, "3f800000");
+    let site = b.op("square", t, 0, &[c]);
+    let child = b.region(&[], &[site]);
+    let call = b.call(t, child, 0, &[]);
+    let model = b.region(&[], &[call]);
+    b.learning(model, None);
+    let mut indirect = b.clone();
+    let outer = indirect.op("neg", t, 0, &[site]);
+    indirect.signal(SignalKind::Tap, outer, 0, t);
+    check(&indirect.finish().unwrap()).unwrap();
+    b.signal(SignalKind::Tap, site, 0, t);
+    let e = check(&b.finish().unwrap()).unwrap_err();
+    assert_eq!(e.code, LEARNING);
+    assert!(e.detail.contains("call path"), "{e:?}");
+}

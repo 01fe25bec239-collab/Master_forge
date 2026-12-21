@@ -516,3 +516,98 @@ fn diff_ignores_unreachable_repeated_declarations() {
         }
     );
 }
+
+#[test]
+fn diff_pairs_independent_rows_by_binding_and_use() {
+    use ElementType::*;
+    let build = |reverse: bool, same_input: bool, reorder_outputs: bool| {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, Some(F16), &[]);
+        let u = if same_input {
+            t
+        } else {
+            b.tensor(F32, Some(F32), &[])
+        };
+        let x = b.input(t, 0);
+        let y = if same_input { x } else { b.input(u, 1) };
+        let sites = if reverse {
+            let b1 = b.op("square", u, 0, &[y]);
+            let a = b.op("square", t, 0, &[x]);
+            [a, b1]
+        } else {
+            [b.op("square", t, 0, &[x]), b.op("square", u, 0, &[y])]
+        };
+        b.annotate(sites[0], "left", "", "");
+        b.annotate(sites[1], "right", "", "");
+        let mut outputs = sites;
+        if reorder_outputs {
+            outputs.reverse();
+        }
+        b.region(&[], &outputs);
+        (b, t)
+    };
+    for (same_input, reorder_outputs) in [(false, false), (false, true), (true, false)] {
+        let (a, t) = build(false, same_input, false);
+        let (mut b, u) = build(true, same_input, reorder_outputs);
+        let first = proposal_harness::check(&a.clone().finish().unwrap()).unwrap();
+        let second = proposal_harness::check(&b.clone().finish().unwrap()).unwrap();
+        assert_eq!(first == second, !reorder_outputs);
+        assert_eq!(
+            a.diff(&b),
+            Delta {
+                semantic: reorder_outputs,
+                editorial: false,
+                floors: vec![]
+            }
+        );
+        b.floor(u, Bf16);
+        assert_eq!(
+            a.diff(&b).floors,
+            vec![(t, Some(F16 as i32), Some(Bf16 as i32))]
+        );
+    }
+}
+
+#[test]
+fn diff_preserves_survivors_when_replacing_an_output() {
+    use ElementType::*;
+    let mut a = Builder::default();
+    let t = a.tensor(F32, Some(F16), &[]);
+    let u = a.tensor(F32, Some(F32), &[]);
+    let x = a.constant(t, "00000000");
+    let y = a.constant(u, "00000000");
+    a.annotate(y, "keep", "", "");
+    a.region(&[], &[x, y]);
+    for mut b in [
+        a.clone(),
+        regenerate(&a, Lang::Rust).unwrap().reopen().unwrap(),
+    ] {
+        let z = b.constant(t, "00000000");
+        b.region(&[], &[z, y]);
+        assert_eq!(
+            a.diff(&b),
+            Delta {
+                semantic: false,
+                editorial: false,
+                floors: vec![]
+            }
+        );
+        // Now the survivor has also moved to a different output.
+        b.region(&[], &[y, z]);
+        assert_eq!(
+            a.diff(&b),
+            Delta {
+                semantic: true,
+                editorial: false,
+                floors: vec![]
+            }
+        );
+        b.floor(u, Bf16);
+        assert_eq!(
+            a.diff(&b).floors,
+            vec![(u, Some(F32 as i32), Some(Bf16 as i32))]
+        );
+        b.annotate(y, "changed", "", "");
+        assert!(a.diff(&b).editorial);
+    }
+}

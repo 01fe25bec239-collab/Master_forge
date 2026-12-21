@@ -17,7 +17,7 @@ struct Segment {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Caller {
-    Site(Query, usize),
+    Site(Query, usize, usize),
     Prefix(Query, usize, Segment),
     Parent(Query),
 }
@@ -74,7 +74,7 @@ impl Body<'_> {
                         Caller::Parent(parent) | Caller::Prefix(parent, ..) => {
                             work.push(Input(parent, (arg, path)));
                         }
-                        Caller::Site(parent, call) => {
+                        Caller::Site(parent, call, recurrent) => {
                             let row = &rows[call];
                             let Kind::Op(op) = &row.kind else {
                                 return Err(WIRING);
@@ -82,7 +82,7 @@ impl Body<'_> {
                             let shift = usize::from(op.def.name == "cond");
                             let at = *row.links.get(row.regions + shift + arg).ok_or(WIRING)?;
                             work.push(Visit(parent, (at, path.clone())));
-                            if literal(&op.control).is_none() && arg < carry(&op.control) {
+                            if arg < recurrent {
                                 // Unknown trip count: include every possible prior carry.
                                 let mut earlier = path;
                                 earlier.push(arg);
@@ -203,13 +203,13 @@ impl Body<'_> {
                         continue;
                     }
                     let port = path.pop().unwrap_or(0);
-                    let segment = literal(&op.control);
-                    if segment.is_none() && port < carry(&op.control) {
+                    let (recurrent, segment) = self.loop_transfer(op, children, args)?;
+                    if port < recurrent {
                         work.push(Visit(query, (*args.get(port).ok_or(WIRING)?, path.clone())));
                     }
                     for &child in &children[usize::from(name == "while")..] {
                         work.push(Demand(
-                            Caller::Site(query, i),
+                            Caller::Site(query, i, recurrent),
                             child,
                             (port, path.clone()),
                             segment,
@@ -240,26 +240,47 @@ impl Body<'_> {
         }
         Ok(summaries.swap_remove(0).inputs)
     }
-}
 
-fn literal(control: &Option<Control>) -> Option<Segment> {
-    match control {
-        Some(Control::Scan {
-            steps: Dim::Lit(steps),
-            carry,
-            ..
-        }) => Some(Segment {
-            carry: *carry,
-            steps: *steps,
-        }),
-        _ => None,
-    }
-}
-
-fn carry(control: &Option<Control>) -> usize {
-    match control {
-        Some(Control::Scan { carry, .. } | Control::While { carry, .. }) => *carry,
-        _ => 0,
+    // A literal scan is composed exactly. For an unknown trip count, each
+    // carried port may come from the initial value or an earlier iteration.
+    fn loop_transfer(
+        self,
+        op: &crate::Op,
+        children: &[usize],
+        args: &[usize],
+    ) -> Result<(usize, Option<Segment>), Error> {
+        let (carry, steps) = match (&op.control, op.def.name.as_str()) {
+            (Some(Control::Scan { carry, steps, .. }), _) => (*carry, Some(steps)),
+            (Some(Control::While { carry, .. }), _) => (*carry, None),
+            (None, "scan" | "while") => {
+                // In the original validated signature every body yield is
+                // carried. The following scan input is a rank-one sequence.
+                let body = *children.last().ok_or(WIRING)?;
+                let n = self.graph.rows()[body].links.len();
+                let steps = if op.def.name == "scan" {
+                    let Type::Tensor(_, dims) =
+                        self.graph.value_type(*args.get(n).ok_or(WIRING)?)?
+                    else {
+                        return Err(WIRING);
+                    };
+                    Some(dims.first().ok_or(WIRING)?)
+                } else {
+                    None
+                };
+                (n, steps)
+            }
+            _ => (0, None),
+        };
+        Ok(match steps {
+            Some(Dim::Lit(steps)) => (
+                0,
+                Some(Segment {
+                    carry,
+                    steps: *steps,
+                }),
+            ),
+            _ => (carry, None),
+        })
     }
 }
 

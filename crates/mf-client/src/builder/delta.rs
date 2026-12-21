@@ -71,84 +71,101 @@ fn view(b: &Builder) -> Option<View> {
     Some(View { graph, labels })
 }
 
-// Assign source row IDs when the draft is written, before any pruning,
-// rewiring or table numbering for transmission. Replay assigns the same IDs.
-#[derive(Default, Clone, Debug)]
-pub(super) struct Declarations {
-    next: BTreeMap<String, usize>,
-    ids: Vec<usize>,
-}
-impl Declarations {
-    pub(super) fn record(&mut self, operation: &str) {
-        let next = self.next.entry(operation.into()).or_default();
-        self.ids.push(*next);
-        *next += 1;
-    }
-}
-
-// The path is supplied by the paired enclosing calls. A declaration ID
-// distinguishes repeated rows within one binding in the current scope.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Binding<'a> {
-    operation: &'a str,
-    slot: Option<u64>,
-    instance: Option<u32>,
+// A clone or a replay of the same source revision keeps its draft port
+// handles. Comparing the common command prefix also covers two edits that
+// diverged after that revision. Independently allocated handles have no
+// meaning outside their own draft.
+fn shared_ports(a: &Builder, b: &Builder) -> usize {
+    let prefix = a
+        .calls
+        .iter()
+        .zip(&b.calls)
+        .take_while(|(x, y)| x == y)
+        .count();
+    a.revisions
+        .iter()
+        .rev()
+        .find(|(end, _)| *end <= prefix)
+        .map_or(0, |&(_, n)| n)
 }
 
-fn local(b: &Builder, region: u32) -> BTreeMap<Binding<'_>, BTreeMap<usize, u32>> {
-    let p = &b.proposal;
-    let mut stack = p.regions[region as usize].results.clone();
+// Walk one lexical scope in ordered first-use order, emitting operands
+// before users. Child bodies are paired only through corresponding calls.
+fn local(p: &Proposal, region: u32) -> Vec<u32> {
+    let mut stack = Vec::new();
     if region == p.root()
         && let Some(l) = &p.learning
     {
-        stack.extend(l.signals.iter().map(Signal::node));
+        stack.extend(l.signals.iter().rev().map(|s| (s.node(), false)));
     }
+    stack.extend(
+        p.regions[region as usize]
+            .results
+            .iter()
+            .rev()
+            .map(|&i| (i, false)),
+    );
     let mut seen = BTreeSet::new();
-    let mut rows = BTreeMap::<_, BTreeMap<_, _>>::new();
-    while let Some(i) = stack.pop() {
-        if !seen.insert(i) {
-            continue;
+    let mut rows = Vec::new();
+    while let Some((i, done)) = stack.pop() {
+        if done {
+            rows.push(i);
+        } else if seen.insert(i) {
+            stack.push((i, true));
+            stack.extend(
+                p.nodes[i as usize]
+                    .operands
+                    .iter()
+                    .rev()
+                    .map(|&j| (j, false)),
+            );
         }
-        let n = &p.nodes[i as usize];
-        stack.extend(&n.operands);
-        let operation = n.operation();
-        let slot = match operation {
-            "input" | "param" | "weight" | "call" => n.setting,
-            _ => None,
-        };
-        let instance = n.role.as_ref().and_then(|r| r.instance);
-        let binding = Binding {
-            operation,
-            slot,
-            instance,
-        };
-        rows.entry(binding)
-            .or_default()
-            .insert(b.declarations.ids[i as usize], i);
     }
     rows
 }
 
-fn corresponding(a: &Builder, b: &Builder, i: u32, j: u32) -> Vec<(u32, u32)> {
-    let mut pairs = Vec::new();
-    let right = local(b, j);
-    for (binding, old) in local(a, i) {
-        let Some(new) = right.get(&binding) else {
-            continue;
-        };
-        if old.len() == new.len() {
-            // Compare ordered live occurrences of this binding. Scratch
-            // declarations can shift their source IDs across drafts.
-            pairs.extend(old.into_values().zip(new.values().copied()));
+fn corresponding(a: &Proposal, b: &Proposal, i: u32, j: u32, shared: usize) -> BTreeMap<u32, u32> {
+    let old = local(a, i);
+    let new = local(b, j);
+    let known = |id: u32| (id as usize) < shared;
+    let mut matched = BTreeMap::new();
+    let mut retained = BTreeSet::new();
+    // An operand key always uses the right draft's bound handles. Repeated
+    // evaluations with the same bindings remain distinct ordered uses.
+    let mut available = HashMap::<_, VecDeque<_>>::new();
+    for y in new {
+        if known(y) {
+            retained.insert(y);
         } else {
-            // Insertion or deletion: retain each surviving source row.
-            pairs.extend(
-                old.into_iter()
-                    .filter_map(|(id, x)| new.get(&id).map(|&y| (x, y))),
-            );
+            let n = &b.nodes[y as usize];
+            available
+                .entry((n.operation(), n.setting, &n.role, n.operands.clone()))
+                .or_default()
+                .push_back(y);
         }
     }
-    pairs
+    for x in old {
+        if known(x) {
+            if retained.contains(&x) {
+                matched.insert(x, x);
+            }
+            continue;
+        }
+        let n = &a.nodes[x as usize];
+        let Some(inputs) = n
+            .operands
+            .iter()
+            .map(|o| matched.get(o).copied())
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let key = (n.operation(), n.setting, &n.role, inputs);
+        if let Some(y) = available.get_mut(&key).and_then(VecDeque::pop_front) {
+            matched.insert(x, y);
+        }
+    }
+    matched
 }
 
 impl Builder {
@@ -160,6 +177,7 @@ impl Builder {
                 floors: vec![],
             };
         };
+        let shared = shared_ports(self, other);
         let mut matches = HashMap::new();
         let mut editorial = false;
         let mut pairs = Vec::new();
@@ -208,7 +226,7 @@ impl Builder {
             if !compared.insert((i, j)) {
                 continue;
             }
-            for (x, y) in corresponding(self, other, i, j) {
+            for (x, y) in corresponding(left, right, i, j, shared) {
                 if i == left.root() && j == right.root() {
                     matches.insert(x, y);
                 }
