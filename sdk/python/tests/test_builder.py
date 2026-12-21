@@ -76,6 +76,25 @@ class Cases(unittest.TestCase):
             b.region([], [b.op("add", ty, 0, [b.input(ty, 0), b.input(ty, 1)])])
             self.assertEqual(b.validate()["root"], "41d7325edb042d6981b035e69cf0ef42e903ae7e7708ef6103c60a9c30592c52")
 
+    # W2-Q15.3 and architecture 1703, 1711 apply with or without a harness.
+    def test_diff_rechecks_an_unfinished_reopened_baseline(self):
+        import os
+        with Builder() as b:
+            t = b.tensor("f32", None, [])
+            x = b.input(t, 0)
+            source = b.regenerate()
+            b.region([], [x])
+            self.assertIsNotNone(b.validate()["root"])
+            for editorial in (False, True):
+                if editorial:
+                    b.annotate(x, "input", "", "")
+                expected = {"semantic": True, "editorial": editorial, "floors": []}
+                self.assertEqual(b.diff(source, harness=os.environ["MF_PROPOSAL_HARNESS"]), expected)
+                with patch.dict(os.environ, {"MF_PROPOSAL_HARNESS": ""}):
+                    self.assertEqual(b.diff(source), expected)
+            with self.assertRaises(Refused):
+                b.diff("invalid source")
+
     def test_diff_uses_the_ordered_root(self):
         with Builder() as b:
             t = b.tensor("f32", None, [])
@@ -315,6 +334,9 @@ class Cases(unittest.TestCase):
             (lambda b: b.answer(b""), {"form": "0"*64, "root": None, "note": "z"*4097}),
             (lambda b: b.answer(b""), {"form": "0"*64, "root": None, "note": "\ud800"}),
             (lambda b: b._send(["diff", "python", ""]), {"semantic": True, "editorial": False, "floors": [["0", "999999999", "14"]]}),
+            # W2-Q15.3 never permits an immediate "unchanged" reply.
+            (lambda b: b._send(["diff_submit", "python", ""]), {"semantic": False, "editorial": False, "floors": []}),
+            (lambda b: b._send(["diff_submit", "python", ""]), {"semantic": True, "editorial": "no", "floors": []}),
             (lambda b: b._send(["diff_answer", ""]), {"semantic": True, "editorial": False, "floors": [["0", "12", "14"]]}),
             (lambda b: b.library(), [dict(entries[0], equivalents=[None])] + entries[1:]),
         ]:

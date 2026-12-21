@@ -1078,3 +1078,32 @@ fn diff_uses_only_the_checked_root_after_many_saves() {
         eprintln!("384 saves, growing {growing}, diff {:?}", start.elapsed());
     }
 }
+
+// W2-Q15.3 and architecture 1703, 1711: a draft can be compared before sealing.
+#[test]
+fn diff_rechecks_an_unfinished_reopened_baseline() {
+    let mut b = Builder::default();
+    let ty = b.tensor(ElementType::F32, None, &[]);
+    let x = b.input(ty, 0);
+    let baseline = regenerate(&b, Lang::Rust).unwrap().reopen().unwrap();
+    assert!(baseline.inspect().root.is_none());
+    b.region(&[], &[x]);
+    assert!(validate(&mut b).is_some());
+    assert_eq!(
+        baseline.diff(&b),
+        Delta {
+            semantic: true,
+            editorial: false,
+            floors: vec![]
+        }
+    );
+    b.annotate(x, "input", "", "");
+    assert_eq!(
+        baseline.diff(&b),
+        Delta {
+            semantic: true,
+            editorial: true,
+            floors: vec![]
+        }
+    );
+}

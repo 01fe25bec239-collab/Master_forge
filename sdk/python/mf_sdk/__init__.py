@@ -60,7 +60,9 @@ def _result(calls, args, value, data, helper):
         # interpret any wire records here.
         checked = subprocess.run([helper, "--check-reply", kind], input=data, capture_output=True)
         if checked.returncode == 0 and checked.stdout == b"ok\n":
-            return bytes.fromhex(value) if kind == "submit" else value
+            if kind in ("submit", "diff_submit") and isinstance(value, str):
+                return bytes.fromhex(value)
+            return value
     raise ValueError("unexpected helper result for " + name)
 
 
@@ -188,8 +190,10 @@ class Builder:
         harness = harness or os.environ.get("MF_PROPOSAL_HARNESS")
         if not harness:
             return self._send(["diff", lang, source])
-        frame = self._send(["diff_submit", lang, source])
-        return self._send(["diff_answer", self._exchange(harness, frame).hex()])
+        result = self._send(["diff_submit", lang, source])
+        if isinstance(result, dict):  # W2-Q15.3, unfinished baseline
+            return result
+        return self._send(["diff_answer", self._exchange(harness, result).hex()])
 
     def library(self):
         return self._send(["library"])

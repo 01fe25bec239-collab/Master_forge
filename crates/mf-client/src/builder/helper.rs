@@ -15,7 +15,7 @@ fn schema() -> &'static Value {
         for name in ["source", "submit", "answer", "diff", "library"] {
             schema[name] = Value::from(name);
         }
-        schema["diff_submit"] = Value::from("submit");
+        schema["diff_submit"] = Value::from("diff_submit");
         schema["diff_answer"] = Value::from("diff");
         for name in ["reopen", "withdraw"] {
             schema[name] = Value::from("unit");
@@ -36,7 +36,12 @@ fn library_reply() -> Value {
 fn check(kind: &str, v: &Value) -> Option<()> {
     let codec = || Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS]).ok();
     match kind {
-        "submit" => {
+        // W2-Q15.3: the only immediate result is an unchecked recheck.
+        "diff_submit" if v.is_object() => {
+            check("diff", v)?;
+            v.get("semantic")?.as_bool()?.then_some(())
+        }
+        "diff_submit" | "submit" => {
             let bytes = unhex(v.as_str()?)?;
             let mut input = &bytes[..];
             let frame = codec()?.receive(&mut input).ok()??;
@@ -135,6 +140,9 @@ fn execute(
             *baseline = None;
             match s.as_str() {
                 "diff" => Ok(difference(&other, b)),
+                // W2-Q15.3, architecture 1703 and 1711. A reopened draft
+                // without a root can be compared but cannot be submitted.
+                "diff_submit" if other.inspect().root.is_none() => Ok(difference(&other, b)),
                 "diff_submit" => {
                     // The baseline has its own request. Checking it must not
                     // consume a pending answer for the current draft.
