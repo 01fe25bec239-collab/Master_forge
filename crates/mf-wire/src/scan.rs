@@ -54,7 +54,7 @@ fn list_limit(name: &str, field: &str) -> Result<usize, Reason> {
         | ("Closed", "inputs")
         | ("Node", "operands")
         | ("Region", "parameters" | "results")
-        | ("Proposal", "definitions" | "closed")
+        | ("Proposal", "definitions" | "closed" | "origins")
         | ("Learning", "contexts" | "updates")
         | ("Update", "contexts") => MAX_LINKS,
         ("Proposal", "dimensions" | "types" | "nodes" | "regions")

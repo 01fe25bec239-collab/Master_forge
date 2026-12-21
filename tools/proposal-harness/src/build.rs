@@ -3,7 +3,7 @@
 //! does not matter. Every entry must be used, and every index must fit.
 use crate::{GRAPH, Refusal, TABLES, UNKNOWN_OPERATION, refuse};
 use mf_air::{
-    AirBuilder, BoundedDim, Control, DType, Dim, Kind, Op, Precision, Row, Type, registry,
+    AirBuilder, BoundedDim, Control, DType, Dim, InfoFlow, Kind, Op, Precision, Row, Type, registry,
 };
 use mf_wire::record::*;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -405,7 +405,37 @@ fn role(r: &Role, what: &str) -> Result<mf_air::Role, Refusal> {
             },
         ),
         K::State => (R::State(name()?), named),
-        K::Mechanism => (R::Mechanism(name()?), named),
+        K::Mechanism => (
+            R::Mechanism(mf_air::Slot {
+                kind: name()?,
+                class: match r.class() {
+                    FlowClass::Tokenwise => InfoFlow::Tokenwise,
+                    FlowClass::CausalMix => InfoFlow::CausalMix,
+                    FlowClass::ScanState => InfoFlow::ScanState,
+                    FlowClass::Global => InfoFlow::Global,
+                    FlowClass::Stochastic => InfoFlow::Stochastic,
+                    FlowClass::Opaque => InfoFlow::Opaque,
+                    FlowClass::Unspecified => {
+                        return bad(format!("{what} is a mechanism slot without a class"));
+                    }
+                },
+                writing: match r.writing {
+                    None => None,
+                    Some(_) => Some(mf_air::Writing {
+                        port: need(r.writing_port, what)? as usize,
+                        axis: need(r.writing_axis, what)? as usize,
+                        backward: r.writing() == Direction::Backward,
+                    }),
+                },
+            }),
+            Role {
+                class: r.class,
+                writing_port: r.writing_port,
+                writing_axis: r.writing_axis,
+                writing: r.writing,
+                ..named
+            },
+        ),
         K::Decay => (R::Decay, kind),
         K::RuleState => (R::RuleState, kind),
         K::Buffer => (R::Buffer, kind),
@@ -649,6 +679,18 @@ impl Part {
         }
         let at = done[&Place::Region(region)].expect("the walk ended here");
         self::graph(graph.validate(at), &format!("region {region}"))?;
+        // The writing axis belongs to the slot's contract, which has just been
+        // checked. No digest below may depend on it.
+        let mut unwritten = AirBuilder::new();
+        for mut row in graph.rows().iter().cloned() {
+            if let Kind::Op(op) = &mut row.kind
+                && let mf_air::Role::Mechanism(slot) = &mut op.role
+            {
+                slot.writing = None;
+            }
+            unwritten.push(row);
+        }
+        let graph = unwritten;
         let nodes = done
             .into_iter()
             .filter_map(|(place, row)| match place {

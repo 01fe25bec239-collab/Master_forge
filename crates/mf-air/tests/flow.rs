@@ -81,7 +81,7 @@ fn region_ports_and_flow() {
         let mut c = AirBuilder::new();
         let mut op = Op::builtin("const", if change_type { Type::boolean() } else { f() }, 0);
         if !change_type {
-            op.role = Role::Mechanism("global".into())
+            op.role = Role::mechanism("global", InfoFlow::Global)
         }
         let y = c.op(op, &[]);
         let q = c.region(&[], &[y]);

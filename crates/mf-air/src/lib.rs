@@ -58,7 +58,7 @@ mod validate;
 
 /// Inspection surface for consumers that never execute or lower an operation.
 pub mod inspection {
-    pub use crate::registry::lock;
+    pub use crate::registry::{Entry, Locked, lock};
     use crate::{Arena, SemDigest};
     pub use crate::{Definition, Error, Kind, Limits, Reader, View, inspect};
     use mf_types::ObjectId;
@@ -66,11 +66,15 @@ pub mod inspection {
     pub fn decode(
         bytes: &[u8],
         id: ObjectId,
-        lock: &[Definition],
+        lock: &[impl Locked],
         limits: Limits,
     ) -> Result<Reader, Error> {
+        let lock = lock
+            .iter()
+            .map(Locked::checked)
+            .collect::<Result<Vec<_>, _>>()?;
         let mut arena = Arena::default();
-        let root = arena.load(bytes, id, lock, limits)?;
+        let root = arena.load(bytes, id, &lock, limits)?;
         arena.read(root)
     }
     pub fn validate(reader: &Reader) -> Result<(), Error> {

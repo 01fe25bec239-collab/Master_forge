@@ -96,7 +96,7 @@ fn nested_schema_by_site() {
                 let y = op(&mut b, "const", f(), 0, &[]);
                 let body = b.region(&[t], &[y]);
                 let mut o = Op::builtin("call", f(), 0);
-                o.role = Role::Mechanism("gate".into());
+                o.role = Role::mechanism("gate", InfoFlow::Tokenwise);
                 let gate = b.apply(o, &[body], &[x]);
                 let inner = b.region(&[], &[gate]);
                 let mut outer = Op::builtin("call", f(), 0);
@@ -220,7 +220,7 @@ fn opaque_into_tokenwise() {
             };
             let body = b.region(&[foreign()], &[term]);
             let mut o = Op::builtin("call", foreign(), 0);
-            o.role = Role::Mechanism("tokenwise".into());
+            o.role = Role::mechanism("tokenwise", InfoFlow::Tokenwise);
             let c = b.apply(o, &[body], &[arg]);
             let r = b.region(&[foreign()], &[c]);
             (b, r)
@@ -238,11 +238,11 @@ fn global_into_tokenwise() {
             let q = b.op(Op::builtin("param", f(), 0), &[]);
             let gb = b.region(&[f()], &[q]);
             let mut global = Op::builtin("call", f(), 0);
-            global.role = Role::Mechanism("global".into());
+            global.role = Role::mechanism("global", InfoFlow::Global);
             let y = b.apply(global, &[gb], &[if inside { p } else { x }]);
             let body = b.region(&[f()], &[if inside { y } else { p }]);
             let mut o = Op::builtin("call", f(), 0);
-            o.role = Role::Mechanism("tokenwise".into());
+            o.role = Role::mechanism("tokenwise", InfoFlow::Tokenwise);
             let c = b.apply(o, &[body], &[if inside { x } else { y }]);
             let r = b.region(&[], &[c]);
             (b, r)
@@ -303,7 +303,7 @@ fn slot(b: &mut AirBuilder, name: &str, t: Type, x: usize) -> usize {
     let r = op(b, "const", f(), 1, &[]);
     let sub = b.region(&[t], &[r]);
     let mut call = Op::builtin("call", f(), 0);
-    call.role = Role::Mechanism(name.into());
+    call.role = named(name);
     b.apply(call, &[sub], &[x])
 }
 fn check(g: impl Fn(bool) -> (AirBuilder, usize), ok: bool) {
@@ -507,7 +507,7 @@ fn stochastic_flow() {
             };
             let sub = b.region(&[key()], &[z]);
             let mut o = Op::builtin("call", f(), 0);
-            o.role = Role::Mechanism("tokenwise".into());
+            o.role = Role::mechanism("tokenwise", InfoFlow::Tokenwise);
             let v = b.apply(o, &[sub], &[x]);
             let r = b.region(&[], &[v, d]);
             (b, r)
@@ -549,7 +549,7 @@ fn scan_obeys_site_class() {
             };
             let inner = b.region(&[f(), xs], &[result]);
             let mut call = Op::builtin("call", f(), 0);
-            call.role = Role::Mechanism(name.into());
+            call.role = named(name);
             let out = b.apply(call, &[inner], &[init, data]);
             (b, out, inner)
         };
@@ -586,10 +586,24 @@ fn rng_needs_its_own_channel() {
             };
             let r = b.region(&[key()], &[value]);
             let mut call = Op::builtin("call", f(), 0);
-            call.role = Role::Mechanism("stochastic".into());
+            call.role = Role::mechanism("stochastic", InfoFlow::Stochastic);
             let x = b.apply(call, &[r], &[k]);
             (b, x)
         },
         false,
     )
+}
+
+// The kind equals the class in these fixtures, except for other names.
+fn named(text: &str) -> Role {
+    use InfoFlow::*;
+    let class = match text {
+        "global" => Global,
+        "opaque" => Opaque,
+        "stochastic" => Stochastic,
+        "causal-mix" => CausalMix,
+        "scan/state" => ScanState,
+        _ => Tokenwise,
+    };
+    Role::mechanism(text, class)
 }

@@ -188,7 +188,7 @@ fn mechanism(ty: Type, ops: &[&str]) -> (AirBuilder, usize, usize) {
     }
     let body = b.region(&[ty], &[y]);
     let mut o = Op::builtin("call", f(), 0);
-    o.role = Role::Mechanism("gate".into());
+    o.role = Role::mechanism("gate", InfoFlow::Tokenwise);
     let call = b.apply(o, &[body], &[x]);
     let r = b.region(&[], &[call]);
     (b, r, body)

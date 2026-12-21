@@ -38,10 +38,38 @@ pub enum Role {
     State(String),
     Decay,
     RuleState,
-    Mechanism(String),
+    Mechanism(Slot),
     Buffer,
     Objective,
     Metric,
+}
+/// The contract of one mechanism slot. The kind (attention, memory, SSM)
+/// names the part and says nothing about its information flow. The class is
+/// the ceiling that a replacement must keep.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Slot {
+    pub kind: String,
+    pub class: crate::InfoFlow,
+    /// Only for an autoregressive part. Part of this use's contract, never
+    /// of an ordered identity.
+    pub writing: Option<Writing>,
+}
+/// The axis over which an autoregressive part writes its output, named at an
+/// operand port of the slot. Backward means from the last position to the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Writing {
+    pub port: usize,
+    pub axis: usize,
+    pub backward: bool,
+}
+impl Role {
+    pub fn mechanism(kind: impl Into<String>, class: crate::InfoFlow) -> Self {
+        Self::Mechanism(Slot {
+            kind: kind.into(),
+            class,
+            writing: None,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Op {

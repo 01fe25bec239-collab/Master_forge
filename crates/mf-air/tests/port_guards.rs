@@ -54,7 +54,7 @@ fn distinct_instances() {
         let x = b.op(Op::builtin("const", scalar(), 0), &[]);
         let r = b.region(&[], &[x]);
         let mut o = Op::builtin("call", scalar(), 0);
-        o.role = Role::Mechanism("gate".into());
+        o.role = Role::mechanism("gate", InfoFlow::Tokenwise);
         o.words[1] = i;
         let y = b.apply(o, &[r], &[]);
         let root = b.region(&[], &[y]);
@@ -151,7 +151,7 @@ fn tagged_slot() {
         let p = b.op(Op::builtin("const", scalar(), 0), &[]);
         let body = b.region(&[], &[p]);
         let mut o = Op::builtin("call", scalar(), 0);
-        o.role = Role::Mechanism(if alt { "global" } else { "tokenwise" }.into());
+        o.role = named(if alt { "global" } else { "tokenwise" });
         let c = b.apply(o, &[body], &[]);
         let r = b.region(&[], &[c]);
         (b, r)
@@ -210,7 +210,7 @@ fn lost_while_in_slot() {
         let pred = b.region(&[Type::boolean()], &[yes]);
         let body = b.region(&[Type::boolean()], &[p]);
         let mut o = Op::builtin(if alt { "cond" } else { "while" }, Type::boolean(), 0);
-        o.role = Role::Mechanism("gate".into());
+        o.role = Role::mechanism("gate", InfoFlow::Tokenwise);
         o.control = Some(if alt {
             Control::Cond
         } else {
@@ -255,4 +255,18 @@ fn named_port_role() {
         let r = b.region(&[], &[value]);
         (b, r)
     })
+}
+
+// The kind equals the class in these fixtures, except for other names.
+fn named(text: &str) -> Role {
+    use InfoFlow::*;
+    let class = match text {
+        "global" => Global,
+        "opaque" => Opaque,
+        "stochastic" => Stochastic,
+        "causal-mix" => CausalMix,
+        "scan/state" => ScanState,
+        _ => Tokenwise,
+    };
+    Role::mechanism(text, class)
 }

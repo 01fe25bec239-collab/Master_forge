@@ -43,7 +43,7 @@ mod regions {
             let y = op(&mut b, "const", f(), 0, &[]);
             let body = b.region(&[t], &[y]);
             let mut call = Op::builtin("call", f(), 0);
-            call.role = Role::Mechanism("gate".into());
+            call.role = Role::mechanism("gate", InfoFlow::Tokenwise);
             let mut z = b.apply(call, &[body], &[x]);
             for k in 0..depth {
                 let body = b.region(&[], &[z]);
@@ -118,7 +118,7 @@ mod regions {
             let y = op(&mut b, "const", f(), 0, &[]);
             let body = b.region(&[v(j)], &[y]);
             let mut o = Op::builtin("call", f(), 0);
-            o.role = Role::Mechanism("gate".into());
+            o.role = Role::mechanism("gate", InfoFlow::Tokenwise);
             o.words[1] = if duplicate { 0 } else { j };
             let c = b.apply(o, &[body], &[x]);
             b.region(&[], &[c])
@@ -361,7 +361,7 @@ mod regions {
             axis,
             reverse: false,
         });
-        o.role = Role::Mechanism("scan/state".into());
+        o.role = Role::mechanism("scan/state", InfoFlow::ScanState);
         let p = op(&mut b, "param", f(), 0, &[]);
         let r = b.region(&[f(), v(if axis == 0 { 4 } else { steps })], &[p]);
         let y = b.apply(o, &[r], &[x, data]);
@@ -401,7 +401,7 @@ mod regions {
         let r = c.region(&[f()], &[y]);
         let x = op(&mut c, "input", f(), 0, &[]);
         let mut call = Op::builtin("call", f(), 0);
-        call.role = Role::Mechanism("tokenwise".into());
+        call.role = Role::mechanism("tokenwise", InfoFlow::Tokenwise);
         let inner = c.apply(call, &[r], &[x]);
         let mut outer = Op::builtin("while", f(), 0);
         outer.control = Some(Control::While {
@@ -457,7 +457,7 @@ mod regions {
             let y = op(&mut b, "const", f(), 0, &[]);
             let r = b.region(&[ty], &[y]);
             let mut gate = Op::builtin("call", f(), 0);
-            gate.role = Role::Mechanism("gate".into());
+            gate.role = Role::mechanism("gate", InfoFlow::Tokenwise);
             let z = b.apply(gate, &[r], &[x]);
             let outer = b.region(&[], &[z]);
             ys.push(b.apply(Op::builtin("call", f(), 0), &[outer], &[]));
@@ -521,7 +521,7 @@ mod classes {
         b.apply(o, &[body], &[x, seq])
     }
 
-    fn wrapped(owner: &str, kind: &str, conditional: bool) -> (AirBuilder, usize, usize) {
+    fn wrapped(owner: &Role, kind: &str, conditional: bool) -> (AirBuilder, usize, usize) {
         let mut b = AirBuilder::new();
         let ports = [word(), word()];
         let p = op(&mut b, "param", word(), 0, &[]);
@@ -532,7 +532,7 @@ mod classes {
             _ => {
                 let mut c = Op::builtin("const", word(), 0);
                 if kind == "global" {
-                    c.role = Role::Mechanism("global".into())
+                    c.role = Role::mechanism("global", InfoFlow::Global)
                 }
                 b.op(c, &[])
             }
@@ -551,7 +551,7 @@ mod classes {
         };
         let body = b.region(&ports, &[y]);
         let mut c = Op::builtin("call", word(), 0);
-        c.role = Role::Mechanism(owner.into());
+        c.role = owner.clone();
         let x = op(&mut b, "input", word(), 0, &[]);
         let d = op(&mut b, "input", word(), 1, &[]);
         let z = b.apply(c, &[body], &[x, d]);
@@ -561,12 +561,27 @@ mod classes {
     #[test]
     fn ordinary_wrappers_propagate_child_flow() {
         for conditional in [false, true] {
-            for owner in ["tokenwise", "causal-mix"] {
+            // A part that writes forward refuses the reverse scan. An ordinary
+            // slot of the same class accepts it.
+            let forward = Role::Mechanism(Slot {
+                kind: "causal-mix".into(),
+                class: InfoFlow::CausalMix,
+                writing: Some(Writing {
+                    port: 1,
+                    axis: 0,
+                    backward: false,
+                }),
+            });
+            for (owner, scans) in [
+                (&named("tokenwise"), &[][..]),
+                (&named("causal-mix"), &["scan", "reverse"]),
+                (&forward, &["scan"]),
+            ] {
                 let (a, x, _) = wrapped(owner, "local", conditional);
                 a.validate(x).unwrap();
                 for kind in ["scan", "reverse", "global", "opaque"] {
                     let (b, y, body) = wrapped(owner, kind, conditional);
-                    let fits = owner == "causal-mix" && matches!(kind, "scan" | "reverse");
+                    let fits = scans.contains(&kind);
                     for result in [
                         b.validate(y),
                         replace(&a, x, &[], &b, y).map(drop),
@@ -575,7 +590,7 @@ mod classes {
                         assert_eq!(
                             result.is_ok(),
                             fits,
-                            "{owner} {kind} conditional={conditional}: {result:?}"
+                            "{owner:?} {kind} conditional={conditional}: {result:?}"
                         );
                     }
                 }
@@ -607,7 +622,7 @@ mod classes {
             }
             _ => {
                 let mut o = Op::builtin("neg", word(), 0);
-                o.role = Role::Mechanism(incoming.into());
+                o.role = named(incoming);
                 b.op(o, &[p])
             }
         };
@@ -617,7 +632,7 @@ mod classes {
         for i in 0..=depth {
             let mut call = Op::builtin("call", word(), 0);
             call.words[1] = i as u32;
-            call.role = Role::Mechanism(if i == 0 { owner } else { "stochastic" }.into());
+            call.role = named(if i == 0 { owner } else { "stochastic" });
             if i == 0 && owner == "derived" {
                 call.role = Role::Value;
             }
@@ -758,7 +773,7 @@ mod classes {
         }
         let r = b.region(std::slice::from_ref(&ty), &[p]);
         let mut call = Op::builtin("call", ty, 0);
-        call.role = Role::Mechanism("stochastic".into());
+        call.role = Role::mechanism("stochastic", InfoFlow::Stochastic);
         let y = b.apply(call, &[r], &[t]);
         let root = b.region(&[], &[y]);
         b.validate(root).unwrap();
@@ -800,7 +815,7 @@ mod classes {
                 leaf = (**def).clone()
             }
         }
-        leaf.role = Role::Mechanism("tokenwise".into());
+        leaf.role = Role::mechanism("tokenwise", InfoFlow::Tokenwise);
         let y = b.op(leaf, &[source]);
         let r = b.region(&[], &[y]);
         (b, r, y)
@@ -853,7 +868,7 @@ mod classes {
         }
     }
 
-    fn declared_site(name: &str, with_scan: bool) -> (AirBuilder, usize) {
+    fn declared_site(role: Role, with_scan: bool) -> (AirBuilder, usize) {
         let mut b = AirBuilder::new();
         let p = op(&mut b, "param", word(), 0, &[]);
         let seq = op(&mut b, "param", word(), 1, &[]);
@@ -866,31 +881,160 @@ mod classes {
         let x = op(&mut b, "input", word(), 0, &[]);
         let data = op(&mut b, "input", word(), 1, &[]);
         let mut o = Op::builtin("call", word(), 0);
-        o.role = Role::Mechanism(name.into());
+        o.role = role;
         let y = b.apply(o, &[body], &[x, data]);
         (b, y)
     }
 
     #[test]
-    fn slot_name() {
-        for owner in [
-            "causal-mix",
-            "attention",
-            "scan/state",
-            "memory",
-            "tokenwise",
-        ] {
-            let (a, x) = declared_site(owner, false);
-            let (b, y) = declared_site(owner, true);
-            let result = replace(&a, x, &[], &b, y);
-            assert_eq!(result.is_ok(), matches!(owner, "causal-mix" | "scan/state"));
+    fn slot_class_is_independent_of_its_kind() {
+        use InfoFlow::*;
+        for kind in ["causal-mix", "attention", "scan/state", "memory", "SSM"] {
+            for (class, fits) in [
+                (Tokenwise, false),
+                (CausalMix, true),
+                (ScanState, true),
+                (Global, true),
+                (Opaque, true),
+                (Stochastic, true),
+            ] {
+                let (a, x) = declared_site(Role::mechanism(kind, class), false);
+                let (b, y) = declared_site(Role::mechanism(kind, class), true);
+                assert_eq!(b.validate(y).is_ok(), fits, "{kind} {class:?}");
+                assert_eq!(replace(&a, x, &[], &b, y).is_ok(), fits);
+            }
+            // A slot without a class has no contract to check.
+            let (b, y) = declared_site(Role::mechanism(kind, DerivedFromRegions), false);
+            assert_eq!(
+                b.validate(y),
+                Err(Error::Invalid(
+                    "declare the information-flow class of the mechanism slot"
+                ))
+            );
+        }
+        // An edit cannot widen the contract of a kept slot.
+        let (a, x) = declared_site(Role::mechanism("memory", Tokenwise), false);
+        let (b, y) = declared_site(Role::mechanism("memory", ScanState), true);
+        assert!(replace(&a, x, &[], &b, y).is_err());
+    }
+
+    // One slot over xs: f32[T,3]. The scan runs over the given axis, inside
+    // the slot's body or one call deeper, or it fills the slot itself.
+    fn writer(place: usize, axis: usize, reverse: bool, slot: Role) -> (AirBuilder, usize) {
+        let mut b = AirBuilder::new();
+        let dims = [Dim::Var("T".into()), Dim::Lit(3)];
+        let xs = Type::f32(dims.clone());
+        let item = Type::f32([dims[1 - axis].clone()]);
+        let carried = op(&mut b, "param", word(), 0, &[]);
+        let step = b.region(&[word(), item], &[carried]);
+        let mut o = Op::builtin("scan", word(), 0);
+        o.control = Some(Control::Scan {
+            steps: dims[axis].clone(),
+            axis,
+            carry: 1,
+            reverse,
+        });
+        let mut body = step;
+        for level in 0..=place {
+            if level == place {
+                o.role = slot.clone();
+            }
+            let source = if level == place { "input" } else { "param" };
+            let x = op(&mut b, source, word(), 0, &[]);
+            let data = op(&mut b, source, xs.clone(), 1, &[]);
+            let y = b.apply(o, &[body], &[x, data]);
+            if level == place {
+                return (b, y);
+            }
+            body = b.region(&[word(), xs.clone()], &[y]);
+            o = Op::builtin("call", word(), 0);
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn scans_follow_the_writing_direction() {
+        let slot = |port, axis, backward| {
+            Role::Mechanism(Slot {
+                kind: "memory".into(),
+                class: InfoFlow::ScanState,
+                writing: Some(Writing {
+                    port,
+                    axis,
+                    backward,
+                }),
+            })
+        };
+        for place in 0..3 {
+            for reverse in [false, true] {
+                for axis in [0, 1] {
+                    let check = |role| {
+                        let (b, y) = writer(place, axis, reverse, role);
+                        b.validate(y)
+                    };
+                    // Without autoregressive writing both directions are open.
+                    assert_eq!(
+                        check(Role::mechanism("memory", InfoFlow::ScanState)),
+                        Ok(())
+                    );
+                    for backward in [false, true] {
+                        let result = check(slot(1, 0, backward));
+                        if axis == 0 && reverse != backward {
+                            assert_eq!(
+                                result,
+                                Err(Error::Invalid(
+                                    "run each scan over the writing axis in the writing direction"
+                                )),
+                                "{place} {reverse}"
+                            );
+                        } else {
+                            assert_eq!(result, Ok(()), "{place} {axis} {reverse}");
+                        }
+                    }
+                    for (port, at) in [(2, 0), (1, 2)] {
+                        assert_eq!(
+                            check(slot(port, at, false)),
+                            Err(Error::Invalid("name the writing axis at a slot port"))
+                        );
+                    }
+                }
+            }
+        }
+        // The direction is part of the contract that an edit keeps.
+        let (a, x) = writer(1, 1, false, slot(1, 0, false));
+        let (b, y) = writer(1, 1, false, slot(1, 0, true));
+        assert!(replace(&a, x, &[], &a, x).is_ok());
+        assert!(replace(&a, x, &[], &b, y).is_err());
+    }
+
+    #[test]
+    fn an_original_scan_runs_forward() {
+        for backward in [false, true] {
+            let mut b = AirBuilder::new();
+            let xs = Type::f32([Dim::Var("T".into())]);
+            let p = op(&mut b, "param", word(), 0, &[]);
+            let step = b.region(&[word(), word()], &[p]);
+            let x = op(&mut b, "input", word(), 0, &[]);
+            let data = op(&mut b, "input", xs, 1, &[]);
+            let mut o = Op::builtin("scan", Type::f32([Dim::Lit(u32::MAX)]), 0);
+            o.role = Role::Mechanism(Slot {
+                kind: "recurrence".into(),
+                class: InfoFlow::ScanState,
+                writing: Some(Writing {
+                    port: 1,
+                    axis: 0,
+                    backward,
+                }),
+            });
+            let y = b.apply(o, &[step], &[x, data]);
+            assert_eq!(b.validate(y).is_ok(), !backward);
         }
     }
 
     #[test]
     fn preserve_same_level_name() {
-        let (a, x) = declared_site("gate", false);
-        let (b, y) = declared_site("mixer", false);
+        let (a, x) = declared_site(named("gate"), false);
+        let (b, y) = declared_site(named("mixer"), false);
         let mut a = a;
         let mut b = b;
         let r = a.region(&[], &[x]);
@@ -938,4 +1082,18 @@ mod classes {
         assert!(replace(&a, x, &[], &b, y).is_err());
         assert!(replace(&b, y, &[], &a, x).is_ok())
     }
+}
+
+// The kind equals the class in these fixtures, except for other names.
+fn named(text: &str) -> Role {
+    use InfoFlow::*;
+    let class = match text {
+        "global" => Global,
+        "opaque" => Opaque,
+        "stochastic" => Stochastic,
+        "causal-mix" => CausalMix,
+        "scan/state" => ScanState,
+        _ => Tokenwise,
+    };
+    Role::mechanism(text, class)
 }

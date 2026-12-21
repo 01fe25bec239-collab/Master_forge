@@ -11,7 +11,7 @@ mod build;
 mod learning;
 
 pub use build::{Design, Part};
-use mf_types::{Area, ErrorCode};
+use mf_types::{Area, ErrorCode, ObjectType};
 use mf_wire::Message;
 use mf_wire::record::{Proposal, ProposalAnswer};
 
@@ -29,6 +29,8 @@ pub const UNKNOWN_OPERATION: ErrorCode = ErrorCode::of(Area::Tools, 2);
 pub const GRAPH: ErrorCode = ErrorCode::of(Area::Tools, 3);
 /// The learning record was refused.
 pub const LEARNING: ErrorCode = ErrorCode::of(Area::Tools, 4);
+/// A library reference of the proposal is not in the pinned library.
+pub const ORIGIN: ErrorCode = ErrorCode::of(Area::Tools, 6);
 /// Only proposals are answered here.
 pub const NOT_A_PROPOSAL: ErrorCode = ErrorCode::of(Area::Tools, 5);
 
@@ -50,7 +52,27 @@ pub fn answer(message: Message) -> Message {
     }
 }
 
+/// Compare each origin with its library row. Origins change no digest.
+fn origins(proposal: &Proposal) -> Result<(), Refusal> {
+    for o in &proposal.origins {
+        let known = include_str!("../../../schemas/library/v1.tsv")
+            .lines()
+            .any(|line| {
+                let mut row = line.split('\t');
+                row.next() == Some(o.name())
+                    && row.next() == Some(&o.version().to_string())
+                    && row.next_back() == Some(o.licence())
+                    && ObjectType::BLOB.id_of(line.as_bytes()).as_bytes() == o.reference()
+            });
+        if !known {
+            return refuse(ORIGIN, format!("unknown library reference {}", o.name()));
+        }
+    }
+    Ok(())
+}
+
 pub fn check(proposal: &Proposal) -> Result<ProposalAnswer, Refusal> {
+    origins(proposal)?;
     let design = Design::build(proposal)?;
     let learning = match &proposal.learning {
         Some(record) => learning::check(record, &design)?,

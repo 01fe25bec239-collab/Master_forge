@@ -48,9 +48,30 @@ pub fn lookup(name: &str, version: u32) -> Option<&'static Definition> {
 pub fn names() -> impl Iterator<Item = &'static str> {
     TABLE.keys().map(String::as_str)
 }
-/// Every definition, for opening a sealed design.
-pub fn lock() -> Vec<Definition> {
-    TABLE.values().map(|e| e.definition.clone()).collect()
+/// Every entry, for opening a sealed design.
+pub fn lock() -> Vec<Entry> {
+    TABLE.values().cloned().collect()
+}
+
+/// A recorded row of the producing lock. The segment bytes name only the
+/// meaning, so any wider record is compared with this build before reuse.
+pub trait Locked {
+    fn checked(&self) -> Result<Definition, Error>;
+}
+impl Locked for Definition {
+    fn checked(&self) -> Result<Definition, Error> {
+        Ok(self.clone())
+    }
+}
+impl Locked for Entry {
+    fn checked(&self) -> Result<Definition, Error> {
+        if self.definition.external_outputs.is_none() {
+            register(self)?;
+        } else if self.flow != self.definition.external_flow() {
+            return Err(Error::Binding);
+        }
+        Ok(self.definition.clone())
+    }
 }
 
 /// The inventory keeps one key on each line and no escapes in its text.
@@ -139,19 +160,41 @@ fn new(name: &str, fields: &BTreeMap<&str, &str>) -> Option<Definition> {
 
 impl crate::AirBuilder {
     /// Projection of the lock used by this root, including child regions.
-    /// Keep the policy fields outside the historical meaning digest.
-    pub fn dependencies(&self, root: usize) -> Result<BTreeMap<(String, u16), Definition>, Error> {
+    /// Each row is the whole entry with its information flow. Keep these
+    /// fields outside the historical meaning digest.
+    pub fn dependencies(&self, root: usize) -> Result<BTreeMap<(String, u16), Entry>, Error> {
         let graph = self.project(root)?;
         graph.check_graph()?;
         let mut used = BTreeMap::new();
         for row in graph.rows {
             if let crate::Kind::Op(op) = row.kind {
+                let flow = op.info_flow();
                 let d = op.def;
                 let key = (d.name.clone(), d.version);
-                if let Some(original) = lookup(&d.name, d.version.into()) {
-                    original.check_registration(&d)?;
+                let row = match entry(&d.name, d.version.into()) {
+                    Some(original) => {
+                        original.definition.check_registration(&d)?;
+                        original.clone()
+                    }
+                    // An external declaration has no row in the table. Its
+                    // definition and derived flow are all that is known.
+                    None => Entry {
+                        definition: d,
+                        ports: "",
+                        setting: "",
+                        meaning: "",
+                        derivative: "",
+                        reference: false,
+                        errors: "[]",
+                        cost: "",
+                        state: "",
+                        flow,
+                        check: "external",
+                    },
+                };
+                if used.insert(key, row.clone()).is_some_and(|old| old != row) {
+                    return Err(Error::Binding);
                 }
-                used.insert(key, d);
             }
         }
         Ok(used)

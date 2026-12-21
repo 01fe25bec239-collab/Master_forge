@@ -1257,3 +1257,53 @@ fn sdk_and_air_prune_the_same_conversions() {
         }
     }
 }
+
+#[test]
+fn a_slot_kind_is_separate_from_its_class() {
+    let send = |tag: fn(&mut Builder, Port)| {
+        let mut b = Builder::default();
+        let n = b.variable("T");
+        let item = b.tensor(ElementType::F32, None, &[]);
+        let xs = b.tensor(ElementType::F32, None, &[n]);
+        let p = b.param(item, 0);
+        let body = b.region(&[item, item], &[p]);
+        let (x, data) = (b.input(item, 0), b.input(xs, 1));
+        let y = b.scan(item, body, n, 0, true, 1, &[x, data]);
+        tag(&mut b, y);
+        b.region(&[], &[y]);
+        b.finish()
+    };
+    // The memory example of the design guide: a kind and a class together.
+    let good = send(|b, y| b.slot(y, "memory", FlowClass::ScanState)).unwrap();
+    assert!(proposal_harness::check(&good).unwrap().test_root.is_none());
+    // The name of a class is an ordinary kind and permits nothing.
+    let narrow = send(|b, y| b.slot(y, "scan/state", FlowClass::Tokenwise)).unwrap();
+    assert!(
+        proposal_harness::check(&narrow)
+            .unwrap_err()
+            .detail
+            .contains("information flow")
+    );
+    // A slot without a class, or a writing axis without a slot, is no contract.
+    assert!(send(|b, y| b.role(y, RoleKind::Mechanism, "memory")).is_err());
+    assert!(send(|b, y| b.writes(y, 1, 0, Direction::Forward)).is_err());
+    let written =
+        |direction: fn(&mut Builder, Port)| proposal_harness::check(&send(direction).unwrap());
+    // The writing axis is part of the contract and of no digest.
+    assert_eq!(
+        written(|b, y| {
+            b.slot(y, "memory", FlowClass::ScanState);
+            b.writes(y, 1, 0, Direction::Backward);
+        }),
+        proposal_harness::check(&good)
+    );
+    assert!(
+        written(|b, y| {
+            b.slot(y, "memory", FlowClass::ScanState);
+            b.writes(y, 1, 0, Direction::Forward);
+        })
+        .unwrap_err()
+        .detail
+        .contains("writing direction")
+    );
+}

@@ -514,6 +514,14 @@ pub struct Role {
     pub instance: ::core::option::Option<u32>,
     #[prost(string, optional, tag = "4")]
     pub name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(enumeration = "FlowClass", optional, tag = "5")]
+    pub class: ::core::option::Option<i32>,
+    #[prost(uint32, optional, tag = "6")]
+    pub writing_port: ::core::option::Option<u32>,
+    #[prost(uint32, optional, tag = "7")]
+    pub writing_axis: ::core::option::Option<u32>,
+    #[prost(enumeration = "Direction", optional, tag = "8")]
+    pub writing: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Flow {
@@ -623,6 +631,17 @@ pub struct Learning {
     #[prost(message, repeated, tag = "6")]
     pub updates: ::prost::alloc::vec::Vec<Update>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LibraryOrigin {
+    #[prost(string, optional, tag = "1")]
+    pub name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint32, optional, tag = "2")]
+    pub version: ::core::option::Option<u32>,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub reference: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(string, optional, tag = "4")]
+    pub licence: ::core::option::Option<::prost::alloc::string::String>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Proposal {
     #[prost(message, repeated, tag = "1")]
@@ -641,6 +660,8 @@ pub struct Proposal {
     pub root: ::core::option::Option<u32>,
     #[prost(message, optional, tag = "8")]
     pub learning: ::core::option::Option<Learning>,
+    #[prost(message, repeated, tag = "9")]
+    pub origins: ::prost::alloc::vec::Vec<LibraryOrigin>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ProposalAnswer {
@@ -1422,6 +1443,76 @@ impl RoleKind {
             "ROLE_KIND_BUFFER" => Some(Self::Buffer),
             "ROLE_KIND_OBJECTIVE" => Some(Self::Objective),
             "ROLE_KIND_METRIC" => Some(Self::Metric),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FlowClass {
+    Unspecified = 0,
+    Tokenwise = 1,
+    CausalMix = 2,
+    ScanState = 3,
+    Global = 4,
+    Stochastic = 5,
+    Opaque = 6,
+}
+impl FlowClass {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FLOW_CLASS_UNSPECIFIED",
+            Self::Tokenwise => "FLOW_CLASS_TOKENWISE",
+            Self::CausalMix => "FLOW_CLASS_CAUSAL_MIX",
+            Self::ScanState => "FLOW_CLASS_SCAN_STATE",
+            Self::Global => "FLOW_CLASS_GLOBAL",
+            Self::Stochastic => "FLOW_CLASS_STOCHASTIC",
+            Self::Opaque => "FLOW_CLASS_OPAQUE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FLOW_CLASS_UNSPECIFIED" => Some(Self::Unspecified),
+            "FLOW_CLASS_TOKENWISE" => Some(Self::Tokenwise),
+            "FLOW_CLASS_CAUSAL_MIX" => Some(Self::CausalMix),
+            "FLOW_CLASS_SCAN_STATE" => Some(Self::ScanState),
+            "FLOW_CLASS_GLOBAL" => Some(Self::Global),
+            "FLOW_CLASS_STOCHASTIC" => Some(Self::Stochastic),
+            "FLOW_CLASS_OPAQUE" => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Direction {
+    Unspecified = 0,
+    Forward = 1,
+    Backward = 2,
+}
+impl Direction {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "DIRECTION_UNSPECIFIED",
+            Self::Forward => "DIRECTION_FORWARD",
+            Self::Backward => "DIRECTION_BACKWARD",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DIRECTION_UNSPECIFIED" => Some(Self::Unspecified),
+            "DIRECTION_FORWARD" => Some(Self::Forward),
+            "DIRECTION_BACKWARD" => Some(Self::Backward),
             _ => None,
         }
     }

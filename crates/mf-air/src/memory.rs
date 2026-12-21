@@ -155,7 +155,8 @@ fn payload(k: &Kind) -> usize {
         Kind::Region(ts) => types(ts),
         Kind::Op(op) => {
             let role = match &op.role {
-                Role::State(s) | Role::Mechanism(s) => s.len(),
+                Role::State(s) => s.len(),
+                Role::Mechanism(slot) => slot.kind.len(),
                 _ => 0,
             };
             let control = match &op.control {
