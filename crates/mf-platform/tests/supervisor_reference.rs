@@ -15,14 +15,16 @@ const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn worker() -> PathBuf {
     // A test of this package may not depend on a worker, so build it by name.
+    let tests = std::env::current_exe().unwrap();
+    let debug = tests.parent().unwrap().parent().unwrap();
     let built = Command::new(std::env::var("CARGO").unwrap_or("cargo".into()))
         .args(["build", "-p", "mf-reference", "--offline", "--locked"])
+        .arg("--target-dir")
+        .arg(debug.parent().unwrap())
         .current_dir(REPOSITORY)
         .status()
         .unwrap();
     assert!(built.success());
-    let tests = std::env::current_exe().unwrap();
-    let debug = tests.parent().unwrap().parent().unwrap();
     debug.join("mf-reference")
 }
 
