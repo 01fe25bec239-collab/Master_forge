@@ -1,11 +1,16 @@
-//! Darwin process observations for cooperating workers. A detached process
-//! between samples is unobservable, so this is never a strong tree boundary.
+//! Darwin process observations for cooperating workers. Fork events can
+//! coalesce. Workers must preserve the lifetime descriptor across child
+//! launches. This is not a strong tree boundary.
+use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
 use rustix::process::{self, Pid, Signal, WaitOptions};
 use std::{
     collections::{HashMap, HashSet},
     ffi::CString,
-    io::{self, Result},
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    io::{self, Read, Result},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::Path,
     ptr, thread,
     time::{Duration, Instant},
@@ -18,6 +23,7 @@ const CLEANUP: Duration = Duration::from_secs(5); // choice: bounded cleanup on 
 const SETSID: i32 = 0x0400;
 const GROUP: u32 = 2;
 const CHILDREN: u32 = 6;
+const LIFETIME_FD: usize = 3; // choice: first descriptor after standard error
 
 fn check(rc: i32) -> Result<()> {
     if rc == 0 {
@@ -31,7 +37,7 @@ fn start(
     dir: &Path,
     args: &[&str],
     env: &[(&str, &str)],
-    streams: &[UnixStream; 3],
+    streams: &[UnixStream; LIFETIME_FD + 1],
 ) -> Result<Pid> {
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -246,7 +252,38 @@ impl EmptyScans {
 fn wait(pid: Pid, options: WaitOptions) -> Result<Option<(Pid, process::WaitStatus)>> {
     crate::retry_interrupted(|| process::waitpid(Some(pid), options).map_err(Into::into))
 }
+// Subscribe before resuming the root. Darwin reports which parent forked,
+// but not the child PID. Only an observed child identity can resolve it.
+fn track(queue: &OwnedFd, pid: Pid) -> Result<()> {
+    let event = Event::new(
+        EventFilter::Proc {
+            pid,
+            flags: ProcessEvents::FORK | ProcessEvents::EXIT,
+        },
+        EventFlags::ADD | EventFlags::CLEAR,
+        ptr::null_mut(),
+    );
+    crate::retry_interrupted(|| {
+        // SAFETY: only process filters with null user data, no borrowed descriptors.
+        unsafe {
+            kevent(
+                queue,
+                &[event],
+                &mut [] as &mut [Event],
+                Some(Duration::ZERO),
+            )
+        }?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+thread_local! { static STOP_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+
 pub struct Tree {
+    queue: OwnedFd,
+    unresolved: HashSet<Pid>,
+    lifetime: UnixStream,
     killed: bool,
     root: Identity,
     known: HashMap<Identity, u64>,
@@ -262,15 +299,21 @@ impl Tree {
         let (input, i) = UnixStream::pair()?;
         let (output, o) = UnixStream::pair()?;
         let (error, e) = UnixStream::pair()?;
-        for socket in [&input, &output, &error] {
+        // FD 3 is the dedicated lifetime handle. No messages or grants pass
+        // through it. It remains open across redirection of all three streams.
+        let (lifetime, token) = UnixStream::pair()?;
+        let queue = kqueue()?;
+        rustix::io::fcntl_setfd(&queue, rustix::io::FdFlags::CLOEXEC)?;
+        for socket in [&input, &output, &error, &lifetime] {
             socket.set_nonblocking(true)?;
         }
-        let pid = start(path, dir, args, env, &[i, o, e])?;
+        let pid = start(path, dir, args, env, &[i, o, e, token])?;
         let root = (|| {
             let (id, _, group) = info(pid)?.ok_or(io::ErrorKind::NotFound)?;
             if group != id.pid() as u32 || process::getsid(Some(pid))? != pid {
                 return Err(io::Error::other("worker has no private group"));
             }
+            track(&queue, pid)?;
             process::kill_process(pid, Signal::CONT)?;
             Ok(id)
         })();
@@ -280,6 +323,9 @@ impl Tree {
         })?;
         Ok(Self {
             root,
+            queue,
+            lifetime,
+            unresolved: HashSet::new(),
             known: HashMap::from([(root, 0)]),
             exit: None,
             uncertain: false,
@@ -304,6 +350,7 @@ impl Tree {
     fn scan(&mut self) -> Result<HashSet<Identity>> {
         let mut todo = self.identities();
         let mut live = HashSet::new();
+        let mut parents = HashSet::new();
         if let Some((id, _, _)) = info(self.root.pid)?
             && id != self.root
         {
@@ -322,7 +369,18 @@ impl Tree {
                 continue;
             }
             live.insert(id);
-            self.known.entry(id).or_default();
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.known.entry(id) {
+                slot.insert(0);
+                if let Some((current, parent, _)) = info(id.pid)?
+                    && current == id
+                    && let Some(parent) = Pid::from_raw(parent as i32)
+                {
+                    parents.insert(parent);
+                }
+                if track(&self.queue, id.pid).is_err() || !id.present()? {
+                    self.uncertain = true;
+                }
+            }
             for p in list(CHILDREN, id.pid)? {
                 if let Some(pid) = Pid::from_raw(p)
                     && let Some((child, parent, _)) = info(pid)?
@@ -331,6 +389,34 @@ impl Tree {
                 {
                     todo.push(child);
                 }
+            }
+        }
+        let mut events = Vec::with_capacity(self.known.len());
+        crate::retry_interrupted(|| {
+            // SAFETY: this private queue contains only the process filters from track.
+            unsafe {
+                kevent(
+                    &self.queue,
+                    &[],
+                    rustix::buffer::spare_capacity(&mut events),
+                    Some(Duration::ZERO),
+                )
+            }?;
+            Ok(())
+        })?;
+        // A fork can arrive during enumeration. Give it one full scan,
+        // then latch uncertainty so a later sibling cannot erase the gap.
+        self.uncertain |= !self.unresolved.is_subset(&parents);
+        self.unresolved.clear();
+        for event in events {
+            if event.flags().contains(EventFlags::ERROR) {
+                self.uncertain = true;
+            }
+            if let EventFilter::Proc { pid, flags } = event.filter()
+                && flags.contains(ProcessEvents::FORK)
+                && (!parents.contains(&pid) || flags.contains(ProcessEvents::EXIT))
+            {
+                self.unresolved.insert(pid);
             }
         }
         Ok(live)
@@ -373,6 +459,8 @@ impl Tree {
         deadline: Instant,
         mut observe: impl FnMut(&mut Self),
     ) -> bool {
+        #[cfg(test)]
+        STOP_CALLS.set(STOP_CALLS.get() + 1);
         if self.done {
             return !self.uncertain;
         }
@@ -389,6 +477,13 @@ impl Tree {
                 && process::test_kill_process_group(self.root.pid) == Err(rustix::io::Errno::SRCH);
             observe(self);
             if scans.confirmed(clear) {
+                // A writer outside our observed tree, an unmatched fork, or
+                // an unreadable token leaves every hold in place.
+                self.uncertain |= !self.unresolved.is_empty()
+                    || !matches!(
+                        crate::retry_interrupted(|| self.lifetime.read(&mut [0])),
+                        Ok(0)
+                    );
                 self.done = true;
                 return !self.uncertain;
             }
@@ -459,7 +554,9 @@ mod tests {
             return;
         }
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
-        let inheritable = rustix::io::dup(&file).unwrap();
+        // Test an unrelated descriptor outside the four reserved slots.
+        let inheritable = rustix::io::fcntl_dupfd_cloexec(&file, (LIFETIME_FD + 1) as i32).unwrap();
+        rustix::io::fcntl_setfd(&inheritable, rustix::io::FdFlags::empty()).unwrap();
         let fd = inheritable.as_raw_fd().to_string();
         let mut tree = Tree::spawn(
             &std::env::current_exe().unwrap(),
@@ -472,7 +569,9 @@ mod tests {
         while tree.try_exit().unwrap().is_none() && Instant::now() < deadline {
             thread::sleep(POLL)
         }
-        assert_eq!(tree.try_exit().unwrap(), Some(true));
+        let mut diagnostics = String::new();
+        tree.output.read_to_string(&mut diagnostics).unwrap();
+        assert_eq!(tree.try_exit().unwrap(), Some(true), "{diagnostics}");
         assert!(tree.stop(deadline));
     }
     #[test]
@@ -487,7 +586,9 @@ mod tests {
         let pid = t.root.pid;
         assert!(!t.stop(Instant::now()));
         assert!(t.killed);
+        let calls = STOP_CALLS.get();
         drop(t);
+        assert_eq!(STOP_CALLS.get(), calls, "Drop restarted stop after KILL");
         // A background reap may already have collected it.
         let until = Instant::now() + Duration::from_secs(2);
         while process::test_kill_process(pid).is_ok() && Instant::now() < until {
@@ -523,6 +624,7 @@ fn grace_samples_until_kill() {
         .unwrap()
         .join("../../target")
         .join(format!("grace-{}", std::process::id()));
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
     fs::create_dir(&dir).unwrap();
     let mut t = Tree::spawn(
         &env::current_exe().unwrap(),
@@ -548,4 +650,68 @@ fn grace_samples_until_kill() {
     });
     fs::remove_dir_all(dir).unwrap();
     assert!(saw && gone && t.killed && start.elapsed() >= GRACE);
+}
+
+#[cfg(test)]
+#[test]
+fn detached_child_holds_tree() {
+    use std::{env, fs, process::Command};
+    let exe = env::current_exe().unwrap();
+    let args = ["--exact", "tree::detached_child_holds_tree"];
+    if let Ok(mode) = env::var("MF_DETACHED") {
+        if mode == "leaf" {
+            process::setsid().unwrap();
+            fs::write("ready", b"1").unwrap();
+            let until = Instant::now() + CLEANUP;
+            while !Path::new("release").exists() && Instant::now() < until {
+                thread::sleep(POLL);
+            }
+            fs::write("finished", b"1").unwrap();
+            std::process::exit(0);
+        }
+        let mut cmd = Command::new(exe);
+        cmd.env_clear().env("MF_DETACHED", "leaf").args(args);
+        if mode == "redirect" {
+            cmd.stdout(fs::File::create("out").unwrap())
+                .stderr(fs::File::create("err").unwrap());
+        }
+        let _leaf = cmd.spawn().unwrap();
+        let until = Instant::now() + CLEANUP;
+        while !Path::new("ready").exists() {
+            assert!(Instant::now() < until);
+            thread::sleep(POLL);
+        }
+        std::process::exit(0);
+    }
+    for mode in ["redirect", "inherit"] {
+        let dir = exe
+            .parent()
+            .unwrap()
+            .join(format!("detached-{mode}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut tree = Tree::spawn(&exe, &dir, &args, &[("MF_DETACHED", mode)]).unwrap();
+        // Reap before the first sample. No PID can be recovered from the
+        // original session or parent relationship by now.
+        let until = Instant::now() + CLEANUP;
+        while tree.try_exit().unwrap().is_none() {
+            assert!(Instant::now() < until);
+            thread::sleep(POLL);
+        }
+        assert_eq!(tree.exit, Some(true));
+        if mode == "redirect" {
+            // Model a fork coalesced with an already accounted-for sibling.
+            // The dedicated handle must keep the tree unconfirmed on its own.
+            tree.observe().unwrap();
+            tree.unresolved.clear();
+        }
+        let gone = tree.stop(until);
+        let alive = dir.join("ready").exists() && !dir.join("finished").exists();
+        fs::write(dir.join("release"), b"1").unwrap();
+        while !dir.join("finished").exists() {
+            assert!(Instant::now() < until);
+            thread::sleep(POLL);
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert!(alive && !gone, "{mode} live={alive}, gone={gone}");
+    }
 }

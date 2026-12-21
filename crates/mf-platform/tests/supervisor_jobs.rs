@@ -10,18 +10,48 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn stopped() -> Message {
+    Message::Final(Final {
+        attempt: Some(1),
+        sequence: Some(1),
+        outcome: Some(Outcome::Stopped as i32),
+        reason: Some("Stop requested".into()),
+        outputs: vec![],
+    })
+}
+
 fn child(mode: &str) {
     let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS]).unwrap();
     let mut input = std::io::stdin().lock();
     let frame = codec.receive(&mut input).unwrap().unwrap();
     assert!(matches!(frame.body, Message::Assignment(_)));
+    let mut reply = vec![];
+    if mode == "stop" {
+        codec
+            .send(
+                &mut reply,
+                mf_wire::Frame {
+                    request: frame.request,
+                    body: stopped(),
+                },
+            )
+            .unwrap();
+    }
     fs::write("ready", b"1").unwrap();
     match mode {
         "output" => std::io::stdout().write_all(&[1; 8192]).unwrap(),
         "disk" => fs::write("data", [1; 2048]).unwrap(),
-        // Stay alive until the supervisor escalates. The cooperative case
-        // controls the protocol clock in cooperative_stop_accounts_for_final.
-        "stop" | "wall" => {}
+        "stop" => {
+            let call = codec.receive(&mut input).unwrap().unwrap();
+            assert!(
+                matches!(call.body, Message::Call(c) if c.kind()==CallKind::Stop && c.sequence()==1 && c.attempt()==1)
+            );
+            let mut out = std::io::stdout().lock();
+            out.write_all(&reply).unwrap();
+            out.flush().unwrap();
+            std::process::exit(0);
+        }
+        "stall" | "wall" => {}
         _ => panic!("unexpected worker mode"),
     }
     thread::sleep(Duration::from_secs(8));
@@ -150,17 +180,33 @@ fn live_job_controls() {
         assert!(!r.output.accepted(1));
         assert!(r.output.raw().len() <= 4096);
     }
-    let h = launch(job(1, "stop"), placement(), 12).unwrap();
-    let until = Instant::now() + Duration::from_secs(4);
-    while !h.work_dir().join("ready").exists() {
-        assert!(Instant::now() < until, "worker did not read its assignment");
-        thread::sleep(Duration::from_millis(2));
+    for mode in ["stop", "stall"] {
+        let h = launch(job(1, mode), placement(), 12).unwrap();
+        let until = Instant::now() + Duration::from_secs(4);
+        while !h.work_dir().join("ready").exists() {
+            assert!(Instant::now() < until, "worker did not read its assignment");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let r = h.stop(Instant::now() + Duration::from_secs(4)).unwrap();
+        assert!(r.stop_sent, "{r:?}");
+        assert_eq!(r.reason, Some("Stop requested"));
+        assert_eq!(r.facts.tree.certainty(), Certainty::Confirmed);
+        assert_eq!(r.facts.mount.certainty(), Certainty::Confirmed);
+        assert!(!r.output.accepted(1));
+        if mode == "stop" {
+            let mut expected = vec![];
+            Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS])
+                .unwrap()
+                .send(
+                    &mut expected,
+                    mf_wire::Frame {
+                        request: mf_types::RequestId::from_raw(1),
+                        body: stopped(),
+                    },
+                )
+                .unwrap();
+            assert!(r.output.raw().ends_with(&expected), "{r:?}");
+        }
     }
-    let r = h.stop(Instant::now() + Duration::from_secs(4)).unwrap();
-    assert!(r.stop_sent, "{r:?}");
-    assert_eq!(r.reason, Some("Stop requested"));
-    assert_eq!(r.facts.tree.certainty(), Certainty::Confirmed);
-    assert_eq!(r.facts.mount.certainty(), Certainty::Confirmed);
-    assert!(!r.output.accepted(1));
     fs::remove_dir(root).unwrap();
 }

@@ -553,6 +553,7 @@ fn restart_holds_uncertain_attempt() {
         .unwrap()
         .join("../../target")
         .join(format!("restart-{}", std::process::id()));
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
     fs::create_dir(&root).unwrap();
     let a = Assignment {
         attempt: Some(41),
@@ -569,7 +570,17 @@ fn restart_holds_uncertain_attempt() {
     let path = dir.work.clone();
     assert!(reconcile(&root, &a).is_err());
     drop(dir);
-    let facts = reconcile(&root, &a).unwrap();
+    // A concurrent spawn can briefly share the old file description until
+    // close-on-exec. Wait for release without ever accepting a locked record.
+    let deadline = Instant::now() + CLEANUP;
+    let facts = loop {
+        match reconcile(&root, &a) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(POLL)
+            }
+            result => break result.unwrap(),
+        }
+    };
     assert_eq!(facts.tree.certainty(), Certainty::Unknown);
     assert_eq!(facts.mount.certainty(), Certainty::Unknown);
     assert!(path.exists());
@@ -597,6 +608,7 @@ fn test_watch(name: &str, test: &str, env: &[(&str, &str)]) -> (std::path::PathB
         .unwrap()
         .join("../../target")
         .join(format!("{name}-{}", std::process::id()));
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
     fs::create_dir(&root).unwrap();
     let a = Assignment {
         attempt: Some(33),
@@ -651,6 +663,10 @@ fn cooperative_stop_accounts_for_final() {
             matches!(call.body, Message::Call(c) if c.kind() == CallKind::Stop
             && c.attempt() == 33 && c.sequence() == 1)
         );
+        fs::write("received", []).unwrap();
+        while !Path::new("reply").exists() {
+            thread::sleep(POLL);
+        }
         fs::write("last", [1; 2048]).unwrap();
         codec()
             .send(
@@ -674,14 +690,24 @@ fn cooperative_stop_accounts_for_final() {
     let start = Instant::now();
     let deadline = start + CLEANUP;
     tx.send(Action::Stop(deadline)).unwrap();
-    // Freeze just the protocol timer. Real time still bounds a stuck test
-    // and measures usage through the last poll.
+    // Delay the reply to the last millisecond of the 100 ms window.
+    // Real time bounds the test, but never determines the worker schedule.
+    let work = watch.folder.work.clone();
     let mut last_poll = start;
+    let mut elapsed = std::time::Duration::ZERO;
     let r = watch.watch_with_stop_clock(rx, || {
         last_poll = Instant::now();
         assert!(last_poll < deadline, "worker never closed its streams");
-        start
+        if work.join("received").exists() && !work.join("reply").exists() {
+            if elapsed.as_millis() == 99 {
+                fs::write(work.join("reply"), []).unwrap();
+            } else {
+                elapsed = (elapsed + POLL).min(std::time::Duration::from_millis(99));
+            }
+        }
+        start + elapsed
     });
+    assert_eq!(elapsed.as_millis(), 99);
     assert!(u128::from(r.usage.wall) >= last_poll.duration_since(start).as_nanos());
     assert!(r.stop_sent, "{r:?}");
     assert!(
@@ -751,4 +777,56 @@ fn short_parent_cannot_release_a_live_writer() {
     assert_eq!(r.facts.tree.certainty(), Certainty::NotConfirmed);
     assert_eq!(r.facts.mount.certainty(), Certainty::Unknown);
     assert!(!r.output.accepted(33));
+}
+
+#[cfg(test)]
+#[test]
+fn unobserved_session_retains_folder() {
+    let name = "supervisor::job::mac::unobserved_session_retains_folder";
+    if let Ok(mode) = std::env::var("MF_ORPHAN") {
+        let until = Instant::now() + CLEANUP;
+        if mode == "leaf" {
+            fs::write("ready", b"1").unwrap();
+            while !Path::new("release").exists() && Instant::now() < until {
+                thread::sleep(POLL);
+            }
+            fs::write("finished", b"1").unwrap();
+            std::process::exit(0);
+        }
+        // A new Tree has a private session and closes all the old streams.
+        let _nested = Tree::spawn(
+            &std::env::current_exe().unwrap(),
+            &std::env::current_dir().unwrap(),
+            &["--exact", name],
+            &[("MF_ORPHAN", "leaf")],
+        )
+        .unwrap();
+        while !Path::new("ready").exists() {
+            assert!(Instant::now() < until);
+            thread::sleep(POLL);
+        }
+        std::process::exit(mode.parse().unwrap());
+    }
+    for status in ["0", "1"] {
+        let (root, mut watch) = test_watch("orphan", name, &[("MF_ORPHAN", status)]);
+        let work = watch.folder.work.clone();
+        let until = Instant::now() + CLEANUP;
+        while watch.tree.try_exit().unwrap().is_none() {
+            assert!(Instant::now() < until);
+            thread::sleep(POLL);
+        }
+        assert_eq!(watch.tree.try_exit().unwrap(), Some(status == "0"));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Action::Finish).unwrap();
+        let r = watch.watch(rx);
+        assert_eq!(r.facts.tree.certainty(), Certainty::NotConfirmed, "{r:?}");
+        assert_eq!(r.facts.mount.certainty(), Certainty::Unknown);
+        assert!(work.join("ready").is_file() && !work.join("finished").exists());
+        fs::write(work.join("release"), b"1").unwrap();
+        while !work.join("finished").exists() {
+            assert!(Instant::now() < until);
+            thread::sleep(POLL);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }
