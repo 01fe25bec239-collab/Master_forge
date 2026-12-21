@@ -142,6 +142,7 @@ impl Store {
     /// commit and collection. A kill between catalog removal and unlink leaves an orphan.
     pub fn gc(&mut self, epoch: u64) -> Result<u64> {
         self.reap();
+        self.files.used = None;
         let mut removed = 0;
         let domain = self.domain();
         for bucket in fs::read_dir(&self.files.objects).map_err(io_error)? {

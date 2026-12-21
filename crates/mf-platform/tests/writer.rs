@@ -1956,3 +1956,103 @@ fn fence_follows_identity_when_control_directory_moves() {
     assert_eq!(pending(&b), [0]);
     assert_eq!(b.submit(call(), 5, key()), Err(Error::RecoveryOnly));
 }
+
+fn entries(d: &Dir) -> Vec<(Vec<u8>, Vec<u8>, String, [u8; 32])> {
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    let mut query = db
+        .prepare("SELECT request,body,outcome,state FROM prefix ORDER BY seq")
+        .unwrap();
+    let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
+    rows.unwrap().map(|row| row.unwrap()).collect()
+}
+#[test]
+fn unchanged_answers_keep_their_request() {
+    let identity = Dir::new().1;
+    let settle = |posting: Posting, answer| {
+        let mut dir = Dir::new();
+        dir.1 = identity;
+        let (d, mut b) = running_at(dir);
+        b.settle(call(), key(), packet(1, 2)).unwrap();
+        let before = b.position().unwrap();
+        assert_eq!(b.settle(call(), key(), posting), Ok(answer));
+        drop(b);
+        (before, d.open().position().unwrap(), d)
+    };
+    let replayed = settle(packet(1, 2), Answer::Replay);
+    let refused = settle(
+        Posting {
+            scale: 0,
+            ..packet(1, 2)
+        },
+        Answer::Invalid,
+    );
+    assert_eq!(replayed.0, refused.0);
+    assert_eq!(replayed.1.sequence, refused.1.sequence);
+    assert_ne!(replayed.1.digest, refused.1.digest);
+    let [a, b] = [&replayed.2, &refused.2].map(|d| entries(d).pop().unwrap());
+    // The state is the same. Only the request's body and its answer differ.
+    assert_eq!((&a.0, a.3), (&b.0, b.3));
+    assert_ne!(a.1, b.1);
+    assert_eq!((a.2.as_str(), b.2.as_str()), ("Replay", "Invalid"));
+}
+#[test]
+fn aborted_requests_take_a_position() {
+    let (d, mut b) = running();
+    let before = b.position().unwrap();
+    let state = entries(&d).pop().unwrap().3;
+    let foreign = Key {
+        attempt: 99,
+        ..key()
+    };
+    assert_eq!(
+        b.settle(call(), foreign, packet(1, 2)),
+        Err(Error::NotFound)
+    );
+    assert_eq!(b.position().unwrap().sequence, before.sequence + 1);
+    let last = entries(&d).pop().unwrap();
+    assert_eq!((last.2.as_str(), last.3), ("Aborted.NotFound", state));
+    let review = b.review(call(), &proposal(1, Cell::default(), 1)).unwrap();
+    let id = RequestId::from_raw(9);
+    for (action, outcome) in [
+        (Action::Accept, "Accepted"),
+        (Action::Accept, "Accepted"),
+        (Action::Reject, "Aborted.Conflict"),
+    ] {
+        let _ = b.decide(call(), id, &review, action);
+        let last = entries(&d).pop().unwrap();
+        assert!(last.0.ends_with(&id.raw().to_le_bytes()));
+        assert_eq!(last.2, outcome);
+    }
+    // An unauthorized caller cannot extend the chain.
+    let before = b.position();
+    let stranger = Call {
+        grant: 99,
+        ..call()
+    };
+    assert_eq!(
+        b.settle(stranger, key(), packet(1, 2)),
+        Err(Error::NotFound)
+    );
+    assert_eq!(b.position(), before);
+    drop(b);
+    assert!(d.open().list(call()).is_ok());
+}
+#[test]
+fn a_changed_entry_holds_the_scope() {
+    for column in ["request", "body", "outcome"] {
+        let (d, mut b) = running();
+        b.settle(call(), key(), packet(1, 2)).unwrap();
+        drop(b);
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        let value = if column == "outcome" {
+            "'Replay'"
+        } else {
+            "x'00'"
+        };
+        let edit =
+            format!("UPDATE prefix SET {column}={value} WHERE seq=(SELECT max(seq) FROM prefix)");
+        assert_eq!(db.execute(&edit, []).unwrap(), 1);
+        drop(db);
+        assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+    }
+}

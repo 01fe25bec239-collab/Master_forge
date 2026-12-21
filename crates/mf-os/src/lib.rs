@@ -221,6 +221,17 @@ pub fn peer_uid<T>(_: &T) -> io::Result<u32> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Bytes that this user can still write on the volume of `path`.
+#[cfg(unix)]
+pub fn free_bytes(path: &std::path::Path) -> io::Result<u64> {
+    let volume = rustix::fs::statvfs(path)?;
+    Ok(volume.f_bavail.saturating_mul(volume.f_frsize))
+}
+#[cfg(not(unix))]
+pub fn free_bytes(_: &std::path::Path) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match op() {

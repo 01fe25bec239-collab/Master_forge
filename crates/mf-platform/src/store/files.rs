@@ -25,6 +25,9 @@ pub(super) struct Files {
     pub(super) domain: DomainId,
     pub(super) objects: PathBuf,
     incoming: PathBuf,
+    /// Published bytes, including objects without a catalog row. Measured on
+    /// first use and again after a removal or a failed publication.
+    pub(super) used: Option<u64>,
 }
 
 fn local(root: &Path) -> Result<()> {
@@ -165,6 +168,7 @@ impl Files {
                     domain: grant.domain,
                     objects: lease.objects.clone(),
                     incoming: lease.incoming.clone(),
+                    used: None,
                 },
                 true,
             ));
@@ -230,7 +234,52 @@ impl Files {
             domain: grant.domain,
             objects,
             incoming,
+            used: None,
         })
+    }
+
+    fn measure(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for bucket in fs::read_dir(&self.objects).map_err(io_error)? {
+            let bucket = bucket.map_err(io_error)?;
+            if !bucket.file_type().map_err(io_error)?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(bucket.path()).map_err(io_error)? {
+                let size = entry.and_then(|e| e.metadata()).map_err(io_error)?.len();
+                total = total.saturating_add(size);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Reserve growth before staging. Return the use after publication.
+    // Another program can still fill the disk. The write then fails as before.
+    pub(super) fn reserve(&mut self, spec: ObjectSpec, quota: u64) -> Result<u64> {
+        let length = spec.length.get();
+        let mut used = match self.used {
+            Some(used) => used,
+            None => self.measure()?,
+        };
+        // Known bytes do not grow the domain, but their staged copy needs space.
+        if !self.path(spec.expected).try_exists().map_err(io_error)? {
+            used = used
+                .checked_add(length)
+                .filter(|&n| n <= quota)
+                .ok_or_else(|| {
+                    error(
+                        8,
+                        "The domain quota is exhausted. Reclaim objects or raise the quota.",
+                    )
+                })?;
+        }
+        if length > mf_os::free_bytes(&self.incoming).map_err(io_error)? {
+            return Err(error(
+                9,
+                "The volume has too little free space. Free some space and retry.",
+            ));
+        }
+        Ok(used)
     }
 
     pub(super) fn path(&self, id: ObjectId) -> PathBuf {
@@ -267,6 +316,12 @@ impl Files {
         input: impl Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
+        if spec.kind == ObjectType::MANIFEST {
+            return Err(error(
+                2,
+                "Manifests are not accepted yet. Supply blob or air-segment bytes.",
+            ));
+        }
         if spec.length > limit {
             return Err(error(
                 7,

@@ -2,13 +2,19 @@ use super::*;
 use crate::authority::access;
 use mf_types::segment::{SealRequest, SegmentError, SegmentHandle, SegmentStore};
 use std::ops::Range;
+fn span_id(id: ObjectId, range: &Range<u64>) -> Vec<u8> {
+    let mut out = id.as_bytes().to_vec();
+    out.extend(range.start.to_le_bytes());
+    out.extend(range.end.to_le_bytes());
+    out
+}
 #[derive(Debug, PartialEq, Eq)]
 pub struct Listing {
     pub generation: u64,
     pub entries: Vec<ObjectId>,
 }
 impl Broker {
-    fn log(&self, c: Call, operation: &str, allowed: bool) -> Result<()> {
+    fn log(&self, c: Call, operation: &str, about: &[u8], allowed: bool) -> Result<()> {
         self.ready()?;
         let tx = self.store.db.unchecked_transaction()?;
         tx.execute(
@@ -22,14 +28,14 @@ impl Broker {
                 allowed
             ],
         )?;
-        self.store
-            .control
-            .as_ref()
-            .ok_or(Error::RecoveryOnly)?
-            .commit(tx, operation.as_bytes())
+        self.control()?.commit(
+            tx,
+            &Entry::new(operation, Some(c), about),
+            if allowed { "Allowed" } else { "Refused" },
+        )
     }
-    pub(super) fn logged<T>(&self, c: Call, op: &str, value: Result<T>) -> Result<T> {
-        self.log(c, op, value.is_ok())?;
+    pub(super) fn logged<T>(&self, c: Call, op: &str, about: &[u8], value: Result<T>) -> Result<T> {
+        self.log(c, op, about, value.is_ok())?;
         value.map_err(|_| Error::NotFound)
     }
     pub fn list(&self, c: Call) -> Result<Listing> {
@@ -52,7 +58,7 @@ impl Broker {
                 entries,
             })
         })();
-        self.logged(c, "list", result)
+        self.logged(c, "list", &[], result)
     }
     pub fn cell(&self, c: Call, id: u64) -> Result<Cell> {
         self.ready()?;
@@ -62,7 +68,7 @@ impl Broker {
             check(&self.store.db, c, Right::Read)?;
             Ok(cell)
         })();
-        self.logged(c, "cell", result)
+        self.logged(c, "cell", &id.to_le_bytes(), result)
     }
     /// Only independently verified bytes leave this process. No revocable file descriptors.
     pub fn read(&mut self, c: Call, id: ObjectId, range: Range<u64>) -> Result<Vec<u8>> {
@@ -87,17 +93,22 @@ impl Broker {
             } else {
                 self.store.excerpt(id, range.clone())?
             };
-            let tx = self.store.db.transaction()?;
+            let tx = self.store.db.unchecked_transaction()?;
             access(&tx, c, Right::Read, Some((id, range.clone())), true)?;
-            self.store
-                .control
-                .as_ref()
-                .ok_or(Error::RecoveryOnly)?
-                .commit(tx, id.as_bytes())?;
-            self.cache = Some((id, range, bytes.clone()));
+            self.control()?.commit(
+                tx,
+                &Entry::new("disclose", Some(c), &span_id(id, &range)),
+                "Allowed",
+            )?;
+            self.cache = Some((id, range.clone(), bytes.clone()));
             Ok(bytes)
         })();
-        self.logged(c, if hit { "cache" } else { "read" }, result)
+        self.logged(
+            c,
+            if hit { "cache" } else { "read" },
+            &span_id(id, &range),
+            result,
+        )
     }
     pub fn segments(self, caller: Call) -> Segments {
         Segments {
@@ -110,6 +121,11 @@ pub struct Segments {
     broker: Broker,
     caller: Call,
 }
+fn pin_id(handle: &SegmentHandle) -> Vec<u8> {
+    let mut out = handle.id().as_bytes().to_vec();
+    out.extend(handle.pin().to_le_bytes());
+    out
+}
 type SegmentResult<T> = std::result::Result<T, SegmentError>;
 impl Segments {
     fn gate(&self, right: Right) -> SegmentResult<()> {
@@ -118,9 +134,9 @@ impl Segments {
             .and_then(|_| check(&self.broker.store.db, self.caller, right))
             .map_err(|_| SegmentError::UnknownHandle)
     }
-    fn finish<T>(&self, op: &str, outcome: SegmentResult<T>) -> SegmentResult<T> {
+    fn finish<T>(&self, op: &str, about: &[u8], outcome: SegmentResult<T>) -> SegmentResult<T> {
         self.broker
-            .log(self.caller, op, outcome.is_ok())
+            .log(self.caller, op, about, outcome.is_ok())
             .map_err(|_| SegmentError::UnknownHandle)?;
         outcome
     }
@@ -146,7 +162,11 @@ impl Segments {
             .control
             .as_ref()
             .ok_or(SegmentError::UnknownHandle)?
-            .commit(tx, handle.id().as_bytes())
+            .commit(
+                tx,
+                &Entry::new("disclose segment", Some(self.caller), &pin_id(handle)),
+                "Allowed",
+            )
             .map_err(|_| SegmentError::UnknownHandle)?;
         Ok(bytes)
     }
@@ -154,6 +174,8 @@ impl Segments {
 impl SegmentStore for Segments {
     fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
         let mut op = "seal";
+        let mut about = request.request.raw().to_le_bytes().to_vec();
+        about.extend(request.expected.as_bytes());
         let outcome = (|| {
             self.gate(Right::WriteNew)?;
             self.gate(Right::Read)?;
@@ -175,15 +197,16 @@ impl SegmentStore for Segments {
             }
             self.broker.store.seal(request)
         })();
-        self.finish(op, outcome)
+        self.finish(op, &about, outcome)
     }
     fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
-        self.finish("segment", self.read_checked(handle))
+        self.finish("segment", &pin_id(handle), self.read_checked(handle))
     }
     fn release(&mut self, handle: SegmentHandle) -> SegmentResult<()> {
+        let about = pin_id(&handle);
         let result = self
             .gate(Right::WriteNew)
             .and_then(|()| SegmentStore::release(&mut self.broker.store, handle));
-        self.finish("release", result)
+        self.finish("release", &about, result)
     }
 }

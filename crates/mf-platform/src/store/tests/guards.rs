@@ -42,7 +42,7 @@ fn collected_dependency_prohibits_commit() {
     let mut store = seeded(&root);
     let dependency = put(&mut store);
     assert_eq!(store.gc(1).unwrap(), 1);
-    let kind = ObjectType::MANIFEST;
+    let kind = ObjectType::BLOB;
     let data = b"valid body";
     let length = Bytes::new(data.len() as u64);
     let body = store
@@ -296,4 +296,66 @@ fn retry_timer_start_in_another_catalog() {
     let mut second = open(&b);
     assert!(!second.snapshot().unwrap().has_project(PROJECT).unwrap());
     assert!(first.snapshot().is_ok());
+}
+
+#[test]
+fn quota_and_free_space_are_checked_before_staging() {
+    require_local_store!();
+    let root = Fixture::new();
+    let reopen = |quota| {
+        let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(quota)).unwrap();
+        Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap()
+    };
+    let add = |store: &mut Store, data: &[u8]| {
+        let spec = ObjectSpec {
+            kind: ObjectType::BLOB,
+            length: Bytes::new(data.len() as u64),
+            expected: ObjectType::BLOB.id_of(data),
+        };
+        store.put(spec, data, spec.length)
+    };
+    let stored = |data: &[u8]| {
+        let hex = ObjectType::BLOB.id_of(data).to_hex();
+        let path = root.0.join("domains/1/b3-v1/objects").join(&hex[..2]);
+        path.join(hex).exists()
+    };
+    let mut store = reopen(7);
+    add(&mut store, b"abc").unwrap();
+    add(&mut store, b"defg").unwrap();
+    // Uncommitted bytes count as well. The same bytes again add nothing.
+    assert_eq!(add(&mut store, b"h").unwrap_err().code.get(), 6008);
+    assert!(!stored(b"h"));
+    add(&mut store, b"abc").unwrap();
+    // Reopening measures the same use. Collection returns it.
+    drop(store);
+    let mut store = reopen(7);
+    assert_eq!(add(&mut store, b"h").unwrap_err().code.get(), 6008);
+    assert_eq!(store.gc(1).unwrap(), 2);
+    add(&mut store, b"h").unwrap();
+    // The quota permits this length, the disk does not.
+    drop(store);
+    let mut store = reopen(i64::MAX as u64);
+    let huge = ObjectSpec {
+        length: Bytes::new(1 << 62),
+        ..blob()
+    };
+    let refused = store.put(huge, &b"abc"[..], huge.length).unwrap_err();
+    assert_eq!(refused.code.get(), 6009);
+}
+
+#[test]
+fn a_manifest_waits_for_its_checker() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let kind = ObjectType::MANIFEST;
+    let data = b"second revision";
+    let spec = ObjectSpec {
+        kind,
+        length: Bytes::new(data.len() as u64),
+        expected: kind.id_of(data),
+    };
+    let refused = store.put(spec, &data[..], spec.length).unwrap_err();
+    assert_eq!(refused.code.get(), 6002);
+    assert!(!store.files.path(spec.expected).exists());
 }

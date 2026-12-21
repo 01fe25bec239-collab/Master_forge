@@ -19,7 +19,13 @@ fn lookup(db: &Connection, id: u128) -> Result<Pin> {
 }
 impl Broker {
     pub fn pin_campaign(&mut self, c: Call, id: u128, cell: u64, expected: Cell) -> Result<Pin> {
-        self.write(c, Right::Promote, &id.to_le_bytes(), |db| {
+        let mut entry = Entry::new("pin campaign", Some(c), &id.to_le_bytes())
+            .with(cell.to_le_bytes())
+            .with(expected.generation.to_le_bytes());
+        if let Some(object) = expected.object {
+            entry = entry.with(object.as_bytes());
+        }
+        self.write(c, Right::Promote, &entry, |db| {
             check(db, c, Right::Read)?;
             let object = expected.object.ok_or(Error::Conflict)?;
             if current(db, cell)? != expected
@@ -42,11 +48,13 @@ impl Broker {
         self.logged(
             c,
             "campaign",
+            &id.to_le_bytes(),
             check(&self.store.db, c, Right::Read).and_then(|_| lookup(&self.store.db, id)),
         )
     }
     pub fn invalidate(&mut self, c: Call, id: u128) -> Result<()> {
-        self.write(c, Right::Cancel, &id.to_le_bytes(), |db| {
+        let entry = Entry::new("invalidate campaign", Some(c), &id.to_le_bytes());
+        self.write(c, Right::Cancel, &entry, |db| {
             if db.execute("UPDATE campaign SET valid=0 WHERE id=?", [id.to_le_bytes()])? != 1 {
                 return Err(Error::NotFound);
             }
@@ -54,7 +62,8 @@ impl Broker {
         })
     }
     pub fn start_under(&mut self, c: Call, id: u128, work: u64) -> Result<Pin> {
-        self.write(c, Right::Execute, &work.to_le_bytes(), |db| {
+        let entry = Entry::new("start work", Some(c), &work.to_le_bytes()).with(id.to_le_bytes());
+        self.write(c, Right::Execute, &entry, |db| {
             check(db, c, Right::Read)?;
             let pin = lookup(db, id)?;
             if !pin.valid()
@@ -74,6 +83,7 @@ impl Broker {
         self.logged(
             c,
             "running pin",
+            &work.to_le_bytes(),
             check(db, c, Right::Read).and_then(|_| {
                 let id = db.query_row(
                     "SELECT campaign FROM campaign_work WHERE work=?",

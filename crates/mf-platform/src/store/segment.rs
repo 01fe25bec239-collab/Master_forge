@@ -1,5 +1,6 @@
 //! Sealed AIR segments within the broker-owned domain.
 use super::*;
+use crate::broker::control::Entry;
 use catalog::sql;
 use commit::{finish, write};
 use handles::add_pin;
@@ -16,10 +17,10 @@ fn unavailable(e: Diagnostic) -> SegmentError {
 fn publish(
     control: Option<&crate::broker::control::Control>,
     tx: rusqlite::Transaction<'_>,
-    body: &[u8],
+    entry: &Entry,
 ) -> Result<()> {
     if let Some(c) = control {
-        c.commit(tx, body)
+        c.commit(tx, entry, "Done")
             .map_err(|_| error(43, "Unconfirmed segment. Recover the catalog before use."))
     } else {
         finish(tx)
@@ -123,7 +124,10 @@ impl SegmentStore for Store {
                 "INSERT INTO segment_request VALUES(?,?,?,?,0)",
                 params![domain, key, actual.as_bytes(), pin.owner],
             )?;
-            publish(self.control.as_ref(), tx, &key)?;
+            let entry = Entry::new("seal segment", None, &key)
+                .with(actual.as_bytes())
+                .with(size.get().to_le_bytes());
+            publish(self.control.as_ref(), tx, &entry)?;
             Ok(SegmentHandle::new(actual, pin.owner as u64))
         })();
         // A failed commit may be ambiguous. Remove only an unregistered new
@@ -139,6 +143,7 @@ impl SegmentStore for Store {
                 .map_err(sql)
                 .map_err(unavailable)?;
             if !registered && path.try_exists().map_err(|e| unavailable(io_error(e)))? {
+                self.files.used = None;
                 std::fs::remove_file(&path).map_err(|e| unavailable(io_error(e)))?;
                 files::sync_dir(path.parent().unwrap()).map_err(unavailable)?;
             }
@@ -201,6 +206,8 @@ impl SegmentStore for Store {
             params![domain, handle.pin() as i64],
         )
         .map_err(unavailable)?;
-        publish(self.control.as_ref(), tx, handle.id().as_bytes()).map_err(unavailable)
+        let entry = Entry::new("release segment", None, &handle.pin().to_le_bytes())
+            .with(handle.id().as_bytes());
+        publish(self.control.as_ref(), tx, &entry).map_err(unavailable)
     }
 }

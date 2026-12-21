@@ -4,6 +4,21 @@ use mf_wire::{
     Codec, Frame, Message,
     record::{Certainty, Fact, FactKind, Meter},
 };
+pub(super) fn key_bytes(k: Key) -> Vec<u8> {
+    let mut out = Vec::new();
+    for n in [k.lease, k.generation, k.operation, k.attempt.into()] {
+        out.extend(n.to_le_bytes());
+    }
+    out
+}
+fn amount_bytes(amounts: &Amounts) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (&meter, amount) in amounts {
+        out.extend((meter as i32).to_le_bytes());
+        out.extend(amount.to_le_bytes());
+    }
+    out
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Occupancy {
     pub cpu: u64,
@@ -141,7 +156,7 @@ impl Broker {
     pub fn stop(&mut self, c: Call, node: u64) -> Result<Answer> {
         let db = &self.store.db;
         check(db, c, Right::Cancel)?;
-        let control = self.store.control.as_ref().ok_or(Error::RecoveryOnly)?;
+        let control = self.control()?;
         let mut local = self.local_stops();
         if control.verify(db).is_err() {
             // JOIN: fence this running writer and request supervisor cancellation.
@@ -154,9 +169,8 @@ impl Broker {
         }
         let recovery =
             self.store.stop_only || self.store.verify_pins().is_err() || !local.is_empty();
-        let mut command = b"stop".to_vec();
-        command.extend(node.to_le_bytes());
-        let (answer, resolved) = self.authorized_update(c, Right::Cancel, &command, |db| {
+        let entry = Entry::new("stop", Some(c), &node.to_le_bytes());
+        let (answer, resolved) = self.authorized_update(c, Right::Cancel, &entry, |db| {
             let mut ledger = Ledger::load(db)?;
             ledger.expire_waiters(c.now);
             if !record_stop(db, &mut ledger, node, recovery)? {
@@ -175,7 +189,8 @@ impl Broker {
         Ok(answer)
     }
     pub fn fund(&mut self, c: Call, limit: Amounts) -> Result<()> {
-        self.write(c, Right::Execute, b"fund", |db| {
+        let entry = Entry::new("fund", Some(c), &[]).with(amount_bytes(&limit));
+        self.write(c, Right::Execute, &entry, |db| {
             if db.query_row("SELECT EXISTS(SELECT 1 FROM ledger_node)", [], |r| {
                 r.get::<_, bool>(0)
             })? || !limit.contains_key(&Meter::Fuel)
@@ -186,7 +201,10 @@ impl Broker {
         })
     }
     pub fn delegate(&mut self, c: Call, parent: u64, n: u64, limit: Amounts) -> Result<Answer> {
-        self.write(c, Right::Execute, b"delegate", |db| {
+        let entry = Entry::new("delegate", Some(c), &n.to_le_bytes())
+            .with(parent.to_le_bytes())
+            .with(amount_bytes(&limit));
+        self.write(c, Right::Execute, &entry, |db| {
             let mut l = live_ledger(db, c.now)?;
             let answer = l.open(parent, n, limit);
             l.save(db)?;
@@ -201,7 +219,17 @@ impl Broker {
         hold: Occupancy,
     ) -> Result<Answer> {
         let k = request.key;
-        self.write(c, Right::Execute, b"reserve", |db| {
+        let mut entry = Entry::new("reserve", Some(c), &key_bytes(k))
+            .with(node.to_le_bytes())
+            .with(amount_bytes(&request.upper))
+            .with(request.deadline.to_le_bytes());
+        for n in [hold.cpu, hold.plain, hold.shared] {
+            entry = entry.with(n.to_le_bytes());
+        }
+        if let Some(cover) = request.covered_by {
+            entry = entry.with(cover.to_le_bytes());
+        }
+        self.write(c, Right::Execute, &entry, |db| {
             let mut l = live_ledger(db, c.now)?;
             let fresh = db.execute(
                 "INSERT OR IGNORE INTO assignment(attempt, epoch, node, lease, operation,
@@ -261,7 +289,15 @@ impl Broker {
         })
     }
     pub fn settle(&mut self, c: Call, k: Key, p: Posting) -> Result<Answer> {
-        self.write(c, Right::Execute, b"settle", |db| {
+        let mut id = key_bytes(k);
+        id.extend(p.measurement.to_le_bytes());
+        let entry = Entry::new("settle", Some(c), &id)
+            .with(p.sequence.to_le_bytes())
+            .with(p.unit_version.to_le_bytes())
+            .with(p.scale.to_le_bytes())
+            .with([p.final_packet as u8, p.reconciled as u8])
+            .with(amount_bytes(&p.delta));
+        self.write(c, Right::Execute, &entry, |db| {
             let mut l = live_ledger(db, c.now)?;
             let (n, found, _, _, _) = assignment(db, k.attempt, k.generation)?;
             if found != k {
@@ -273,15 +309,18 @@ impl Broker {
         })
     }
     pub fn budget_state(&mut self, c: Call, n: u64) -> Result<State> {
-        let outcome = self.write(c, Right::Read, b"budget", |db| {
+        let about = n.to_le_bytes();
+        let entry = Entry::new("refresh budget", Some(c), &about);
+        let outcome = self.write(c, Right::Read, &entry, |db| {
             let l = live_ledger(db, c.now)?;
             l.save(db)?;
             l.state(n).cloned().ok_or(Error::NotFound)
         });
-        self.logged(c, "budget", outcome)
+        self.logged(c, "budget", &about, outcome)
     }
     pub fn close_budget(&mut self, c: Call, n: u64, verified: bool) -> Result<Answer> {
-        self.write(c, Right::Execute, b"close", |db| {
+        let entry = Entry::new("close", Some(c), &n.to_le_bytes()).with([verified as u8]);
+        self.write(c, Right::Execute, &entry, |db| {
             let mut l = live_ledger(db, c.now)?;
             let result = if verified {
                 l.close(n)
@@ -298,6 +337,7 @@ impl Broker {
         self.logged(
             c,
             "holds",
+            &key_bytes(k),
             check(db, c, Right::Read).and_then(|_| holds(db, &fenced_ledger(db, c.now)?, k)),
         )
     }
@@ -326,7 +366,12 @@ impl Broker {
         let recovery = stopping
             && (self.store.stop_only || !local.is_empty() || self.store.verify_pins().is_err());
         let mut resolved = Vec::new();
-        let result = self.authorized_update(c, right, &body, |db| {
+        let mut id = f.attempt().to_le_bytes().to_vec();
+        id.extend(f.epoch().to_le_bytes());
+        id.extend((f.kind() as i32).to_le_bytes());
+        id.extend(f.sequence().to_le_bytes());
+        let entry = Entry::new("fact", Some(c), &id).with(&body);
+        let result = self.authorized_update(c, right, &entry, |db| {
             let mut ledger = fenced_ledger(db, c.now)?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
             if stopping {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::ledger::Key;
-use budget::{assignment, holds, live_ledger};
+use budget::{assignment, holds, key_bytes, live_ledger};
 use mf_wire::{Codec, Message, record::FactKind};
 
 fn owner(db: &Connection, c: Call, k: Key) -> Result<()> {
@@ -13,7 +13,8 @@ fn owner(db: &Connection, c: Call, k: Key) -> Result<()> {
 impl Broker {
     /// Record the current epoch before handing the attempt to the supervisor.
     pub fn submit(&mut self, c: Call, run: u64, k: Key) -> Result<()> {
-        self.write(c, Right::Execute, &run.to_le_bytes(), |db| {
+        let entry = Entry::new("submit", Some(c), &run.to_le_bytes()).with(key_bytes(k));
+        self.write(c, Right::Execute, &entry, |db| {
             owner(db, c, k)?;
             let ledger = live_ledger(db, c.now)?;
             let h = holds(db, &ledger, k)?;
@@ -60,7 +61,11 @@ impl Broker {
         let id = result.id();
         let req = request.raw().to_le_bytes();
         let epoch = k.generation.to_be_bytes();
-        self.write(c, Right::Promote, &req, |db| {
+        let entry = Entry::new("publish", Some(c), &req)
+            .with(run.to_le_bytes())
+            .with(key_bytes(k))
+            .with(id.as_bytes());
+        self.write(c, Right::Promote, &entry, |db| {
             owner(db, c, k)?;
             check(db, c, Right::Read)?;
             check(db, c, Right::WriteNew)?;

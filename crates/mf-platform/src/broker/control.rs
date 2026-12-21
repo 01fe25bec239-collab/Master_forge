@@ -40,6 +40,61 @@ impl From<std::io::Error> for Error {
 fn part(h: &mut blake3::Hasher, bytes: &[u8]) {
     h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
 }
+/// One request as the chain keeps it. The request names the operation, its
+/// caller and the ID, or the key which makes it idempotent. The body holds
+/// the time and every other input.
+pub(crate) struct Entry {
+    request: Vec<u8>,
+    body: Vec<u8>,
+}
+fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend((bytes.len() as u64).to_le_bytes());
+    out.extend(bytes);
+}
+impl Entry {
+    pub(crate) fn new(operation: &str, caller: Option<Call>, id: &[u8]) -> Self {
+        let (mut request, mut body) = (Vec::new(), Vec::new());
+        field(&mut request, operation.as_bytes());
+        request.push(caller.is_some() as u8);
+        if let Some(c) = caller {
+            request.extend(c.actor.bytes());
+            request.extend(c.grant.to_le_bytes());
+            field(&mut body, &c.now.to_le_bytes());
+        }
+        request.extend(id);
+        Self { request, body }
+    }
+    pub(crate) fn with(mut self, value: impl AsRef<[u8]>) -> Self {
+        field(&mut self.body, value.as_ref());
+        self
+    }
+}
+/// The answer of a request. The state digest beside it covers its effects.
+pub(super) trait Outcome {
+    fn record(&self) -> String {
+        "Done".into()
+    }
+}
+impl Outcome for () {}
+impl Outcome for ObjectId {}
+impl Outcome for Holds {}
+impl Outcome for mf_wire::record::Pin {}
+impl Outcome for crate::ledger::State {}
+impl Outcome for crate::ledger::Answer {
+    fn record(&self) -> String {
+        format!("{self:?}")
+    }
+}
+impl<T: Outcome> Outcome for (T, bool) {
+    fn record(&self) -> String {
+        self.0.record()
+    }
+}
+impl Outcome for DecisionReceipt {
+    fn record(&self) -> String {
+        self.action.name().into()
+    }
+}
 fn snapshot(db: &Connection) -> Result<Digest> {
     let mut h = blake3::Hasher::new();
     let mut tables = db.prepare(
@@ -83,12 +138,25 @@ fn snapshot(db: &Connection) -> Result<Digest> {
     }
     Ok(*h.finalize().as_bytes())
 }
-fn link(previous: Digest, sequence: i64, command: &[u8], state: Digest) -> Digest {
+fn link(previous: Digest, sequence: i64, entry: &Entry, outcome: &str, state: Digest) -> Digest {
     let mut h = blake3::Hasher::new();
     h.update(&previous).update(&sequence.to_le_bytes());
-    part(&mut h, command);
+    part(&mut h, &entry.request);
+    h.update(blake3::hash(&entry.body).as_bytes());
+    part(&mut h, outcome.as_bytes());
     h.update(&state);
     *h.finalize().as_bytes()
+}
+// The settled position beside a reservation is its predecessor. Each local
+// transaction carries one request. More would follow in order.
+fn reservation(next: Position, entry: &Entry) -> Vec<u8> {
+    let mut out = next.sequence.to_le_bytes().to_vec();
+    out.extend(next.digest);
+    let mut bodies = blake3::Hasher::new();
+    part(&mut bodies, &entry.body);
+    out.extend(bodies.finalize().as_bytes());
+    field(&mut out, &entry.request);
+    out
 }
 impl Control {
     pub(super) fn new(root: &Path, scope: Scope, l: Local) -> Result<Self> {
@@ -126,23 +194,27 @@ impl Control {
         scopes.entry(self.identity).or_default().clone()
     }
     fn read(&self) -> Result<(Position, bool)> {
+        const FIXED: usize = 32 + 8 + 32;
         let meta = self.path.symlink_metadata()?;
-        if !meta.is_file() || meta.len() != 32 + 8 + 32 + 1 + 32 + 32 {
+        if !meta.is_file() || !(FIXED as u64 + 32..=4096).contains(&meta.len()) {
             return Err(Error::RecoveryOnly);
         }
         let bytes = fs::read(&self.path)?;
-        if bytes.len() != 137
-            || blake3::keyed_hash(&self.key, &bytes[..105]) != bytes[105..]
-            || bytes[..32] != self.identity
+        let Some((body, tag)) = bytes.split_last_chunk::<32>() else {
+            return Err(Error::RecoveryOnly);
+        };
+        if body.len() < FIXED
+            || blake3::keyed_hash(&self.key, body) != *tag
+            || body[..32] != self.identity
         {
             return Err(Error::RecoveryOnly);
         }
         Ok((
             Position {
-                sequence: i64::from_le_bytes(bytes[32..40].try_into().unwrap()),
-                digest: bytes[40..72].try_into().unwrap(),
+                sequence: i64::from_le_bytes(body[32..40].try_into().unwrap()),
+                digest: body[40..FIXED].try_into().unwrap(),
             },
-            bytes[72] != 0,
+            body.len() > FIXED,
         ))
     }
     // The directory inode survives atomic replacement of the position file.
@@ -174,12 +246,11 @@ impl Control {
         }
         Ok(())
     }
-    fn save(&self, pos: Position, pending: Option<Digest>, create: bool) -> Result<()> {
+    fn save(&self, pos: Position, pending: &[u8], create: bool) -> Result<()> {
         let mut body = self.identity.to_vec();
         body.extend(pos.sequence.to_le_bytes());
         body.extend(pos.digest);
-        body.push(pending.is_some() as u8);
-        body.extend(pending.unwrap_or_default());
+        body.extend(pending);
         self.publish(&self.path, &body, create)?;
         self.confirmed.set(Some(pos));
         Ok(())
@@ -217,18 +288,17 @@ impl Control {
             return Err(Error::Conflict);
         }
         let state = snapshot(&tx)?;
-        let digest = link(self.identity, 0, b"create", state);
-        tx.execute(
-            "INSERT INTO prefix VALUES(0,?,?,?)",
-            params![b"create", state, digest],
-        )?;
+        let entry = Entry::new("create", None, &[]);
+        let outcome = ().record();
+        let digest = link(self.identity, 0, &entry, &outcome, state);
+        append(&tx, 0, &entry, &outcome, state, digest)?;
         tx.commit()?;
         self.save(
             Position {
                 sequence: 0,
                 digest,
             },
-            None,
+            &[],
             true,
         )
     }
@@ -264,15 +334,19 @@ impl Control {
         }
         let mut previous = self.identity;
         let mut state = None;
-        let mut query = db.prepare("SELECT seq,command,state,digest FROM prefix ORDER BY seq")?;
+        let mut query =
+            db.prepare("SELECT seq,request,body,outcome,state,digest FROM prefix ORDER BY seq")?;
         let mut rows = query.query([])?;
         let mut i = 0;
         while let Some(row) = rows.next()? {
-            let body: Vec<u8> = row.get(1)?;
-            let next: Digest = row.get(2)?;
-            previous = link(previous, i, &body, next);
+            let entry = Entry {
+                request: row.get(1)?,
+                body: row.get(2)?,
+            };
+            let next: Digest = row.get(4)?;
+            previous = link(previous, i, &entry, &row.get::<_, String>(3)?, next);
             if row.get::<_, i64>(0)? != i
-                || previous != row.get::<_, Digest>(3)?
+                || previous != row.get::<_, Digest>(5)?
                 || prior.is_some_and(|p| p.sequence == i && p.digest != previous)
             {
                 return Err(Error::RecoveryOnly);
@@ -290,25 +364,36 @@ impl Control {
     pub(super) fn position(&self) -> Option<Position> {
         self.confirmed.get()
     }
-    pub(super) fn update<T>(
+    /// Run one request. A refusal rolls its effects back and then takes a
+    /// position as an abort, so the chain keeps it as well.
+    pub(super) fn update<T: Outcome>(
         &self,
         db: &Connection,
-        command: &[u8],
+        entry: &Entry,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         // Take SQLite's writer slot before the publication lock everywhere.
         let tx = Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
         let _guard = self.lock()?;
         self.verify_locked(&tx)?;
-        let value = effect(&tx)?;
-        self.commit_locked(tx, command)?;
-        Ok(value)
+        tx.execute_batch("SAVEPOINT effect")?;
+        let result = effect(&tx);
+        let outcome = match &result {
+            Ok(value) => value.record(),
+            Err(e) => {
+                tx.execute_batch("ROLLBACK TO effect")?;
+                format!("Aborted.{e:?}")
+            }
+        };
+        tx.execute_batch("RELEASE effect")?;
+        self.commit_locked(tx, entry, &outcome)?;
+        result
     }
-    pub(crate) fn commit(&self, tx: Transaction<'_>, command: &[u8]) -> Result<()> {
+    pub(crate) fn commit(&self, tx: Transaction<'_>, entry: &Entry, outcome: &str) -> Result<()> {
         let _guard = self.lock()?;
-        self.commit_locked(tx, command)
+        self.commit_locked(tx, entry, outcome)
     }
-    fn commit_locked(&self, tx: Transaction<'_>, command: &[u8]) -> Result<()> {
+    fn commit_locked(&self, tx: Transaction<'_>, entry: &Entry, outcome: &str) -> Result<()> {
         let previous = self.confirmed.get().ok_or(Error::RecoveryOnly)?;
         if self.blocked.get() || self.read()? != (previous, false) {
             return Err(Error::RecoveryOnly);
@@ -318,21 +403,33 @@ impl Control {
             .checked_add(1)
             .ok_or(Error::RecoveryOnly)?;
         let state = snapshot(&tx)?;
-        let digest = link(previous.digest, sequence, command, state);
+        let digest = link(previous.digest, sequence, entry, outcome, state);
+        let next = Position { sequence, digest };
         if self.read()? != (previous, false) {
             return Err(Error::RecoveryOnly);
         }
         self.blocked.set(true);
-        self.save(previous, Some(digest), false)?;
-        tx.execute(
-            "INSERT INTO prefix VALUES(?,?,?,?)",
-            params![sequence, command, state, digest],
-        )?;
+        self.save(previous, &reservation(next, entry), false)?;
+        append(&tx, sequence, entry, outcome, state, digest)?;
         tx.commit()?;
-        self.save(Position { sequence, digest }, None, false)?;
+        self.save(next, &[], false)?;
         self.blocked.set(false);
         Ok(())
     }
+}
+fn append(
+    tx: &Connection,
+    sequence: i64,
+    entry: &Entry,
+    outcome: &str,
+    state: Digest,
+    digest: Digest,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO prefix VALUES(?,?,?,?,?,?)",
+        params![sequence, entry.request, entry.body, outcome, state, digest],
+    )?;
+    Ok(())
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -351,21 +448,36 @@ fn unresolved_before_and_after_local_commit() {
             blocked: Slot::new(false),
         };
         let mut db = Connection::open(&catalog).unwrap();
-        db.execute_batch("CREATE TABLE prefix(seq INTEGER PRIMARY KEY,command BLOB,state BLOB,digest BLOB);CREATE TABLE effect(id INTEGER PRIMARY KEY)").unwrap();
+        db.execute_batch("CREATE TABLE prefix(seq INTEGER PRIMARY KEY,request BLOB,body BLOB,outcome TEXT,state BLOB,digest BLOB);CREATE TABLE effect(id INTEGER PRIMARY KEY)").unwrap();
         let record = open();
         record.initialize(db.transaction().unwrap()).unwrap();
         let initial = record.position().unwrap();
         let tx = db.transaction().unwrap();
         tx.execute("INSERT INTO effect VALUES(1)", []).unwrap();
         let state = snapshot(&tx).unwrap();
-        let digest = link(initial.digest, 1, b"effect", state);
-        record.save(initial, Some(digest), false).unwrap();
-        if committed {
-            tx.execute(
-                "INSERT INTO prefix VALUES(1,?,?,?)",
-                params![b"effect", state, digest],
-            )
+        let entry = Entry::new("effect", None, &[7; 16]).with(b"body");
+        let digest = link(initial.digest, 1, &entry, "Done", state);
+        let next = Position {
+            sequence: 1,
+            digest,
+        };
+        record
+            .save(initial, &reservation(next, &entry), false)
             .unwrap();
+        // The file alone names the held request, its body and predecessor.
+        let held = fs::read(&file).unwrap();
+        let mut body = blake3::Hasher::new();
+        part(&mut body, &entry.body);
+        for part in [
+            &initial.digest[..],
+            &digest,
+            body.finalize().as_bytes(),
+            &entry.request,
+        ] {
+            assert!(held.windows(part.len()).any(|bytes| bytes == part));
+        }
+        if committed {
+            append(&tx, 1, &entry, "Done", state, digest).unwrap();
             tx.commit().unwrap();
         } else {
             drop(tx);

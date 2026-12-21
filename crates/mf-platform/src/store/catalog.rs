@@ -326,6 +326,18 @@ impl Store {
         input: impl io::Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
-        self.files.put(spec, input, limit)
+        let quota: i64 = self
+            .db
+            .query_row(
+                "SELECT quota_bytes FROM domain WHERE id=?",
+                [self.domain()],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        let used = self.files.reserve(spec, quota as u64)?;
+        self.files.used = None;
+        let object = self.files.put(spec, input, limit)?;
+        self.files.used = Some(used);
+        Ok(object)
     }
 }
