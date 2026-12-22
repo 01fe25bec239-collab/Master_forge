@@ -124,6 +124,8 @@ struct Build<'a> {
     b: AirBuilder,
     case: &'a Case<'a>,
     scalar: bool,
+    instances: usize,
+    wrong: Vec<String>,
 }
 impl Build<'_> {
     fn ty(&self, s: &str) -> Type {
@@ -265,6 +267,21 @@ impl Build<'_> {
             }
             let children: Vec<_> = children.iter().map(|r| self.region(r, &formals)).collect();
             let y = self.b.apply(row, &children, &args);
+            if matches!(p[2], "call" | "scan") {
+                // This row against its own line, read again from the file.
+                let declared = (p[2], [0, p[3].parse().unwrap()]);
+                let Kind::Op(built) = &self.b.rows()[y].kind else {
+                    panic!("not a value")
+                };
+                let built = (built.def.name.as_str(), built.words);
+                self.instances += 1;
+                if built != declared {
+                    self.wrong.push(format!(
+                        "{}: node {} is {built:?}, not {declared:?}",
+                        case.label, p[1]
+                    ));
+                }
+            }
             if matches!(op, "while" | "scan") {
                 for (i, (name, t)) in results.iter().zip(types).enumerate() {
                     let part = self.op("proj", t, i as u32, &[y]);
@@ -332,6 +349,8 @@ fn every_golden_case_meets_the_registry() {
                 b: AirBuilder::new(),
                 case: &case,
                 scalar,
+                instances: 0,
+                wrong: vec![],
             };
             let root = if case.regions.is_empty() {
                 let y = build.single();
@@ -361,31 +380,8 @@ fn every_golden_case_meets_the_registry() {
             if !build.b.rows().iter().any(named) {
                 wrong.push(format!("{}: no node with its word", case.label))
             }
-            // Every region instance of the program, not only the one in the header.
-            let mut declared: Vec<(&str, [u32; 2])> = case
-                .regions
-                .values()
-                .flatten()
-                .filter(|p| p[0] == "node" && matches!(p[2], "call" | "scan"))
-                .map(|p| (p[2], [0, p[3].parse().unwrap()]))
-                .collect();
-            let mut bound: Vec<(&str, [u32; 2])> = build
-                .b
-                .rows()
-                .iter()
-                .filter_map(|r| match &r.kind {
-                    Kind::Op(op) if matches!(op.def.name.as_str(), "call" | "scan") => {
-                        Some((op.def.name.as_str(), op.words))
-                    }
-                    _ => None,
-                })
-                .collect();
-            declared.sort_unstable();
-            bound.sort_unstable();
-            instances += declared.len();
-            if bound != declared {
-                wrong.push(format!("{}: {bound:?}, not {declared:?}", case.label))
-            }
+            instances += build.instances;
+            wrong.append(&mut build.wrong);
             let actual = build.b.validate(root);
             if actual != outcome(&case) {
                 wrong.push(format!("{} scalar={scalar}: {actual:?}", case.label));
