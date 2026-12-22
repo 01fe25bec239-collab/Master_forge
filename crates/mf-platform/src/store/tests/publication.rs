@@ -4,8 +4,9 @@ use std::collections::VecDeque;
 
 thread_local! {
     static READ_ONLY_AT: RefCell<Option<(&'static str, PathBuf)>> = const { RefCell::new(None) };
-    // Storage that a folder takes at one step, as another volume would.
-    static GROWTH: RefCell<Option<(&'static str, PathBuf, u64)>> = const { RefCell::new(None) };
+    // Storage that folders take at one step, as another volume would. The name
+    // `*` stands for every entry of its folder.
+    static GROWTH: RefCell<Vec<(&'static str, PathBuf, u64)>> = const { RefCell::new(Vec::new()) };
     static EVENTS: RefCell<Vec<PathBuf>> = const {RefCell::new(Vec::new())};
 }
 
@@ -52,12 +53,13 @@ pub(super) fn with_read_only_bucket<T>(
 }
 
 pub(in crate::store) fn growth(path: &Path) -> u64 {
-    GROWTH.with_borrow(|slot| match slot {
-        Some((point, folder, bytes)) if path == folder => EVENTS.with_borrow(|events| {
-            let reached = events.iter().any(|e| e == Path::new(point));
-            if reached { *bytes } else { 0 }
-        }),
-        _ => 0,
+    let reached = |point| EVENTS.with_borrow(|events| events.iter().any(|e| e == Path::new(point)));
+    GROWTH.with_borrow(|slots| {
+        let grown = slots.iter().filter(|(point, folder, _)| {
+            (path == folder || folder.ends_with("*") && path.parent() == folder.parent())
+                && reached(*point)
+        });
+        grown.map(|(_, _, bytes)| bytes).sum()
     })
 }
 
@@ -80,7 +82,7 @@ fn folder_growth_beyond_the_quota_is_refused() {
         // The reservation expects one unit for each folder. This one takes more.
         for (growth, fits) in [(QUOTA, false), (QUOTA / 2, true)] {
             EVENTS.with_borrow_mut(Vec::clear);
-            GROWTH.set(Some((point, folder(&store.files), growth)));
+            GROWTH.set(vec![(point, folder(&store.files), growth)]);
             let result = store.put(blob(), &b"abc"[..], blob().length);
             GROWTH.take();
             assert_eq!(store.files.path(blob().expected).exists(), fits, "{point}");
@@ -93,6 +95,61 @@ fn folder_growth_beyond_the_quota_is_refused() {
                 assert_eq!(store.files.measure().unwrap(), before, "{point}");
             }
         }
+    }
+}
+
+#[test]
+fn the_highest_use_of_one_upload_stays_in_the_quota() {
+    require_local_store!();
+    let half = QUOTA / 2;
+    // The open upload and the bucket fit one at a time and not together. The
+    // upload folder is gone again when the call ends.
+    for (point, known) in [
+        ("after sync", false),
+        ("before rename", false),
+        ("after rename", false),
+        ("after directory sync", true),
+    ] {
+        let root = Fixture::new();
+        let mut store = open(&root);
+        if known {
+            put(&mut store);
+        }
+        let dest = store.files.path(blob().expected);
+        let bucket = dest.parent().unwrap().to_owned();
+        let upload = bucket.ancestors().nth(3).unwrap().join("incoming/*");
+        let before = store.files.measure().unwrap();
+        for growth in [
+            vec![("after stage", upload.clone(), half)],
+            vec![(point, bucket.clone(), half)],
+            vec![
+                ("after stage", upload.clone(), half),
+                (point, bucket.clone(), half),
+            ],
+        ] {
+            let fits = growth.len() == 1;
+            EVENTS.with_borrow_mut(Vec::clear);
+            GROWTH.set(growth);
+            let result = store.put(blob(), &b"abc"[..], blob().length);
+            let events = EVENTS.take();
+            GROWTH.take();
+            if fits {
+                result.unwrap();
+                if !known {
+                    fs::remove_dir_all(&bucket).unwrap();
+                    store.files.used = None;
+                }
+                continue;
+            }
+            assert_eq!(result.unwrap_err().code.get(), 6008, "{point}");
+            // Nothing stays behind, and a use known too high publishes nothing.
+            assert_eq!(dest.exists(), known, "{point}");
+            assert_eq!(store.files.used, None);
+            assert_eq!(store.files.measure().unwrap(), before, "{point}");
+            let renamed = events.iter().any(|e| e == Path::new("after rename"));
+            assert_eq!(renamed, point.ends_with("rename"), "{point}");
+        }
+        put(&mut store);
     }
 }
 
