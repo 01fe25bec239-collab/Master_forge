@@ -155,15 +155,33 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
     })
 }
 impl Broker {
-    /// End the local stops which the verified catalog keeps with their
-    /// confirmation. Nothing is left to do for them.
-    fn retire_confirmed(&self, local: &mut BTreeSet<u64>) -> Result<()> {
-        let db = &self.store.db;
-        if local.is_empty() || self.control()?.verify(db).is_err() {
-            return Ok(());
-        }
-        for node in local.clone() {
-            if delivery(db, node)? == Some(Delivery::Done) {
+    /// Settle the local stops of these nodes: a step of its own before the request
+    /// which brings it up. It records a stop that no record holds yet, moves the
+    /// ledger for that stop alone, and never decides an answer. A stop with its
+    /// confirmation leaves the process. One that waits for it keeps the fence.
+    fn reconcile(&self, c: Call, local: &mut BTreeSet<u64>, nodes: &[u64]) -> Result<()> {
+        for &node in nodes {
+            if !local.contains(&node) {
+                continue;
+            }
+            let entry = Entry::new("record stop", Some(c), &node.to_le_bytes());
+            let mut done = false;
+            // Without a verified chain this fails, and the fence stays.
+            self.control()?.verify(&self.store.db)?;
+            match delivery(&self.store.db, node)? {
+                Some(Delivery::Pending) => (),
+                Some(Delivery::Done) => done = true,
+                None => self.authorized_update(c, Right::Cancel, &entry, |db| {
+                    let mut ledger = Ledger::load(db)?;
+                    if !record_stop(db, &mut ledger, node, true)? {
+                        return Err(Error::NotFound);
+                    }
+                    ledger.save(db)?;
+                    done = finish_delivery(db, &ledger, node)?;
+                    Ok(())
+                })?,
+            }
+            if done {
                 local.remove(&node);
             }
         }
@@ -174,7 +192,6 @@ impl Broker {
         check(db, c, Right::Cancel)?;
         let control = self.control()?;
         let mut local = self.local_stops();
-        self.retire_confirmed(&mut local)?;
         if control.verify(db).is_err() {
             // JOIN: fence this running writer and request supervisor cancellation.
             // No durable claim can be made without the original authority.
@@ -184,17 +201,15 @@ impl Broker {
             local.insert(node);
             return Ok(Answer::Stopped);
         }
+        self.reconcile(c, &mut local, &[node])?;
         let recovery =
             self.store.stop_only || self.store.verify_pins().is_err() || !local.is_empty();
         let entry = Entry::new("stop", Some(c), &node.to_le_bytes());
-        let mut resolved = false;
-        let answer = self.authorized_update(c, Right::Cancel, &entry, |db| {
-            if !unrecorded(db, &local, [node])?
-                && let Some(kept) = repeated(db, c, &entry, "Stopped")?
-            {
+        self.authorized_update(c, Right::Cancel, &entry, |db| {
+            if let Some(kept) = repeated(db, c, &entry, "Stopped")? {
                 return Ok(kept);
             }
-            // Another caller stopped this node, and a stop never ends.
+            // The node is stopped already, and a stop never ends.
             if delivery(db, node)?.is_some() {
                 return Ok(Answer::Stopped);
             }
@@ -208,13 +223,9 @@ impl Broker {
                 ledger.advance(c.now);
             }
             ledger.save(db)?;
-            resolved = finish_delivery(db, &ledger, node)?;
+            finish_delivery(db, &ledger, node)?;
             Ok(Answer::Stopped)
-        })?;
-        if resolved {
-            local.remove(&node);
-        }
-        Ok(answer)
+        })
     }
     /// Open the one root budget of this scope. A retry with the same limits
     /// changes nothing. Any other second request is refused.
@@ -432,7 +443,12 @@ impl Broker {
         if !stopping && !local.is_empty() {
             return Err(Error::RecoveryOnly);
         }
-        self.retire_confirmed(&mut local)?;
+        if !local.is_empty() {
+            let db = &self.store.db;
+            let (node, ..) = assignment(db, attempt, f.epoch())?;
+            let above: Vec<_> = Ledger::load(db)?.path(node).collect();
+            self.reconcile(c, &mut local, &above)?;
+        }
         let recovery = stopping
             && (self.store.stop_only || !local.is_empty() || self.store.verify_pins().is_err());
         let mut resolved = Vec::new();
@@ -443,33 +459,24 @@ impl Broker {
         let entry = Entry::new("fact", Some(c), &id).with(&body);
         let result = self.authorized_update(c, right, &entry, |db| {
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
-            if local.is_empty() || !unrecorded(db, &local, Ledger::load(db)?.path(n))? {
-                match repeated(db, c, &entry, "Done") {
-                    Ok(None) => (),
-                    // Another body under this ID is a dispute and judged below.
-                    Err(Error::Conflict) => (),
-                    kept => return kept?.ok_or(Error::RecoveryOnly),
-                }
-                // Another caller sent this report.
-                if db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM supervisor_fact WHERE attempt=? AND epoch=?
+            match repeated(db, c, &entry, "Done") {
+                Ok(None) => (),
+                // Another body under this ID is a dispute and judged below.
+                Err(Error::Conflict) => (),
+                kept => return kept?.ok_or(Error::RecoveryOnly),
+            }
+            // Another caller sent this report.
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM supervisor_fact WHERE attempt=? AND epoch=?
                     AND kind=? AND body=?)",
-                    params![attempt, f.epoch() as i64, f.kind() as i32, body],
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    check(db, c, Right::Read)?;
-                    return holds(db, &fenced_ledger(db, c.now)?, k);
-                }
+                params![attempt, f.epoch() as i64, f.kind() as i32, body],
+                |r| r.get::<_, bool>(0),
+            )? {
+                check(db, c, Right::Read)?;
+                return holds(db, &fenced_ledger(db, c.now)?, k);
             }
             let mut ledger = fenced_ledger(db, c.now)?;
             if stopping {
-                // A local request may have outlived the handle which made it.
-                // Reconcile only the ancestors covered by this attempt.
-                for &node in local.iter() {
-                    if ledger.path(n).any(|id| id == node) {
-                        record_stop(db, &mut ledger, node, true)?;
-                    }
-                }
                 ledger.cancel_attempt(n, k);
             }
             if !recovery {
@@ -487,7 +494,6 @@ impl Broker {
                 "SELECT body FROM supervisor_fact WHERE attempt=? AND epoch=? AND kind=?",
             )?;
             let mut conflict = f.certainty() != Certainty::Confirmed;
-            let mut duplicate = false;
             let mut confirmed_bill = false;
             for row in prior
                 .query_map(params![attempt, f.epoch() as i64, f.kind() as i32], |r| {
@@ -495,10 +501,6 @@ impl Broker {
                 })?
             {
                 let old = row?;
-                if old == body {
-                    duplicate = true;
-                    continue;
-                }
                 let Message::Fact(v) = codec.decode(&old).map_err(|_| Error::RecoveryOnly)?.body
                 else {
                     return Err(Error::RecoveryOnly);
@@ -510,26 +512,24 @@ impl Broker {
                     || v.object != f.object
                     || charges(&v) != charges(&f);
             }
-            if !duplicate {
-                db.execute(
-                    "INSERT INTO supervisor_fact VALUES(?,?,?,?,?,?)",
-                    params![
-                        attempt,
-                        f.epoch() as i64,
-                        f.kind() as i32,
-                        f.sequence() as i64,
-                        body,
-                        f.certainty() == Certainty::Confirmed
-                    ],
-                )?;
-                if f.kind() == FactKind::BillFinal {
-                    // Occupancy uncertainty must not suppress a verified spend.
-                    if !confirmed_bill && f.certainty() == Certainty::Confirmed {
-                        conflict |= ledger.bill(n, k, charges(&f)) == Answer::SettlementConflict;
-                    }
-                    if conflict {
-                        ledger.challenge_bill(n, k, charges(&f));
-                    }
+            db.execute(
+                "INSERT INTO supervisor_fact VALUES(?,?,?,?,?,?)",
+                params![
+                    attempt,
+                    f.epoch() as i64,
+                    f.kind() as i32,
+                    f.sequence() as i64,
+                    body,
+                    f.certainty() == Certainty::Confirmed
+                ],
+            )?;
+            if f.kind() == FactKind::BillFinal {
+                // Occupancy uncertainty must not suppress a verified spend.
+                if !confirmed_bill && f.certainty() == Certainty::Confirmed {
+                    conflict |= ledger.bill(n, k, charges(&f)) == Answer::SettlementConflict;
+                }
+                if conflict {
+                    ledger.challenge_bill(n, k, charges(&f));
                 }
             }
             if conflict || quarantined {
@@ -571,23 +571,6 @@ fn delivery(db: &Connection, node: u64) -> Result<Option<Delivery>> {
         false => Delivery::Done,
     }))
 }
-/// Whether a local stop of one of these nodes has no record yet. Only then a
-/// repeated stop or report has work left. Every other repeat gives its receipt
-/// and moves nothing. A recorded stop which waits for its confirmation keeps
-/// the fence, and only a new confirmation ends it.
-fn unrecorded(
-    db: &Connection,
-    local: &BTreeSet<u64>,
-    nodes: impl IntoIterator<Item = u64>,
-) -> Result<bool> {
-    for node in nodes {
-        if local.contains(&node) && delivery(db, node)?.is_none() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn record_stop(db: &Connection, ledger: &mut Ledger, node: u64, recovery: bool) -> Result<bool> {
     // A closed child may still need a recorded cancellation outcome.
     if ledger.stop(node) != Answer::Stopped && (!recovery || ledger.state(node).is_none()) {

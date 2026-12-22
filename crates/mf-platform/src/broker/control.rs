@@ -47,7 +47,8 @@ fn part(h: &mut blake3::Hasher, bytes: &[u8]) {
 ///   moves: the grant, proposal, campaign, work, run with its epoch, budget node,
 ///   assignment with its measurement or fact, the next epoch, the pin or the
 ///   scope. The root budget has the fixed node 0. A close and an uncertain end
-///   of one node are two requests.
+///   of one node are two requests, and so are a stop and the later record of a
+///   stop which only a process held.
 /// - A fresh ID for each access. It repeats no effect, so a retry is another
 ///   access.
 ///

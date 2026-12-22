@@ -2749,31 +2749,99 @@ fn a_node_closed_by_another_caller_is_shown_only_to_a_reader() {
     assert_eq!(b.close_budget(other, 1, true), Err(Error::NotFound));
     assert_eq!(last(&d).2, "Aborted.NotFound");
 }
+/// The child runs one attempt, and other work waits in the root until 30.
+fn with_waiter() -> (Dir, Broker, Key) {
+    let (d, mut b) = with_active_child();
+    let waiter = Key {
+        attempt: 43,
+        ..key()
+    };
+    let request = Request {
+        key: waiter,
+        upper: [(Meter::Money, 4)].into(),
+        deadline: 30,
+        covered_by: None,
+    };
+    let waits = b.reserve(call(), 0, request, Occupancy::default());
+    assert_eq!(waits, Ok(Answer::Waits));
+    (d, b, waiter)
+}
 #[test]
-fn a_repeated_stop_report_still_ends_a_local_stop() {
-    let (d, mut b) = running();
+fn a_repeated_report_never_shows_what_a_local_stop_changed() {
+    let c = call();
+    let halt = Call { grant: 20, ..c };
+    // Who reports first, who repeats it, and which stop has no record yet.
+    for (first, again, node) in [
+        (c, c, 1),
+        (c, c, 0),
+        (halt, halt, 1),
+        (c, halt, 1),
+        (halt, halt, 0),
+    ] {
+        let case = (first.grant, again.grant, node);
+        let (d, mut b, waiter) = with_waiter();
+        b.grant(halt, permit(&[Right::Cancel])).unwrap();
+        let holds = b.ack_quiesced(first, stop_fact(42)).unwrap();
+        assert_eq!((holds.money, holds.billed), (1, false));
+        let bill = Fact {
+            attempt: Some(42),
+            ..fact(BILL)
+        };
+        let billed = b.ack_quiesced(c, bill).unwrap();
+        assert_eq!((billed.money, billed.billed), (0, true));
+        stop_locally(&d, &mut b, node);
+        drop(b);
+        let mut b = d.open();
+        assert_eq!(pending(&b), [node]);
+        // The repeat records the stop. Its own answer is the first one, and
+        // only for a reader.
+        let expected = if again.grant == c.grant {
+            Ok(holds)
+        } else {
+            Err(Error::NotFound)
+        };
+        let late = Call { now: 40, ..again };
+        assert_eq!(b.ack_quiesced(late, stop_fact(42)), expected, "{case:?}");
+        let state = durable(&d);
+        assert_eq!(b.ack_quiesced(late, stop_fact(42)), expected, "{case:?}");
+        assert_eq!(durable(&d), state, "{case:?}");
+        if node == 1 {
+            // This attempt was all the work below, so the stop is confirmed.
+            assert!(pending(&b).is_empty());
+            // Work outside the stopped node did not move, and neither did time.
+            let s = b.budget_state(c, 0).unwrap();
+            assert_eq!(s.ops[&waiter], Answer::Waits, "{case:?}");
+        } else {
+            assert_eq!(pending(&b), [0]);
+        }
+        drop(b);
+        let outcome = if node == 1 { "Confirmed" } else { "Pending" };
+        assert_delivery(&d, node, outcome);
+    }
+}
+#[test]
+fn recording_a_local_stop_moves_only_that_stop() {
+    let (d, mut b, waiter) = with_waiter();
     let halt = Call {
         grant: 20,
         ..call()
     };
     b.grant(halt, permit(&[Right::Cancel])).unwrap();
-    b.ack_quiesced(halt, stop_fact(key().attempt)).unwrap();
-    // As a plain repeat it shows the holds, which this caller may not read.
-    let repeated = b.ack_quiesced(halt, stop_fact(key().attempt));
-    assert_eq!(repeated, Err(Error::NotFound));
-    let path = control_file(&d);
-    let record = fs::read(&path).unwrap();
-    fs::remove_file(&path).unwrap();
-    assert_eq!(b.stop(halt, 0), Ok(Answer::Stopped));
+    stop_locally(&d, &mut b, 1);
     drop(b);
-    fs::write(&path, record).unwrap();
     let mut b = d.open();
-    assert_eq!(pending(&b), [0]);
-    // The same report now confirms a stop that no record holds yet.
-    b.ack_quiesced(halt, stop_fact(key().attempt)).unwrap();
+    let late = Call { now: 40, ..halt };
+    let before = b.position().unwrap().sequence;
+    assert_eq!(b.stop(late, 1), Ok(Answer::Stopped));
+    assert_eq!(pending(&b), [1]);
+    // The record of the local stop comes first, then the request of today.
+    assert_eq!(b.recorded::<()>(before + 1), Ok(Ok(())));
+    let answer = b.recorded::<Answer>(before + 2);
+    assert_eq!(answer, Ok(Ok(Answer::Stopped)));
+    b.ack_quiesced(halt, stop_fact(42)).unwrap();
     assert!(pending(&b).is_empty());
-    drop(b);
-    assert_delivery(&d, 0, "Confirmed");
+    let s = b.budget_state(call(), 0).unwrap();
+    assert_eq!(s.ops[&waiter], Answer::Waits);
 }
 #[test]
 fn a_new_policy_ends_the_grant_that_set_it() {
@@ -3144,25 +3212,13 @@ fn record_local_stop(d: &Dir, mut b: Broker, node: u64) -> Broker {
 }
 #[test]
 fn a_recorded_local_stop_is_not_recorded_again() {
-    let (d, mut b) = with_active_child();
+    let (d, mut b, waiter) = with_waiter();
     let c = call();
     let halt = Call { grant: 20, ..c };
     let other = Call { grant: 21, ..c };
     for caller in [halt, other] {
         b.grant(caller, permit(&[Right::Cancel])).unwrap();
     }
-    let waiter = Key {
-        attempt: 43,
-        ..key()
-    };
-    let request = Request {
-        key: waiter,
-        upper: [(Meter::Money, 4)].into(),
-        deadline: 30,
-        covered_by: None,
-    };
-    let waits = b.reserve(c, 0, request, Occupancy::default());
-    assert_eq!(waits, Ok(Answer::Waits));
     // Both callers have a receipt, and then the same stop comes in locally.
     assert_eq!(b.stop(halt, 1), Ok(Answer::Stopped));
     let mut b = record_local_stop(&d, b, 1);

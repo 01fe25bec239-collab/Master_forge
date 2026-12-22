@@ -217,6 +217,7 @@ impl Outcome for () {
         ("invalidate campaign", Route::Update),
         ("submit", Route::Update),
         ("fund", Route::Update),
+        ("record stop", Route::Update),
         ("release", Route::Segment),
         ("RIGHT_READ", Route::Access),
         ("RIGHT_EXECUTE", Route::Access),
