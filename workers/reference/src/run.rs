@@ -32,7 +32,6 @@ struct Run<'a> {
     program: &'a Program,
     inputs: &'a [Tensor],
     state: Vec<Tensor>,
-    read_only: bool,
     fuel: usize,
 }
 pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
@@ -44,7 +43,6 @@ pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
         program,
         inputs,
         state: vec![],
-        read_only: false,
         fuel: FUEL,
     };
     let mut outputs = vec![];
@@ -121,9 +119,6 @@ impl Run<'_> {
             ("proj", [Tuple(parts)], []) => parts.get(i).ok_or(SettingInvalid)?.clone(),
             ("state_in", [], []) => T(self.inputs.first().ok_or(SettingInvalid)?.clone()),
             ("state_out", [_, next], []) => {
-                if self.read_only {
-                    return Err(InvalidProgram);
-                }
                 let next = next.tensor()?;
                 self.state.push(next.clone());
                 T(next.clone())
@@ -136,10 +131,7 @@ impl Run<'_> {
                 let mut frame = args.to_vec();
                 let mut left = n.bound.ok_or(SettingInvalid)?;
                 loop {
-                    let read_only = std::mem::replace(&mut self.read_only, true);
-                    let result = self.region(test, &frame, depth);
-                    self.read_only = read_only;
-                    let result = result?;
+                    let result = self.region(test, &frame, depth)?;
                     let [T(c)] = result.as_slice() else {
                         return Err(ShapeMismatch);
                     };

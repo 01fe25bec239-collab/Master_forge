@@ -704,6 +704,63 @@ fn the_second_setting_word_is_an_instance_or_zero() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// The six operations without a reference have no golden program. Each has a valid
+/// row here, and then a setting word that its inventory line leaves at 0.
+#[test]
+fn a_described_operation_has_no_stray_setting_word() {
+    let (f, token) = (Type::f32([]), Type::Token("log".into()));
+    let mut seen = BTreeSet::new();
+    for (name, args, result, effect) in [
+        ("bitcast", vec![f.clone()], f.clone(), None),
+        ("rng_bits", vec![key()], f.clone(), None),
+        ("bernoulli", vec![key()], f.clone(), None),
+        ("sample", vec![key(), f.clone()], f.clone(), None),
+        (
+            "emit",
+            vec![token.clone(), f.clone()],
+            token.clone(),
+            Some("visible(log)"),
+        ),
+        (
+            "fault",
+            vec![token.clone(), f.clone()],
+            token.clone(),
+            Some("visible(log)"),
+        ),
+    ] {
+        let row = entry(name, 1).unwrap();
+        assert!(!row.reference && row.setting == "0", "{name}");
+        seen.insert(name);
+        for (words, expected) in [
+            ([0, 0], Ok(())),
+            ([0, 7], Err(SETTING)),
+            ([7, 0], Err(SETTING)),
+            ([0, u32::MAX], Err(SETTING)),
+        ] {
+            let mut b = AirBuilder::new();
+            let inputs: Vec<_> = args
+                .iter()
+                .enumerate()
+                .map(|(i, t)| b.op(Op::builtin("input", t.clone(), i as u32), &[]))
+                .collect();
+            let mut op = Op::new(row.definition.clone(), result.clone(), words);
+            if let Some(effect) = effect {
+                op.def.effect = effect.into()
+            }
+            if matches!(name, "rng_bits" | "bernoulli" | "sample") {
+                op.control = Some(Control::Random { stream: "s".into() })
+            }
+            let y = b.op(op, &inputs);
+            let root = b.region(&[], &[y]);
+            assert_eq!(b.validate(root), expected, "{name} {words:?}");
+        }
+    }
+    let known: BTreeSet<_> = names()
+        .filter(|n| !entry(n, 1).unwrap().reference)
+        .collect();
+    assert_eq!(seen, known);
+}
+
 /// A named mechanism keeps its instance in the second word. The settings do not
 /// depend on a changed policy field of the definition.
 #[test]
