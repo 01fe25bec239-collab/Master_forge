@@ -5,12 +5,26 @@
 //! The same pass follows the stored state and the keys. A program writes both as
 //! arrays, so their kind comes from their use: `state_in` gives the state, and an
 //! input is a key if a random operation takes it.
+//!
+//! A key and a state remember where they come from. Inside a region that is a
+//! field of a parameter. Each operation that runs a region puts the field of its
+//! own operand in that place, so two keys never change places unseen.
 use super::{Element, Error::*, MAX_TYPE_DEPTH, Node, Number, Program, Region, Result, Type, ops};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
 };
 
+/// Where a key or a state comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    /// The parameter and the position among its keys and states.
+    Formal(usize, usize),
+    Input(u32),
+    State,
+    /// Either arm of a branch.
+    Choice,
+}
 /// A declared type together with its kind and the parts of a tuple. Equal types
 /// have equal positions in the table, so a shared nested tuple is compared once.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -18,11 +32,13 @@ enum Full {
     Array(Type),
     /// The form of a key, read from these inputs. No use as a key is seen yet.
     Open(BTreeSet<usize>),
-    /// A key and the input it comes from. None after a choice between two.
-    Key(Option<usize>),
-    State(Type),
-    /// The state after its write.
-    Stored(Type),
+    Key(Source),
+    State {
+        ty: Type,
+        source: Source,
+        /// It is written.
+        finished: bool,
+    },
     Tuple(Vec<usize>),
 }
 struct Row {
@@ -55,10 +71,10 @@ impl Table {
                 Full::Array(ty) => 1 + shape(ty),
                 Full::Open(_) => 2,
                 Full::Key(_) => 1,
-                Full::State(ty) | Full::Stored(ty) => 2 + shape(ty),
+                Full::State { ty, .. } => 2 + shape(ty),
                 Full::Tuple(_) => 0,
             },
-            state: matches!(full, Full::State(_) | Full::Stored(_)),
+            state: matches!(full, Full::State { .. }),
             key: matches!(full, Full::Key(_)),
             full,
         };
@@ -70,13 +86,17 @@ impl Table {
             }
             row.depth += 1;
         }
-        if row.depth > MAX_TYPE_DEPTH + 1 {
-            return Err(Budget);
-        }
-        self.deep |= row.depth > MAX_TYPE_DEPTH;
+        self.level(row.depth)?;
         self.index.insert(row.full.clone(), self.rows.len());
         self.rows.push(row);
         Ok(self.rows.len() - 1)
+    }
+    fn level(&mut self, depth: usize) -> Result<()> {
+        self.deep |= depth > MAX_TYPE_DEPTH;
+        if depth > MAX_TYPE_DEPTH + 1 {
+            return Err(Budget);
+        }
+        Ok(())
     }
     fn array(&mut self, e: Element, d: &[usize]) -> Result<usize> {
         self.add(Full::Array(Type::Array(e, d.to_vec())))
@@ -91,6 +111,18 @@ impl Table {
     }
     fn tracked(&self, i: usize) -> bool {
         self.rows[i].state || self.rows[i].key
+    }
+    /// Where each state inside comes from, and whether it is written.
+    fn states(&self, i: usize, found: &mut Vec<(Source, bool)>) {
+        match &self.rows[i].full {
+            &Full::State {
+                source, finished, ..
+            } => found.push((source, finished)),
+            Full::Tuple(parts) if self.rows[i].state => {
+                parts.iter().for_each(|&part| self.states(part, found))
+            }
+            _ => (),
+        }
     }
     /// The results of an operation that a projection can take one at a time.
     fn parts(&self, i: usize) -> Vec<usize> {
@@ -177,18 +209,39 @@ fn never(test: &Region) -> bool {
         .iter()
         .any(|n| n.op == "const" && n.word == 0 && n.results == [flag.as_str()])
 }
-/// The values that something other than the start of a scan uses.
-fn spent(region: &Region) -> HashSet<&str> {
-    let mut live: HashSet<&str> = region.returns.iter().map(String::as_str).collect();
-    let mut spent = live.clone();
-    for n in region.nodes.iter().rev() {
-        if n.results.iter().any(|s| live.contains(s.as_str())) {
-            live.extend(n.args.iter().map(String::as_str));
-            let start = usize::from(n.op == "scan");
-            spent.extend(n.args.iter().skip(start).map(String::as_str));
+/// The nodes that a result of the region depends on.
+fn live(region: &Region) -> Vec<bool> {
+    let mut read: HashSet<&str> = region.returns.iter().map(String::as_str).collect();
+    let mut live = vec![false; region.nodes.len()];
+    for (live, n) in live.iter_mut().zip(&region.nodes).rev() {
+        *live = n.results.iter().any(|s| read.contains(s.as_str()));
+        if *live {
+            read.extend(n.args.iter().map(String::as_str))
         }
     }
-    spent
+    live
+}
+/// The only scan that starts from the stored value instead of carrying the state.
+/// The state has two uses, this one and its write. A frozen case has this form,
+/// and no rule names such a read yet.
+fn cell_linked(region: &Region, live: &[bool]) -> Option<usize> {
+    let state = region.nodes.iter().find(|n| n.op == "state_in")?;
+    let [state] = state.results.as_slice() else {
+        return None;
+    };
+    let mut uses = vec![];
+    for (at, n) in region.nodes.iter().enumerate() {
+        let ports = n.args.iter().enumerate().filter(|(_, s)| *s == state);
+        uses.extend(ports.map(|(port, _)| (n.op.as_str(), port, at)));
+    }
+    match uses[..] {
+        [("scan", 0, at), ("state_out", 0, out)] | [("state_out", 0, out), ("scan", 0, at)]
+            if live[at] && live[out] && !region.returns.contains(state) =>
+        {
+            Some(at)
+        }
+        _ => None,
+    }
 }
 /// Whether the operation can fail on some values of its operand types.
 fn can_fail(n: &Node, args: &[&Type]) -> Result<bool> {
@@ -218,10 +271,11 @@ impl<'a> Check<'a> {
     fn need(&mut self, inputs: &BTreeSet<usize>) -> Result<usize> {
         self.keys.extend(inputs);
         self.again = true;
-        self.table.add(Full::Key(None))
+        self.table.add(Full::Key(Source::Choice))
     }
-    /// The common type of two branches, or of a carry and its next value. A loop
-    /// keeps the input of a key, unless a branch has made the choice.
+    /// The common type of two branches, or of a carry and its next value. A key
+    /// and a state keep their source through a loop. Only a branch has chosen
+    /// between two keys.
     fn join(&mut self, a: usize, b: usize, carry: bool) -> Result<usize> {
         self.spend(1)?;
         if a == b {
@@ -238,8 +292,11 @@ impl<'a> Check<'a> {
                 return self.need(&inputs);
             }
             (Full::Key(_), Full::Key(next)) => {
-                legal(!carry || next.is_none())?;
-                Full::Key(None)
+                legal(!carry || *next == Source::Choice)?;
+                Full::Key(Source::Choice)
+            }
+            (Full::State { ty: x, .. }, Full::State { ty: y, .. }) if x == y => {
+                return Err(InvalidProgram);
             }
             (Full::Tuple(x), Full::Tuple(y)) if x.len() == y.len() => {
                 let pairs: Vec<_> = x.iter().copied().zip(y.iter().copied()).collect();
@@ -249,6 +306,53 @@ impl<'a> Check<'a> {
             _ => return Err(ShapeMismatch),
         };
         self.table.add(full)
+    }
+    /// The type with another source for each of its keys and states.
+    fn sources(&mut self, at: usize, new: &mut impl FnMut(Source) -> Source) -> Result<usize> {
+        if !self.table.tracked(at) {
+            return Ok(at);
+        }
+        self.spend(1)?;
+        let mut full = self.table.rows[at].full.clone();
+        match &mut full {
+            Full::Key(source) | Full::State { source, .. } => *source = new(*source),
+            Full::Tuple(parts) => {
+                for part in parts {
+                    *part = self.sources(*part, new)?
+                }
+            }
+            Full::Array(_) | Full::Open(_) => (),
+        }
+        self.table.add(full)
+    }
+    /// Run a region on these operands. Inside, each source is a field of a
+    /// parameter. Outside, it is what the operand has there.
+    fn enter(
+        &mut self,
+        inner: &mut Inner,
+        name: &'a str,
+        (place, depth): (Place, usize),
+        args: &[usize],
+    ) -> Result<Vec<usize>> {
+        let (mut params, mut actual) = (vec![], vec![]);
+        for (i, &at) in args.iter().enumerate() {
+            let mut found = vec![];
+            params.push(self.sources(at, &mut |source| {
+                found.push(source);
+                Source::Formal(i, found.len() - 1)
+            })?);
+            actual.push(found);
+        }
+        let summary = self.region(name, place, &params, depth)?;
+        inner.loops |= summary.loops;
+        inner.faults |= summary.faults;
+        let results = summary.results.iter().map(|&at| {
+            self.sources(at, &mut |source| match source {
+                Source::Formal(i, k) => actual[i][k],
+                source => source,
+            })
+        });
+        results.collect()
     }
     fn region(
         &mut self,
@@ -265,7 +369,8 @@ impl<'a> Check<'a> {
             return Ok(summary.clone());
         }
         let region = self.program.regions.get(name).ok_or(InvalidProgram)?;
-        let spent = spent(region);
+        let live = live(region);
+        let linked = cell_linked(region, &live).filter(|_| place == Place::Main);
         let mut env = BTreeMap::<&str, (usize, usize)>::new();
         let mut infos: Vec<Info> = vec![];
         for (at, n) in region.nodes.iter().enumerate() {
@@ -277,18 +382,14 @@ impl<'a> Check<'a> {
                 .map(|s| env.get(s.as_str()).copied().ok_or(InvalidProgram))
                 .collect::<Result<Vec<_>>>()?;
             let types: Vec<_> = args.iter().map(|&(i, k)| infos[i].results[k]).collect();
-            // A frozen case starts a scan from the stored value and writes the state
-            // later. No rule names such a read yet, so nothing else may do it.
-            let reads_state =
-                place == Place::Main && n.args.first().is_some_and(|s| spent.contains(s.as_str()));
-            let place = (place, at, reads_state);
+            let place = (place, at, linked == Some(at));
             let mut info = self.node(n, place, &types, params, depth + 1)?;
             info.args = args;
             let count = info.results.len();
             same(count == n.results.len() && count == n.types.len())?;
             for (k, (name, ty)) in n.results.iter().zip(&n.types).enumerate() {
                 let actual = match &self.table.rows[info.results[k]].full {
-                    Full::Array(ty) | Full::State(ty) | Full::Stored(ty) => ty,
+                    Full::Array(ty) | Full::State { ty, .. } => ty,
                     Full::Open(_) | Full::Key(_) => pair(),
                     Full::Tuple(_) => &Type::Tuple,
                 };
@@ -298,6 +399,11 @@ impl<'a> Check<'a> {
                 }
                 legal(env.insert(name, (at, k)).is_none())?;
             }
+            // Several results, or one that is a tuple, are the parts of one more.
+            if !n.regions.is_empty() {
+                let deepest = info.results.iter().map(|&i| self.table.rows[i].depth);
+                self.table.level(1 + deepest.max().unwrap_or(0))?;
+            }
             infos.push(info);
         }
         let returns = region
@@ -305,7 +411,7 @@ impl<'a> Check<'a> {
             .iter()
             .map(|s| env.get(s.as_str()).copied().ok_or(InvalidProgram))
             .collect::<Result<Vec<_>>>()?;
-        let loops = self.flow(&infos, &returns, place)?;
+        let loops = self.flow(&infos, &live, &returns, params, place)?;
         let summary = Rc::new(Summary {
             results: returns.iter().map(|&(i, k)| infos[i].results[k]).collect(),
             loops,
@@ -317,16 +423,14 @@ impl<'a> Check<'a> {
 
     /// The rules on the use of a value. The answer says whether the region holds
     /// a loop that can run past its bound.
-    fn flow(&self, infos: &[Info], returns: &[(usize, usize)], place: Place) -> Result<bool> {
-        let mut live = vec![false; infos.len()];
-        for &(i, _) in returns {
-            live[i] = true
-        }
-        for i in (0..infos.len()).rev() {
-            if live[i] {
-                infos[i].args.iter().for_each(|&(j, _)| live[j] = true)
-            }
-        }
+    fn flow(
+        &self,
+        infos: &[Info],
+        live: &[bool],
+        returns: &[(usize, usize)],
+        params: &[usize],
+        place: Place,
+    ) -> Result<bool> {
         // A key and a state are used once.
         let mut uses = HashSet::new();
         let mut consume = |(i, k): (usize, usize), port: Option<usize>| {
@@ -340,7 +444,12 @@ impl<'a> Check<'a> {
         for &value in returns {
             consume(value, None)?
         }
-        let mut sources = HashSet::new();
+        let mut read = HashSet::new();
+        // The states that the region still has to give back.
+        let mut open = vec![];
+        params
+            .iter()
+            .for_each(|&ty| self.table.states(ty, &mut open));
         // The last loop that each value waits for.
         let mut latest = vec![None; infos.len()];
         let mut previous = None;
@@ -357,7 +466,10 @@ impl<'a> Check<'a> {
             // A predicate reads ordinary values only and always comes to an end.
             legal(place != Place::Predicate || !(tracked || info.loops))?;
             if tracked && matches!(n.op.as_str(), "input" | "param" | "state_in") {
-                legal(sources.insert((&n.op, n.word)))?
+                legal(read.insert((&n.op, n.word)))?
+            }
+            if n.op == "state_in" {
+                open.push((Source::State, false))
             }
             for (at, &value) in info.args.iter().enumerate() {
                 if !(info.reads_state && at == 0) {
@@ -372,7 +484,7 @@ impl<'a> Check<'a> {
                 latest[i] = previous;
             }
         }
-        // The state reaches the end of the program, on its own.
+        // No step drops the state.
         for (i, info) in infos.iter().enumerate().filter(|&(i, _)| live[i]) {
             for (k, &ty) in info.results.iter().enumerate() {
                 for (p, &part) in self.table.parts(ty).iter().enumerate() {
@@ -380,10 +492,20 @@ impl<'a> Check<'a> {
                 }
             }
         }
+        // Each state comes back once, from its own source. At the end of the
+        // program it is written. A program that only reads the state, and gives
+        // nothing else, is the one frozen exception.
+        let only_read = matches!(returns, [(i, _)] if infos[*i].node.op == "state_in");
+        let mut back = vec![];
         for &(i, k) in returns {
-            let row = &self.table.rows[infos[i].results[k]];
-            legal(place != Place::Main || !row.state || !matches!(row.full, Full::Tuple(_)))?
+            self.table.states(infos[i].results[k], &mut back)
         }
+        for (source, finished) in back {
+            legal(finished || only_read || place != Place::Main)?;
+            let at = open.iter().position(|&(from, _)| from == source);
+            open.swap_remove(at.ok_or(InvalidProgram)?);
+        }
+        legal(open.is_empty())?;
         Ok(previous.is_some())
     }
 
@@ -410,7 +532,8 @@ impl<'a> Check<'a> {
             reads_state: false,
         };
         // The written state goes to the end of the program and nowhere else.
-        let stored = |&i: &usize| matches!(self.table.rows[i].full, Full::Stored(_));
+        let stored =
+            |&i: &usize| matches!(self.table.rows[i].full, Full::State { finished: true, .. });
         legal(!args.iter().any(stored))?;
         let mut inner = Inner::default();
         let y = match (n.op.as_str(), args, n.regions.as_slice()) {
@@ -419,7 +542,7 @@ impl<'a> Check<'a> {
                 self.table.add(if place != Place::Main || ty != *pair() {
                     Full::Array(ty)
                 } else if self.keys.contains(&at) {
-                    Full::Key(Some(at))
+                    Full::Key(Source::Input(n.word))
                 } else {
                     Full::Open([at].into())
                 })?
@@ -435,27 +558,33 @@ impl<'a> Check<'a> {
             ("state_in", [], []) => {
                 legal(place == Place::Main)?;
                 info.faults = true;
-                self.table.add(Full::State(declared()?))?
+                self.table.add(Full::State {
+                    ty: declared()?,
+                    source: Source::State,
+                    finished: false,
+                })?
             }
             ("state_out", &[old, next], []) => {
                 legal(place == Place::Main)?;
-                let Full::State(ty) = self.table.rows[old].full.clone() else {
+                let mut full = self.table.rows[old].full.clone();
+                let Full::State { ty, finished, .. } = &mut full else {
                     return Err(InvalidProgram);
                 };
-                same(*self.table.read(next)? == ty)?;
+                same(self.table.read(next)? == ty)?;
+                *finished = true;
                 info.faults = true;
-                self.table.add(Full::Stored(ty))?
+                self.table.add(full)?
             }
             ("call", _, [body]) => {
                 self.closed(args, false)?;
-                info.results = inner.add(self.region(body, Place::Inner, args, depth)?);
+                info.results = self.enter(&mut inner, body, (Place::Inner, depth), args)?;
                 return Ok(inner.finish(info));
             }
             ("cond", [c, rest @ ..], [yes, no]) => {
                 same(self.table.read(*c)?.array()? == (Element::Bool, &[]))?;
                 self.closed(rest, false)?;
-                let yes = inner.add(self.region(yes, Place::Inner, rest, depth)?);
-                let no = inner.add(self.region(no, Place::Inner, rest, depth)?);
+                let yes = self.enter(&mut inner, yes, (Place::Inner, depth), rest)?;
+                let no = self.enter(&mut inner, no, (Place::Inner, depth), rest)?;
                 same(yes.len() == no.len())?;
                 let pairs = yes.into_iter().zip(no);
                 let ys = pairs.map(|(a, b)| self.join(a, b, false));
@@ -466,12 +595,12 @@ impl<'a> Check<'a> {
                 n.bound.ok_or(SettingInvalid)?;
                 self.closed(&[carry], false)?;
                 self.closed(rest, true)?;
-                let flag = inner.add(self.region(test, Place::Predicate, args, depth)?);
+                let flag = self.enter(&mut inner, test, (Place::Predicate, depth), args)?;
                 let [flag] = flag[..] else {
                     return Err(ShapeMismatch);
                 };
                 same(self.table.read(flag)?.array()? == (Element::Bool, &[]))?;
-                let next = inner.add(self.region(body, Place::Inner, args, depth)?);
+                let next = self.enter(&mut inner, body, (Place::Inner, depth), args)?;
                 let [next] = next[..] else {
                     return Err(ShapeMismatch);
                 };
@@ -495,11 +624,11 @@ impl<'a> Check<'a> {
                 let mut frame = args.to_vec();
                 frame[1] = self.table.array(xe, &item)?;
                 let y = Type::Array(ye, yd[1..].to_vec());
-                if reads_state && let Full::State(ty) = self.table.rows[carry].full.clone() {
+                if reads_state && let Full::State { ty, .. } = self.table.rows[carry].full.clone() {
                     frame[0] = self.table.add(Full::Array(ty))?;
                     info.reads_state = true;
                 }
-                let ys = inner.add(self.region(body, Place::Inner, &frame, depth)?);
+                let ys = self.enter(&mut inner, body, (Place::Inner, depth), &frame)?;
                 let [next, part] = ys[..] else {
                     return Err(ShapeMismatch);
                 };
@@ -554,11 +683,6 @@ struct Inner {
     faults: bool,
 }
 impl Inner {
-    fn add(&mut self, summary: Rc<Summary>) -> Vec<usize> {
-        self.loops |= summary.loops;
-        self.faults |= summary.faults;
-        summary.results.clone()
-    }
     fn finish<'a>(&self, mut info: Info<'a>) -> Info<'a> {
         info.loops |= self.loops;
         info.faults |= self.faults;

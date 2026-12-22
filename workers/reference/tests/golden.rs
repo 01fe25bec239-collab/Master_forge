@@ -1161,7 +1161,47 @@ return o",
         (
             "write in a predicate that is not chosen",
             "node o while 0 v -> f64[] @test @one bound=0\nreturn s o",
-            fault,
+            fault.clone(),
+        ),
+        (
+            "the state after a scan is not written",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep\nreturn o ys",
+            fault.clone(),
+        ),
+        (
+            "read beside a scan that computes",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @sum\nreturn s ys",
+            Err(Error::ShapeMismatch),
+        ),
+        ("read beside another result", "return s v", fault.clone()),
+        (
+            "read behind a projection",
+            "node p tuple 0 s -> tuple\nnode o proj 0 p -> f64[]\nreturn o",
+            fault.clone(),
+        ),
+        (
+            "start of a scan that nobody reads",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @sum
+node t state_out 0 s v -> f64[]
+return t",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "start of two scans",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @sum
+node p,zs scan 0 s xs -> f64[] f64[0] @sum
+node t state_out 0 s o -> f64[]
+return t ys zs",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "start of a scan whose state is written through a tuple",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @sum
+node p tuple 0 s -> tuple
+node r proj 0 p -> f64[]
+node t state_out 0 r o -> f64[]
+return t ys",
+            Err(Error::ShapeMismatch),
         ),
     ] {
         let actual = outcome(&format!(
@@ -1262,6 +1302,119 @@ node r cond 0 b k q -> u32[2] @left @right
     }
 }
 
+/// Inside a region a key is a field of a parameter. A loop gives back each field
+/// in its place, also a loop without steps. That the caller has one source
+/// for two of them does not matter there.
+#[test]
+fn two_keys_do_not_change_places() {
+    let fault = Err(Error::InvalidProgram);
+    let mut wrong = vec![];
+    let pack = "node t tuple 0 a b -> tuple\n";
+    let lose = "node p proj 0 z -> u32[2]\nnode q proj 1 z -> u32[2]\nreturn p q";
+    for (loops, line) in [
+        ("while", "node z while 0 t -> tuple @no @BODY bound=0\n"),
+        ("scan", "node z,ys scan 0 t xs -> tuple f64[0] @BODY\n"),
+    ] {
+        for (rule, body, inner, split, expected) in [
+            ("same places", "keep", true, true, Ok(())),
+            ("children of one split", "swap", false, true, Ok(())),
+            ("two inputs", "swap", false, false, fault.clone()),
+            (
+                "called with two children",
+                "swap",
+                true,
+                true,
+                fault.clone(),
+            ),
+            ("called with two inputs", "swap", true, false, fault.clone()),
+            ("chosen by a branch", "choose", true, true, Ok(())),
+            ("one key for both", "double", true, true, fault.clone()),
+        ] {
+            let body = format!("{body}_{loops}");
+            let work = format!("{pack}{}{lose}", line.replace("BODY", &body));
+            let keys = if split {
+                "node k input 0 -> u32[2]\nnode a,b rng_split 2 k -> u32[2] u32[2]"
+            } else {
+                "node a input 0 -> u32[2]\nnode b input 1 -> u32[2]
+node i const 0 -> u32[]"
+            };
+            let main = if inner {
+                "node p,q call 0 a b xs -> u32[2] u32[2] @inner\nreturn p q"
+            } else {
+                &work
+            };
+            // An input that is a key by its use only.
+            let main = if split {
+                main.to_string()
+            } else {
+                main.replace(
+                    "return p q",
+                    "node r fold_in 0 p i -> u32[2]\nnode s fold_in 0 q i -> u32[2]\nreturn r s",
+                )
+            };
+            let mut bodies = String::new();
+            for (name, params, result) in [
+                ("while", "", ""),
+                ("scan", "node x param 1 -> f64[]\n", " x"),
+            ] {
+                for (body, back) in [
+                    ("keep", "node y tuple 0 a b -> tuple"),
+                    ("swap", "node y tuple 0 b a -> tuple"),
+                    (
+                        "double",
+                        "node c,d rng_split 2 a -> u32[2] u32[2]\nnode y tuple 0 c d -> tuple",
+                    ),
+                    (
+                        "choose",
+                        "node f const 1 -> bool[]
+node c,d cond 0 f a b -> u32[2] u32[2] @one @two
+node y tuple 0 c d -> tuple",
+                    ),
+                ] {
+                    bodies += &format!(
+                        "region {body}_{name}
+node t param 0 -> tuple
+{params}node a proj 0 t -> u32[2]
+node b proj 1 t -> u32[2]
+{back}
+return y{result}
+"
+                    );
+                }
+            }
+            let actual = outcome(&format!(
+                "in u32[2] 1 2
+in u32[2] 3 4
+in f64[0]
+region no
+node b const 0 -> bool[]
+return b
+region one
+node a param 0 -> u32[2]
+node b param 1 -> u32[2]
+return a b
+region two
+node a param 0 -> u32[2]
+node b param 1 -> u32[2]
+return b a
+{bodies}region inner
+node a param 0 -> u32[2]
+node b param 1 -> u32[2]
+node xs param 2 -> f64[0]
+{work}
+region main
+{keys}
+node xs input 2 -> f64[0]
+{main}"
+            ));
+            if actual != expected {
+                wrong.push(format!("{loops}, {rule}: {actual:?}, not {expected:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// The work of the check does not grow with keys times nodes.
 #[test]
 fn a_program_may_have_many_keys() {
@@ -1327,6 +1480,51 @@ fn a_tuple_has_at_most_64_levels() {
             let actual = reference(&program, &[input]).map(drop);
             if actual != expected {
                 wrong.push(format!("{leaf} key={key} {levels}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The results of an operation that runs a region are the parts of one more
+/// tuple. The registry counts it too.
+#[test]
+fn the_result_of_a_region_adds_a_level() {
+    let mut wrong = vec![];
+    for (op, line) in [
+        ("call", "node z call 0 T -> tuple @body"),
+        ("cond", "node z cond 0 b T -> tuple @body @body"),
+        ("while", "node z while 0 T -> tuple @no @body bound=0"),
+        ("scan", "node z,ys scan 0 T xs -> tuple f64[0] @step"),
+    ] {
+        for (levels, expected) in [(62, Ok(())), (63, Err(Error::Budget))] {
+            let mut body = String::new();
+            for i in 0..levels {
+                body += &format!("node t{} tuple 0 t{i} -> tuple\n", i + 1);
+            }
+            let line = line.replace('T', &format!("t{levels}"));
+            let actual = outcome(&format!(
+                "in f64[] 3ff0000000000000
+in f64[0]
+region no
+node b const 0 -> bool[]
+return b
+region body
+node c param 0 -> tuple
+return c
+region step
+node c param 0 -> tuple
+node x param 1 -> f64[]
+return c x
+region main
+node t0 input 0 -> f64[]
+node xs input 1 -> f64[0]
+node b const 1 -> bool[]
+{body}{line}
+return z"
+            ));
+            if actual != expected {
+                wrong.push(format!("{op} {levels}: {actual:?}"))
             }
         }
     }
