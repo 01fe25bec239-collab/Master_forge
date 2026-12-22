@@ -1530,3 +1530,66 @@ return z"
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The registry has the same limit and says the same. A thread of a test has a
+/// quarter of the stack of a program.
+#[test]
+fn regions_nest_at_most_64_levels() {
+    let deep = "regions run one another more than 64 levels deep, \
+                put the inner ones into the regions that run them";
+    let mut wrong = vec![];
+    for (op, params, results, line) in [
+        ("call", "", "c", "node y call 0 c -> f64[] @NEXT"),
+        (
+            "cond",
+            "node b const 1 -> bool[]\n",
+            "c",
+            "node y cond 0 b c -> f64[] @NEXT @NEXT",
+        ),
+        (
+            "while",
+            "",
+            "c",
+            "node y while 0 c -> f64[] @no @NEXT bound=0",
+        ),
+        (
+            "scan",
+            "node xs const 0 -> f32[1]\nnode x param 1 -> f64[]\n",
+            "c x",
+            "node xt convert 0 xs -> f64[1]\nnode y,ys scan 0 c xt -> f64[] f64[1] @NEXT",
+        ),
+    ] {
+        for (levels, expected) in [(64, Ok(())), (65, Err(Error::Unsupported(deep.into())))] {
+            let mut regions = String::from("region no\nnode b const 0 -> bool[]\nreturn b\n");
+            for level in 0..=levels {
+                let name = if level == 0 {
+                    "main".into()
+                } else {
+                    format!("r{level}")
+                };
+                let leaf = if level == 0 { "input" } else { "param" };
+                let mut params = params.to_string();
+                if level == 0 {
+                    params = params.replace("node x param 1 -> f64[]\n", "")
+                }
+                regions += &format!("region {name}\nnode c {leaf} 0 -> f64[]\n{params}");
+                if level < levels {
+                    regions += &line.replace("NEXT", &format!("r{}", level + 1));
+                    let back = results.replace('c', "y");
+                    let back = if level == 0 { "y" } else { back.as_str() };
+                    regions += &format!("\nreturn {back}\n");
+                } else {
+                    regions += &format!("return {results}\n")
+                }
+            }
+            let actual = outcome(&format!(
+                "in f64[] 3ff0000000000000\n{}",
+                regions.trim_end()
+            ));
+            if actual != expected {
+                wrong.push(format!("{op} {levels}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

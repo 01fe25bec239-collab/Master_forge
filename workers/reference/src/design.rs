@@ -23,8 +23,11 @@ impl Design {
             // longer than the number of nodes. MAX_DEPTH counts nested messages.
             depth: mf_wire::MAX_NODES,
         };
-        let reader = inspection::decode(bytes, id, &inspection::lock(), limits)
-            .map_err(|_| InvalidArtifact)?;
+        let reader =
+            inspection::decode(bytes, id, &inspection::lock(), limits).map_err(|e| match e {
+                inspection::Error::RegionDepth => Unsupported(e.to_string()),
+                _ => InvalidArtifact,
+            })?;
         inspection::validate(&reader).map_err(|_| InvalidArtifact)?;
         // JOIN Use the same checks for new operations once their definitions are locked.
         let mut shapes = vec![];

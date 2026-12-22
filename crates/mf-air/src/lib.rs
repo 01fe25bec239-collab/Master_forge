@@ -12,6 +12,8 @@ pub enum Error {
     /// The lock has no row for this operation.
     UnknownOperation(String),
     Limit,
+    /// More than `MAX_REGION_DEPTH` regions run one another.
+    RegionDepth,
     Decode {
         offset: usize,
         reason: &'static str,
@@ -31,6 +33,10 @@ impl std::fmt::Display for Error {
             Self::Limit => {
                 f.write_str("resource limit exceeded, reduce the graph or release pinned data")
             }
+            Self::RegionDepth => write!(
+                f,
+                "regions run one another more than {MAX_REGION_DEPTH} levels deep, put the inner ones into the regions that run them"
+            ),
             Self::Decode { offset, reason } => {
                 write!(f, "invalid encoding at byte {offset}: {reason}")
             }
@@ -70,7 +76,7 @@ mod validate;
 pub mod inspection {
     pub use crate::registry::{Entry, lock};
     use crate::{Arena, SemDigest};
-    pub use crate::{Definition, Error, Kind, Limits, Reader, View, inspect};
+    pub use crate::{Definition, Error, Kind, Limits, MAX_REGION_DEPTH, Reader, View, inspect};
     use mf_types::ObjectId;
 
     /// Open a design with the lock of its producer, as for reuse.

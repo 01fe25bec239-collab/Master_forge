@@ -117,6 +117,11 @@ impl Kind {
     }
 }
 
+/// How deep regions may run one another. A region that the root runs has level
+/// one. The frozen limit holds for the registry and for the reference, which
+/// runs a region inside the call that names it.
+pub const MAX_REGION_DEPTH: usize = 64;
+
 /// Links name positions in the builder, including separate occurrences of
 /// structurally equal expressions. Child regions precede ordinary operands.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -270,6 +275,8 @@ impl AirBuilder {
         let mut state = vec![None; self.rows.len()];
         let mut stack: Vec<_> = starts.into_iter().rev().map(|i| (i, 0)).collect();
         let mut out = Self::new();
+        // The levels of regions that each row in `out` runs.
+        let mut levels: Vec<usize> = vec![];
         while let Some((i, next)) = stack.pop() {
             let row = self
                 .rows
@@ -297,6 +304,12 @@ impl AirBuilder {
                 for v in &mut copy.links {
                     *v = state[*v].expect("visited child")
                 }
+                let below = |(at, &v): (usize, &usize)| levels[v] + usize::from(at < row.regions);
+                let level = copy.links.iter().enumerate().map(below).max().unwrap_or(0);
+                if level > MAX_REGION_DEPTH {
+                    return Err(Error::RegionDepth);
+                }
+                levels.push(level);
                 state[i] = Some(out.push(copy));
             }
         }

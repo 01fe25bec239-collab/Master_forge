@@ -92,6 +92,15 @@ impl Type {
 const MAX_ELEMENTS: usize = 1 << 20;
 /// The levels of one type, as in the registry.
 const MAX_TYPE_DEPTH: usize = 64;
+/// Refuse a region below the levels that the registry allows, in its words.
+fn nested(depth: usize) -> Result<()> {
+    use mf_air::inspection;
+    if depth > inspection::MAX_REGION_DEPTH {
+        let why = inspection::Error::RegionDepth;
+        return Err(Error::Unsupported(why.to_string()));
+    }
+    Ok(())
+}
 fn count(d: &[usize]) -> Result<usize> {
     if d.len() > mf_wire::MAX_LINKS {
         return Err(Error::Budget);

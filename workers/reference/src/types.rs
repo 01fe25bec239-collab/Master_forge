@@ -9,7 +9,9 @@
 //! A key and a state remember where they come from. Inside a region that is a
 //! field of a parameter. Each operation that runs a region puts the field of its
 //! own operand in that place, so two keys never change places unseen.
-use super::{Element, Error::*, MAX_TYPE_DEPTH, Node, Number, Program, Region, Result, Type, ops};
+use super::{
+    Element, Error::*, MAX_TYPE_DEPTH, Node, Number, Program, Region, Result, Type, nested, ops,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
@@ -361,9 +363,7 @@ impl<'a> Check<'a> {
         params: &[usize],
         depth: usize,
     ) -> Result<Rc<Summary>> {
-        if depth > mf_wire::MAX_DEPTH {
-            return Err(Budget);
-        }
+        nested(depth)?;
         let key = (name, place, params.to_vec());
         if let Some(summary) = self.done.get(&key) {
             return Ok(summary.clone());

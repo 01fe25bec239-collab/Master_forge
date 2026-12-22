@@ -661,3 +661,144 @@ fn the_result_of_a_region_adds_a_level() {
         }
     }
 }
+
+/// These regions run one another, the first one by the program itself. The
+/// sealed form of a loop is the original one, without control attributes.
+fn nested(name: &str, sealed: bool, levels: usize) -> (AirBuilder, usize) {
+    let mut g = AirBuilder::new();
+    let (ty, items) = (Type::f32([Dim::Lit(1)]), Type::f32([Dim::Lit(2)]));
+    let mut body = None;
+    for level in 0..=levels {
+        let main = level == levels;
+        let leaf = if main { "input" } else { "param" };
+        let mut y = g.op(Op::builtin(leaf, ty.clone(), 0), &[]);
+        if let Some(body) = body {
+            let xs = g.op(Op::builtin("const", items.clone(), 0), &[]);
+            let no = g.op(Op::builtin("const", Type::boolean(), 0), &[]);
+            let mut results = vec![ty.clone()];
+            let (control, regions, args) = match name {
+                "call" => (None, vec![body], vec![y]),
+                "cond" => (Some(Control::Cond), vec![body, body], vec![no, y]),
+                "while" => {
+                    let p = g.op(Op::builtin("param", ty.clone(), 0), &[]);
+                    let less = g.op(Op::builtin("lt", ty.clone(), 0), &[p, p]);
+                    let flag = if sealed { less } else { no };
+                    let test = g.region(std::slice::from_ref(&ty), &[flag]);
+                    let control = Control::While {
+                        maximum: 0,
+                        carry: 1,
+                    };
+                    (Some(control), vec![test, body], vec![y])
+                }
+                _ => {
+                    results.push(items.clone());
+                    let control = Control::Scan {
+                        steps: Dim::Lit(2),
+                        axis: 0,
+                        reverse: false,
+                        carry: 1,
+                    };
+                    (Some(control), vec![body], vec![y, xs])
+                }
+            };
+            let result = match (name, sealed) {
+                ("call", true) => ty.clone(),
+                (_, true) => Type::f32([Dim::Lit(u32::MAX)]),
+                _ => Type::Tuple(results),
+            };
+            let mut op = Op::builtin(name, result, 0);
+            op.control = control.filter(|_| !sealed);
+            y = g.apply(op, &regions, &args);
+            if name != "call" || !sealed {
+                y = g.op(Op::builtin("proj", ty.clone(), 0), &[y]);
+            }
+        }
+        body = Some(match (name, main) {
+            (_, true) => g.region(&[], &[y]),
+            ("scan", _) if sealed => g.region(&[ty.clone(), ty.clone()], &[y]),
+            ("scan", _) => {
+                let x = g.op(Op::builtin("param", Type::f32([]), 1), &[]);
+                g.region(&[ty.clone(), Type::f32([])], &[y, x])
+            }
+            _ => g.region(std::slice::from_ref(&ty), &[y]),
+        });
+    }
+    (g, body.unwrap())
+}
+const NESTED: &str = "regions run one another more than 64 levels deep, \
+                      put the inner ones into the regions that run them";
+
+#[test]
+fn regions_nest_at_most_64_levels() {
+    let limits = inspection::Limits {
+        bytes: 1 << 20,
+        nodes: 65_536,
+        items: 1 << 20,
+        depth: 65_536,
+    };
+    let lock = inspection::lock();
+    let open = |bytes: &[u8]| {
+        let id = mf_types::ObjectType::AIR_SEGMENT.id_of(bytes);
+        inspection::decode(bytes, id, &lock, limits).map(drop)
+    };
+    let text = |r: Result<(), Error>| r.map_err(|e| e.to_string());
+    let deep = Err(NESTED.to_string());
+    // A conditional has no sealed form. An older registry sealed the files.
+    let older = [
+        ("call", &include_bytes!("nested-call-65.air")[..]),
+        ("while", include_bytes!("nested-while-65.air")),
+        ("scan", include_bytes!("nested-scan-65.air")),
+    ];
+    for (name, sealed) in [
+        ("call", false),
+        ("cond", false),
+        ("while", false),
+        ("scan", false),
+        ("call", true),
+        ("while", true),
+        ("scan", true),
+    ] {
+        let case = format!("{name}, sealed {sealed}");
+        let (mut g, root) = nested(name, sealed, 64);
+        assert_eq!(text(g.validate(root)), Ok(()), "{case}");
+        assert!(Arena::default().intern(&g, root).is_ok(), "{case}");
+        if sealed {
+            let bytes = g.encode_segment(root).unwrap();
+            assert_eq!(text(open(&bytes)), Ok(()), "{case}");
+        }
+        // The same for operations that nobody reads.
+        let x = g.op(Op::builtin("input", Type::f32([]), 1), &[]);
+        let other = g.region(&[], &[x]);
+        let unread = text(g.validate(other));
+
+        let (mut g, root) = nested(name, sealed, 65);
+        assert_eq!(text(g.validate(root)), deep, "{case}");
+        assert_eq!(text(g.ordered(root).map(drop)), deep, "{case}");
+        assert_eq!(text(g.encode_segment(root).map(drop)), deep, "{case}");
+        let interned = Arena::default().intern(&g, root).map(drop);
+        assert_eq!(text(interned), deep, "{case}");
+        let x = g.op(Op::builtin("input", Type::f32([]), 1), &[]);
+        let other = g.region(&[], &[x]);
+        if unread.is_ok() {
+            assert_eq!(text(g.validate(other)), deep, "{case}");
+        }
+    }
+    for (name, bytes) in older {
+        assert_eq!(text(open(bytes)), deep, "{name}");
+    }
+}
+
+/// Only nesting counts. One region may run any number of others in a row.
+#[test]
+fn a_row_of_calls_is_not_nested() {
+    let ty = Type::f32([]);
+    let mut g = AirBuilder::new();
+    let p = g.op(Op::builtin("param", ty.clone(), 0), &[]);
+    let body = g.region(std::slice::from_ref(&ty), &[p]);
+    let mut y = g.op(Op::builtin("input", ty.clone(), 0), &[]);
+    for _ in 0..200 {
+        y = g.apply(Op::builtin("call", ty.clone(), 0), &[body], &[y]);
+    }
+    let root = g.region(&[], &[y]);
+    assert_eq!(g.validate(root), Ok(()));
+}

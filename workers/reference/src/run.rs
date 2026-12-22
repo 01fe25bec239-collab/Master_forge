@@ -64,9 +64,7 @@ pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
 }
 impl Run<'_> {
     fn region(&mut self, name: &str, params: &[Value], depth: usize) -> Result<Vec<Value>> {
-        if depth > mf_wire::MAX_DEPTH {
-            return Err(Budget);
-        }
+        nested(depth)?;
         let region = self.program.regions.get(name).ok_or(InvalidProgram)?;
         let mut env = BTreeMap::<&str, Value>::new();
         for n in &region.nodes {
