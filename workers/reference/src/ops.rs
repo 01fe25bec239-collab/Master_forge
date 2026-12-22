@@ -122,14 +122,15 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
         _ => {}
     }
     supported(e, name)?;
-    if e == Element::Bool
-        && matches!(
-            name,
-            "neg" | "square" | "matmul" | "reduce_sum" | "reduce_max"
-        )
-    {
-        return Err(ShapeMismatch);
-    }
+    // A rounded sum is over floats only. A Boolean is neither a float nor an
+    // integer, so it has no arithmetic and no conversion.
+    let known = match (name, args) {
+        ("matmul" | "reduce_sum", _) => floating(e),
+        ("neg" | "square" | "reduce_max", _) => e != Element::Bool,
+        ("convert", [a]) => e != Element::Bool && a.ty.array()?.0 != Element::Bool,
+        _ => true,
+    };
+    same(known)?;
     let len = count(d)?;
     let data: Vec<Number> = match (name, args) {
         ("add" | "sub" | "mul" | "div" | "lt" | "ge", [a, b]) => {

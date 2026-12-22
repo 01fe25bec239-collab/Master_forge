@@ -51,6 +51,33 @@ fn key() -> Type {
     Type::Key("threefry2x32".into(), 1)
 }
 
+/// The parts of a value in the words of the golden file. Rank zero has one
+/// form there. A stored state keeps its wrapper, so that it is never mistaken
+/// for a value.
+fn write(ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::Scalar(p) => out.push(format!("{:?}[]", p.requested).to_lowercase()),
+        Type::Tensor(p, dims) => {
+            let dims: Vec<_> = dims
+                .iter()
+                .map(|d| match d {
+                    Dim::Lit(n) => n.to_string(),
+                    _ => panic!("{d:?}"),
+                })
+                .collect();
+            out.push(format!("{:?}[{}]", p.requested, dims.join(",")).to_lowercase())
+        }
+        Type::Key(name, 1) if name == "threefry2x32" => out.push("u32[2]".into()),
+        Type::Tuple(parts) => parts.iter().for_each(|t| write(t, out)),
+        Type::State(t) => {
+            let mut value = vec![];
+            write(t, &mut value);
+            out.push(format!("state {}", value.join(" ")))
+        }
+        _ => panic!("{ty:?}"),
+    }
+}
+
 type Region<'a> = Vec<Vec<&'a str>>;
 struct Case<'a> {
     name: &'a str,
@@ -186,7 +213,12 @@ impl Build<'_> {
                     types.push(self.ty(s))
                 }
             }
-            let mut row = Op::new(lookup(op, 1).unwrap().clone(), types[0].clone(), [word, 0]);
+            // The instance of a region is the second word, as in a sealed design.
+            let words = match op {
+                "call" | "scan" => [0, word],
+                _ => [word, 0],
+            };
+            let mut row = Op::new(lookup(op, 1).unwrap().clone(), types[0].clone(), words);
             let formals = match op {
                 "call" | "while" => given.clone(),
                 "cond" => given[1..].to_vec(),
@@ -301,6 +333,28 @@ fn every_golden_case_meets_the_registry() {
             } else {
                 build.region("main", &[])
             };
+            if case.error.is_none() {
+                let mut returned = vec![];
+                for &i in &build.b.rows()[root].links {
+                    write(&build.type_of(i), &mut returned)
+                }
+                let mut golden: Vec<String> = case.outputs.iter().map(|s| s.to_string()).collect();
+                if matches!(case.name, "state_in" | "state_out") || case.label == "scan cell-linked"
+                {
+                    golden[0].insert_str(0, "state ")
+                }
+                if returned != golden {
+                    wrong.push(format!("{}: {returned:?}, not {golden:?}", case.label))
+                }
+            }
+            // The header names one node of the program and its word.
+            let instance = entry(case.name, 1).unwrap().setting == "instance number";
+            let mut words = [case.word, 0];
+            words.rotate_right(usize::from(instance));
+            let named = |r: &Row| matches!(&r.kind, Kind::Op(op) if op.def.name == case.name && op.words == words);
+            if !build.b.rows().iter().any(named) {
+                wrong.push(format!("{}: no node with its word", case.label))
+            }
             let actual = build.b.validate(root);
             if actual != outcome(&case) {
                 wrong.push(format!("{} scalar={scalar}: {actual:?}", case.label));
@@ -385,6 +439,72 @@ fn a_condition_covers_every_element() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Both values and the result have one type. Each of the three is changed on
+/// its own, under a condition that fits every shape.
+#[test]
+fn a_selection_keeps_the_type_of_both_values() {
+    let condition = Type::boolean();
+    for element in ELEMENTS {
+        for shape in SHAPES {
+            let good = array(element, shape, false);
+            let shapes = SHAPES.into_iter().filter(|s| *s != shape);
+            let others = shapes
+                .map(|s| array(element, s, false))
+                .chain(
+                    ELEMENTS
+                        .into_iter()
+                        .filter(|e| *e != element)
+                        .map(|e| array(e, shape, false)),
+                )
+                .collect::<Vec<_>>();
+            for (at, port) in ["first value", "second value", "result"].iter().enumerate() {
+                for other in &others {
+                    let mut t = [good.clone(), good.clone(), good.clone()];
+                    t[at] = other.clone();
+                    let [a, b, y] = t;
+                    assert_eq!(
+                        admit("where", &[condition.clone(), a, b], &y),
+                        Err(SHAPE),
+                        "{port} {other:?} instead of {good:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// These speak of rounding or of floats and integers. A Boolean is neither, and
+/// a sum of integers has no declared overflow. The reference has the same list.
+#[test]
+fn conversions_and_rounded_sums_have_a_domain() {
+    use DType::*;
+    let admit = |name: &str, word, args: &[Type], y: Type| {
+        let mut b = AirBuilder::new();
+        let inputs: Vec<_> = args
+            .iter()
+            .enumerate()
+            .map(|(i, t)| b.op(Op::builtin("input", t.clone(), i as u32), &[]))
+            .collect();
+        let y = b.op(
+            Op::new(lookup(name, 1).unwrap().clone(), y, [word, 0]),
+            &inputs,
+        );
+        b.validate(y)
+    };
+    for e in ELEMENTS {
+        let [x, flag] = [e, Bool].map(|e| array(e, &[2], false));
+        for (a, y) in [(&x, &flag), (&flag, &x)] {
+            assert_eq!(admit("convert", 0, &[a.clone()], y.clone()), Err(SHAPE));
+        }
+        if !e.floating() {
+            let [m, s] = [&[2, 2][..], &[]].map(|d| array(e, d, false));
+            let three = [m.clone(), m.clone(), m.clone()];
+            assert_eq!(admit("matmul", 0, &three, m), Err(SHAPE), "{e:?}");
+            assert_eq!(admit("reduce_sum", 1, &[x, s.clone()], s), Err(SHAPE));
         }
     }
 }

@@ -356,3 +356,55 @@ err ShapeMismatch"
         ));
     }
 }
+
+/// The registry has the same list. An integer sum has no declared overflow.
+#[test]
+fn conversions_and_rounded_sums_have_a_domain() {
+    let refuse = |node: &str| {
+        run(&format!(
+            "domain test word 0
+region main
+{node}
+return y
+err ShapeMismatch"
+        ))
+    };
+    let integers = ["u8", "u16", "u32", "i8", "i16", "i32"];
+    for e in integers.into_iter().chain(["bool", "f16", "bf16", "f32"]) {
+        for (x, y) in [(e, "bool"), ("bool", e)] {
+            refuse(&format!(
+                "node x const 1 -> {x}[2]
+node y convert 0 x -> {y}[2]"
+            ));
+        }
+    }
+    for e in integers {
+        refuse(&format!(
+            "node m const 1 -> {e}[2,2]
+node y matmul 0 m m m -> {e}[2,2]"
+        ));
+        refuse(&format!(
+            "node x const 1 -> {e}[2]
+node s const 0 -> {e}[]
+node y reduce_sum 1 x s -> {e}[]"
+        ));
+    }
+    for e in ["u64", "i64", "f64"] {
+        run(&format!(
+            "domain test word 0
+in {e}[1] {}
+region main
+node x input 0 -> {e}[1]
+node y convert 0 x -> bool[1]
+return y
+err ShapeMismatch",
+            if e == "f64" { "3ff0000000000000" } else { "1" }
+        ));
+    }
+    // This would leave u8. It is refused before any value is added.
+    refuse(
+        "node x const 255 -> u8[2]
+node s const 0 -> u8[]
+node y reduce_sum 1 x s -> u8[]",
+    );
+}
