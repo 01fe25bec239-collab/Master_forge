@@ -41,13 +41,28 @@ fn owner(db: &Connection, c: Call, k: Key) -> Result<()> {
     check(db, c, Right::Execute)
 }
 impl Broker {
-    /// Record the current epoch before handing the attempt to the supervisor.
+    /// Record the current epoch before handing the attempt to the supervisor. A
+    /// repeat returns the first receipt under the rights of today. It issues
+    /// nothing, also when the attempt has ended since.
     pub fn submit(&mut self, c: Call, run: u64, k: Key) -> Result<()> {
         // One run has one submission in each epoch.
         let id = [run, k.generation].map(u64::to_le_bytes).concat();
         let entry = Entry::new("submit", Some(c), &id).with(key_bytes(k));
         self.write(c, Right::Execute, &entry, |db| {
             owner(db, c, k)?;
+            // The epoch and the attempt name exactly one key, which `owner` checked.
+            let issued = db
+                .query_row(
+                    "SELECT attempt FROM issued WHERE run=? AND epoch=?",
+                    params![run as i64, k.generation.to_be_bytes()],
+                    |r| r.get::<_, u32>(0),
+                )
+                .optional()?;
+            match issued {
+                Some(attempt) if attempt == k.attempt => return Ok(()),
+                Some(_) => return Err(Error::Conflict),
+                None => (),
+            }
             let ledger = live_ledger(db, c.now)?;
             let h = holds(db, &ledger, k)?;
             let (node, ..) = assignment(db, k.attempt, k.generation)?;

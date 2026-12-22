@@ -2258,8 +2258,47 @@ fn each_epoch_of_a_run_is_another_submission() {
     assert_eq!((first.2.as_str(), second.2.as_str()), ("Done", "Done"));
     assert_ne!(request_id(&first.0), request_id(&second.0));
     // A repeat of one submission keeps its ID.
-    assert_eq!(b.submit(c, 5, next), Err(Error::Conflict));
+    b.submit(c, 5, next).unwrap();
     assert_eq!(entries(&d).pop().unwrap().0, second.0);
+}
+#[test]
+fn a_repeated_submission_returns_its_receipt_and_issues_nothing() {
+    let (d, mut b) = running();
+    let (c, k) = (call(), key());
+    b.submit(c, 5, k).unwrap();
+    let first = entries(&d).pop().unwrap();
+    // The answer was lost, and the caller asks again at a later time.
+    drop(b);
+    let mut b = d.open();
+    b.submit(Call { now: 11, ..c }, 5, k).unwrap();
+    // The attempt is over. Its receipt stays, and nothing is issued.
+    b.ack_quiesced(c, capture(b"x")).unwrap();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let state = entries(&d).pop().unwrap().3;
+    b.submit(c, 5, k).unwrap();
+    let last = entries(&d).pop().unwrap();
+    assert_eq!(
+        (&last.0, &last.1, last.2.as_str()),
+        (&first.0, &first.1, "Done")
+    );
+    assert_eq!(last.3, state);
+    // Another attempt in the same epoch of this run is another submission.
+    let other = Key {
+        attempt: 42,
+        operation: 8,
+        ..k
+    };
+    let request = Request {
+        key: other,
+        upper: [(Meter::Money, 3), (Meter::Fuel, 1)].into(),
+        covered_by: None,
+        deadline: 80,
+    };
+    b.reserve(c, 0, request, Occupancy::default()).unwrap();
+    assert_eq!(b.submit(c, 5, other), Err(Error::Conflict));
+    // The receipt needs the rights of today.
+    b.revoke(c.grant).unwrap();
+    assert_eq!(b.submit(c, 5, k), Err(Error::NotFound));
 }
 #[test]
 fn a_repeated_publication_needs_no_room() {

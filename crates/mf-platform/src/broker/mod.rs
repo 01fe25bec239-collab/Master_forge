@@ -71,41 +71,46 @@ pub struct Review {
 impl Review {
     fn of(scope: Scope, c: Call, p: &Proposal) -> Self {
         let blob = |bytes: &[u8]| mf_types::ObjectType::BLOB.id_of(bytes);
-        let evidence = blob(&p.evidence);
+        let cells = p.cells.iter();
+        let mut review = Self {
+            id: p.id,
+            policy: p.policy,
+            evidence_epoch: p.evidence_epoch,
+            deadline: p.deadline,
+            cells: cells
+                .map(|(&id, (prior, data))| (id, (*prior, blob(data))))
+                .collect(),
+            evidence: blob(&p.evidence),
+            binding: [0; 32],
+        };
+        review.binding = review.bind(scope, c);
+        review
+    }
+    /// The binding of this content for one caller and scope.
+    fn bind(&self, scope: Scope, c: Call) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         for n in [
             scope.domain.raw(),
             scope.project.raw(),
             scope.incarnation,
-            p.id,
-            p.policy,
-            p.evidence_epoch,
-            p.deadline,
+            self.id,
+            self.policy,
+            self.evidence_epoch,
+            self.deadline,
         ] {
             hash.update(&n.to_le_bytes());
         }
         hash.update(&c.actor.bytes()).update(&c.grant.to_le_bytes());
-        hash.update(evidence.as_bytes());
-        let mut cells = BTreeMap::new();
-        for (&id, (expected, data)) in &p.cells {
-            let object = blob(data);
+        hash.update(self.evidence.as_bytes());
+        for (id, (expected, object)) in &self.cells {
             let prior = expected.object.unwrap_or(ObjectId::from_bytes([0; 32]));
             hash.update(&id.to_le_bytes())
                 .update(&expected.generation.to_le_bytes())
                 .update(&[u8::from(expected.object.is_some())])
                 .update(prior.as_bytes())
                 .update(object.as_bytes());
-            cells.insert(id, (*expected, object));
         }
-        Self {
-            id: p.id,
-            policy: p.policy,
-            evidence_epoch: p.evidence_epoch,
-            deadline: p.deadline,
-            cells,
-            evidence,
-            binding: *hash.finalize().as_bytes(),
-        }
+        *hash.finalize().as_bytes()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +378,10 @@ impl Broker {
                 )
                 .optional()?
                 .ok_or(Error::NotFound)?;
+            // The registered binding must be the one of this very content.
+            if review.bind(self.scope, c) != review.binding {
+                return Err(Error::Conflict);
+            }
             let mut receipt = DecisionReceipt {
                 request,
                 action,
@@ -629,6 +638,19 @@ fn decision_needs_current_read() {
             },
         )
         .unwrap();
+    // The binding of the kept proposal cannot carry another mapping, whichever
+    // way the review was made.
+    let mut changed = r.clone();
+    changed.cells.get_mut(&1).unwrap().1 = r.evidence;
+    let mut bytes = Vec::new();
+    outcome::Outcome::write(&changed, &mut bytes);
+    let forged: Review = Outcome::read(&mut bytes.as_slice()).unwrap();
+    assert_eq!((forged.binding, &forged), (r.binding, &changed));
+    for action in [Action::Accept, Action::Reject] {
+        let refused = b.decide(c, RequestId::from_raw(2), &forged, action);
+        assert_eq!(refused, Err(Error::Conflict));
+    }
+    assert_eq!(b.cell(c, 1), Ok(Cell::default()));
     // Isolate removal of just the read right after dispatch, keeping promotion.
     let entry = Entry::new("withdraw read", Some(c), &[1]);
     b.write(c, Right::WriteNew, &entry, |db| {
