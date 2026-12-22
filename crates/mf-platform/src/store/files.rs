@@ -37,7 +37,12 @@ pub(super) struct Files {
 /// The storage held by one file or folder. A missing one holds nothing.
 fn held(path: &Path) -> Result<u64> {
     match path.symlink_metadata() {
-        Ok(info) => mf_os::allocated(&info).map_err(io_error),
+        Ok(info) => {
+            let held = mf_os::allocated(&info).map_err(io_error)?;
+            #[cfg(test)]
+            let held = held + tests::publication::growth(path);
+            Ok(held)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(io_error(e)),
     }
@@ -285,10 +290,31 @@ impl Files {
             .try_fold(0u64, |sum, folder| Ok(sum.saturating_add(held(folder)?)))
     }
 
+    /// The use with these new bytes and with the folders as they are now, given
+    /// the use and the folders before. It is an error beyond the quota.
+    fn grown(
+        &self,
+        used: Option<u64>,
+        before: u64,
+        id: ObjectId,
+        bytes: u64,
+    ) -> Result<Option<u64>> {
+        let Some(used) = used else { return Ok(None) };
+        let used = used
+            .saturating_sub(before)
+            .saturating_add(self.folders(id)?)
+            .saturating_add(bytes);
+        if used > self.quota {
+            return Err(full());
+        }
+        Ok(Some(used))
+    }
+
     /// Reserve the growth of an upload before staging. The volume gives out
     /// whole units. The bytes take as many as they need. Each folder which the
-    /// upload makes or writes a name into can take one more: the upload itself,
-    /// incoming, objects and the bucket.
+    /// upload makes or writes a name into is expected to take one more: the
+    /// upload itself, incoming, objects and the bucket. `put` checks the growth
+    /// that really came.
     // Another program can still fill the disk. The write then fails as before.
     // The catalog is shared by all domains, so its rows count for none of them.
     pub(super) fn reserve(&mut self, spec: ObjectSpec, quota: u64) -> Result<()> {
@@ -371,7 +397,7 @@ impl Files {
         // Unknown again until this upload has ended well.
         let used = self.used.take();
         let folders = self.folders(object.id())?;
-        let mut kept = 0;
+        let (mut kept, mut moved) = (0, false);
         cut("before stage");
         let upload = self.incoming.join(upload_uuid()?);
         fs::create_dir(&upload).map_err(io_error)?;
@@ -386,10 +412,8 @@ impl Files {
             // The volume can take more than the reserved units. Nothing is
             // published yet, so the staged bytes go away again.
             let staged = held(&pending)?;
-            let held = held(&upload)?.saturating_add(staged);
-            if used.is_some_and(|used| used.saturating_add(held) > self.quota) {
-                return Err(full());
-            }
+            let open = held(&upload)?.saturating_add(staged);
+            self.grown(used, folders, object.id(), open)?;
             let dest = self.path(object.id());
             let bucket = directory(&self.objects, &object.id().to_hex()[..2])?;
             if dest.try_exists().map_err(io_error)? {
@@ -397,7 +421,7 @@ impl Files {
             } else {
                 cut("before rename");
                 fs::rename(&pending, &dest).map_err(io_error)?;
-                kept = staged;
+                (kept, moved) = (staged, true);
                 cut("after rename");
             }
             sync_dir(&bucket)?;
@@ -408,9 +432,23 @@ impl Files {
         let cleanup = clean_upload(&upload).and(sync_dir(&self.incoming));
         let object = result?;
         cleanup?;
-        if let Some(used) = used {
-            let grown = self.folders(object.id())?.saturating_add(kept);
-            self.used = Some(used.saturating_sub(folders).saturating_add(grown));
+        // The new names can make a folder grow as well. Take back what this
+        // upload brought before it is reported.
+        match self.grown(used, folders, object.id(), kept) {
+            Ok(used) => self.used = used,
+            Err(e) => {
+                let dest = self.path(object.id());
+                let bucket = dest.parent().unwrap();
+                if moved {
+                    fs::remove_file(&dest).map_err(io_error)?;
+                    sync_dir(bucket)?;
+                }
+                // This removes the bucket only if it is empty.
+                if fs::remove_dir(bucket).is_ok() {
+                    sync_dir(&self.objects)?;
+                }
+                return Err(e);
+            }
         }
         Ok(object)
     }

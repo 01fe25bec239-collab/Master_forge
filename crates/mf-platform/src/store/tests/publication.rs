@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 thread_local! {
     static READ_ONLY_AT: RefCell<Option<(&'static str, PathBuf)>> = const { RefCell::new(None) };
+    // Storage that a folder takes at one step, as another volume would.
+    static GROWTH: RefCell<Option<(&'static str, PathBuf, u64)>> = const { RefCell::new(None) };
     static EVENTS: RefCell<Vec<PathBuf>> = const {RefCell::new(Vec::new())};
 }
 
@@ -47,6 +49,51 @@ pub(super) fn with_read_only_bucket<T>(
     let result = operation();
     assert!(READ_ONLY_AT.take().is_none(), "never reached {point}");
     result
+}
+
+pub(in crate::store) fn growth(path: &Path) -> u64 {
+    GROWTH.with_borrow(|slot| match slot {
+        Some((point, folder, bytes)) if path == folder => EVENTS.with_borrow(|events| {
+            let reached = events.iter().any(|e| e == Path::new(point));
+            if reached { *bytes } else { 0 }
+        }),
+        _ => 0,
+    })
+}
+
+#[test]
+fn folder_growth_beyond_the_quota_is_refused() {
+    require_local_store!();
+    let bucket = |files: &Files| files.path(blob().expected).parent().unwrap().to_owned();
+    let incoming = |files: &Files| files.objects.ancestors().nth(2).unwrap().join("incoming");
+    type Folder<'a> = &'a dyn Fn(&Files) -> PathBuf;
+    let cases: [(&'static str, Folder); 4] = [
+        ("after stage", &incoming),
+        ("before rename", &|files| files.objects.clone()),
+        ("after rename", &bucket),
+        ("after directory sync", &incoming),
+    ];
+    for (point, folder) in cases {
+        let root = Fixture::new();
+        let mut store = open(&root);
+        let before = store.files.measure().unwrap();
+        // The reservation expects one unit for each folder. This one takes more.
+        for (growth, fits) in [(QUOTA, false), (QUOTA / 2, true)] {
+            EVENTS.with_borrow_mut(Vec::clear);
+            GROWTH.set(Some((point, folder(&store.files), growth)));
+            let result = store.put(blob(), &b"abc"[..], blob().length);
+            GROWTH.take();
+            assert_eq!(store.files.path(blob().expected).exists(), fits, "{point}");
+            if fits {
+                result.unwrap();
+                assert!(store.files.used.unwrap() >= before + growth, "{point}");
+            } else {
+                assert_eq!(result.unwrap_err().code.get(), 6008, "{point}");
+                assert_eq!(store.files.used, None);
+                assert_eq!(store.files.measure().unwrap(), before, "{point}");
+            }
+        }
+    }
 }
 
 fn assert_order(bucket: &Path, start: usize, end: &str) {
