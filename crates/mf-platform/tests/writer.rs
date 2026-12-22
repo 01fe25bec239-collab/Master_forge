@@ -3129,22 +3129,121 @@ fn a_local_stop_elsewhere_leaves_a_repeat_alone() {
     drop(b);
     assert_delivery(&d, 2, "NoWork");
 }
-#[test]
-fn a_repeated_stop_without_read_still_records_a_local_stop() {
-    let (d, mut b) = running();
-    let halt = Call {
-        grant: 20,
-        ..call()
-    };
-    b.grant(halt, permit(&[Right::Cancel])).unwrap();
-    assert_eq!(b.stop(halt, 0), Ok(Answer::Stopped));
-    assert_eq!(b.stop(halt, 0), Err(Error::NotFound));
-    stop_locally(&d, &mut b, 0);
+/// A process that made a local stop, and another that recorded it. The fence
+/// stays until the supervisor confirms the stop.
+fn record_local_stop(d: &Dir, mut b: Broker, node: u64) -> Broker {
+    stop_locally(d, &mut b, node);
     drop(b);
     let mut b = d.open();
-    assert_eq!(b.stop(halt, 0), Ok(Answer::Stopped));
-    b.ack_quiesced(halt, stop_fact(key().attempt)).unwrap();
+    assert_eq!(b.stop(call(), node), Ok(Answer::Stopped));
+    assert_eq!(last(d).2, "Stopped");
+    assert_eq!(pending(&b), [node]);
+    drop(b);
+    assert_delivery(d, node, "Pending");
+    d.open()
+}
+#[test]
+fn a_recorded_local_stop_is_not_recorded_again() {
+    let (d, mut b) = with_active_child();
+    let c = call();
+    let halt = Call { grant: 20, ..c };
+    let other = Call { grant: 21, ..c };
+    for caller in [halt, other] {
+        b.grant(caller, permit(&[Right::Cancel])).unwrap();
+    }
+    let waiter = Key {
+        attempt: 43,
+        ..key()
+    };
+    let request = Request {
+        key: waiter,
+        upper: [(Meter::Money, 4)].into(),
+        deadline: 30,
+        covered_by: None,
+    };
+    let waits = b.reserve(c, 0, request, Occupancy::default());
+    assert_eq!(waits, Ok(Answer::Waits));
+    // Both callers have a receipt, and then the same stop comes in locally.
+    assert_eq!(b.stop(halt, 1), Ok(Answer::Stopped));
+    let mut b = record_local_stop(&d, b, 1);
+    let state = durable(&d);
+    let late = |c| Call { now: 40, ..c };
+    assert_eq!(b.stop(late(c), 1), Ok(Answer::Stopped));
+    assert_eq!(durable(&d), state);
+    assert_eq!(b.stop(late(halt), 1), Err(Error::NotFound));
+    // Another caller finds the node stopped. That moves nothing either.
+    assert_eq!(b.stop(late(other), 1), Ok(Answer::Stopped));
+    assert_eq!((durable(&d), pending(&b)), (state, vec![1]));
+    // The fence holds, and the first confirmation still ends it.
+    assert_eq!(b.submit(c, 5, key()), Err(Error::RecoveryOnly));
+    b.ack_quiesced(halt, stop_fact(42)).unwrap();
+    assert!(pending(&b).is_empty());
+    let s = b.budget_state(c, 0).unwrap();
+    assert_eq!(s.ops[&waiter], Answer::Waits);
+    drop(b);
+    assert_delivery(&d, 1, "Confirmed");
+}
+#[test]
+fn a_repeated_report_below_a_recorded_local_stop_keeps_its_holds() {
+    let (d, mut b) = with_active_child();
+    let c = call();
+    let halt = Call { grant: 20, ..c };
+    let reader = Call { grant: 21, ..c };
+    b.grant(halt, permit(&[Right::Cancel])).unwrap();
+    b.grant(reader, permit(&[Right::Read, Right::Cancel]))
+        .unwrap();
+    let first = b.ack_quiesced(c, stop_fact(42)).unwrap();
+    let bill = Fact {
+        attempt: Some(42),
+        ..fact(BILL)
+    };
+    let billed = b.ack_quiesced(c, bill).unwrap();
+    assert_eq!((first.money, first.billed), (1, false));
+    assert_eq!((billed.money, billed.billed), (0, true));
+    // The root also needs the confirmation of the other attempt.
+    let mut b = record_local_stop(&d, b, 0);
+    let state = durable(&d);
+    let late = |c| Call { now: 40, ..c };
+    assert_eq!(b.ack_quiesced(late(c), stop_fact(42)), Ok(first));
+    assert_eq!(durable(&d), state);
+    // The same report from another caller shows the holds of now.
+    let other = b.ack_quiesced(late(reader), stop_fact(42)).unwrap();
+    assert_eq!((other.money, other.billed), (0, true));
+    let repeated = b.ack_quiesced(late(halt), stop_fact(42));
+    assert_eq!(repeated, Err(Error::NotFound));
+    assert_eq!((durable(&d), pending(&b)), (state, vec![0]));
+    b.ack_quiesced(halt, stop_fact(41)).unwrap();
     assert!(pending(&b).is_empty());
     drop(b);
     assert_delivery(&d, 0, "Confirmed");
+}
+#[test]
+fn a_local_stop_of_a_confirmed_node_ends_with_any_repeat() {
+    for report in [false, true] {
+        let (d, mut b) = running();
+        let halt = Call {
+            grant: 20,
+            ..call()
+        };
+        b.grant(halt, permit(&[Right::Cancel])).unwrap();
+        let confirmed = stop_fact(key().attempt);
+        assert_eq!(b.stop(halt, 0), Ok(Answer::Stopped));
+        b.ack_quiesced(halt, confirmed.clone()).unwrap();
+        let state = durable(&d);
+        stop_locally(&d, &mut b, 0);
+        drop(b);
+        let mut b = d.open();
+        assert_eq!(pending(&b), [0]);
+        // The catalog already keeps this stop and its confirmation. The repeat
+        // shows nothing without Read, and no fence stays behind.
+        let repeated = if report {
+            b.ack_quiesced(halt, confirmed).map(drop)
+        } else {
+            b.stop(halt, 0).map(drop)
+        };
+        assert_eq!(repeated, Err(Error::NotFound));
+        assert!(pending(&b).is_empty());
+        assert_eq!(durable(&d), state);
+        b.list(call()).unwrap();
+    }
 }

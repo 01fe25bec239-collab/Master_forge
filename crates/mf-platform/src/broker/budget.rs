@@ -4,6 +4,7 @@ use mf_wire::{
     Codec, Frame, Message,
     record::{Certainty, Fact, FactKind, Meter},
 };
+use std::collections::BTreeSet;
 pub(super) fn key_bytes(k: Key) -> Vec<u8> {
     let mut out = Vec::new();
     for n in [k.lease, k.generation, k.operation, k.attempt.into()] {
@@ -154,11 +155,26 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
     })
 }
 impl Broker {
+    /// End the local stops which the verified catalog keeps with their
+    /// confirmation. Nothing is left to do for them.
+    fn retire_confirmed(&self, local: &mut BTreeSet<u64>) -> Result<()> {
+        let db = &self.store.db;
+        if local.is_empty() || self.control()?.verify(db).is_err() {
+            return Ok(());
+        }
+        for node in local.clone() {
+            if delivery(db, node)? == Some(Delivery::Done) {
+                local.remove(&node);
+            }
+        }
+        Ok(())
+    }
     pub fn stop(&mut self, c: Call, node: u64) -> Result<Answer> {
         let db = &self.store.db;
         check(db, c, Right::Cancel)?;
         let control = self.control()?;
         let mut local = self.local_stops();
+        self.retire_confirmed(&mut local)?;
         if control.verify(db).is_err() {
             // JOIN: fence this running writer and request supervisor cancellation.
             // No durable claim can be made without the original authority.
@@ -173,12 +189,14 @@ impl Broker {
         let entry = Entry::new("stop", Some(c), &node.to_le_bytes());
         let mut resolved = false;
         let answer = self.authorized_update(c, Right::Cancel, &entry, |db| {
-            // A repeat moves nothing, unless a local stop of this very node still
-            // has to be recorded.
-            if !local.contains(&node)
+            if !unrecorded(db, &local, [node])?
                 && let Some(kept) = repeated(db, c, &entry, "Stopped")?
             {
                 return Ok(kept);
+            }
+            // Another caller stopped this node, and a stop never ends.
+            if delivery(db, node)?.is_some() {
+                return Ok(Answer::Stopped);
             }
             let mut ledger = Ledger::load(db)?;
             ledger.expire_waiters(c.now);
@@ -414,6 +432,7 @@ impl Broker {
         if !stopping && !local.is_empty() {
             return Err(Error::RecoveryOnly);
         }
+        self.retire_confirmed(&mut local)?;
         let recovery = stopping
             && (self.store.stop_only || !local.is_empty() || self.store.verify_pins().is_err());
         let mut resolved = Vec::new();
@@ -424,11 +443,7 @@ impl Broker {
         let entry = Entry::new("fact", Some(c), &id).with(&body);
         let result = self.authorized_update(c, right, &entry, |db| {
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
-            // A repeat moves nothing, unless a local stop above this attempt still
-            // has to be recorded.
-            let waits =
-                !local.is_empty() && Ledger::load(db)?.path(n).any(|id| local.contains(&id));
-            if !waits {
+            if local.is_empty() || !unrecorded(db, &local, Ledger::load(db)?.path(n))? {
                 match repeated(db, c, &entry, "Done") {
                     Ok(None) => (),
                     // Another body under this ID is a dispute and judged below.
@@ -542,6 +557,37 @@ impl Broker {
     }
 }
 
+/// What the catalog keeps of the stop of one node.
+#[derive(PartialEq)]
+enum Delivery {
+    Pending,
+    Done,
+}
+fn delivery(db: &Connection, node: u64) -> Result<Option<Delivery>> {
+    let query = "SELECT outcome='Pending' FROM stop_delivery WHERE node=?";
+    let pending = db.query_row(query, [node as i64], |r| r.get(0));
+    Ok(pending.optional()?.map(|pending| match pending {
+        true => Delivery::Pending,
+        false => Delivery::Done,
+    }))
+}
+/// Whether a local stop of one of these nodes has no record yet. Only then a
+/// repeated stop or report has work left. Every other repeat gives its receipt
+/// and moves nothing. A recorded stop which waits for its confirmation keeps
+/// the fence, and only a new confirmation ends it.
+fn unrecorded(
+    db: &Connection,
+    local: &BTreeSet<u64>,
+    nodes: impl IntoIterator<Item = u64>,
+) -> Result<bool> {
+    for node in nodes {
+        if local.contains(&node) && delivery(db, node)?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn record_stop(db: &Connection, ledger: &mut Ledger, node: u64, recovery: bool) -> Result<bool> {
     // A closed child may still need a recorded cancellation outcome.
     if ledger.stop(node) != Answer::Stopped && (!recovery || ledger.state(node).is_none()) {
@@ -557,17 +603,10 @@ fn record_stop(db: &Connection, ledger: &mut Ledger, node: u64, recovery: bool) 
 // The same decision applies to existing evidence and new confirmations.
 // Empty subtrees need no supervisor message. Resource holds are independent.
 fn finish_delivery(db: &Connection, ledger: &Ledger, node: u64) -> Result<bool> {
-    let pending = db
-        .query_row(
-            "SELECT outcome='Pending' FROM stop_delivery WHERE node=?",
-            [node as i64],
-            |r| r.get::<_, bool>(0),
-        )
-        .optional()?;
-    match pending {
+    match delivery(db, node)? {
         None => return Ok(false),
-        Some(false) => return Ok(true),
-        Some(true) => {}
+        Some(Delivery::Done) => return Ok(true),
+        Some(Delivery::Pending) => {}
     }
     let mut delivered = db.prepare(
         "SELECT EXISTS(SELECT 1 FROM supervisor_fact
