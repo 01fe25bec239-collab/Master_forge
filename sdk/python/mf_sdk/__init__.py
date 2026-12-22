@@ -158,6 +158,7 @@ class Builder:
         return call
 
     def submit(self):
+        """Return the frame to send. Raises Refused if a node is never read."""
         return self._send(["submit"])
 
     def answer(self, frame):

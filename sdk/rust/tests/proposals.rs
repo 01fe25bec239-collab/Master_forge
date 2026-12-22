@@ -2,6 +2,117 @@ use mf_sdk::air::sdk::*;
 use mf_types::Reason;
 use std::path::Path;
 
+/// Neither way out of the draft accepts the unread node, and nothing is sent.
+fn assert_unread(b: &Builder, node: u32) {
+    assert!(b.clone().finish().is_err());
+    let mut bytes = Vec::new();
+    assert_eq!(
+        b.clone().submit(&mut bytes).unwrap_err(),
+        format!("node {node} is never read; use it or remove it")
+    );
+    assert!(bytes.is_empty());
+}
+
+/// The label view of a draft leaves an unread node out unless it can fail.
+fn label_view_skips_unread(b: &Builder, read: Port) -> bool {
+    let mut b = b.clone();
+    b.annotate(read, "read", "", "");
+    !b.annotations().is_empty()
+}
+
+#[test]
+fn an_unread_node_is_refused_by_its_draft_number() {
+    let start = || {
+        let mut b = Builder::default();
+        let t = b.tensor(ElementType::F32, None, &[]);
+        let x = b.input(t, 0);
+        (b, t, x)
+    };
+    // An input, a constant and a pure operation, each before the design is read.
+    for case in 0..3 {
+        let (mut b, t, x) = start();
+        let dead = match case {
+            0 => b.input(t, 1),
+            1 => b.constant(t, "00000000"),
+            _ => b.op("neg", t, 0, &[x]),
+        };
+        let y = b.op("square", t, 0, &[x]);
+        b.region(&[], &[y]);
+        assert_unread(&b, 1);
+        for lang in [Lang::Rust, Lang::Python] {
+            assert_unread(&regenerate(&b, lang).unwrap().reopen().unwrap(), 1);
+        }
+        // Reading it settles the refusal.
+        b.region(&[], &[y, dead]);
+        assert_eq!(b.finish().unwrap().nodes.len(), 3);
+    }
+    // The first of several, also if only an unread node reads it.
+    let (mut b, t, x) = start();
+    let first = b.op("neg", t, 0, &[x]);
+    b.op("neg", t, 0, &[first]);
+    b.region(&[], &[x]);
+    assert_unread(&b, 1);
+    // A body that is never called, and a dead node in one that is.
+    let (mut b, t, x) = start();
+    let p = b.param(t, 0);
+    let body = b.region(&[t], &[p]);
+    b.region(&[], &[x]);
+    assert_unread(&b, 1);
+    let y = b.call(t, body, 0, &[x]);
+    b.region(&[], &[y]);
+    assert_eq!(b.clone().finish().unwrap().nodes.len(), 3);
+    b.param(t, 0);
+    assert_unread(&b, 3);
+    // An imported mechanism that nothing calls.
+    let mut b = Builder::default();
+    let entry = library().find(|e| e.name == "rms").unwrap();
+    b.mechanism(entry.name, entry.reference, entry.licence);
+    let t = b.tensor(ElementType::F32, None, &[]);
+    let x = b.input(t, 0);
+    b.region(&[], &[x]);
+    assert_unread(&b, 0);
+}
+
+#[test]
+fn signals_objectives_and_rules_read_their_nodes() {
+    let mut b = Builder::default();
+    let t = b.tensor(ElementType::F32, None, &[]);
+    let x = b.input(t, 0);
+    let w = b.weight(t, 7, 0);
+    let tapped = b.op("square", t, 0, &[x]);
+    let model = b.region(&[], &[x, w]);
+    let p = b.param(t, 0);
+    let q = b.param(t, 1);
+    let loss = b.op("add", t, 0, &[p, q]);
+    b.role(loss, RoleKind::Objective, "");
+    let objective = b.region(&[t, t], &[loss]);
+    let new = b.param(t, 1);
+    let rule = b.region(&[t, t], &[new]);
+    // Before the learning record names them, only the last region is a root.
+    assert_unread(&b, 0);
+    b.learning(model, Some(objective));
+    assert_unread(&b, 2);
+    let tap = b.signal(SignalKind::Tap, tapped, 0, t);
+    assert_unread(&b, 6);
+    let part = b.part(7, 0, PartGroup::Local);
+    b.update(rule, &[tap], &[part], &[], None);
+    assert_eq!(b.finish().unwrap().nodes.len(), 7);
+}
+
+#[test]
+fn unused_declarations_still_fall_away() {
+    let mut b = Builder::default();
+    let t = b.tensor(ElementType::F32, None, &[]);
+    let x = b.input(t, 0);
+    b.region(&[], &[x]);
+    let bare = b.clone().finish().unwrap();
+    let nine = b.literal(9);
+    b.tensor(ElementType::F64, None, &[nine]);
+    b.region(&[t], &[x]);
+    b.region(&[], &[x]);
+    assert_eq!(b.finish().unwrap(), bare);
+}
+
 #[test]
 fn exact_counts_and_inactive_refusals() {
     let mut b = Builder::default();
@@ -117,7 +228,8 @@ fn scratch_labels_survive_reopen_and_rejoin_the_design() {
     b.region(&[], &[live]);
     let before = b.clone();
     b.annotate(scratch, "scratch", "", "");
-    assert_eq!(before.clone().finish(), b.clone().finish());
+    assert_unread(&before, 0);
+    assert_unread(&b, 0);
     assert!(!before.diff(&b).editorial);
     for lang in [Lang::Rust, Lang::Python] {
         let mut reopened = regenerate(&b, lang).unwrap().reopen().unwrap();
@@ -125,6 +237,9 @@ fn scratch_labels_survive_reopen_and_rejoin_the_design() {
         reopened.region(&[], &[live, scratch]);
         assert_eq!(reopened.annotations()[&(0, 1, 0)].name, "scratch");
         assert!(b.diff(&reopened).editorial);
+        let mut joined = before.clone();
+        joined.region(&[], &[live, scratch]);
+        assert_eq!(joined.finish().unwrap(), reopened.finish().unwrap());
     }
 }
 
@@ -147,17 +262,8 @@ fn unused_possible_axis_fault_refuses_before_submission() {
             };
             let y = b.op(op, output, word, &[x]);
             b.region(&[], &[x]);
-            if literal {
-                assert_eq!(b.clone().finish().unwrap().nodes.len(), 1);
-            } else {
-                assert!(b.clone().finish().is_err());
-                let mut bytes = Vec::new();
-                assert_eq!(
-                    b.submit(&mut bytes).unwrap_err(),
-                    "return the terminal dependency of each mandatory effect"
-                );
-                assert!(bytes.is_empty());
-            }
+            assert_unread(&b, 1);
+            assert_eq!(label_view_skips_unread(&b, x), literal);
             b.region(&[], &[y]);
             assert_eq!(b.finish().unwrap().nodes.len(), 2);
         }
@@ -186,7 +292,8 @@ fn pruning_checks_only_selected_axes_and_both_reshape_volumes() {
         let x = b.input(a, 0);
         b.op(name, targets[out], setting, &[x]);
         b.region(&[], &[x]);
-        assert_eq!(b.finish().is_ok(), ok, "{name} {setting} {out}");
+        assert_unread(&b, 1);
+        assert_eq!(label_view_skips_unread(&b, x), ok, "{name} {setting} {out}");
     }
     for factor in [Some(0), Some(1), None] {
         let mut b = Builder::default();
@@ -200,7 +307,8 @@ fn pruning_checks_only_selected_axes_and_both_reshape_volumes() {
         let x = b.input(a, 0);
         b.op("reshape", z, 0, &[x]);
         b.region(&[], &[x]);
-        assert_eq!(b.finish().is_ok(), factor == Some(1));
+        assert_unread(&b, 1);
+        assert_eq!(label_view_skips_unread(&b, x), factor == Some(1));
     }
 }
 
@@ -223,7 +331,8 @@ fn pruning_observes_exact_conversion_ranges() {
         let x = b.input(a, 0);
         b.op("convert", z, 0, &[x]);
         b.region(&[], &[x]);
-        assert_eq!(b.finish().is_ok(), total, "{from:?} to {to:?}");
+        assert_unread(&b, 1);
+        assert_eq!(label_view_skips_unread(&b, x), total, "{from:?} to {to:?}");
     }
 }
 
@@ -246,18 +355,8 @@ fn unused_checked_integer_arithmetic_refuses_before_submission() {
             let x = b.input(t, 0);
             let y = b.op(name, t, 0, &vec![x; inputs]);
             b.region(&[], &[x]);
-            let mut bytes = Vec::new();
-            let sent = b.submit(&mut bytes);
-            if integer {
-                assert_eq!(
-                    sent.unwrap_err(),
-                    "return the terminal dependency of each mandatory effect"
-                );
-                assert!(bytes.is_empty());
-            } else {
-                sent.unwrap();
-                assert_eq!(b.clone().finish().unwrap().nodes.len(), 1);
-            }
+            assert_unread(&b, 1);
+            assert_eq!(label_view_skips_unread(&b, x), !integer);
             b.region(&[], &[y]);
             assert_eq!(b.finish().unwrap().nodes.len(), 2);
         }
