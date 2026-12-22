@@ -356,3 +356,96 @@ err ShapeMismatch"
         ));
     }
 }
+
+/// The registry has the same list. An integer sum has no declared overflow.
+#[test]
+fn conversions_and_rounded_sums_have_a_domain() {
+    let refuse = |node: &str| {
+        run(&format!(
+            "domain test word 0
+region main
+{node}
+return y
+err ShapeMismatch"
+        ))
+    };
+    let integers = ["u8", "u16", "u32", "i8", "i16", "i32"];
+    for e in integers.into_iter().chain(["bool", "f16", "bf16", "f32"]) {
+        for (x, y) in [(e, "bool"), ("bool", e)] {
+            refuse(&format!(
+                "node x const 1 -> {x}[2]
+node y convert 0 x -> {y}[2]"
+            ));
+        }
+    }
+    for e in integers {
+        refuse(&format!(
+            "node m const 1 -> {e}[2,2]
+node y matmul 0 m m m -> {e}[2,2]"
+        ));
+        refuse(&format!(
+            "node x const 1 -> {e}[2]
+node s const 0 -> {e}[]
+node y reduce_sum 1 x s -> {e}[]"
+        ));
+    }
+    for e in ["u64", "i64", "f64"] {
+        run(&format!(
+            "domain test word 0
+in {e}[1] {}
+region main
+node x input 0 -> {e}[1]
+node y convert 0 x -> bool[1]
+return y
+err ShapeMismatch",
+            if e == "f64" { "3ff0000000000000" } else { "1" }
+        ));
+    }
+    for e in integers.into_iter().chain(["bool"]) {
+        refuse(&format!(
+            "node x const 1 -> {e}[2]
+node y reduce_max 1 x -> {e}[]"
+        ));
+    }
+    for e in ["u64", "i64"] {
+        run(&format!(
+            "domain test word 0
+in {e}[2] 1 2
+region main
+node x input 0 -> {e}[2]
+node y reduce_max 1 x -> {e}[]
+return y
+err ShapeMismatch"
+        ));
+    }
+    // This would leave u8. It is refused before any value is added.
+    refuse(
+        "node x const 255 -> u8[2]
+node s const 0 -> u8[]
+node y reduce_sum 1 x s -> u8[]",
+    );
+}
+
+#[test]
+fn a_boolean_has_no_order() {
+    let mut admitted = vec![];
+    for name in ["lt", "ge"] {
+        for y in ["bool", "f16", "bf16", "f32", "f64"] {
+            let mut p = Program::default();
+            let main = p.regions.entry("main".into()).or_default();
+            let mut x = Node::new("const", 1);
+            x.results = names("x");
+            x.types.push(ty("bool[2]"));
+            let mut n = Node::new(name, 0);
+            n.args = names("x,x");
+            n.results = names("y");
+            n.types.push(ty(&format!("{y}[2]")));
+            main.nodes = vec![x, n];
+            main.returns = names("y");
+            if reference(&p, &[]).err() != Some(Error::ShapeMismatch) {
+                admitted.push(format!("{name} -> {y}"))
+            }
+        }
+    }
+    assert!(admitted.is_empty(), "{admitted:?}");
+}

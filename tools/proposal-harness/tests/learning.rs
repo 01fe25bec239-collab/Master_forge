@@ -802,7 +802,8 @@ fn both_while_signatures_include_initial_and_prior_carries() {
         for bad_slot in [None, Some(0), Some(1), Some(2)] {
             let mut b = Builder::default();
             let one = b.literal(1);
-            let t = b.tensor(F32, None, &[one]);
+            // A scalar test needs scalar operands. The original form has f32[1].
+            let t = b.tensor(F32, None, &[one][..usize::from(original)]);
             let x = b.input(t, 0);
             let mut args = [x, x, x];
             if let Some(i) = bad_slot {

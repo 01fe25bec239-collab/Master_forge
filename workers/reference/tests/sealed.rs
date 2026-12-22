@@ -113,6 +113,31 @@ fn a_sealed_tuple_binds_each_field() {
 }
 
 #[test]
+fn a_sealed_float_condition_selects_each_element() {
+    let bytes = include_bytes!("where.air");
+    let id = ObjectType::AIR_SEGMENT.id_of(bytes);
+    // The registry test seals the same bytes.
+    assert_eq!(
+        id.to_string(),
+        "d235f82a921ce76737b0337b2329312dfd3c135a527a453a2c86836cd896998e"
+    );
+    let design = Design::decode(bytes, id).unwrap();
+    let field = |v: [f64; 3]| Tensor {
+        ty: Type::Array(Element::F32, vec![3]),
+        data: v.map(Number::Float).into(),
+    };
+    let inputs = std::collections::BTreeMap::from([
+        ("input.0".into(), field([-0.0, 0.5, f64::NAN])),
+        ("input.1".into(), field([1., 2., 3.])),
+        ("input.2".into(), field([-1., -2., -3.])),
+    ]);
+    let (program, slots) = design.program(&inputs).unwrap();
+    let report = reference(&program, &slots).unwrap();
+    // As in the frozen cases, NaN is not zero.
+    assert_eq!(report.outputs[0].data[..], [-1., 2., 3.].map(Number::Float));
+}
+
+#[test]
 fn unbound_forms_are_refused_by_name() {
     for (name, bytes) in [
         ("scan", &include_bytes!("scan.air")[..]),

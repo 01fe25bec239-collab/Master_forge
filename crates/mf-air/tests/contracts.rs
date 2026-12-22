@@ -63,14 +63,38 @@ fn compare_edit(allowed: bool, old: (AirBuilder, usize), new: (AirBuilder, usize
 }
 #[test]
 fn selector_domains() {
-    for ty in [Type::Opaque("str".into(), [0; 32]), f(), v(1)] {
+    // A float selects by its value. An integer does not.
+    let integer = Type::Scalar(Precision {
+        requested: DType::I32,
+        floor: None,
+        unit: None,
+    });
+    for (ty, selects) in [(integer, false), (f(), true), (v(1), true)] {
         let mut b = AirBuilder::new();
         let x = input(&mut b, ty.clone(), 0);
         let n = b.op(Op::builtin("where", ty.clone(), 0), &[x, x, x]);
-        assert!(b.validate(n).is_err());
+        assert_eq!(b.validate(n).is_ok(), selects);
         let flag = input(&mut b, Type::boolean(), 1);
         let n = b.op(Op::builtin("where", ty, 0), &[flag, x, x]);
         b.validate(n).unwrap();
+    }
+    // Without elements there is nothing to choose one by one.
+    for ty in [
+        Type::Opaque("str".into(), [0; 32]),
+        Type::Tuple(vec![f(), v(1)]),
+        Type::Tuple(vec![]),
+    ] {
+        let mut b = AirBuilder::new();
+        let flag = input(&mut b, Type::boolean(), 0);
+        let x = input(&mut b, ty.clone(), 1);
+        let y = input(&mut b, ty.clone(), 2);
+        let n = b.op(Op::builtin("where", ty, 0), &[flag, x, y]);
+        assert_eq!(
+            b.validate(n),
+            Err(Error::Invalid(
+                "where chooses between elements of arrays, not whole tuple or opaque values, apply it to each array"
+            ))
+        );
     }
 }
 #[test]

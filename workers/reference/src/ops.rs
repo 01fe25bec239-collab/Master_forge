@@ -36,7 +36,6 @@ fn binary(name: &str, x: Number, y: Number, e: Element) -> Result<Number> {
             "mul" => Int(a.checked_mul(b).ok_or(IntegerOverflow)?),
             "lt" => flag(a < b),
             "ge" => flag(a >= b),
-            "reduce_max" => Int(a.max(b)),
             _ => return Err(Unsupported(name.into())),
         },
         _ => return Err(ShapeMismatch),
@@ -122,14 +121,16 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
         _ => {}
     }
     supported(e, name)?;
-    if e == Element::Bool
-        && matches!(
-            name,
-            "neg" | "square" | "matmul" | "reduce_sum" | "reduce_max"
-        )
-    {
-        return Err(ShapeMismatch);
-    }
+    // A reduction and a matrix product are over floats only. A Boolean is
+    // neither a float nor an integer: it has no arithmetic, order or conversion.
+    let known = match (name, args) {
+        ("matmul" | "reduce_sum" | "reduce_max", _) => floating(e),
+        ("neg" | "square", _) => e != Element::Bool,
+        ("lt" | "ge", [a, _]) => a.ty.array()?.0 != Element::Bool,
+        ("convert", [a]) => e != Element::Bool && a.ty.array()?.0 != Element::Bool,
+        _ => true,
+    };
+    same(known)?;
     let len = count(d)?;
     let data: Vec<Number> = match (name, args) {
         ("add" | "sub" | "mul" | "div" | "lt" | "ge", [a, b]) => {
