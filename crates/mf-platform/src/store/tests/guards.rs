@@ -246,6 +246,11 @@ fn stalled_query_does_not_hold_other_catalogs() {
     let cfg = Config::new(Some(0.2), Bytes::new(64), Bytes::new(4096)).unwrap();
     let mut first = Store::open(&a.0, Grant::fixed(DOMAIN), cfg.clone()).unwrap();
     let mut second = Store::open(&b.0, Grant::fixed(DOMAIN), cfg).unwrap();
+    let now = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+    for store in [&mut first, &mut second] {
+        let control = now.clone();
+        store.clock = std::sync::Arc::new(move || *control.lock().unwrap());
+    }
     let stalled = first.snapshot().unwrap();
     let untouched = second.snapshot().unwrap();
     second.create_project(PROJECT).unwrap();
@@ -257,13 +262,20 @@ fn stalled_query_does_not_hold_other_catalogs() {
         let busy = scope.spawn(move || {
             stalled.query(|_, _| {
                 began.send(()).unwrap();
-                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                paused.recv_timeout(Duration::from_secs(30)).unwrap();
                 Ok(())
             })
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::thread::sleep(Duration::from_millis(550));
-        let checkpoint = truncate(&second.db);
+        // Both readers are too old now, and one of them is inside its query.
+        // The timer of this process releases the other one.
+        *now.lock().unwrap() += Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut checkpoint = truncate(&second.db);
+        while checkpoint.0 != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            checkpoint = truncate(&second.db);
+        }
         resume.send(()).unwrap();
         assert_eq!(busy.join().unwrap().unwrap_err().code.get(), 6012);
         checkpoint

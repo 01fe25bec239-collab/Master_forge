@@ -436,7 +436,17 @@ fn collection_stays_in_the_quota() {
     require_local_store!();
     let root = Fixture::new();
     let mut store = open(&root);
-    put(&mut store);
+    // A registered object whose only pin has ended.
+    let register = |store: &mut Store| {
+        let object = put(store);
+        let pin = store.pin(object).unwrap();
+        store.release(pin).unwrap();
+    };
+    let registered = |store: &Store| -> i64 {
+        let query = "SELECT count(*) FROM object";
+        store.db.query_row(query, [], |r| r.get(0)).unwrap()
+    };
+    register(&mut store);
     let dest = store.files.path(blob().expected);
     let domain = dest.ancestors().nth(4).unwrap().to_owned();
     let trash = domain.join("trash");
@@ -454,6 +464,7 @@ fn collection_stays_in_the_quota() {
     limit(&store, before + room - 1);
     assert_eq!(store.gc(1).unwrap_err().code.get(), 6008);
     unchanged(&store);
+    assert_eq!(registered(&store), 1);
     // A folder that takes more than expected, before and after the move.
     limit(&store, QUOTA);
     for (point, folder) in [
@@ -469,9 +480,16 @@ fn collection_stays_in_the_quota() {
         GROWTH.take();
         assert_eq!(refused.unwrap_err().code.get(), 6008, "{point}");
         unchanged(&store);
+        // Before the move the object keeps its registration. After it the
+        // bytes come back as an orphan, which a later put registers again.
+        let moved = point == "before tombstone";
+        assert_eq!(registered(&store), i64::from(!moved), "{point}");
     }
+    register(&mut store);
+    assert_eq!(registered(&store), 1);
     limit(&store, before + room);
     assert_eq!(store.gc(1).unwrap(), 1);
+    assert_eq!(registered(&store), 0);
     assert!(store.files.measure().unwrap() <= before + room);
     // Without anything to collect, a full domain is no obstacle.
     limit(&store, 1);
