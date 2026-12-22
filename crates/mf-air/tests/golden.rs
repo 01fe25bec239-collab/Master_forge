@@ -498,7 +498,10 @@ fn conversions_and_rounded_sums_have_a_domain() {
     for e in ELEMENTS {
         let [x, flag] = [e, Bool].map(|e| array(e, &[2], false));
         for (a, y) in [(&x, &flag), (&flag, &x)] {
-            assert_eq!(admit("convert", 0, &[a.clone()], y.clone()), Err(SHAPE));
+            assert_eq!(
+                admit("convert", 0, std::slice::from_ref(a), y.clone()),
+                Err(SHAPE)
+            );
         }
         if !e.floating() {
             let [m, s] = [&[2, 2][..], &[]].map(|d| array(e, d, false));
