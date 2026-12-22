@@ -1,5 +1,6 @@
 //! Validate before allocating a single arena class. All traversal of links is
 //! iterative. Dimensions and structured types on the original wire are flat.
+use crate::slots::solve;
 use crate::*;
 use std::collections::HashMap;
 
@@ -95,18 +96,24 @@ impl Type {
 
 impl AirBuilder {
     pub fn validate(&self, root: usize) -> Result<(), Error> {
-        self.project(root)?.check_graph()
+        self.checked(root).map(drop)
     }
 
     pub(crate) fn check_graph(&self) -> Result<(), Error> {
-        let graph = self.resolved_types()?;
-        graph.check_resolved_ports()?;
+        self.check_rows()?;
+        self.check_slots()
+    }
+    pub(crate) fn check_slots(&self) -> Result<(), Error> {
+        solve(self.slot_sizes()?, &self.ranges()?)
+    }
+    /// All rules but the one on the slots, which binds the rows of one design.
+    pub(crate) fn check_rows(&self) -> Result<(), Error> {
+        self.resolved_types()?.check_resolved_ports()?;
         self.check_opaque()
     }
 
-    // Collect the entire constraint set before checking any use. Specialize
-    // only the validation copy, preserving the original identity preimage.
-    pub(crate) fn resolved_types(&self) -> Result<std::borrow::Cow<'_, Self>, Error> {
+    /// The declared range of each symbol, after a check of every type.
+    pub(crate) fn ranges(&self) -> Result<Ranges, Error> {
         let mut ranges = Ranges::new();
         for row in &self.rows {
             match &row.kind {
@@ -135,7 +142,14 @@ impl AirBuilder {
                 }
             }
         }
-        let pins: std::collections::BTreeMap<_, _> = ranges
+        Ok(ranges)
+    }
+
+    // Collect the entire constraint set before checking any use. Specialize
+    // only the validation copy, preserving the original identity preimage.
+    pub(crate) fn resolved_types(&self) -> Result<std::borrow::Cow<'_, Self>, Error> {
+        let pins: std::collections::BTreeMap<_, _> = self
+            .ranges()?
             .into_iter()
             .filter_map(|(name, (lo, hi))| (lo == hi).then_some((name, lo)))
             .collect();

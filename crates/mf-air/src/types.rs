@@ -70,7 +70,7 @@ impl FloatBits {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Dim {
     Var(String),
     Lit(u32),
@@ -81,7 +81,7 @@ pub enum Dim {
     /// Both factors have a declared inclusive finite range.
     Product(BoundedDim, BoundedDim),
 }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoundedDim {
     pub name: String,
     pub min: u32,

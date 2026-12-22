@@ -59,6 +59,7 @@ mod pruning;
 pub mod registry;
 pub use encoding::*;
 mod segment;
+mod slots;
 pub use segment::*;
 mod control;
 mod flow;
@@ -77,7 +78,8 @@ pub mod inspection {
     pub use crate::registry::{Entry, lock};
     use crate::{Arena, SemDigest};
     pub use crate::{
-        Definition, Error, Kind, Limits, MAX_REGION_DEPTH, MAX_TYPE_DEPTH, Reader, View, inspect,
+        DType, Definition, Error, Kind, Limits, MAX_REGION_DEPTH, MAX_TYPE_DEPTH, Reader, View,
+        inspect,
     };
     use mf_types::ObjectId;
 
@@ -108,6 +110,24 @@ pub mod inspection {
     }
     pub fn validate(reader: &Reader) -> Result<(), Error> {
         reader.graph().check_graph()
+    }
+    /// Whether an array of this type may stand in a graph. The size has to fit in
+    /// memory addresses and one form is reserved. For consumers with their own
+    /// programs, which meet the limits of the registry before they run.
+    pub fn array(element: DType, dims: &[usize]) -> Result<(), Error> {
+        let dims = dims
+            .iter()
+            .map(|&n| u32::try_from(n).map(crate::Dim::Lit))
+            .collect::<Result<_, _>>()
+            .map_err(|_| Error::Limit)?;
+        let precision = crate::Precision {
+            requested: element,
+            floor: None,
+            unit: None,
+        };
+        let ty = crate::Type::Tensor(precision, dims);
+        ty.check(false, &mut Default::default())?;
+        crate::ports::unreserved(&ty)
     }
     /// Whether an occurrence returns several values, in the typed or the
     /// legacy form. Only a projection reads them.

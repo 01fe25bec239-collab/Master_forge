@@ -187,8 +187,7 @@ impl crate::AirBuilder {
     /// Each row is the whole entry with its information flow. Keep these
     /// fields outside the historical meaning digest.
     pub fn dependencies(&self, root: usize) -> Result<BTreeMap<(String, u16), Entry>, Error> {
-        let graph = self.project(root)?;
-        graph.check_graph()?;
+        let graph = self.checked(root)?;
         let mut used = BTreeMap::new();
         for row in graph.rows {
             if let crate::Kind::Op(op) = row.kind {

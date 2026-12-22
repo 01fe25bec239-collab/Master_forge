@@ -1810,3 +1810,145 @@ return x y"
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The size of a type is no question of the values. The registry has the same
+/// limits and the reference takes them from there.
+#[test]
+fn a_type_that_never_runs_has_a_possible_size() {
+    let mut wrong = vec![];
+    for (ty, expected) in [
+        ("f32[1048576,4096]", Ok(())),
+        ("f32[4294967294]", Ok(())),
+        ("u32[4294967295]", Ok(())),
+        ("f32[4294967295,1]", Ok(())),
+        ("bool[4294967295,4294967295]", Ok(())),
+        ("f32[2147483647,2147483647]", Ok(())),
+        ("f32[0,4294967295,4294967295,4294967295]", Ok(())),
+        // The one that stands for an old tuple.
+        ("f32[4294967295]", Err(Error::Budget)),
+        // The bytes or the elements have more than 64 bits.
+        ("f32[4294967295,4294967295]", Err(Error::Budget)),
+        ("bool[4294967295,4294967295,4294967295]", Err(Error::Budget)),
+        // Also before a later zero.
+        ("f32[4294967295,4294967295,2,0]", Err(Error::Budget)),
+        // The registry has no such size.
+        ("bool[4294967296]", Err(Error::Budget)),
+    ] {
+        for place in PLACES {
+            let results = if place == "scan" { "c x" } else { "c" };
+            let node = format!("node big const 0 -> {ty}");
+            let actual = outcome(&unrun(place, &node, results));
+            if actual != expected {
+                wrong.push(format!("{ty} in {place}: {actual:?}, not {expected:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A slot of the program holds one given value, and an input is a key for all
+/// who read it or for none. Also where nothing runs.
+#[test]
+fn a_slot_has_one_type_and_kind() {
+    let mut wrong = vec![];
+    for (rule, body, main, expected) in [
+        (
+            "one type",
+            "node y weight 2 -> f64[]\nreturn y",
+            "return w o",
+            Ok(()),
+        ),
+        (
+            "another type in a branch that never runs",
+            "node y weight 2 -> f64[1]\nnode z reshape 0 y -> f64[]\nreturn z",
+            "return w o",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "another type that nobody reads there",
+            "node y weight 2 -> f64[1]\nreturn c",
+            "return w o",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a key and its words",
+            "return c",
+            "node k input 1 -> u32[2]
+node l input 1 -> u32[2]
+node j,i rng_split 2 k -> u32[2] u32[2]
+node m lt 0 l l -> bool[2]
+return w o j m",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a key read twice",
+            "return c",
+            "node k input 1 -> u32[2]
+node l input 1 -> u32[2]
+node j,i rng_split 2 k -> u32[2] u32[2]
+return w o j l",
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a key and a read without a use",
+            "return c",
+            "node k input 1 -> u32[2]
+node l input 1 -> u32[2]
+node j,i rng_split 2 k -> u32[2] u32[2]
+return w o j",
+            Ok(()),
+        ),
+        (
+            "a key and its words where nothing runs",
+            "node l input 1 -> u32[2]\nnode m lt 0 l l -> bool[2]\nreturn c",
+            "node k input 1 -> u32[2]\nnode j,i rng_split 2 k -> u32[2] u32[2]\nreturn w o j",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "the words and their key where nothing runs",
+            "node l input 1 -> u32[2]\nnode j,i rng_split 2 l -> u32[2] u32[2]\nreturn c",
+            "node k input 1 -> u32[2]\nnode m lt 0 k k -> bool[2]\nreturn w o m",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a key in both places",
+            "node l input 1 -> u32[2]\nnode j,i rng_split 2 l -> u32[2] u32[2]\nreturn c",
+            "node k input 1 -> u32[2]\nnode j,i rng_split 2 k -> u32[2] u32[2]\nreturn w o j",
+            Ok(()),
+        ),
+        (
+            "the words in both places",
+            "node l input 1 -> u32[2]\nnode m lt 0 l l -> bool[2]\nreturn c",
+            "node k input 1 -> u32[2]\nnode m lt 0 k k -> bool[2]\nreturn w o m",
+            Ok(()),
+        ),
+        (
+            "the words read twice",
+            "return c",
+            "node k input 1 -> u32[2]\nnode l input 1 -> u32[2]\nreturn w o k l",
+            Ok(()),
+        ),
+    ] {
+        let actual = outcome(&format!(
+            "in f64[] 3ff0000000000000
+in u32[2] 1 2
+in f64[] 4000000000000000
+region plain
+node c param 0 -> f64[]
+return c
+region body
+node c param 0 -> f64[]
+{body}
+region main
+node c input 0 -> f64[]
+node w weight 2 -> f64[]
+node b const 1 -> bool[]
+node o cond 0 b c -> f64[] @plain @body
+{main}"
+        ));
+        if actual != expected {
+            wrong.push(format!("{rule}: {actual:?}, not {expected:?}"))
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

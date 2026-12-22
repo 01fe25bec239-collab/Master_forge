@@ -802,3 +802,686 @@ fn a_row_of_calls_is_not_nested() {
     let root = g.region(&[], &[y]);
     assert_eq!(g.validate(root), Ok(()));
 }
+
+/// A slot holds one given value, so all who read it need one type for it. A row
+/// that nobody reads and a region that never runs count too.
+#[test]
+fn a_slot_is_read_with_one_type() {
+    let refused = Err(Error::Invalid(
+        "an input or weight slot holds one value, read it with one type or use another slot",
+    ));
+    let plain = |requested| Precision {
+        requested,
+        floor: None,
+        unit: None,
+    };
+    let f = |dims: &[Dim]| Type::f32(dims.to_vec());
+    let n = Dim::Lit;
+    let var = |name: &str| Dim::Var(name.into());
+    let t = || var("T");
+    let plus = |a, b| Dim::Add(Box::new(a), Box::new(b));
+    let twice = |a| Dim::Scale(2, Box::new(a));
+    let factor = |name: &str| BoundedDim {
+        name: name.into(),
+        min: 1,
+        max: 9,
+    };
+    let product = || Dim::Product(factor("A"), factor("B"));
+    let short = |name: &str| BoundedDim {
+        max: 3,
+        ..factor(name)
+    };
+    let modulo = |a: Dim, k| a.modulo(k).unwrap();
+    let half = |a: Dim| a.floor_div(2).unwrap();
+    let of = |requested| Type::Tensor(plain(requested), vec![n(2)]);
+    let floor = Type::Tensor(
+        Precision {
+            floor: Some(DType::F32),
+            ..plain(DType::F16)
+        },
+        vec![n(2)],
+    );
+    let key = |name: &str| Type::Key(name.into(), 1);
+    let pair = |ty: Type| Type::Tuple(vec![f(&[n(2)]), ty]);
+    // The slots of a design, each with the types it is read with.
+    let cases: Vec<(&str, bool, Vec<Vec<Type>>)> = vec![
+        ("one type", true, vec![vec![f(&[n(2)]), f(&[n(2)])]]),
+        ("two slots", true, vec![vec![f(&[n(2)])], vec![f(&[n(3)])]]),
+        ("two sizes", false, vec![vec![f(&[n(2)]), f(&[n(3)])]]),
+        ("two ranks", false, vec![vec![f(&[n(2)]), f(&[n(2), n(1)])]]),
+        (
+            "two element types",
+            false,
+            vec![vec![of(DType::F32), of(DType::I32)]],
+        ),
+        ("a floor", true, vec![vec![of(DType::F16), floor]]),
+        (
+            "both forms of rank zero",
+            true,
+            vec![vec![f(&[]), Type::Scalar(plain(DType::F32))]],
+        ),
+        (
+            "a key and its words",
+            false,
+            vec![vec![key("threefry2x32"), of(DType::U32)]],
+        ),
+        (
+            "two kinds of keys",
+            false,
+            vec![vec![key("rbg"), key("unsafe_rbg")]],
+        ),
+        (
+            "a part of a tuple",
+            false,
+            vec![vec![pair(f(&[n(2)])), pair(f(&[n(3)]))]],
+        ),
+        ("a length", true, vec![vec![f(&[t()]), f(&[n(3)])]]),
+        ("two lengths", true, vec![vec![f(&[t()]), f(&[var("U")])]]),
+        (
+            "a length and two sizes",
+            false,
+            vec![vec![f(&[t()]), f(&[n(2)]), f(&[n(3)])]],
+        ),
+        (
+            "one length for two sizes of a type",
+            false,
+            vec![vec![f(&[t(), t()]), f(&[n(2), n(3)])]],
+        ),
+        (
+            "one length for two slots",
+            false,
+            vec![vec![f(&[t()]), f(&[n(2)])], vec![f(&[t()]), f(&[n(3)])]],
+        ),
+        (
+            "a length through another",
+            false,
+            vec![
+                vec![f(&[t()]), f(&[var("U")])],
+                vec![f(&[var("U")]), f(&[n(2)])],
+                vec![f(&[t()]), f(&[n(3)])],
+            ],
+        ),
+        (
+            "a length and the next one",
+            false,
+            vec![vec![f(&[t()]), f(&[plus(t(), n(1))])]],
+        ),
+        (
+            "an even size",
+            true,
+            vec![vec![f(&[twice(t())]), f(&[n(4)])]],
+        ),
+        (
+            "an odd size",
+            false,
+            vec![vec![f(&[twice(t())]), f(&[n(3)])]],
+        ),
+        (
+            "a length below zero",
+            false,
+            vec![vec![f(&[plus(t(), n(4))]), f(&[n(3)])]],
+        ),
+        (
+            "a product that may fit",
+            true,
+            vec![vec![f(&[product()]), f(&[n(6)])]],
+        ),
+        (
+            "two sizes beside a product",
+            false,
+            vec![vec![f(&[product()]), f(&[n(6)]), f(&[n(8)])]],
+        ),
+        (
+            "a product of known factors",
+            false,
+            vec![
+                vec![f(&[product()]), f(&[n(6)])],
+                vec![f(&[var("A"), var("B")]), f(&[n(2), n(4)])],
+            ],
+        ),
+        (
+            "a sum and two sizes",
+            false,
+            vec![vec![f(&[plus(t(), var("U"))]), f(&[n(2)]), f(&[n(3)])]],
+        ),
+        (
+            "a sum and one size twice",
+            true,
+            vec![vec![f(&[plus(t(), var("U"))]), f(&[n(2)]), f(&[n(2)])]],
+        ),
+        (
+            "one sum for two slots",
+            false,
+            vec![
+                vec![f(&[plus(t(), var("U"))]), f(&[n(2)])],
+                vec![f(&[plus(var("U"), t())]), f(&[n(3)])],
+            ],
+        ),
+        (
+            "an even sum",
+            false,
+            vec![vec![f(&[plus(twice(t()), twice(var("U")))]), f(&[n(3)])]],
+        ),
+        (
+            "a product and two lengths",
+            false,
+            vec![vec![f(&[product()]), f(&[t()]), f(&[plus(t(), n(1))])]],
+        ),
+        (
+            "a length outside of its range",
+            false,
+            vec![
+                vec![f(&[t()]), f(&[n(4)])],
+                vec![f(&[Dim::Product(short("T"), factor("B"))])],
+            ],
+        ),
+        (
+            "a length at the end of its range",
+            true,
+            vec![
+                vec![f(&[t()]), f(&[n(3)])],
+                vec![f(&[Dim::Product(short("T"), factor("B"))])],
+            ],
+        ),
+        (
+            "a product above its range",
+            false,
+            vec![vec![f(&[product()]), f(&[n(82)])]],
+        ),
+        (
+            "a remainder like its divisor",
+            false,
+            vec![vec![f(&[modulo(t(), 2)]), f(&[n(2)])]],
+        ),
+        (
+            "a remainder below its divisor",
+            true,
+            vec![vec![f(&[modulo(t(), 2)]), f(&[n(1)])]],
+        ),
+        (
+            "half of a short length",
+            false,
+            vec![
+                vec![f(&[half(t())]), f(&[n(2)])],
+                vec![f(&[Dim::Product(short("T"), factor("B"))])],
+            ],
+        ),
+        (
+            "a remainder of a known length",
+            false,
+            vec![vec![f(&[t(), modulo(t(), 4)]), f(&[n(6), n(3)])]],
+        ),
+    ];
+    // Every order of the first `n` numbers.
+    fn orders(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![vec![]];
+        }
+        let shorter = orders(n - 1).into_iter();
+        let insert = |order: Vec<usize>| {
+            (0..n).map(move |at| {
+                let mut order = order.clone();
+                order.insert(at, n - 1);
+                order
+            })
+        };
+        shorter.flat_map(insert).collect()
+    }
+    let mut wrong = vec![];
+    for (name, accepted, slots) in cases {
+        let expected = if accepted { Ok(()) } else { refused.clone() };
+        for op in ["input", "weight"] {
+            let reads: Vec<_> = slots
+                .iter()
+                .enumerate()
+                .flat_map(|(slot, types)| types.iter().map(move |ty| (slot as u32, ty)))
+                .collect();
+            if op == "weight" && reads.iter().any(|(_, t)| matches!(t, Type::Key(..))) {
+                continue;
+            }
+            for order in orders(reads.len()) {
+                for place in ["read", "unread", "branch"] {
+                    if place == "branch" && op == "input" {
+                        continue;
+                    }
+                    let mut g = AirBuilder::new();
+                    let mut yields = vec![];
+                    for (i, &at) in order.iter().enumerate() {
+                        let (slot, ty) = reads[at];
+                        let y = g.op(Op::builtin(op, ty.clone(), slot), &[]);
+                        match place {
+                            "unread" if i > 0 => (),
+                            "branch" if i > 0 => {
+                                let body = g.region(&[], &[y]);
+                                let call = Op::builtin("call", ty.clone(), 0);
+                                yields.push(g.apply(call, &[body], &[]))
+                            }
+                            _ => yields.push(y),
+                        }
+                    }
+                    let root = g.region(&[], &yields);
+                    let actual = g.validate(root);
+                    // A second key, or a call that hides a type, has an earlier rule.
+                    let earlier = matches!(
+                        (name, op, place),
+                        ("two kinds of keys", "input", "read")
+                            | ("a part of a tuple", "weight", "branch")
+                    );
+                    if actual != expected && !(earlier && actual.is_err()) {
+                        wrong.push(format!("{name}, {op}, {place}, {order:?}: {actual:?}"))
+                    }
+                }
+            }
+        }
+    }
+    // An input and a weight of one number are two slots, and another design in
+    // the same builder has its own.
+    let mut g = AirBuilder::new();
+    let x = g.op(Op::builtin("input", f(&[n(2)]), 0), &[]);
+    let w = g.op(Op::builtin("weight", f(&[n(3)]), 0), &[]);
+    let root = g.region(&[], &[x, w]);
+    let other = g.op(Op::builtin("input", f(&[n(3)]), 0), &[]);
+    let second = g.region(&[], &[other]);
+    assert_eq!((g.validate(root), g.validate(second)), (Ok(()), Ok(())));
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    // An edit may not bring such a type in, read or unread.
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let reshape = Op::new(lookup("reshape", 1).unwrap().clone(), f(&[n(2)]), [0, 0]);
+    for (slot, accepted) in [(1, true), (0, false)] {
+        let mut new = AirBuilder::new();
+        let w = new.op(Op::builtin("weight", f(&[n(2), n(1)]), slot), &[]);
+        let y = new.op(reshape.clone(), &[w]);
+        assert_eq!(arena.replace(id, &[0], (&new, y)).is_ok(), accepted);
+        let mut new = AirBuilder::new();
+        let y = new.op(Op::builtin("weight", f(&[n(3)]), 0), &[]);
+        new.op(Op::builtin("weight", f(&[n(4)]), slot), &[]);
+        assert_eq!(arena.replace(id, &[1], (&new, y)).is_ok(), accepted);
+    }
+}
+
+/// Each design in a builder has slots of its own. An unread row belongs to the
+/// design whose rows it reads, or to the only one.
+#[test]
+fn the_slots_of_one_design_say_nothing_about_another() {
+    for op in ["input", "weight"] {
+        let read = |g: &mut AirBuilder, n| g.op(Op::builtin(op, Type::f32([Dim::Lit(n)]), 0), &[]);
+        let alone = |n| {
+            let mut g = AirBuilder::new();
+            let x = read(&mut g, n);
+            let root = g.region(&[], &[x]);
+            g.ordered(root).unwrap()
+        };
+        let mut g = AirBuilder::new();
+        let roots = [2, 3, 4].map(|n| {
+            let x = read(&mut g, n);
+            (n, x, g.region(&[], &[x]))
+        });
+        for (n, _, root) in roots {
+            assert_eq!(g.ordered(root), Ok(alone(n)), "{op} {n}");
+        }
+        // Nothing says which design this one belongs to.
+        let loose = read(&mut g, 5);
+        for (n, _, root) in roots {
+            assert_eq!(g.ordered(root), Ok(alone(n)), "{op} {n}");
+        }
+        // Now it reads the first design.
+        let (_, first, _) = roots[0];
+        let pair = Type::Tuple(vec![Type::f32([Dim::Lit(2)]), Type::f32([Dim::Lit(5)])]);
+        g.op(Op::builtin("tuple", pair, 0), &[first, loose]);
+        for (n, _, root) in roots {
+            assert_eq!(g.ordered(root).is_ok(), n != 2, "{op} {n}");
+        }
+        // A design that does not fit itself is refused, and only this one.
+        let (x, y) = (read(&mut g, 6), read(&mut g, 7));
+        let bad = g.region(&[], &[x, y]);
+        assert!(g.ordered(bad).is_err());
+        assert_eq!(g.ordered(roots[1].2), Ok(alone(3)));
+    }
+}
+
+/// The comparison of sizes with symbols has a limit of work. Behind it there is
+/// no answer, which is a refusal. Two plain lengths need no such work.
+#[test]
+fn a_slot_without_an_answer_is_refused() {
+    // Half of the half and so on, which has no short form.
+    let deep = |i: u32| {
+        let start = Dim::Add(Box::new(Dim::Var("T".into())), Box::new(Dim::Lit(i)));
+        (0..60).fold(start, |d, _| d.floor_div(2).unwrap())
+    };
+    let build = |lengths: [u32; 2], last: bool| {
+        let mut g = AirBuilder::new();
+        let mut yields = vec![];
+        let mut read =
+            |slot, d: Vec<Dim>| yields.push(g.op(Op::builtin("weight", Type::f32(d), slot), &[]));
+        let plain = |read: &mut dyn FnMut(u32, Vec<Dim>)| {
+            lengths.map(|n| read(u32::from(last) * 2, vec![Dim::Lit(n)]))
+        };
+        if !last {
+            plain(&mut read);
+        }
+        read(1, (0..1500).map(deep).collect());
+        read(1, (1500..3000).map(deep).collect());
+        if last {
+            plain(&mut read);
+        }
+        let root = g.region(&[], &yields);
+        (g, root)
+    };
+    for last in [false, true] {
+        let (g, root) = build([2, 3], last);
+        assert_eq!(
+            g.validate(root),
+            Err(Error::Invalid(
+                "an input or weight slot holds one value, read it with one type or use another slot"
+            ))
+        );
+    }
+    let (g, root) = build([2, 2], false);
+    assert_eq!(g.validate(root), Err(Error::Limit));
+}
+
+/// The ranges that the reads of a slot declare for a symbol have a common value,
+/// also if one of them is unread. Another design has its own symbols.
+#[test]
+fn the_reads_of_a_slot_have_common_ranges() {
+    let pinned = |min, max| {
+        let factor = |name: &str, min, max| BoundedDim {
+            name: name.into(),
+            min,
+            max,
+        };
+        Type::f32([Dim::Product(factor("T", min, max), factor("B", 1, 1))])
+    };
+    for op in ["input", "weight"] {
+        for ((a, b), (c, d), fits) in [
+            ((2, 2), (3, 3), false),
+            ((3, 3), (2, 2), false),
+            ((1, 3), (4, 9), false),
+            ((1, 4), (4, 9), true),
+        ] {
+            for unread in [false, true] {
+                let mut g = AirBuilder::new();
+                let x = g.op(Op::builtin(op, pinned(a, b), 0), &[]);
+                let y = g.op(Op::builtin(op, pinned(c, d), 0), &[]);
+                let used = if unread { vec![x] } else { vec![x, y] };
+                let root = g.region(&[], &used);
+                let expected = if fits {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid("dimension ranges have no common value"))
+                };
+                assert_eq!(g.validate(root), expected, "{op} {a} {b} {c} {d} {unread}");
+            }
+            let mut g = AirBuilder::new();
+            let x = g.op(Op::builtin(op, pinned(a, b), 0), &[]);
+            let first = g.region(&[], &[x]);
+            let y = g.op(Op::builtin(op, pinned(c, d), 0), &[]);
+            let second = g.region(&[], &[y]);
+            assert_eq!((g.validate(first), g.validate(second)), (Ok(()), Ok(())));
+        }
+    }
+}
+
+/// A design with another mistake keeps the message of this mistake.
+#[test]
+fn the_slot_rule_speaks_last() {
+    let f = |n| Type::f32([Dim::Lit(n)]);
+    let build = |setting, slot| {
+        let mut g = AirBuilder::new();
+        let x = g.op(Op::builtin("weight", f(2), 0), &[]);
+        let y = g.op(Op::builtin("add", f(2), setting), &[x, x]);
+        let z = g.op(Op::builtin("weight", f(3), slot), &[]);
+        (g, y, z)
+    };
+    let mut arena = Arena::default();
+    let (mut g, y, z) = build(0, 1);
+    let root = g.region(&[], &[y, z]);
+    let id = arena.intern(&g, root).unwrap();
+    let (other, slot) = (build(9, 1), build(9, 0));
+    let expected = arena.replace(id, &[0], (&other.0, other.1)).unwrap_err();
+    let actual = arena.replace(id, &[0], (&slot.0, slot.1)).unwrap_err();
+    assert_eq!(actual, expected);
+    let (alone, y, _) = build(0, 0);
+    assert!(arena.replace(id, &[0], (&alone, y)).is_err());
+    for unread in [false, true] {
+        let root = |(mut g, y, z): (AirBuilder, usize, usize)| {
+            let used = if unread { vec![y] } else { vec![y, z] };
+            let root = g.region(&[], &used);
+            (g, root)
+        };
+        let (g, at) = root(build(9, 1));
+        let expected = g.validate(at).unwrap_err();
+        let (g, at) = root(build(9, 0));
+        assert_eq!(g.validate(at), Err(expected.clone()), "{unread}");
+        assert_eq!(g.ordered(at), Err(expected.clone()), "{unread}");
+        assert_eq!(arena.intern(&g, at), Err(expected), "{unread}");
+        let (g, at) = root(build(0, 0));
+        assert!(matches!(g.validate(at), Err(Error::Invalid(why)) if why.contains("slot")));
+    }
+}
+
+/// A sealed design has only the rows in use. What an unread row says about a
+/// symbol does not help it, and a design that is accepted opens again.
+#[test]
+fn an_unread_row_does_not_help_the_design_in_use() {
+    let t = || Dim::Var("T".into());
+    // One is the only value of T.
+    let pinned = || {
+        let one = |name: &str| BoundedDim {
+            name: name.into(),
+            min: 1,
+            max: 1,
+        };
+        let ty = Type::f32([Dim::Product(one("T"), one("B"))]);
+        Op::builtin("weight", ty, 9)
+    };
+    // These need too much work, or numbers that are too large, unless T is one.
+    let deep = |i| {
+        let start = Dim::Add(Box::new(t()), Box::new(Dim::Lit(i)));
+        (0..60).fold(start, |d, _| d.floor_div(2).unwrap())
+    };
+    let large = 1 << 62;
+    let scaled = Dim::Scale(large, Box::new(Dim::Scale(large, Box::new(t()))));
+    let back = scaled.floor_div(large).unwrap().floor_div(large).unwrap();
+    let work: [Vec<Dim>; 2] = [
+        (0..1500).map(deep).collect(),
+        (1500..3000).map(deep).collect(),
+    ];
+    for sizes in [work, [vec![t()], vec![back]]] {
+        for (used, unread) in [(true, false), (false, true), (false, false)] {
+            let mut g = AirBuilder::new();
+            let mut ids: Vec<_> = sizes
+                .iter()
+                .map(|d| g.op(Op::builtin("weight", Type::f32(d.clone()), 0), &[]))
+                .collect();
+            if used {
+                ids.push(g.op(pinned(), &[]))
+            }
+            if unread {
+                g.op(pinned(), &[]);
+            }
+            let root = g.region(&[], &ids);
+            let expected = if used { Ok(()) } else { Err(Error::Limit) };
+            assert_eq!(g.validate(root), expected, "{used} {unread}");
+            let mut arena = Arena::default();
+            match arena.intern(&g, root) {
+                Ok(id) => {
+                    let reader = arena.read(id).unwrap();
+                    assert_eq!(mf_air::inspection::validate(&reader), Ok(()));
+                    assert_eq!(arena.se_root(id), g.ordered(root));
+                }
+                Err(e) => assert_eq!(Err(e), expected),
+            }
+        }
+    }
+    // Equal pairs of sizes are one question, so a long type is no work.
+    let rank = 900_000;
+    let mut g = AirBuilder::new();
+    let x = g.op(Op::builtin("weight", Type::f32(vec![t(); rank]), 0), &[]);
+    let y = g.op(
+        Op::builtin("weight", Type::f32(vec![Dim::Lit(1); rank]), 0),
+        &[],
+    );
+    g.op(pinned(), &[]);
+    let root = g.region(&[], &[x, y]);
+    let bytes = g.encode_segment(root).unwrap();
+    let lock: Vec<_> = g.dependencies(root).unwrap().into_values().collect();
+    let limits = Limits {
+        bytes: bytes.len(),
+        nodes: 10,
+        items: 10 * rank,
+        depth: 10,
+    };
+    let id = mf_types::ObjectType::AIR_SEGMENT.id_of(&bytes);
+    let opened = mf_air::inspection::decode(&bytes, id, &lock, limits).unwrap();
+    assert_eq!(mf_air::inspection::validate(&opened), Ok(()));
+    assert_eq!(mf_air::inspection::digest(&opened), g.ordered(root));
+}
+
+type Part<'a> = &'a dyn Fn(&mut AirBuilder) -> usize;
+
+fn weight(g: &mut AirBuilder, ty: Type, slot: u32) -> usize {
+    g.op(Op::builtin("weight", ty, slot), &[])
+}
+
+/// An edit has to give the answer of the finished design. `kept` stays, `new`
+/// takes the place of `old`, and the `unread` rows come with it.
+fn edit(kept: Part, old: Part, new: Part, unread: Part, expected: Result<(), Error>) {
+    let mut g = AirBuilder::new();
+    let ids = [kept(&mut g), old(&mut g)];
+    let root = g.region(&[], &ids);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let mut finished = AirBuilder::new();
+    let ids = [kept(&mut finished), new(&mut finished)];
+    unread(&mut finished);
+    let root = finished.region(&[], &ids);
+    assert_eq!(finished.validate(root), expected);
+    for unread_first in [false, true] {
+        let mut g = AirBuilder::new();
+        if unread_first {
+            unread(&mut g);
+        }
+        let at = new(&mut g);
+        if !unread_first {
+            unread(&mut g);
+        }
+        let edited = arena.replace(id, &[1], (&g, at));
+        assert_eq!(edited.clone().map(drop), expected, "{unread_first}");
+        if let Ok(next) = edited {
+            assert_eq!(arena.se_root(next), finished.ordered(root));
+        }
+    }
+}
+
+#[test]
+fn an_unread_row_of_an_edit_meets_the_rows_that_stay() {
+    let f = |n| Type::f32([Dim::Lit(n)]);
+    let refused = Err(Error::Invalid(
+        "an input or weight slot holds one value, read it with one type or use another slot",
+    ));
+    for (size, expected) in [(2, Ok(())), (3, refused)] {
+        edit(
+            &|g| weight(g, f(2), 1),
+            &|g| weight(g, f(4), 0),
+            &|g| weight(g, f(4), 2),
+            &|g| weight(g, f(size), 1),
+            expected,
+        );
+    }
+}
+
+/// The numbers of the new part are too large unless T is one. The row that
+/// stays may say so, an unread row may not.
+#[test]
+fn an_edit_knows_the_lengths_of_the_rows_that_stay() {
+    let t = || Dim::Var("T".into());
+    let one = |name: &str| BoundedDim {
+        name: name.into(),
+        min: 1,
+        max: 1,
+    };
+    let pinned = || Type::f32([Dim::Product(one("T"), one("B"))]);
+    let large = 1 << 62;
+    let scaled = Dim::Scale(large, Box::new(Dim::Scale(large, Box::new(t()))));
+    let back = scaled.floor_div(large).unwrap().floor_div(large).unwrap();
+    let both = |g: &mut AirBuilder, slots: [u32; 2]| {
+        let types = [Type::f32([t()]), Type::f32([back.clone()])];
+        let ids = [0, 1].map(|i| weight(g, types[i].clone(), slots[i]));
+        g.op(Op::builtin("tuple", Type::Tuple(types.into()), 0), &ids)
+    };
+    let unrelated = || Type::f32([Dim::Lit(2)]);
+    for (kept, unread, expected) in [
+        (pinned(), unrelated(), Ok(())),
+        (pinned(), pinned(), Ok(())),
+        (unrelated(), pinned(), Err(Error::Limit)),
+    ] {
+        edit(
+            &|g| weight(g, kept.clone(), 9),
+            &|g| both(g, [1, 2]),
+            &|g| both(g, [0, 0]),
+            &|g| weight(g, unread.clone(), 8),
+            expected,
+        );
+    }
+}
+
+/// A link without a row in the replacement does not find a row that stays.
+#[test]
+fn an_edit_does_not_fill_a_missing_row() {
+    let ty = || Type::f32([Dim::Lit(2)]);
+    let mut g = AirBuilder::new();
+    let ids = [0, 1, 2].map(|slot| weight(&mut g, ty(), slot));
+    let root = g.region(&[], &ids);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let missing = Err(Error::Invalid("replace a dangling link"));
+    for far in [0, 1, 2, 3, usize::MAX - 2] {
+        let mut new = AirBuilder::new();
+        let x = new.op(Op::builtin("square", ty(), 0), &[2 + far]);
+        let y = weight(&mut new, ty(), 3);
+        for at in [x, 2 + far] {
+            assert_eq!(arena.replace(id, &[0], (&new, at)), missing, "{at}");
+        }
+        assert_eq!(arena.replace(id, &[0], (&new, y)), missing);
+    }
+}
+
+/// The rule on the slots comes after all others, also after the boundary of an
+/// edit. Any other mistake keeps its message.
+#[test]
+fn an_edit_names_the_other_mistake_first() {
+    let f = |n| Type::f32([Dim::Lit(n)]);
+    let mut g = AirBuilder::new();
+    let ids = [weight(&mut g, f(2), 1), weight(&mut g, f(4), 0)];
+    let root = g.region(&[], &ids);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    // The new part does not fit its port. It, or an unread row, reads slot 1.
+    let boundary = Err(Error::Invalid("match the replacement port type and role"));
+    for (slot, unread) in [(2, 3), (1, 3), (2, 1), (1, 1)] {
+        let mut new = AirBuilder::new();
+        let at = weight(&mut new, f(3), slot);
+        weight(&mut new, f(3), unread);
+        let edited = arena.replace(id, &[1], (&new, at));
+        assert_eq!(edited, boundary, "{slot} {unread}");
+    }
+}
+
+/// The replacement answers for its own unread rows before the design does.
+#[test]
+fn an_edit_checks_the_unread_rows_before_the_depth() {
+    let (g, root) = nested("call", true, 40);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let (mut new, inner) = nested("call", true, 40);
+    let at = new.rows()[inner].links[0];
+    let path = [0; 2 * 40 + 1];
+    let deep = arena.replace(id, &path, (&new, at)).unwrap_err();
+    assert_eq!(deep.to_string(), NESTED);
+    let x = new.op(Op::builtin("weight", Type::f32([]), 0), &[]);
+    new.op(Op::builtin("add", Type::f32([]), 9), &[x, x]);
+    let setting = arena.replace(id, &path, (&new, at)).unwrap_err();
+    assert_eq!(setting, Error::Invalid("SettingInvalid"));
+}

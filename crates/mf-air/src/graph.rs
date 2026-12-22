@@ -222,9 +222,30 @@ impl AirBuilder {
     }
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
-        self.project_edit(root, 0)
+        Ok(self.split(root)?.0)
     }
-    fn project_edit(&self, root: usize, original_rows: usize) -> Result<Self, Error> {
+    /// The projection after every check, the rule on the slots last. The
+    /// projection is all that a sealed design has, so it has to pass alone, with
+    /// the check that meets it again when it is opened. Unread rows can only
+    /// refuse it.
+    pub(crate) fn checked(&self, root: usize) -> Result<Self, Error> {
+        self.checked_with(root, |_| Ok(()))
+    }
+    /// The same with one more rule on the projection, just before the slots.
+    fn checked_with(
+        &self,
+        root: usize,
+        rule: impl FnOnce(&Self) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let (graph, unread) = self.split(root)?;
+        graph.check_rows()?;
+        rule(&graph)?;
+        graph.check_slots()?;
+        self.check_unread(root, unread)?;
+        Ok(graph)
+    }
+    /// The projection, and the unread rows that belong to this design.
+    fn split(&self, root: usize) -> Result<(Self, Vec<usize>), Error> {
         self.depth_check()?;
         if self.rows.iter().any(|row| {
             matches!(&row.kind, Kind::Op(op) if op.interaction != crate::Interaction::FirstOrder)
@@ -233,8 +254,8 @@ impl AirBuilder {
         }
         let (out, visited) = self.reachable(vec![root])?;
         let mut unused = vec![];
-        for (i, (row, visited)) in self.rows.iter().zip(visited).enumerate() {
-            if visited.is_some() || i < original_rows {
+        for (i, (row, visited)) in self.rows.iter().zip(&visited).enumerate() {
+            if visited.is_some() {
                 continue;
             }
             if let Kind::Op(op) = &row.kind {
@@ -264,14 +285,51 @@ impl AirBuilder {
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
         if !unused.is_empty() {
-            let (mut graph, _) = self.reachable(unused)?;
+            let (mut graph, places) = self.reachable(unused.clone())?;
+            // The rows that read one of the design. A row comes after its links.
+            let mut reads = vec![false; graph.rows.len()];
+            for (&used, place) in visited.iter().zip(&places) {
+                if let Some(place) = *place {
+                    reads[place] = used.is_some()
+                }
+            }
+            for (i, row) in graph.rows.iter().enumerate() {
+                reads[i] |= row.links.iter().any(|&j| reads[j])
+            }
             graph.region(&[], &[]);
-            graph.check_graph()?;
+            graph.check_rows()?;
+            let others = self.other_designs(root);
+            unused.retain(|&i| {
+                let reads = places[i].is_some_and(|place| reads[place]);
+                others.is_empty() || reads && !others.contains(&i)
+            });
         }
-        Ok(out)
+        Ok((out, unused))
+    }
+    /// The rows that other roots in this builder read. Each has its own slots.
+    fn other_designs(&self, root: usize) -> std::collections::HashSet<usize> {
+        let mut todo: Vec<_> = (0..self.rows.len())
+            .filter(|&i| i != root && matches!(self.rows[i].kind, Kind::Region(_)))
+            .collect();
+        let named = |row: &Row| row.links.iter().take(row.regions).copied().collect();
+        let named: std::collections::HashSet<_> =
+            self.rows.iter().flat_map::<Vec<_>, _>(named).collect();
+        todo.retain(|i| !named.contains(i));
+        let mut others = std::collections::HashSet::new();
+        while let Some(i) = todo.pop() {
+            if let Some(row) = self.rows.get(i)
+                && others.insert(i)
+            {
+                todo.extend(&row.links)
+            }
+        }
+        others
     }
     /// Copy these rows and everything they read. Also say where each row went.
-    fn reachable(&self, starts: Vec<usize>) -> Result<(Self, Vec<Option<usize>>), Error> {
+    pub(crate) fn reachable(
+        &self,
+        starts: Vec<usize>,
+    ) -> Result<(Self, Vec<Option<usize>>), Error> {
         let mut state = vec![None; self.rows.len()];
         let mut stack: Vec<_> = starts.into_iter().rev().map(|i| (i, 0)).collect();
         let mut out = Self::new();
@@ -435,8 +493,7 @@ impl Arena {
     pub fn intern(&mut self, b: &AirBuilder, root: usize) -> Result<RootId, Error> {
         b.depth_check()?;
         let _work = self.reserve(scratch(b.footprint()))?;
-        let projected = b.project(root)?;
-        projected.check_graph()?;
+        let projected = b.checked(root)?;
         // The same name and version can arrive in a different root. Check
         // before interning, even when the ordered digest is already known.
         let incoming: HashMap<_, _> = projected
@@ -537,37 +594,53 @@ impl Arena {
         // Reserve both boundary and validation workspaces before copying.
         let bytes = source.bytes().saturating_add(new.0.footprint());
         let _work = self.reserve(scratch(bytes).saturating_add(bytes.saturating_mul(2)))?;
-        let mut graph = source.graph();
-        let mut at = graph.rows.len() - 1;
+        let old = source.graph();
+        let mut at = old.rows.len() - 1;
         let mut parents = Vec::new();
         for &edge in path {
             parents.push((at, edge));
-            at = *graph.rows[at]
+            at = *old.rows[at]
                 .links
                 .get(edge)
                 .ok_or(Error::Invalid("edit path runs past a port"))?;
         }
-        let insert = new.0.project(new.1)?;
-        let offset = graph.rows.len();
-        for mut r in insert.rows {
-            for l in &mut r.links {
-                *l += offset
-            }
-            at = graph.push(r)
+        // Only for the order of the messages. The finished design has the same
+        // rows and meets the same rules again.
+        new.0.split(new.1)?;
+        // The finished design: every row of the replacement, also the unread
+        // ones, then the rows that stay. What the edit takes away is not there.
+        let mut design = new.0.clone();
+        let offset = design.rows.len();
+        at = new.1;
+        let links = design.rows.iter_mut().flat_map(|r| &mut r.links);
+        for l in links.chain([&mut at]).filter(|l| **l >= offset) {
+            *l = usize::MAX // it has no row, so it may not find an old one
+        }
+        let beside = |&(p, e): &(usize, usize)| {
+            let links = old.rows[p].links.iter().enumerate();
+            links.filter(move |&(i, _)| i != e).map(|(_, &l)| l)
+        };
+        let (kept, places) = old.reachable(parents.iter().flat_map(beside).collect())?;
+        for mut r in kept.rows {
+            r.links.iter_mut().for_each(|l| *l += offset);
+            design.push(r);
         }
         for (p, e) in parents.into_iter().rev() {
-            let mut r = graph.rows[p].clone();
-            r.links[e] = at;
-            at = graph.push(r);
+            let mut r = old.rows[p].clone();
+            for (i, l) in r.links.iter_mut().enumerate() {
+                *l = if i == e {
+                    at
+                } else {
+                    offset + places[*l].expect("copied above")
+                }
+            }
+            at = design.push(r);
         }
-        // Both inputs were projected independently. Validate all wiring in
-        // the composed scope, then compare its boundary with the old root.
-        let edited = graph.project_edit(at, offset)?;
-        graph.rows.truncate(offset);
-        edited.check_graph()?;
-        graph
-            .resolved_types()?
-            .check_edit(path, edited.resolved_types()?.as_ref())?;
+        // It is a design like any other. An edit also keeps its boundary.
+        let edited = design.checked_with(at, |edited| {
+            old.resolved_types()?
+                .check_edit(path, edited.resolved_types()?.as_ref())
+        })?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }
