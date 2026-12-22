@@ -1,5 +1,6 @@
 //! Validate before allocating a single arena class. All traversal of links is
 //! iterative. Dimensions and structured types on the original wire are flat.
+use crate::slots::solve;
 use crate::*;
 use std::collections::HashMap;
 
@@ -95,12 +96,12 @@ impl Type {
 
 impl AirBuilder {
     pub fn validate(&self, root: usize) -> Result<(), Error> {
-        self.project(root)?.check_graph()
+        self.checked(root).map(drop)
     }
 
     pub(crate) fn check_graph(&self) -> Result<(), Error> {
         self.check_rows()?;
-        self.check_slots(&self.ranges()?)
+        solve(self.slot_sizes()?, &self.ranges()?)
     }
     /// All rules but the one on the slots, which binds the rows of one design.
     pub(crate) fn check_rows(&self) -> Result<(), Error> {

@@ -1139,3 +1139,124 @@ fn the_slots_of_one_design_say_nothing_about_another() {
         assert_eq!(g.ordered(roots[1].2), Ok(alone(3)));
     }
 }
+
+/// The comparison of sizes with symbols has a limit of work. Behind it there is
+/// no answer, which is a refusal. Two plain lengths need no such work.
+#[test]
+fn a_slot_without_an_answer_is_refused() {
+    // Half of the half and so on, which has no short form.
+    let deep = |i: u32| {
+        let start = Dim::Add(Box::new(Dim::Var("T".into())), Box::new(Dim::Lit(i)));
+        (0..60).fold(start, |d, _| d.floor_div(2).unwrap())
+    };
+    let build = |lengths: [u32; 2], last: bool| {
+        let mut g = AirBuilder::new();
+        let mut yields = vec![];
+        let mut read =
+            |slot, d: Vec<Dim>| yields.push(g.op(Op::builtin("weight", Type::f32(d), slot), &[]));
+        let plain = |read: &mut dyn FnMut(u32, Vec<Dim>)| {
+            lengths.map(|n| read(u32::from(last) * 2, vec![Dim::Lit(n)]))
+        };
+        if !last {
+            plain(&mut read);
+        }
+        read(1, (0..1500).map(deep).collect());
+        read(1, (1500..3000).map(deep).collect());
+        if last {
+            plain(&mut read);
+        }
+        let root = g.region(&[], &yields);
+        (g, root)
+    };
+    for last in [false, true] {
+        let (g, root) = build([2, 3], last);
+        assert_eq!(
+            g.validate(root),
+            Err(Error::Invalid(
+                "an input or weight slot holds one value, read it with one type or use another slot"
+            ))
+        );
+    }
+    let (g, root) = build([2, 2], false);
+    assert_eq!(g.validate(root), Err(Error::Limit));
+}
+
+/// The ranges that the reads of a slot declare for a symbol have a common value,
+/// also if one of them is unread. Another design has its own symbols.
+#[test]
+fn the_reads_of_a_slot_have_common_ranges() {
+    let pinned = |min, max| {
+        let factor = |name: &str, min, max| BoundedDim {
+            name: name.into(),
+            min,
+            max,
+        };
+        Type::f32([Dim::Product(factor("T", min, max), factor("B", 1, 1))])
+    };
+    for op in ["input", "weight"] {
+        for ((a, b), (c, d), fits) in [
+            ((2, 2), (3, 3), false),
+            ((3, 3), (2, 2), false),
+            ((1, 3), (4, 9), false),
+            ((1, 4), (4, 9), true),
+        ] {
+            for unread in [false, true] {
+                let mut g = AirBuilder::new();
+                let x = g.op(Op::builtin(op, pinned(a, b), 0), &[]);
+                let y = g.op(Op::builtin(op, pinned(c, d), 0), &[]);
+                let used = if unread { vec![x] } else { vec![x, y] };
+                let root = g.region(&[], &used);
+                let expected = if fits {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid("dimension ranges have no common value"))
+                };
+                assert_eq!(g.validate(root), expected, "{op} {a} {b} {c} {d} {unread}");
+            }
+            let mut g = AirBuilder::new();
+            let x = g.op(Op::builtin(op, pinned(a, b), 0), &[]);
+            let first = g.region(&[], &[x]);
+            let y = g.op(Op::builtin(op, pinned(c, d), 0), &[]);
+            let second = g.region(&[], &[y]);
+            assert_eq!((g.validate(first), g.validate(second)), (Ok(()), Ok(())));
+        }
+    }
+}
+
+/// A design with another mistake keeps the message of this mistake.
+#[test]
+fn the_slot_rule_speaks_last() {
+    let f = |n| Type::f32([Dim::Lit(n)]);
+    let build = |setting, slot| {
+        let mut g = AirBuilder::new();
+        let x = g.op(Op::builtin("weight", f(2), 0), &[]);
+        let y = g.op(Op::builtin("add", f(2), setting), &[x, x]);
+        let z = g.op(Op::builtin("weight", f(3), slot), &[]);
+        (g, y, z)
+    };
+    let mut arena = Arena::default();
+    let (mut g, y, z) = build(0, 1);
+    let root = g.region(&[], &[y, z]);
+    let id = arena.intern(&g, root).unwrap();
+    let (other, slot) = (build(9, 1), build(9, 0));
+    let expected = arena.replace(id, &[0], (&other.0, other.1)).unwrap_err();
+    let actual = arena.replace(id, &[0], (&slot.0, slot.1)).unwrap_err();
+    assert_eq!(actual, expected);
+    let (alone, y, _) = build(0, 0);
+    assert!(arena.replace(id, &[0], (&alone, y)).is_err());
+    for unread in [false, true] {
+        let root = |(mut g, y, z): (AirBuilder, usize, usize)| {
+            let used = if unread { vec![y] } else { vec![y, z] };
+            let root = g.region(&[], &used);
+            (g, root)
+        };
+        let (g, at) = root(build(9, 1));
+        let expected = g.validate(at).unwrap_err();
+        let (g, at) = root(build(9, 0));
+        assert_eq!(g.validate(at), Err(expected.clone()), "{unread}");
+        assert_eq!(g.ordered(at), Err(expected.clone()), "{unread}");
+        assert_eq!(arena.intern(&g, at), Err(expected), "{unread}");
+        let (g, at) = root(build(0, 0));
+        assert!(matches!(g.validate(at), Err(Error::Invalid(why)) if why.contains("slot")));
+    }
+}

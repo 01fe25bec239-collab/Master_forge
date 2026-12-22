@@ -229,8 +229,7 @@ impl AirBuilder {
     }
 
     fn compute_all(&self, root: usize, view: bool) -> Result<Vec<Computed>, Error> {
-        let p = self.project(root)?;
-        p.check_graph()?;
+        let p = self.checked(root)?;
         let mut result = Vec::new();
         for row in &p.rows {
             result.push(compute(row, |i| &result[i], view)?);

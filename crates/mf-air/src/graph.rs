@@ -222,9 +222,17 @@ impl AirBuilder {
     }
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
-        self.project_edit(root, 0)
+        Ok(self.project_edit(root, 0)?.0)
     }
-    fn project_edit(&self, root: usize, original_rows: usize) -> Result<Self, Error> {
+    /// The projection after every check, the rule on the slots last.
+    pub(crate) fn checked(&self, root: usize) -> Result<Self, Error> {
+        let (graph, unread) = self.project_edit(root, 0)?;
+        graph.check_rows()?;
+        self.check_design(root, unread)?;
+        Ok(graph)
+    }
+    /// Also name the unread rows that belong to this design.
+    fn project_edit(&self, root: usize, original_rows: usize) -> Result<(Self, Vec<usize>), Error> {
         self.depth_check()?;
         if self.rows.iter().any(|row| {
             matches!(&row.kind, Kind::Op(op) if op.interaction != crate::Interaction::FirstOrder)
@@ -282,21 +290,8 @@ impl AirBuilder {
                 let reads = places[i].is_some_and(|place| reads[place]);
                 others.is_empty() || reads && !others.contains(&i)
             });
-            // A slot holds one value for the rows in use and the unused ones.
-            if let Ok(mut ranges) = out.ranges() {
-                let (own, _) = self.reachable(unused.clone())?;
-                for (name, (min, max)) in own.ranges()? {
-                    let range = ranges.entry(name).or_insert((min, max));
-                    let both = (min.max(range.0), max.min(range.1));
-                    if both.0 <= both.1 {
-                        *range = both
-                    }
-                }
-                let (all, _) = self.reachable([root].into_iter().chain(unused).collect())?;
-                all.check_slots(&ranges)?
-            }
         }
-        Ok(out)
+        Ok((out, unused))
     }
     /// The rows that other roots in this builder read. Each has its own slots.
     fn other_designs(&self, root: usize, start: usize) -> std::collections::HashSet<usize> {
@@ -318,7 +313,10 @@ impl AirBuilder {
         others
     }
     /// Copy these rows and everything they read. Also say where each row went.
-    fn reachable(&self, starts: Vec<usize>) -> Result<(Self, Vec<Option<usize>>), Error> {
+    pub(crate) fn reachable(
+        &self,
+        starts: Vec<usize>,
+    ) -> Result<(Self, Vec<Option<usize>>), Error> {
         let mut state = vec![None; self.rows.len()];
         let mut stack: Vec<_> = starts.into_iter().rev().map(|i| (i, 0)).collect();
         let mut out = Self::new();
@@ -482,8 +480,7 @@ impl Arena {
     pub fn intern(&mut self, b: &AirBuilder, root: usize) -> Result<RootId, Error> {
         b.depth_check()?;
         let _work = self.reserve(scratch(b.footprint()))?;
-        let projected = b.project(root)?;
-        projected.check_graph()?;
+        let projected = b.checked(root)?;
         // The same name and version can arrive in a different root. Check
         // before interning, even when the ordered digest is already known.
         let incoming: HashMap<_, _> = projected
@@ -594,7 +591,7 @@ impl Arena {
                 .get(edge)
                 .ok_or(Error::Invalid("edit path runs past a port"))?;
         }
-        let insert = new.0.project(new.1)?;
+        let (insert, unread) = new.0.project_edit(new.1, 0)?;
         let offset = graph.rows.len();
         for mut r in insert.rows {
             for l in &mut r.links {
@@ -609,12 +606,13 @@ impl Arena {
         }
         // Both inputs were projected independently. Validate all wiring in
         // the composed scope, then compare its boundary with the old root.
-        let edited = graph.project_edit(at, offset)?;
+        let (edited, _) = graph.project_edit(at, offset)?;
         graph.rows.truncate(offset);
-        edited.check_graph()?;
+        edited.check_rows()?;
         graph
             .resolved_types()?
             .check_edit(path, edited.resolved_types()?.as_ref())?;
+        new.0.check_design(new.1, unread)?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }

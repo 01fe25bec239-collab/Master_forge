@@ -1,8 +1,11 @@
 //! An input or weight slot holds one given value, so every read of it in a design
 //! has the element type, the rank and the sizes of this value. A symbol means one
 //! length in the whole design. The rule collects all sizes of a slot before it
-//! compares any, so the order of the reads has no effect. It refuses what no
-//! choice of lengths can meet. What it cannot decide stays accepted.
+//! compares any, so the order of the reads has no effect. Plain lengths are
+//! compared first. Then the declared ranges of the reads have to meet, and last
+//! the sizes with symbols are solved. This refuses what no choice of lengths can
+//! meet as far as linear equations and ranges show it, and what needs more work
+//! than its limit.
 use crate::validate::Ranges;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -52,25 +55,22 @@ struct Form<'a> {
     terms: BTreeMap<Term<'a>, i128>,
     constant: i128,
 }
-/// No answer: a number is too large, or the work has no end in sight.
-struct Undecided;
-type Decided<T> = std::result::Result<T, Undecided>;
 
 /// Every number here also has a negative.
-fn number(n: Option<i128>) -> Decided<i128> {
-    n.filter(|&n| n != i128::MIN).ok_or(Undecided)
+fn number(n: Option<i128>) -> Result<i128, Error> {
+    n.filter(|&n| n != i128::MIN).ok_or(Error::Limit)
 }
-fn times(a: i128, b: i128) -> Decided<i128> {
+fn times(a: i128, b: i128) -> Result<i128, Error> {
     number(a.checked_mul(b))
 }
-fn plus(a: i128, b: i128) -> Decided<i128> {
+fn plus(a: i128, b: i128) -> Result<i128, Error> {
     number(a.checked_add(b))
 }
 fn common(a: i128, b: i128) -> i128 {
     if b == 0 { a.abs() } else { common(b, a % b) }
 }
 impl<'a> Form<'a> {
-    fn term(&mut self, term: Term<'a>, factor: i128) -> Decided<()> {
+    fn term(&mut self, term: Term<'a>, factor: i128) -> Result<(), Error> {
         let sum = plus(self.terms.get(&term).copied().unwrap_or(0), factor)?;
         if sum == 0 {
             self.terms.remove(&term);
@@ -80,7 +80,7 @@ impl<'a> Form<'a> {
         Ok(())
     }
     /// Add another form, so many times.
-    fn add(&mut self, other: &Self, factor: i128) -> Decided<()> {
+    fn add(&mut self, other: &Self, factor: i128) -> Result<(), Error> {
         self.constant = plus(self.constant, times(other.constant, factor)?)?;
         for (&term, &n) in &other.terms {
             self.term(term, times(n, factor)?)?
@@ -110,18 +110,11 @@ struct Solver<'a> {
     fuel: usize,
 }
 impl<'a> Solver<'a> {
-    fn spend(&mut self, n: usize) -> Decided<()> {
-        self.fuel = self.fuel.saturating_sub(1 + n);
-        self.go_on()
-    }
-    /// Without fuel there is no answer at all, not only none for one size.
-    fn go_on(&self) -> Decided<()> {
-        if self.fuel == 0 {
-            return Err(Undecided);
-        }
+    fn spend(&mut self, n: usize) -> Result<(), Error> {
+        self.fuel = self.fuel.checked_sub(1 + n).ok_or(Error::Limit)?;
         Ok(())
     }
-    fn add(&mut self, d: &'a Dim, factor: i128, out: &mut Form<'a>) -> Decided<()> {
+    fn add(&mut self, d: &'a Dim, factor: i128, out: &mut Form<'a>) -> Result<(), Error> {
         self.spend(0)?;
         match d {
             Dim::Lit(n) => out.constant = plus(out.constant, times((*n).into(), factor)?)?,
@@ -156,14 +149,14 @@ impl<'a> Solver<'a> {
         }
         Ok(())
     }
-    fn symbol(&mut self, name: &'a str, factor: i128, out: &mut Form<'a>) -> Decided<()> {
+    fn symbol(&mut self, name: &'a str, factor: i128, out: &mut Form<'a>) -> Result<(), Error> {
         let Some(n) = self.value(name) else {
             return out.term(Term::Symbol(name), factor);
         };
         out.constant = plus(out.constant, times(n, factor)?)?;
         Ok(())
     }
-    fn form(&mut self, d: &'a Dim) -> Decided<Form<'a>> {
+    fn form(&mut self, d: &'a Dim) -> Result<Form<'a>, Error> {
         let mut form = Form::default();
         self.add(d, 1, &mut form)?;
         Ok(form)
@@ -177,7 +170,7 @@ impl<'a> Solver<'a> {
             .map_or((min.into(), max.into()), |n| (n, n))
     }
     /// The least and the greatest value of a term.
-    fn bounds(&mut self, term: Term<'a>) -> Decided<(i128, i128)> {
+    fn bounds(&mut self, term: Term<'a>) -> Result<(i128, i128), Error> {
         Ok(match term {
             Term::Symbol(name) => self.length(name),
             Term::Product(a, b) => {
@@ -186,7 +179,7 @@ impl<'a> Solver<'a> {
             }
             Term::Other(d) => {
                 let (Dim::FloorDiv(a, k) | Dim::Mod(a, k)) = d else {
-                    return Err(Undecided);
+                    return Err(Error::Limit);
                 };
                 let k = i128::from(k.get());
                 let inner = self.form(a)?;
@@ -201,7 +194,7 @@ impl<'a> Solver<'a> {
             }
         })
     }
-    fn span(&mut self, form: &Form<'a>) -> Decided<(i128, i128)> {
+    fn span(&mut self, form: &Form<'a>) -> Result<(i128, i128), Error> {
         let (mut min, mut max) = (form.constant, form.constant);
         for (&term, &n) in &form.terms {
             self.spend(0)?;
@@ -212,7 +205,7 @@ impl<'a> Solver<'a> {
         Ok((min, max))
     }
     /// Whether this form can be zero, as far as it says so alone.
-    fn possible(&mut self, form: &mut Form<'a>) -> Decided<bool> {
+    fn possible(&mut self, form: &mut Form<'a>) -> Result<bool, Error> {
         if !form.whole() {
             return Ok(false);
         }
@@ -223,7 +216,7 @@ impl<'a> Solver<'a> {
     /// set are equal, which is a system of linear equations in the terms. Its
     /// reduced form says which symbols have a value, and with these the products,
     /// quotients and remainders become linear one after the other.
-    fn solve(&mut self, sets: &[BTreeSet<&'a Dim>]) -> Decided<bool> {
+    fn solve(&mut self, sets: &[BTreeSet<&'a Dim>]) -> Result<bool, Error> {
         for (name, (min, max)) in self.ranges {
             if min == max {
                 self.known.insert(name, (*min).into());
@@ -234,23 +227,20 @@ impl<'a> Solver<'a> {
             for set in sets {
                 let mut forms = vec![];
                 for d in set {
-                    forms.extend(self.form(d).ok());
-                    self.go_on()?
+                    forms.push(self.form(d)?)
                 }
                 forms.sort_by_cached_key(|form| (form.terms.len(), form.clone()));
                 let mut forms = forms.into_iter();
                 let Some(first) = forms.next() else { continue };
-                if self.span(&first).is_ok_and(|(_, max)| max < 0) {
+                if self.span(&first)?.1 < 0 {
                     return Ok(false);
                 }
                 for mut form in forms {
-                    if self.span(&form).is_ok_and(|(_, max)| max < 0) {
+                    if self.span(&form)?.1 < 0 {
                         return Ok(false);
                     }
-                    if form.add(&first, -1).is_err() {
-                        continue;
-                    }
-                    if !self.possible(&mut form).unwrap_or(true) {
+                    form.add(&first, -1)?;
+                    if !self.possible(&mut form)? {
                         return Ok(false);
                     }
                     equations.insert((form.terms.len(), form));
@@ -259,11 +249,8 @@ impl<'a> Solver<'a> {
             // Each row gives one term, its last, by the terms before it.
             let mut rows = BTreeMap::<Term, Form>::new();
             for (_, mut form) in equations {
-                if self.reduce(&mut form, &rows).is_err() {
-                    self.go_on()?;
-                    continue;
-                }
-                if !self.possible(&mut form).unwrap_or(true) {
+                self.reduce(&mut form, &rows)?;
+                if !self.possible(&mut form)? {
                     return Ok(false);
                 }
                 if let Some((&last, _)) = form.terms.last_key_value() {
@@ -276,11 +263,8 @@ impl<'a> Solver<'a> {
                 let Some(mut form) = rows.remove(&term) else {
                     continue;
                 };
-                if self.reduce(&mut form, &rows).is_err() {
-                    self.go_on()?;
-                    continue;
-                }
-                if !self.possible(&mut form).unwrap_or(true) {
+                self.reduce(&mut form, &rows)?;
+                if !self.possible(&mut form)? {
                     return Ok(false);
                 }
                 if let (Term::Symbol(name), 1) = (term, form.terms.len()) {
@@ -295,7 +279,11 @@ impl<'a> Solver<'a> {
         }
     }
     /// Take out every term that a row gives.
-    fn reduce(&mut self, form: &mut Form<'a>, rows: &BTreeMap<Term<'a>, Form<'a>>) -> Decided<()> {
+    fn reduce(
+        &mut self,
+        form: &mut Form<'a>,
+        rows: &BTreeMap<Term<'a>, Form<'a>>,
+    ) -> Result<(), Error> {
         // A row has only earlier terms beside its own, so this comes to an end.
         while let Some((&term, &n)) = form
             .terms
@@ -316,33 +304,54 @@ impl<'a> Solver<'a> {
     }
 }
 
+/// The rule on the sizes with symbols.
+pub(crate) fn solve(sets: Vec<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(), Error> {
+    let mut solver = Solver {
+        ranges,
+        known: BTreeMap::new(),
+        fuel: 1 << 22,
+    };
+    if solver.solve(&sets)? {
+        return Ok(());
+    }
+    Err(refused())
+}
+fn refused() -> Error {
+    Error::Invalid(
+        "an input or weight slot holds one value, read it with one type or use another slot",
+    )
+}
+/// The slot that an operation reads and the type it expects there.
+fn slot(row: &Row) -> Option<((&str, [u32; 2]), &Type)> {
+    let Kind::Op(op) = &row.kind else { return None };
+    let name = op.def.name.as_str();
+    // The original profile uses word two for named instances.
+    let given = !op.external && matches!(name, "input" | "weight");
+    given.then_some(((name, op.words), &op.ty))
+}
+
 impl AirBuilder {
-    pub(crate) fn check_slots(&self, ranges: &Ranges) -> Result<(), Error> {
-        let refused = Err(Error::Invalid(
-            "an input or weight slot holds one value, read it with one type or use another slot",
-        ));
+    /// The different sizes that belong together. The types agree in all else,
+    /// and no two of these sizes are different numbers.
+    pub(crate) fn slot_sizes(&self) -> Result<Vec<BTreeSet<&Dim>>, Error> {
         let mut seen = std::collections::HashSet::new();
         // The first type of each slot and all that it has for each of its sizes.
         let mut slots = BTreeMap::<_, (&Type, Vec<BTreeSet<&Dim>>)>::new();
-        for row in &self.rows {
-            let Kind::Op(op) = &row.kind else { continue };
-            let name = op.def.name.as_str();
-            // The original profile uses word two for named instances.
-            let slot = (name, op.words);
-            if op.external || !matches!(name, "input" | "weight") || !seen.insert((slot, &op.ty)) {
+        for (slot, ty) in self.rows.iter().filter_map(slot) {
+            if !seen.insert((slot, ty)) {
                 continue;
             }
             let mut dims = vec![];
-            sizes(&op.ty, &mut dims);
+            sizes(ty, &mut dims);
             match slots.entry(slot) {
                 Entry::Vacant(place) => {
                     let dims = dims.into_iter().map(|d| [d].into()).collect();
-                    place.insert((&op.ty, dims));
+                    place.insert((ty, dims));
                 }
                 Entry::Occupied(mut place) => {
                     let (first, sets) = place.get_mut();
-                    if !alike(first, &op.ty) {
-                        return refused;
+                    if !alike(first, ty) {
+                        return Err(refused());
                     }
                     for (set, d) in sets.iter_mut().zip(dims) {
                         set.insert(d);
@@ -352,14 +361,37 @@ impl AirBuilder {
         }
         let sets = slots.into_values().flat_map(|(_, sets)| sets);
         let sets: Vec<_> = sets.filter(|set| set.len() > 1).collect();
-        let mut solver = Solver {
-            ranges,
-            known: BTreeMap::new(),
-            fuel: 1 << 22,
-        };
-        if solver.solve(&sets).unwrap_or(true) {
-            return Ok(());
+        for set in &sets {
+            let mut length = None;
+            for d in set {
+                if let Some(n) = d.extent(&Default::default())?
+                    && *length.get_or_insert(n) != n
+                {
+                    return Err(refused());
+                }
+            }
         }
-        refused
+        Ok(sets)
+    }
+    /// The rule on the slots for a root together with the unread rows of its
+    /// design. All other rules hold for these rows already.
+    pub(crate) fn check_design(&self, root: usize, unread: Vec<usize>) -> Result<(), Error> {
+        let (live, _) = self.reachable(vec![root])?;
+        let (unread_rows, _) = self.reachable(unread.clone())?;
+        let (all, _) = self.reachable([root].into_iter().chain(unread).collect())?;
+        let sizes = all.slot_sizes()?;
+        let mut ranges = live.ranges()?;
+        for (_, ty) in unread_rows.rows.iter().filter_map(slot) {
+            ty.check(false, &mut ranges)?
+        }
+        // The other unread rows tell more about a symbol only where they agree.
+        for (name, (min, max)) in unread_rows.ranges()? {
+            let range = ranges.entry(name).or_insert((min, max));
+            let both = (min.max(range.0), max.min(range.1));
+            if both.0 <= both.1 {
+                *range = both
+            }
+        }
+        solve(sizes, &ranges)
     }
 }
