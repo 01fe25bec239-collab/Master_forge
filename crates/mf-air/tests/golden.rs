@@ -308,7 +308,8 @@ fn outcome(case: &Case) -> Result<(), Error> {
 
 #[test]
 fn every_golden_case_meets_the_registry() {
-    let (mut count, mut wrong, mut seen) = (0, vec![], BTreeSet::new());
+    let (mut count, mut instances) = (0, 0);
+    let (mut wrong, mut seen) = (vec![], BTreeSet::new());
     for text in CASES.split("\ncase ").skip(1) {
         let case = parse(text);
         count += 1;
@@ -355,13 +356,38 @@ fn every_golden_case_meets_the_registry() {
             if !build.b.rows().iter().any(named) {
                 wrong.push(format!("{}: no node with its word", case.label))
             }
+            // Every region instance of the program, not only the one in the header.
+            let mut declared: Vec<(&str, [u32; 2])> = case
+                .regions
+                .values()
+                .flatten()
+                .filter(|p| p[0] == "node" && matches!(p[2], "call" | "scan"))
+                .map(|p| (p[2], [0, p[3].parse().unwrap()]))
+                .collect();
+            let mut bound: Vec<(&str, [u32; 2])> = build
+                .b
+                .rows()
+                .iter()
+                .filter_map(|r| match &r.kind {
+                    Kind::Op(op) if matches!(op.def.name.as_str(), "call" | "scan") => {
+                        Some((op.def.name.as_str(), op.words))
+                    }
+                    _ => None,
+                })
+                .collect();
+            declared.sort_unstable();
+            bound.sort_unstable();
+            instances += declared.len();
+            if bound != declared {
+                wrong.push(format!("{}: {bound:?}, not {declared:?}", case.label))
+            }
             let actual = build.b.validate(root);
             if actual != outcome(&case) {
                 wrong.push(format!("{} scalar={scalar}: {actual:?}", case.label));
             }
         }
     }
-    assert_eq!(count, 430);
+    assert_eq!((count, instances), (430, 24));
     assert_eq!(
         seen.into_iter().collect::<Vec<_>>(),
         names().collect::<Vec<_>>()
