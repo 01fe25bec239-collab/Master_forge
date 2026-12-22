@@ -46,7 +46,8 @@ fn part(h: &mut blake3::Hasher, bytes: &[u8]) {
 /// - The key which makes the operation idempotent, the record it creates or
 ///   moves: the grant, proposal, campaign, work, run with its epoch, budget node,
 ///   assignment with its measurement or fact, the next epoch, the pin or the
-///   scope. The root budget has the fixed node 0.
+///   scope. The root budget has the fixed node 0. A close and an uncertain end
+///   of one node are two requests.
 /// - A fresh ID for each access. It repeats no effect, so a retry is another
 ///   access. All entries of one access carry the same ID.
 ///
@@ -83,22 +84,27 @@ impl Entry {
         field(&mut self.body, value.as_ref());
         self
     }
-    /// Whether the chain holds this call with the same inputs as done. Only
-    /// the time of a retry may differ. It is the first field of the body.
-    pub(super) fn repeats(&self, db: &Connection) -> Result<bool> {
+    /// The first receipt of this request, if it has one. A receipt is an answer
+    /// which had an effect, and `given` names that answer. Only the time of a
+    /// retry may differ, the first field of the body. Any other body under the
+    /// same ID is a conflict.
+    pub(super) fn receipt<T: Outcome>(&self, db: &Connection, given: &str) -> Result<Option<T>> {
         const TIME: usize = 16;
-        let mut query = db.prepare("SELECT body FROM chain WHERE request=? AND outcome='Done'")?;
-        let mut rows = query.query([&self.request])?;
-        while let Some(row) = rows.next()? {
-            if row
-                .get_ref(0)?
-                .as_blob()
-                .is_ok_and(|b| b.get(TIME..) == self.body.get(TIME..))
-            {
-                return Ok(true);
-            }
+        let kept = db.query_row(
+            "SELECT outcome,result,body FROM chain WHERE request=? AND outcome=? ORDER BY seq LIMIT 1",
+            params![self.request, given],
+            |row| Ok((answered(row, 0)?, row.get::<_, Vec<u8>>(2)?)),
+        );
+        let Some((answered, body)) = kept.optional()? else {
+            return Ok(None);
+        };
+        if body.get(TIME..) != self.body.get(TIME..) {
+            return Err(Error::Conflict);
         }
-        Ok(false)
+        let read = operation(&self.request).and_then(|name| answered.recover(name));
+        read.and_then(std::result::Result::ok)
+            .map(Some)
+            .ok_or(Error::RecoveryOnly)
     }
 }
 fn snapshot(db: &Connection) -> Result<Digest> {

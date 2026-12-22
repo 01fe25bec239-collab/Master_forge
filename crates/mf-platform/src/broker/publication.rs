@@ -42,8 +42,8 @@ fn owner(db: &Connection, c: Call, k: Key) -> Result<()> {
 }
 impl Broker {
     /// Record the current epoch before handing the attempt to the supervisor. A
-    /// repeat returns the first receipt under the rights of today. It issues
-    /// nothing, also when the attempt has ended since.
+    /// repeat returns the first receipt to a caller who may read today. It
+    /// issues nothing, also when the attempt has ended since.
     pub fn submit(&mut self, c: Call, run: u64, k: Key) -> Result<()> {
         // One run has one submission in each epoch.
         let id = [run, k.generation].map(u64::to_le_bytes).concat();
@@ -59,7 +59,7 @@ impl Broker {
                 )
                 .optional()?;
             match issued {
-                Some(attempt) if attempt == k.attempt => return Ok(()),
+                Some(attempt) if attempt == k.attempt => return check(db, c, Right::Read),
                 Some(_) => return Err(Error::Conflict),
                 None => (),
             }

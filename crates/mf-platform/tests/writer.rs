@@ -667,7 +667,7 @@ fn pending_grant_fence() {
     let (d, mut b) = running();
     let c = call();
     let child = Call { grant: 14, ..c };
-    let mut grant = permit(&[Right::Execute]);
+    let mut grant = permit(&[Right::Read, Right::Execute]);
     grant.parent = Some(c.grant);
     b.grant(child, grant).unwrap();
     let k = Key {
@@ -2574,4 +2574,269 @@ fn an_unverified_first_version_stays_held_and_complete() {
         assert_eq!(first_entries(&d), before, "{case}");
         assert!(entries(&d).is_empty(), "{case}");
     }
+}
+
+/// What the chain keeps for the last request: its ID, body, outcome and state.
+fn last(d: &Dir) -> Entry {
+    entries(d).pop().unwrap()
+}
+/// Ask again after a lost answer: a new handle and a later time. The answer is
+/// the first one, and only the chain grows.
+macro_rules! again {
+    ($d:ident, $b:ident, $c:ident => $call:expr) => {{
+        let first = $call;
+        let kept = last(&$d);
+        drop($b);
+        $b = $d.open();
+        $c.now += 1;
+        assert_eq!($call, first, "{}", stringify!($call));
+        let repeated = last(&$d);
+        assert_eq!((&repeated.0, repeated.3), (&kept.0, kept.3));
+        first.unwrap()
+    }};
+}
+#[test]
+fn an_identical_retry_gives_back_the_first_receipt() {
+    let (d, mut b) = setup();
+    let mut c = call();
+    let full = [Right::Read, Right::Execute, Right::Cancel, Right::Promote];
+    again!(d, b, c => b.grant(Call { grant: 20, ..c }, permit(&full)));
+    let a = again!(d, b, c => b.review(c, &proposal(1, Cell::default(), 1)));
+    let id = RequestId::from_raw(1);
+    let made = again!(d, b, c => b.decide(c, id, &a, Action::Accept)).cells[&1];
+    // A decided proposal still gives back its review.
+    assert_eq!(b.review(c, &proposal(1, Cell::default(), 1)), Ok(a));
+    let pin = again!(d, b, c => b.pin_campaign(c, 11, 1, made));
+    again!(d, b, c => b.start_under(c, 11, 21));
+    // The cell moved on. The pin and its receipt stay.
+    let next = b.review(c, &proposal(2, made, 2)).unwrap();
+    b.decide(c, RequestId::from_raw(2), &next, Action::Accept)
+        .unwrap();
+    again!(d, b, c => b.pin_campaign(c, 11, 1, made));
+    again!(d, b, c => b.fund(c, budget(10)));
+    let child: Amounts = [
+        (Meter::Money, 1),
+        (Meter::Fuel, 1),
+        (Meter::WallNanoseconds, 0),
+    ]
+    .into();
+    for node in [1, 2] {
+        let opened = again!(d, b, c => b.delegate(c, 0, node, child.clone()));
+        assert_eq!(opened, Answer::Opened);
+    }
+    // The ledger keeps the time of a stop, so these ask at one time.
+    let now = c;
+    again!(d, b, c => b.stop(now, 1));
+    let closed = again!(d, b, c => b.close_budget(c, 1, true));
+    assert_eq!(closed, Answer::Closed);
+    // The node is closed now. The receipt of its stop stays the first one.
+    again!(d, b, c => b.stop(c, 1));
+    let held = again!(d, b, c => b.close_budget(c, 2, false));
+    assert_eq!(held, Answer::Held);
+    b.close_budget(c, 2, true).unwrap();
+    assert_eq!(b.close_budget(c, 2, false), Ok(Answer::Held));
+    again!(d, b, c => b.invalidate(c, 11));
+    again!(d, b, c => b.expire_reviews(5));
+    // The running work keeps its pin. The invalid pin itself is not renewed.
+    assert_eq!(b.start_under(c, 11, 21), Ok(pin));
+    assert_eq!(b.pin_campaign(c, 11, 1, made), Err(Error::Conflict));
+    again!(d, b, c => b.advance_evidence(c, 2));
+    again!(d, b, c => b.revoke(20));
+    // After a revoke the repeat gives nothing back.
+    let gone = b.grant(Call { grant: 20, ..c }, permit(&full));
+    assert_eq!(gone, Err(Error::NotFound));
+    b.revoke(c.grant).unwrap();
+    let before = last(&d);
+    assert_eq!(b.fund(c, budget(10)), Err(Error::NotFound));
+    assert_eq!(b.start_under(c, 11, 21), Err(Error::NotFound));
+    assert_eq!(b.delegate(c, 0, 1, child), Err(Error::NotFound));
+    assert_eq!(last(&d), before);
+}
+#[test]
+fn a_changed_body_under_a_used_id_is_a_conflict() {
+    let (d, mut b) = setup();
+    let c = call();
+    let other = Call { grant: 20, ..c };
+    b.grant(other, permit(&[Right::Read])).unwrap();
+    let a = b.review(c, &proposal(1, Cell::default(), 1)).unwrap();
+    let id = RequestId::from_raw(1);
+    let head = b.decide(c, id, &a, Action::Accept).unwrap().cells[&1];
+    for campaign in [11, 12] {
+        b.pin_campaign(c, campaign, 1, head).unwrap();
+    }
+    b.start_under(c, 11, 21).unwrap();
+    b.fund(c, budget(10)).unwrap();
+    let child = |money| -> Amounts {
+        [
+            (Meter::Money, money),
+            (Meter::Fuel, 1),
+            (Meter::WallNanoseconds, 0),
+        ]
+        .into()
+    };
+    b.delegate(c, 0, 1, child(1)).unwrap();
+    let state = last(&d).3;
+    type Changed<'a> = &'a dyn Fn(&mut Broker) -> Result<()>;
+    let calls: [Changed; 7] = [
+        &|b| b.grant(other, permit(&[Right::Read, Right::Promote])),
+        &|b| b.review(c, &proposal(1, Cell::default(), 2)).map(drop),
+        &|b| b.pin_campaign(c, 11, 2, head).map(drop),
+        &|b| b.start_under(c, 12, 21).map(drop),
+        &|b| b.fund(c, budget(9)),
+        &|b| b.delegate(c, 0, 1, child(2)).map(drop),
+        &|b| b.delegate(c, 1, 1, child(1)).map(drop),
+    ];
+    for (i, call) in calls.iter().enumerate() {
+        assert_eq!(call(&mut b), Err(Error::Conflict), "{i}");
+        let kept = last(&d);
+        assert_eq!((kept.2.as_str(), kept.3), ("Aborted.Conflict", state));
+    }
+}
+#[test]
+fn a_receipt_needs_the_read_right_of_today() {
+    let (d, mut b) = setup();
+    let c = call();
+    // These callers may act and may not read.
+    let (run, lead) = (Call { grant: 20, ..c }, Call { grant: 21, ..c });
+    b.grant(run, permit(&[Right::Execute])).unwrap();
+    b.grant(lead, permit(&[Right::Promote])).unwrap();
+    let k = key();
+    let request = Request {
+        key: k,
+        upper: [(Meter::Money, 3), (Meter::Fuel, 1)].into(),
+        covered_by: None,
+        deadline: 80,
+    };
+    let child: Amounts = [
+        (Meter::Money, 1),
+        (Meter::Fuel, 1),
+        (Meter::WallNanoseconds, 0),
+    ]
+    .into();
+    type Act<'a> = &'a dyn Fn(&mut Broker) -> Result<()>;
+    let hold = Occupancy::default();
+    let acts: [Act; 9] = [
+        &|b| b.fund(run, budget(10)),
+        &|b| b.delegate(run, 0, 1, child.clone()).map(drop),
+        &|b| b.reserve(run, 0, request.clone(), hold).map(drop),
+        &|b| b.submit(run, 5, k),
+        &|b| b.settle(run, k, packet(1, 2)).map(drop),
+        &|b| b.ack_quiesced(run, fact(GONE)).map(drop),
+        &|b| b.close_budget(run, 1, true).map(drop),
+        &|b| b.ack_quiesced(run, fact(BILL)).map(drop),
+        &|b| b.advance_evidence(lead, 2),
+    ];
+    for (i, act) in acts.iter().enumerate() {
+        assert_eq!(act(&mut b), Ok(()), "{i}");
+        let first = last(&d);
+        assert_eq!(act(&mut b), Err(Error::NotFound), "{i}");
+        // The refusal takes its position and changes nothing.
+        let kept = last(&d);
+        assert_eq!((&kept.0, &kept.1), (&first.0, &first.1), "{i}");
+        assert_eq!((kept.2.as_str(), kept.3), ("Aborted.NotFound", first.3));
+    }
+}
+#[test]
+fn a_node_closed_by_another_caller_is_shown_only_to_a_reader() {
+    let (d, mut b) = with_child();
+    let run = Call {
+        grant: 20,
+        ..call()
+    };
+    b.grant(run, permit(&[Right::Execute])).unwrap();
+    b.close_budget(run, 1, true).unwrap();
+    assert_eq!(b.close_budget(call(), 1, true), Ok(Answer::Replay));
+    let other = Call { grant: 21, ..run };
+    b.grant(other, permit(&[Right::Execute])).unwrap();
+    assert_eq!(b.close_budget(other, 1, true), Err(Error::NotFound));
+    assert_eq!(last(&d).2, "Aborted.NotFound");
+}
+#[test]
+fn a_repeated_stop_report_still_ends_a_local_stop() {
+    let (d, mut b) = running();
+    let halt = Call {
+        grant: 20,
+        ..call()
+    };
+    b.grant(halt, permit(&[Right::Cancel])).unwrap();
+    b.ack_quiesced(halt, stop_fact(key().attempt)).unwrap();
+    // As a plain repeat it shows the holds, which this caller may not read.
+    let repeated = b.ack_quiesced(halt, stop_fact(key().attempt));
+    assert_eq!(repeated, Err(Error::NotFound));
+    let path = control_file(&d);
+    let record = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(halt, 0), Ok(Answer::Stopped));
+    drop(b);
+    fs::write(&path, record).unwrap();
+    let mut b = d.open();
+    assert_eq!(pending(&b), [0]);
+    // The same report now confirms a stop that no record holds yet.
+    b.ack_quiesced(halt, stop_fact(key().attempt)).unwrap();
+    assert!(pending(&b).is_empty());
+    drop(b);
+    assert_delivery(&d, 0, "Confirmed");
+}
+#[test]
+fn a_new_policy_ends_the_grant_that_set_it() {
+    let (d, mut b) = setup();
+    let admin = Call {
+        grant: 18,
+        ..call()
+    };
+    b.grant(admin, permit(&[Right::Read, Right::PolicyAdmin]))
+        .unwrap();
+    b.advance_policy(admin, 2).unwrap();
+    let kept = last(&d);
+    // Every grant of the old policy is over, so its repeat gives nothing back.
+    assert_eq!(b.advance_policy(admin, 2), Err(Error::NotFound));
+    let again = b.grant(admin, permit(&[Right::Read, Right::PolicyAdmin]));
+    assert_eq!(again, Err(Error::NotFound));
+    assert_eq!(last(&d).3, kept.3);
+}
+#[test]
+fn a_missing_work_is_recorded_as_missing() {
+    let (d, b) = setup();
+    assert_eq!(b.running_pin(call(), 21), Err(Error::NotFound));
+    assert_eq!(last(&d).2, "Refused.NotFound");
+}
+/// The storage which the volume holds below one folder.
+fn storage(folder: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let info = folder.symlink_metadata().unwrap();
+    let below = if info.is_dir() {
+        let entries = fs::read_dir(folder).unwrap();
+        entries.map(|entry| storage(&entry.unwrap().path())).sum()
+    } else {
+        0
+    };
+    info.blocks() * 512 + below
+}
+#[test]
+fn a_review_of_many_cells_stays_in_the_quota() {
+    let (d, mut b) = setup();
+    let c = call();
+    let mut p = proposal(1, Cell::default(), 0);
+    let first = b.review(c, &p).unwrap();
+    p.id = 2;
+    p.cells = (0..255)
+        .map(|n| (n, (Cell::default(), vec![n as u8; 4096])))
+        .collect();
+    assert_eq!(b.review(c, &p), Err(Error::Unavailable));
+    assert!(storage(&d.0.join("catalog/domains/1")) <= 1 << 18);
+    // The bytes that came first are no proposal. A known review needs no room.
+    drop(b);
+    let mut b = d.open();
+    let repeated = b.review(c, &proposal(1, Cell::default(), 0));
+    assert_eq!(repeated, Ok(first));
+    let id = RequestId::from_raw(1);
+    let kept = b.position();
+    assert_eq!(b.review(c, &p), Err(Error::Unavailable));
+    assert_eq!(b.position(), kept);
+    assert_eq!(
+        b.decide(c, id, &repeated.unwrap(), Action::Reject)
+            .unwrap()
+            .action,
+        Action::Reject
+    );
 }

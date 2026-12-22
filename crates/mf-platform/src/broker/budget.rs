@@ -176,7 +176,9 @@ impl Broker {
             let mut ledger = Ledger::load(db)?;
             ledger.expire_waiters(c.now);
             if !record_stop(db, &mut ledger, node, recovery)? {
-                return Ok(Answer::Refused);
+                // A node can close after its stop. The stop keeps its receipt.
+                let kept = repeated(db, c, &entry, "Stopped")?;
+                return Ok(kept.unwrap_or(Answer::Refused));
             }
             if !recovery {
                 fence_issuers(db, &mut ledger, c.now)?;
@@ -196,7 +198,7 @@ impl Broker {
     pub fn fund(&mut self, c: Call, limit: Amounts) -> Result<()> {
         let entry = Entry::new("fund", Some(c), &ROOT.to_le_bytes()).with(amount_bytes(&limit));
         self.write(c, Right::Execute, &entry, |db| {
-            if entry.repeats(db)? {
+            if repeated::<()>(db, c, &entry, "Done")?.is_some() {
                 return Ok(());
             }
             if db.query_row("SELECT EXISTS(SELECT 1 FROM ledger_node)", [], |r| {
@@ -215,6 +217,9 @@ impl Broker {
             .with(parent.to_le_bytes())
             .with(amount_bytes(&limit));
         self.write(c, Right::Execute, &entry, |db| {
+            if let Some(opened) = repeated(db, c, &entry, "Opened")? {
+                return Ok(opened);
+            }
             let mut l = live_ledger(db, c.now)?;
             let answer = l.open(parent, n, limit);
             l.save(db)?;
@@ -290,6 +295,10 @@ impl Broker {
                 }
                 return Err(Error::Conflict);
             }
+            // The answer to a repeat is the current record of the operation.
+            if !fresh && answer != Answer::OpConflict {
+                check(db, c, Right::Read)?;
+            }
             l.save(db)?;
             Ok(if !fresh && answer == Answer::Admitted {
                 Answer::Replay
@@ -314,6 +323,9 @@ impl Broker {
                 return Err(Error::NotFound);
             }
             let answer = l.settle(n, k, p);
+            if answer == Answer::Replay {
+                check(db, c, Right::Read)?;
+            }
             l.save(db)?;
             Ok(answer)
         })
@@ -333,14 +345,24 @@ impl Broker {
         self.logged(c, "budget", &id, &about, outcome)
     }
     pub fn close_budget(&mut self, c: Call, n: u64, verified: bool) -> Result<Answer> {
-        let entry = Entry::new("close", Some(c), &n.to_le_bytes()).with([verified as u8]);
+        let mut id = n.to_le_bytes().to_vec();
+        id.push(verified as u8);
+        let entry = Entry::new("close", Some(c), &id);
+        let given = if verified { "Closed" } else { "Held" };
         self.write(c, Right::Execute, &entry, |db| {
+            if let Some(kept) = repeated(db, c, &entry, given)? {
+                return Ok(kept);
+            }
             let mut l = live_ledger(db, c.now)?;
             let result = if verified {
                 l.close(n)
             } else {
                 l.mark_uncertain(n)
             };
+            // Another caller closed this node.
+            if result == Answer::Replay {
+                check(db, c, Right::Read)?;
+            }
             l.save(db)?;
             Ok(result)
         })
@@ -436,6 +458,10 @@ impl Broker {
                     || v.certainty() != f.certainty()
                     || v.object != f.object
                     || charges(&v) != charges(&f);
+            }
+            // A repeat with no local stop to record gives back the current holds.
+            if duplicate && local.is_empty() {
+                check(db, c, Right::Read)?;
             }
             if !duplicate {
                 db.execute(

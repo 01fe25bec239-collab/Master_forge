@@ -3,7 +3,7 @@ mod access;
 pub(crate) mod control;
 pub(crate) mod outcome;
 use crate::{
-    authority::{Call, Permit, Right, Scope, check},
+    authority::{Call, Permit, Right, Scope, check, standing},
     store::{Config, Store},
 };
 use access::fresh;
@@ -171,6 +171,15 @@ fn validate(db: &Connection, p: &Review, c: Call) -> Result<()> {
     }
     Ok(())
 }
+/// Give back the receipt of an identical request. It issues nothing again, and
+/// only a caller who may read today gets it.
+fn repeated<T: Outcome>(db: &Connection, c: Call, entry: &Entry, given: &str) -> Result<Option<T>> {
+    let kept = entry.receipt(db, given)?;
+    if kept.is_some() {
+        check(db, c, Right::Read)?;
+    }
+    Ok(kept)
+}
 /// Whether this caller already registered exactly this proposal.
 fn reviewed(db: &Connection, p: &Review, c: Call) -> Result<bool> {
     let stored = db
@@ -276,11 +285,17 @@ impl Broker {
     pub fn recorded<T: Outcome>(&self, sequence: i64) -> Result<std::result::Result<T, Refusal>> {
         self.control()?.recorded(&self.store.db, sequence)
     }
+    /// Issue one grant. A retry changes nothing, and succeeds only while the
+    /// grant still stands.
     pub fn grant(&mut self, c: Call, permit: Permit) -> Result<()> {
         self.ready()?;
         let entry = permit.entry(c);
-        self.control()?
-            .update(&self.store.db, &entry, |db| permit.issue(db, c))
+        self.control()?.update(&self.store.db, &entry, |db| {
+            if entry.receipt::<()>(db, "Done")?.is_some() {
+                return standing(db, c);
+            }
+            permit.issue(db, c)
+        })
     }
     pub fn revoke(&mut self, id: u128) -> Result<()> {
         self.ready()?;
@@ -319,10 +334,11 @@ impl Broker {
         }
         let entry = Entry::new("review", Some(c), &p.id.to_le_bytes()).with(review.binding);
         self.control()?.update(&self.store.db, &entry, |tx| {
+            check(tx, c, Right::WriteNew)?;
+            check(tx, c, Right::Read)?;
             if reviewed(tx, &review, c)? {
                 return Ok(review);
             }
-            check(tx, c, Right::WriteNew)?;
             validate(tx, &review, c)?;
             if !fresh {
                 return Err(Error::Conflict);
@@ -363,8 +379,12 @@ impl Broker {
         };
         check(&self.store.db, c, right)?;
         let req = request.raw().to_le_bytes();
+        // The supplied binding names the proposal. The other one is made from
+        // the content, so two refused contents are two bodies.
+        let content = review.bind(self.scope, c);
         let entry = Entry::new("decide", Some(c), &req)
             .with(review.binding)
+            .with(content)
             .with(action.name());
         self.control()?.update(&self.store.db, &entry, |tx| {
             check(tx, c, Right::Read)?;
@@ -379,7 +399,7 @@ impl Broker {
                 .optional()?
                 .ok_or(Error::NotFound)?;
             // The registered binding must be the one of this very content.
-            if review.bind(self.scope, c) != review.binding {
+            if content != review.binding {
                 return Err(Error::Conflict);
             }
             let mut receipt = DecisionReceipt {
@@ -525,6 +545,9 @@ impl Broker {
     pub fn advance_evidence(&mut self, c: Call, next: u64) -> Result<()> {
         let entry = Entry::new("advance evidence", Some(c), &next.to_le_bytes());
         self.write(c, Right::Promote, &entry, |db| {
+            if repeated::<()>(db, c, &entry, "Done")?.is_some() {
+                return Ok(());
+            }
             if db.execute(
                 "UPDATE writer_scope SET evidence=?1 WHERE evidence<?1",
                 [next as i64],
@@ -539,6 +562,8 @@ impl Broker {
             Ok(())
         })
     }
+    /// A new policy ends every grant of the old one, also the caller's. A retry
+    /// under it is refused like any other request of an ended grant.
     pub fn advance_policy(&mut self, c: Call, next: u64) -> Result<()> {
         let entry = Entry::new("advance policy", Some(c), &next.to_le_bytes());
         self.write(c, Right::PolicyAdmin, &entry, |db| {
@@ -609,7 +634,8 @@ fn decision_needs_current_read() {
                         (
                             f,
                             Constraint::Rights(
-                                [Right::Read, Right::WriteNew, Right::Promote].into(),
+                                [Right::Read, Right::WriteNew, Right::Promote, Right::Execute]
+                                    .into(),
                             ),
                         )
                     })
@@ -625,19 +651,15 @@ fn decision_needs_current_read() {
         },
     )
     .unwrap();
-    let r = b
-        .review(
-            c,
-            &Proposal {
-                id: 1,
-                policy: 1,
-                evidence_epoch: 1,
-                deadline: 50,
-                cells: [(1, (Cell::default(), vec![42]))].into(),
-                evidence: vec![1],
-            },
-        )
-        .unwrap();
+    let p = Proposal {
+        id: 1,
+        policy: 1,
+        evidence_epoch: 1,
+        deadline: 50,
+        cells: [(1, (Cell::default(), vec![42]))].into(),
+        evidence: vec![1],
+    };
+    let r = b.review(c, &p).unwrap();
     // The binding of the kept proposal cannot carry another mapping, whichever
     // way the review was made.
     let mut changed = r.clone();
@@ -650,7 +672,34 @@ fn decision_needs_current_read() {
         let refused = b.decide(c, RequestId::from_raw(2), &forged, action);
         assert_eq!(refused, Err(Error::Conflict));
     }
+    // The chain tells two refused contents with one supplied binding apart.
+    let last = |b: &Broker| -> (Vec<u8>, String) {
+        let query = "SELECT body,outcome FROM chain ORDER BY seq DESC LIMIT 1";
+        let row = b
+            .store
+            .db
+            .query_row(query, [], |r| Ok((r.get(0)?, r.get(1)?)));
+        row.unwrap()
+    };
+    let mut second = r.clone();
+    second.deadline += 1;
+    let bodies = [&forged, &second].map(|review| {
+        let refused = b.decide(c, RequestId::from_raw(2), review, Action::Reject);
+        assert_eq!(refused, Err(Error::Conflict));
+        let (body, outcome) = last(&b);
+        let actual = review.bind(b.scope, c);
+        for part in [actual, r.binding] {
+            assert!(body.windows(32).any(|held| held == part));
+        }
+        assert_eq!(outcome, "Aborted.Conflict");
+        body
+    });
+    assert_ne!(bodies[0], bodies[1]);
     assert_eq!(b.cell(c, 1), Ok(Cell::default()));
+    let accepted = b.decide(c, RequestId::from_raw(1), &r, Action::Accept);
+    let head = accepted.unwrap().cells[&1];
+    b.pin_campaign(c, 11, 1, head).unwrap();
+    b.start_under(c, 11, 21).unwrap();
     // Isolate removal of just the read right after dispatch, keeping promotion.
     let entry = Entry::new("withdraw read", Some(c), &[1]);
     b.write(c, Right::WriteNew, &entry, |db| {
@@ -662,10 +711,17 @@ fn decision_needs_current_read() {
     })
     .unwrap();
     b.authorize(c, Right::Promote).unwrap();
-    assert_eq!(
-        b.decide(c, RequestId::from_raw(1), &r, Action::Accept),
-        Err(Error::NotFound)
-    );
+    for id in [1, 3] {
+        assert_eq!(
+            b.decide(c, RequestId::from_raw(id), &r, Action::Accept),
+            Err(Error::NotFound)
+        );
+        // The repeated decision reached the chain and gave nothing back.
+        assert_eq!(last(&b).1, "Aborted.NotFound");
+    }
+    assert_eq!(b.review(c, &p), Err(Error::NotFound));
+    assert_eq!(b.pin_campaign(c, 11, 1, head), Err(Error::NotFound));
+    assert_eq!(b.start_under(c, 11, 21), Err(Error::NotFound));
     drop(b);
     std::fs::remove_dir_all(root).unwrap();
 }

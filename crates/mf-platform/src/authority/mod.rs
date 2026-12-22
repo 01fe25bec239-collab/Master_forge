@@ -272,3 +272,14 @@ pub(crate) fn access(
 pub(crate) fn check(db: &Connection, c: Call, right: Right) -> Result<()> {
     access(db, c, right, None, false)
 }
+/// Whether the grant of this caller still stands, whatever its rights are. A
+/// withdrawal and an expiry of a parent are kept in the grant itself.
+pub(crate) fn standing(db: &Connection, c: Call) -> Result<()> {
+    let ok: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM permission WHERE id=? AND actor=? AND expiry>? AND
+            revoked=0 AND revision=(SELECT policy FROM writer_scope))",
+        params![c.grant.to_le_bytes(), c.actor.bytes(), c.now.to_be_bytes()],
+        |r| r.get(0),
+    )?;
+    if ok { Ok(()) } else { Err(Error::NotFound) }
+}
