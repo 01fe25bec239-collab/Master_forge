@@ -15,11 +15,18 @@ const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn worker() -> PathBuf {
     // A test of this package may not depend on a worker, so build it by name.
-    // Take the program that this very build names, whatever the profile is.
+    // Use the profile of this test, which names its folder. Only the folder of
+    // the dev profile has another name.
     let tests = std::env::current_exe().unwrap();
-    let target = tests.ancestors().nth(3).unwrap();
+    let folder = tests.ancestors().nth(2).unwrap();
+    let target = folder.parent().unwrap();
+    let profile = match folder.file_name().unwrap().to_str().unwrap() {
+        "debug" => "dev",
+        name => name,
+    };
     let built = Command::new(std::env::var("CARGO").unwrap_or("cargo".into()))
         .args(["build", "-p", "mf-reference", "--offline", "--locked"])
+        .args(["--profile", profile])
         .args(["--message-format", "json-render-diagnostics"])
         .arg("--target-dir")
         .arg(target)
@@ -35,7 +42,7 @@ fn worker() -> PathBuf {
         .map(|(path, _)| PathBuf::from(path))
         .next_back()
         .expect("the build names its program");
-    assert_eq!(program.file_name(), Some("mf-reference".as_ref()));
+    assert_eq!(program, folder.join("mf-reference"));
     program
 }
 
