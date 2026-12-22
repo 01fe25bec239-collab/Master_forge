@@ -210,6 +210,13 @@ impl Node {
             .max()
             .unwrap_or(0)
     }
+    fn expire(&mut self, now: u64) {
+        for k in self.state.waiting.clone() {
+            if self.records[&k].request.deadline <= now {
+                self.status(k, DeadlinePassed);
+            }
+        }
+    }
     fn cancel_waiter(&mut self, k: Key) {
         self.records.get_mut(&k).unwrap().cancelled_waiter = true;
         self.status(k, Stopped);
@@ -429,13 +436,7 @@ impl Ledger {
         if self.state(n).is_none_or(|s| s.phase == Phase::Closed) {
             return Refused;
         }
-        let ids: Vec<_> = self
-            .nodes
-            .keys()
-            .copied()
-            .filter(|&id| self.path(id).any(|p| p == n))
-            .collect();
-        for id in ids {
+        for id in self.subtree(n) {
             let node = self.nodes.get_mut(&id).unwrap();
             node.state.stopped |= id == n;
             for k in std::mem::take(&mut node.state.waiting) {
@@ -474,12 +475,19 @@ impl Ledger {
     pub(crate) fn expire_waiters(&mut self, now: u64) {
         self.now = self.now.max(now);
         for node in self.nodes.values_mut() {
-            for k in node.state.waiting.clone() {
-                if node.records[&k].request.deadline <= self.now {
-                    node.status(k, DeadlinePassed);
-                }
-            }
+            node.expire(self.now);
         }
+    }
+    /// Record the deadlines that passed at and below one node. The time of the
+    /// ledger and all other work stay as they are.
+    pub(crate) fn expire_below(&mut self, n: u64, now: u64) {
+        for id in self.subtree(n) {
+            self.nodes.get_mut(&id).unwrap().expire(self.now.max(now));
+        }
+    }
+    fn subtree(&self, n: u64) -> Vec<u64> {
+        let ids = self.nodes.keys().copied();
+        ids.filter(|&id| self.path(id).any(|p| p == n)).collect()
     }
     fn recheck(&mut self) {
         self.expire_waiters(self.now);

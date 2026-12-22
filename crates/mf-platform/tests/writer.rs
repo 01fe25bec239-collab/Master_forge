@@ -3303,3 +3303,103 @@ fn a_local_stop_of_a_confirmed_node_ends_with_any_repeat() {
         b.list(call()).unwrap();
     }
 }
+#[test]
+fn a_deadline_below_a_local_stop_is_recorded_before_the_stop() {
+    for way in ["stop", "report", "repeat"] {
+        let (d, mut b) = running();
+        let c = call();
+        let child = [
+            (Meter::Money, 1),
+            (Meter::Fuel, 3),
+            (Meter::WallNanoseconds, 0),
+        ];
+        assert_eq!(b.delegate(c, 0, 1, child.into()), Ok(Answer::Opened));
+        let mut reserve = |attempt, node, money, deadline| {
+            let request = Request {
+                key: Key { attempt, ..key() },
+                upper: [(Meter::Money, money)].into(),
+                deadline,
+                covered_by: None,
+            };
+            b.reserve(c, node, request, Occupancy::default()).unwrap()
+        };
+        assert_eq!(reserve(42, 1, 1, 70), Answer::Admitted);
+        // Below the stop one request is too late by now, and one is not.
+        assert_eq!(reserve(43, 1, 1, 30), Answer::Waits);
+        assert_eq!(reserve(44, 1, 1, 60), Answer::Waits);
+        // This one is elsewhere, so the stop is none of its business.
+        assert_eq!(reserve(45, 0, 4, 30), Answer::Waits);
+        if way == "repeat" {
+            b.ack_quiesced(c, stop_fact(42)).unwrap();
+        }
+        stop_locally(&d, &mut b, 1);
+        drop(b);
+        let mut b = d.open();
+        let late = Call { now: 40, ..c };
+        if way == "stop" {
+            assert_eq!(b.stop(late, 1), Ok(Answer::Stopped));
+        } else {
+            b.ack_quiesced(late, stop_fact(42)).unwrap();
+        }
+        assert_eq!(op_status(&d, 43), "DeadlinePassed", "{way}");
+        assert_eq!(op_status(&d, 44), "Stopped", "{way}");
+        // A first report is a request of today and moves the time itself.
+        if way != "report" {
+            assert_eq!(op_status(&d, 45), "Waits", "{way}");
+        }
+        // Only the running and the cancelled attempt need a confirmation.
+        assert_eq!(pending(&b), [1], "{way}");
+        for attempt in [42, 44] {
+            b.ack_quiesced(c, stop_fact(attempt)).unwrap();
+        }
+        assert!(pending(&b).is_empty(), "{way}");
+        drop(b);
+        assert_delivery(&d, 1, "Confirmed");
+    }
+}
+/// The state of one operation as the catalog keeps it.
+fn op_status(d: &Dir, attempt: u32) -> String {
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    let query = "SELECT status FROM ledger_op WHERE attempt=?";
+    db.query_row(query, [attempt], |r| r.get(0)).unwrap()
+}
+#[test]
+fn a_report_for_an_unknown_attempt_takes_a_position() {
+    for local in [false, true] {
+        let (d, mut b) = running();
+        if local {
+            stop_locally(&d, &mut b, 0);
+            drop(b);
+            b = d.open();
+        }
+        // The second number is larger than any attempt can be.
+        for attempt in [99, u64::from(u32::MAX) + 1] {
+            let unknown = Fact {
+                attempt: Some(attempt),
+                ..stop_fact(41)
+            };
+            let (count, state) = (entries(&d).len(), durable(&d));
+            let refused = b.ack_quiesced(call(), unknown);
+            assert_eq!(refused, Err(Error::NotFound), "{local} {attempt}");
+            assert_eq!(entries(&d).len(), count + 1, "{local} {attempt}");
+            let kept = last(&d);
+            assert_eq!((kept.2.as_str(), kept.3), ("Aborted.NotFound", state));
+        }
+        // The local stop has nothing to do with it and stays.
+        assert_eq!(pending(&b), if local { vec![0] } else { vec![] });
+    }
+}
+#[test]
+fn a_publication_for_an_unknown_attempt_takes_a_position() {
+    let (d, mut b) = running();
+    let unknown = Key {
+        attempt: 99,
+        ..key()
+    };
+    let (count, state) = (entries(&d).len(), durable(&d));
+    let refused = b.publish(call(), 5, unknown, RequestId::from_raw(42), b"x");
+    assert_eq!(refused, Err(Error::NotFound));
+    assert_eq!(entries(&d).len(), count + 1);
+    let kept = last(&d);
+    assert_eq!((kept.2.as_str(), kept.3), ("Aborted.NotFound", state));
+}

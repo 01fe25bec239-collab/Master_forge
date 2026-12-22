@@ -157,7 +157,8 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
 impl Broker {
     /// Settle the local stops of these nodes: a step of its own before the request
     /// which brings it up. It records a stop that no record holds yet, moves the
-    /// ledger for that stop alone, and never decides an answer. A stop with its
+    /// ledger for that stop alone, and never decides an answer. A request below it
+    /// whose deadline has passed ends with its deadline. A stop with its
     /// confirmation leaves the process. One that waits for it keeps the fence.
     fn reconcile(&self, c: Call, local: &mut BTreeSet<u64>, nodes: &[u64]) -> Result<()> {
         for &node in nodes {
@@ -173,6 +174,7 @@ impl Broker {
                 Some(Delivery::Done) => done = true,
                 None => self.authorized_update(c, Right::Cancel, &entry, |db| {
                     let mut ledger = Ledger::load(db)?;
+                    ledger.expire_below(node, c.now);
                     if !record_stop(db, &mut ledger, node, true)? {
                         return Err(Error::NotFound);
                     }
@@ -431,7 +433,7 @@ impl Broker {
                 body: Message::Fact(f.clone()),
             })
             .map_err(|_| Error::Conflict)?;
-        let attempt = u32::try_from(f.attempt()).map_err(|_| Error::NotFound)?;
+        let attempt = u32::try_from(f.attempt()).map_err(|_| Error::NotFound);
         let stopping = f.kind() == FactKind::StopAsked;
         let right = if stopping {
             Right::Cancel
@@ -445,9 +447,15 @@ impl Broker {
         }
         if !local.is_empty() {
             let db = &self.store.db;
-            let (node, ..) = assignment(db, attempt, f.epoch())?;
-            let above: Vec<_> = Ledger::load(db)?.path(node).collect();
-            self.reconcile(c, &mut local, &above)?;
+            // The request below refuses an unknown assignment and records that.
+            match attempt.and_then(|attempt| assignment(db, attempt, f.epoch())) {
+                Ok((node, ..)) => {
+                    let above: Vec<_> = Ledger::load(db)?.path(node).collect();
+                    self.reconcile(c, &mut local, &above)?;
+                }
+                Err(Error::NotFound) => (),
+                Err(e) => return Err(e),
+            }
         }
         let recovery = stopping
             && (self.store.stop_only || !local.is_empty() || self.store.verify_pins().is_err());
@@ -458,6 +466,7 @@ impl Broker {
         id.extend(f.sequence().to_le_bytes());
         let entry = Entry::new("fact", Some(c), &id).with(&body);
         let result = self.authorized_update(c, right, &entry, |db| {
+            let attempt = attempt?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
             match repeated(db, c, &entry, "Done") {
                 Ok(None) => (),

@@ -100,15 +100,15 @@ impl Broker {
     ) -> Result<ObjectId> {
         self.ready()?;
         let db = &self.store.db;
-        owner(db, c, k)?;
-        for right in [Right::Read, Right::WriteNew, Right::Promote] {
+        for right in [Right::Execute, Right::Read, Right::WriteNew, Right::Promote] {
             check(db, c, right)?;
         }
         let id = mf_types::ObjectType::BLOB.id_of(data);
         let req = request.raw().to_le_bytes();
         // Stage only the bytes of a new request. A repeat needs no room, and the
         // transaction below decides and records its answer.
-        let staged = match receipt(db, req, run, k, id) {
+        let new = owner(db, c, k).and_then(|()| receipt(db, req, run, k, id));
+        let staged = match new {
             Ok(false) => Some(self.store.stage(data)?),
             _ => None,
         };
