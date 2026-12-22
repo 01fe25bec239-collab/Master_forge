@@ -233,6 +233,27 @@ pub fn free_bytes(_: &std::path::Path) -> io::Result<u64> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// The unit in which the volume of `path` gives out storage.
+#[cfg(unix)]
+pub fn storage_unit(path: &std::path::Path) -> io::Result<u64> {
+    Ok(rustix::fs::statvfs(path)?.f_frsize)
+}
+#[cfg(not(unix))]
+pub fn storage_unit(_: &std::path::Path) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Bytes that the volume holds for this file or folder, whatever its length.
+#[cfg(unix)]
+pub fn allocated(info: &std::fs::Metadata) -> io::Result<u64> {
+    // The unit of this count is always 512 bytes, on every volume.
+    Ok(std::os::unix::fs::MetadataExt::blocks(info).saturating_mul(512))
+}
+#[cfg(not(unix))]
+pub fn allocated(_: &std::fs::Metadata) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Whether this user may write to `path`. This asks and writes nothing.
 #[cfg(unix)]
 pub fn writable(path: &std::path::Path) -> bool {

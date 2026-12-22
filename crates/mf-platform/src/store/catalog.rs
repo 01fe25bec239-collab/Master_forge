@@ -334,10 +334,7 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(sql)?;
-        let used = self.files.reserve(spec, quota as u64)?;
-        self.files.used = None;
-        let object = self.files.put(spec, input, limit)?;
-        self.files.used = Some(used);
-        Ok(object)
+        self.files.reserve(spec, quota as u64)?;
+        self.files.put(spec, input, limit)
     }
 }

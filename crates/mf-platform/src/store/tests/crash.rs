@@ -370,9 +370,7 @@ fn revision_writes() {
             assert_eq!(count(&db, table), old + increment, "{point} {table}");
         }
         drop(db);
-        // Each killed round leaves its bytes in the trash.
-        let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(1 << 16)).unwrap();
-        let mut store = Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap();
+        let mut store = open(&root);
         let snapshot = store.snapshot().unwrap();
         let head = snapshot.head(PROJECT).unwrap();
         assert_eq!(head.generation, if published { 2 } else { 1 }, "{point}");
