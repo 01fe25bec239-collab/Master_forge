@@ -157,7 +157,7 @@ message Assignment {
   optional uint64 epoch = 2;
   optional uint64 lease = 3;
   optional bytes grant = 4;       // 16 bytes
-  optional bytes program = 5;     // 32 bytes, digest of the program file
+  optional bytes program = 5;     // 32 bytes, object ID (blob) of the program file
   repeated NamedObject inputs = 6;
   repeated Charge limits = 7;
   repeated Control needs = 8;
@@ -545,7 +545,7 @@ message Proposal {
 }
 // Answer of the test transport. These are test values and never a stored root.
 message ProposalAnswer {
-  optional bytes test_form = 1;   // 32 bytes, digest of the normal form in this build
+  optional bytes test_form = 1;   // 32 bytes, test only until the next profile; never stored
   optional bytes test_root = 2;   // 32 bytes, missing if the profile has no encoding
   optional string note = 3;       // why there is no root, exactly without a root
 }

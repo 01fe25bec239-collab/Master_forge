@@ -157,7 +157,7 @@ links = ["blake3:static=blake3_neon", "libsqlite3-sys:static=sqlite3"]
 imports = ["/usr/lib/libiconv.2.dylib", "/usr/lib/libSystem.B.dylib"]
 
 [build.generated]
-"crates/mf-wire/contract.proto" = "afc4ff836ade1c316cafd805925eb137b2477d8fdabfd34685d2d15991e443b2"
+"crates/mf-wire/contract.proto" = "28974f03135c08c031d76b796b4c2693936e5b3a919b23e8e7bd8fad3e71a4b3"
 "crates/mf-wire/generated/forge.v1.rs" = "7ee74def657e37ec2647c69c18223ecb9244310ca556e7d056e121f8ba0e26f0"
 "crates/mf-wire/generated/schema.bin" = "ba0220f7bf50da0de116eec36b84543fe1ea45f0518d937358f98099e37dd57a"
 
