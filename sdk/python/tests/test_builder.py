@@ -69,7 +69,32 @@ def reply_line(data):
         yield b
 
 
+UNREAD = "^node 1 is never read; use it or remove it$"
+
+
 class Cases(unittest.TestCase):
+    def test_an_unread_node_is_refused_by_its_draft_number(self):
+        with Builder() as b:
+            t = b.tensor("f32", None, [])
+            x = b.input(t, 0)
+            b.region([], [x])
+            source = b.regenerate()
+            before = b.validate()
+            dead = b.input(t, 1)
+            self.assertEqual(dead, 1)
+            for leave in (b.submit, b.validate):
+                with self.assertRaisesRegex(Refused, UNREAD):
+                    leave()
+            # A comparison checks its baseline, so that is refused too.
+            draft = b.regenerate()
+            with Builder() as other:
+                other.reopen(source)
+                self.assertEqual(other.validate(), before)
+                with self.assertRaisesRegex(Refused, UNREAD):
+                    other.diff(draft)
+            b.region([], [x, dead])
+            b.validate()
+
     def test_preserve_possible_axis_faults(self):
         for op, word, expected in [
             ("roll", 256, "abc871c08b67d8759ac77680cb9c3c78d552a72da023f8afa1b813c16e4e4a17"),
@@ -81,7 +106,7 @@ class Cases(unittest.TestCase):
                 result = t if op == "roll" else b.tensor("f32", None, [])
                 y = b.op(op, result, word, [x])
                 b.region([], [x])
-                with self.assertRaisesRegex(Refused, "return the terminal dependency"):
+                with self.assertRaisesRegex(Refused, UNREAD):
                     b.submit()
                 b.region([], [y])
                 self.assertEqual(b.validate()["root"], expected)
@@ -89,24 +114,22 @@ class Cases(unittest.TestCase):
             t = b.tensor("f32", None, [b.literal(3)])
             x = b.input(t, 0)
             b.region([], [x])
-            before = b.validate()
+            b.validate()
             b.op("roll", t, 256, [x])
-            self.assertEqual(b.validate(), before)
+            with self.assertRaisesRegex(Refused, UNREAD):
+                b.validate()
 
     def test_unused_checked_integer_arithmetic(self):
         for name, count in [("add", 2), ("sub", 2), ("mul", 2), ("neg", 1), ("square", 1)]:
-            for element, integer in [("i32", True), ("u8", True), ("f32", False)]:
+            for element in ("i32", "u8", "f32"):
                 with self.subTest(name=name, element=element), Builder() as b:
                     t = b.scalar(element, None)
                     x = b.input(t, 0)
                     b.region([], [x])
-                    before = b.validate()
+                    b.validate()
                     y = b.op(name, t, 0, [x] * count)
-                    if integer:
-                        with self.assertRaisesRegex(Refused, "return the terminal dependency"):
-                            b.submit()
-                    else:
-                        self.assertEqual(b.validate(), before)
+                    with self.assertRaisesRegex(Refused, UNREAD):
+                        b.submit()
                     b.region([], [y])
                     b.validate()
 

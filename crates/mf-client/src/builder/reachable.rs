@@ -1,4 +1,6 @@
-//! Discard scratch expressions without changing any ordered port or sharing.
+//! Number what the roots reach without changing any ordered port or sharing.
+//! Unused types, dimensions and regions fall away. An unread node does so only
+//! in a view of the draft, a finished design has none.
 use super::*;
 
 #[derive(Default)]
@@ -46,8 +48,16 @@ impl Keep {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Unread {
+    /// For a design that leaves the draft.
+    Refuse,
+    /// For a view of the draft. A possible fault is refused here too.
+    Ignore,
+}
+
 /// Return the original draft handles in compact node order.
-pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, DraftError> {
+pub(super) fn compact(p: &mut Proposal, unread: Unread) -> Result<Vec<u32>, DraftError> {
     let mut nodes = Keep::new(p.nodes.len());
     let mut regions = Keep::new(p.regions.len());
     let mut types = Keep::new(p.types.len());
@@ -98,9 +108,9 @@ pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, DraftError> {
     // learning roots already marked. Used rows retain their original encoding.
     let lengths = std::cell::LazyCell::new(|| pruning::closed_lengths(&p.dimensions));
     let open = |&i: &u32| !matches!(lengths.get(i as usize), Some(Some(1..)));
-    for (node, live) in p.nodes.iter().zip(&nodes.remap) {
-        if live.is_none() && pruning::can_fail(p, node, open) {
-            return Err(DraftError::Mandatory);
+    for (n, (node, live)) in (0..).zip(p.nodes.iter().zip(&nodes.remap)) {
+        if live.is_none() && (unread == Unread::Refuse || pruning::can_fail(p, node, open)) {
+            return Err(DraftError::Unread(n));
         }
     }
     let mut next = 0;
