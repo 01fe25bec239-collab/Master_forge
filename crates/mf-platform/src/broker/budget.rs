@@ -173,8 +173,9 @@ impl Broker {
         let entry = Entry::new("stop", Some(c), &node.to_le_bytes());
         let mut resolved = false;
         let answer = self.authorized_update(c, Right::Cancel, &entry, |db| {
-            // A repeat moves nothing. Only a local stop still has to be recorded.
-            if local.is_empty()
+            // A repeat moves nothing, unless a local stop of this very node still
+            // has to be recorded.
+            if !local.contains(&node)
                 && let Some(kept) = repeated(db, c, &entry, "Stopped")?
             {
                 return Ok(kept);
@@ -423,8 +424,11 @@ impl Broker {
         let entry = Entry::new("fact", Some(c), &id).with(&body);
         let result = self.authorized_update(c, right, &entry, |db| {
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
-            // A repeat moves nothing. Only a local stop still has to be recorded.
-            if local.is_empty() {
+            // A repeat moves nothing, unless a local stop above this attempt still
+            // has to be recorded.
+            let waits =
+                !local.is_empty() && Ledger::load(db)?.path(n).any(|id| local.contains(&id));
+            if !waits {
                 match repeated(db, c, &entry, "Done") {
                     Ok(None) => (),
                     // Another body under this ID is a dispute and judged below.

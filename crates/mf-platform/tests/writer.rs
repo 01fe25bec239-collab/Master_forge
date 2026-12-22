@@ -3059,3 +3059,92 @@ fn a_policy_change_comes_back_from_the_chain() {
     let epochs = db.query_row(query, [], |r| Ok((r.get(0)?, r.get(1)?)));
     assert_eq!(epochs, Ok((2i64, 1i64)));
 }
+/// Record a stop which only this process holds, as if the control file were away.
+fn stop_locally(d: &Dir, b: &mut Broker, node: u64) {
+    let path = control_file(d);
+    let record = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.stop(call(), node), Ok(Answer::Stopped));
+    fs::write(&path, record).unwrap();
+}
+#[test]
+fn a_local_stop_elsewhere_leaves_a_repeat_alone() {
+    let (d, mut b) = with_active_child();
+    let c = call();
+    let child = [
+        (Meter::Money, 0),
+        (Meter::Fuel, 1),
+        (Meter::WallNanoseconds, 0),
+    ];
+    assert_eq!(b.delegate(c, 0, 2, child.into()), Ok(Answer::Opened));
+    let halt = Call { grant: 20, ..c };
+    let reader = Call { grant: 21, ..c };
+    b.grant(halt, permit(&[Right::Cancel])).unwrap();
+    b.grant(reader, permit(&[Right::Read, Right::Cancel]))
+        .unwrap();
+    // It waits for room and its deadline comes before the retries.
+    let waiter = Key {
+        attempt: 43,
+        ..key()
+    };
+    let request = Request {
+        key: waiter,
+        upper: [(Meter::Money, 4)].into(),
+        deadline: 30,
+        covered_by: None,
+    };
+    let waits = b.reserve(c, 0, request, Occupancy::default());
+    assert_eq!(waits, Ok(Answer::Waits));
+    for caller in [c, halt] {
+        assert_eq!(b.stop(caller, 1), Ok(Answer::Stopped));
+    }
+    let first = b.ack_quiesced(c, stop_fact(42)).unwrap();
+    // A later report changes the holds of now.
+    let bill = Fact {
+        attempt: Some(42),
+        ..fact(BILL)
+    };
+    assert_ne!(b.ack_quiesced(c, bill), Ok(first));
+    let mut halted = stop_fact(42);
+    halted.sequence = Some(halted.sequence() + 1);
+    b.ack_quiesced(halt, halted.clone()).unwrap();
+    stop_locally(&d, &mut b, 2);
+    let state = durable(&d);
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(pending(&b), [2]);
+    let late = |c| Call { now: 40, ..c };
+    assert_eq!(b.stop(late(c), 1), Ok(Answer::Stopped));
+    assert_eq!(b.ack_quiesced(late(c), stop_fact(42)), Ok(first));
+    // The same report from another caller changes nothing either.
+    b.ack_quiesced(late(reader), stop_fact(42)).unwrap();
+    // A receipt needs Read, whatever waits elsewhere.
+    assert_eq!(b.stop(late(halt), 1), Err(Error::NotFound));
+    let repeated = b.ack_quiesced(late(halt), halted);
+    assert_eq!(repeated, Err(Error::NotFound));
+    assert_eq!((durable(&d), pending(&b)), (state, vec![2]));
+    // The stop that waits is still recorded without Read.
+    assert_eq!(b.stop(late(halt), 2), Ok(Answer::Stopped));
+    assert!(pending(&b).is_empty());
+    drop(b);
+    assert_delivery(&d, 2, "NoWork");
+}
+#[test]
+fn a_repeated_stop_without_read_still_records_a_local_stop() {
+    let (d, mut b) = running();
+    let halt = Call {
+        grant: 20,
+        ..call()
+    };
+    b.grant(halt, permit(&[Right::Cancel])).unwrap();
+    assert_eq!(b.stop(halt, 0), Ok(Answer::Stopped));
+    assert_eq!(b.stop(halt, 0), Err(Error::NotFound));
+    stop_locally(&d, &mut b, 0);
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.stop(halt, 0), Ok(Answer::Stopped));
+    b.ack_quiesced(halt, stop_fact(key().attempt)).unwrap();
+    assert!(pending(&b).is_empty());
+    drop(b);
+    assert_delivery(&d, 0, "Confirmed");
+}
