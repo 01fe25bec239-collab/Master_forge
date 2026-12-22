@@ -249,7 +249,7 @@ fn rebuilt_malformed_categories() {
     assert_eq!(open(&v, &defs, cap), Err(Error::Limit));
     assert_eq!(
         open(&data, &[], cap),
-        Err(Error::Unsupported("unknown meaning, inspect only"))
+        Err(Error::UnknownOperation("const version 1".into()))
     );
     let mut duplicate = defs.clone();
     duplicate.push(defs[0].clone());
@@ -275,7 +275,7 @@ fn rebuilt_malformed_categories() {
             "match operand types, arity and result ports"
         ))
     ));
-    let mut fault = Op::builtin("fault", Type::Token("strict".into()), 1);
+    let mut fault = Op::builtin("fault", Type::Token("strict".into()), 0);
     fault.def.effect = "visible(strict)".into();
     let missing_predecessor = graph.op(fault, &[root]);
     assert_eq!(

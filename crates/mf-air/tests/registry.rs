@@ -243,6 +243,56 @@ fn a_flow_only_change_is_a_different_dependency() {
     assert_eq!(changed.iter().try_for_each(register), Err(Error::Binding));
 }
 
+/// Each path that opens the bytes names the operation which its lock lacks. An
+/// operation from outside the inventory has only its meaning in the bytes.
+#[test]
+fn a_lock_without_the_operation_names_it() {
+    let mut b = AirBuilder::new();
+    let t = Type::f32([]);
+    let x = b.op(Op::builtin("input", t.clone(), 0), &[]);
+    let mut leaf = Op::builtin("example.rule", t.clone(), 0);
+    leaf.external = true;
+    leaf.def.external_outputs = Some(1);
+    leaf.def.rule = "(f32[])->(f32[]) elementwise".into();
+    let meaning = leaf.def.meaning().to_string();
+    let y = b.op(leaf, &[x]);
+    let y = b.op(Op::builtin("neg", t, 0), &[y]);
+    let root = b.region(&[], &[y]);
+    let bytes = b.encode_segment(root).unwrap();
+    let id = mf_types::ObjectType::AIR_SEGMENT.id_of(&bytes);
+    let limits = Limits {
+        bytes: bytes.len(),
+        nodes: 8,
+        items: 64,
+        depth: 8,
+    };
+    let lock: Vec<Entry> = b.dependencies(root).unwrap().into_values().collect();
+    assert!(decode(&bytes, id, &lock, limits).is_ok());
+    for (name, text) in [
+        ("neg", "neg version 1"),
+        ("input", "input version 1"),
+        ("example.rule", &meaning),
+    ] {
+        let lock: Vec<_> = lock
+            .iter()
+            .filter(|e| e.definition.name != name)
+            .cloned()
+            .collect();
+        let definitions: Vec<_> = lock.iter().map(|e| e.definition.clone()).collect();
+        for error in [
+            decode(&bytes, id, &lock, limits).unwrap_err(),
+            Arena::default()
+                .load(&bytes, id, &lock, limits)
+                .unwrap_err(),
+            inspection::decode(&bytes, id, &lock, limits).unwrap_err(),
+            inspection::history(&bytes, id, &definitions, limits).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(text), "{name}: {message}");
+        }
+    }
+}
+
 #[test]
 fn numeric_conversion_preserves_unit() {
     use DType::*;

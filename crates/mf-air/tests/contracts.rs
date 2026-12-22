@@ -6,7 +6,7 @@ fn v(n: u32) -> Type {
     Type::f32([Dim::Lit(n)])
 }
 fn key() -> Type {
-    Type::Key("rbg".into(), 1)
+    Type::Key("threefry2x32".into(), 1)
 }
 fn st() -> Type {
     Type::State(Box::new(f()))
@@ -465,7 +465,7 @@ fn fold_preserves_scheme() {
         1,
     );
     let n = b.op(
-        Op::builtin("fold_in", Type::Key("threefry2x32".into(), 1), 0),
+        Op::builtin("fold_in", Type::Key("rbg".into(), 1), 0),
         &[k, d],
     );
     assert!(b.validate(n).is_err())

@@ -587,3 +587,206 @@ fn a_form_without_an_encoding_has_no_root() {
         "d235f82a921ce76737b0337b2329312dfd3c135a527a453a2c86836cd896998e"
     );
 }
+
+const BLOCK: Error = Error::Invalid(
+    "only threefry2x32 keys have a registered block function, use a threefry2x32 key",
+);
+const SETTING: Error = Error::Invalid("SettingInvalid");
+
+/// The inventory defines one block function. The other schemes have a form of
+/// their key only.
+#[test]
+fn a_key_is_derived_by_the_registered_block_function() {
+    let index = array(DType::U32, &[], true);
+    for (scheme, expected) in [
+        ("threefry2x32", Ok(())),
+        ("rbg", Err(BLOCK)),
+        ("unsafe_rbg", Err(BLOCK)),
+    ] {
+        let key = Type::Key(scheme.into(), 1);
+        let one = std::slice::from_ref(&key);
+        for (name, word, args, result) in [
+            ("rng_split", 1, one, Type::Tuple(vec![key.clone()])),
+            ("rng_split", 2, one, Type::Tuple(vec![key.clone(); 2])),
+            ("fold_in", 0, &[key.clone(), index.clone()], key.clone()),
+        ] {
+            let mut b = AirBuilder::new();
+            let args: Vec<_> = args
+                .iter()
+                .enumerate()
+                .map(|(i, t)| b.op(Op::builtin("input", t.clone(), i as u32), &[]))
+                .collect();
+            let y = b.op(Op::builtin(name, result, word), &args);
+            assert_eq!(b.validate(y), expected, "{name} {word} {scheme}");
+        }
+    }
+}
+
+/// A split without a child would use up its key for nothing.
+#[test]
+fn a_split_has_a_child() {
+    let mut b = AirBuilder::new();
+    let k = b.op(Op::builtin("input", key(), 0), &[]);
+    let y = b.op(Op::builtin("rng_split", Type::Tuple(vec![]), 0), &[k]);
+    assert_eq!(b.validate(y), Err(PORTS));
+}
+
+/// Every row of every accepted golden case gets a second word, one at a time.
+#[test]
+fn the_second_setting_word_is_an_instance_or_zero() {
+    let (mut seen, mut wrong) = (BTreeSet::new(), BTreeSet::new());
+    for text in CASES.split("\ncase ").skip(1) {
+        let case = parse(text);
+        if case.error.is_some() || outcome(&case).is_err() {
+            continue;
+        }
+        let mut build = Build {
+            b: AirBuilder::new(),
+            case: &case,
+            scalar: false,
+            instances: 0,
+            wrong: vec![],
+        };
+        let root = if case.regions.is_empty() {
+            let y = build.single();
+            build.b.region(&[], &[y])
+        } else {
+            build.region("main", &[])
+        };
+        // A param that its region does not read is no part of the design.
+        let mut used = BTreeSet::from([root]);
+        for (at, row) in build.b.rows().iter().enumerate().rev() {
+            if used.contains(&at) {
+                used.extend(&row.links)
+            }
+        }
+        for at in used {
+            let Kind::Op(op) = &build.b.rows()[at].kind else {
+                continue;
+            };
+            let name = op.def.name.as_str();
+            let instance = matches!(name, "call" | "scan");
+            seen.insert(name.to_string());
+            let words = [op.words[0], 7];
+            let mut forms = vec![(words, if instance { Ok(()) } else { Err(SETTING) })];
+            if instance {
+                forms.push(([1, 7], Err(SETTING)));
+                forms.push(([1, 0], Err(SETTING)));
+            }
+            for (words, expected) in forms {
+                let mut b = AirBuilder::new();
+                for (i, row) in build.b.rows().iter().enumerate() {
+                    let (regions, args) = row.links.split_at(row.regions);
+                    match &row.kind {
+                        Kind::Region(params) => b.region(params, args),
+                        Kind::Op(op) => {
+                            let mut op = *op.clone();
+                            if i == at {
+                                op.words = words
+                            }
+                            b.apply(op, regions, args)
+                        }
+                    };
+                }
+                let actual = b.validate(root);
+                if actual != expected {
+                    wrong.insert(format!("{name} {words:?}: {actual:?}"));
+                }
+            }
+        }
+    }
+    let known: BTreeSet<_> = names()
+        .filter(|n| entry(n, 1).unwrap().reference)
+        .map(String::from)
+        .collect();
+    assert_eq!(seen, known);
+    let wrong: Vec<_> = wrong.into_iter().collect();
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A named mechanism keeps its instance in the second word. The settings do not
+/// depend on a changed policy field of the definition.
+#[test]
+fn a_mechanism_slot_keeps_its_instance() {
+    let f = Type::f32([]);
+    let admit = |op: Op| {
+        let mut b = AirBuilder::new();
+        let x = b.op(Op::builtin("input", f.clone(), 0), &[]);
+        let y = b.op(op, &[x, x]);
+        b.validate(y)
+    };
+    let mut slot = Op::builtin("add", f.clone(), 0);
+    slot.words[1] = 7;
+    assert_eq!(admit(slot.clone()), Err(SETTING));
+    slot.role = Role::mechanism("part", InfoFlow::Tokenwise);
+    assert_eq!(admit(slot), Ok(()));
+    for words in [[7, 0], [0, 7]] {
+        let mut op = Op::new(lookup("add", 1).unwrap().clone(), f.clone(), words);
+        op.def.commutative_operands.clear();
+        assert_eq!(admit(op), Err(SETTING), "{words:?}");
+    }
+}
+
+/// The body of a scan without steps and the branch that is not chosen have the
+/// same rules as every region. The reference has the same programs.
+#[test]
+fn a_region_that_never_runs_has_the_declared_types() {
+    for (name, good, bad) in [
+        (
+            "scan",
+            "scan zero word 0
+in f64[] 0000000000000000
+in f64[0]
+out f64[] 0000000000000000
+out f64[0]
+region body
+node c param 0 -> f64[]
+node x param 1 -> f64[]
+node y add 0 c x -> f64[]
+return c y
+region main
+node c input 0 -> f64[]
+node xs input 1 -> f64[0]
+node d,ys scan 0 c xs -> f64[] f64[0] @body
+return d ys
+end",
+            "node y lt 0 c x -> bool[]",
+        ),
+        (
+            "cond",
+            "cond untaken word 0
+in bool[] 1
+in f64[] 0000000000000000
+out f64[] 0000000000000000
+region yes
+node x param 0 -> f64[]
+return x
+region no
+node c param 0 -> f64[]
+node y add 0 c c -> f64[]
+return y
+region main
+node b input 0 -> bool[]
+node x input 1 -> f64[]
+node y cond 0 b x -> f64[] @yes @no
+return y
+end",
+            "node y lt 0 c c -> bool[]",
+        ),
+    ] {
+        let line = good.lines().find(|s| s.starts_with("node y add")).unwrap();
+        for (text, accepted) in [(good.to_string(), true), (good.replace(line, bad), false)] {
+            let case = parse(&text);
+            let mut build = Build {
+                b: AirBuilder::new(),
+                case: &case,
+                scalar: false,
+                instances: 0,
+                wrong: vec![],
+            };
+            let root = build.region("main", &[]);
+            let actual = build.b.validate(root);
+            assert_eq!(actual.is_ok(), accepted, "{name}: {actual:?}");
+        }
+    }
+}
