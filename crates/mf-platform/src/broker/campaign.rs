@@ -54,13 +54,10 @@ impl Broker {
     }
     pub fn campaign(&self, c: Call, id: u128) -> Result<Pin> {
         self.ready()?;
-        self.logged(
-            c,
-            "campaign",
-            &fresh()?,
-            &id.to_le_bytes(),
-            check(&self.store.db, c, Right::Read).and_then(|_| lookup(&self.store.db, id)),
-        )
+        self.logged(c, "campaign", &fresh()?, &id.to_le_bytes(), |db| {
+            check(db, c, Right::Read)?;
+            lookup(db, id)
+        })
     }
     pub fn invalidate(&mut self, c: Call, id: u128) -> Result<()> {
         let entry = Entry::new("invalidate campaign", Some(c), &id.to_le_bytes());
@@ -94,26 +91,20 @@ impl Broker {
     }
     pub fn running_pin(&self, c: Call, work: u64) -> Result<Pin> {
         self.ready()?;
-        let db = &self.store.db;
-        self.logged(
-            c,
-            "running pin",
-            &fresh()?,
-            &work.to_le_bytes(),
-            check(db, c, Right::Read).and_then(|_| {
-                let id = db
-                    .query_row(
-                        "SELECT campaign FROM campaign_work WHERE work=?",
-                        [work as i64],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .ok_or(Error::NotFound)?;
-                let mut pin = lookup(db, u128::from_le_bytes(id))?;
-                // Report validity at the time of admission. New work always reads campaign.
-                pin.valid = Some(true);
-                Ok(pin)
-            }),
-        )
+        self.logged(c, "running pin", &fresh()?, &work.to_le_bytes(), |db| {
+            check(db, c, Right::Read)?;
+            let id = db
+                .query_row(
+                    "SELECT campaign FROM campaign_work WHERE work=?",
+                    [work as i64],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(Error::NotFound)?;
+            let mut pin = lookup(db, u128::from_le_bytes(id))?;
+            // Report validity at the time of admission. New work always reads campaign.
+            pin.valid = Some(true);
+            Ok(pin)
+        })
     }
 }

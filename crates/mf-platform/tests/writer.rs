@@ -936,7 +936,10 @@ fn verified_bill_in_quarantine() {
         }
         drop(b);
         let mut b = d.open();
-        let h = b.ack_quiesced(call(), changed_bill(12)).unwrap();
+        // The repeat gives the holds of its first time. The quarantine stays.
+        let first_holds = b.ack_quiesced(call(), changed_bill(12)).unwrap();
+        assert_eq!(first_holds.quarantined, first);
+        let h = b.resolve(call(), key()).unwrap();
         assert!(h.quarantined);
         assert_eq!(h.occupancy.plain, 200);
         let m = b.budget_state(call(), 0).unwrap().meters[&Meter::Money];
@@ -2106,14 +2109,12 @@ fn every_entry_carries_a_request_id() {
     }
     b.expire_reviews(5).unwrap();
     b.advance_evidence(c, 2).unwrap();
-    b.revoke(9).unwrap();
+    b.revoke(c.grant).unwrap();
     let rows = entries(&d);
     assert!(rows.iter().all(|row| !request_id(&row.0).is_empty()));
-    // Two equal reads are two accesses. The parts of one access share an ID.
-    let last: Vec<_> = rows.iter().rev().skip(3).take(16).collect();
+    // Two equal reads are two accesses, and each access is one entry.
+    let last: Vec<_> = rows.iter().rev().skip(3).take(12).collect();
     let mut ids: Vec<_> = last.iter().map(|row| request_id(&row.0)).collect();
-    ids.dedup();
-    assert_eq!(ids.len(), 12);
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), 12);
@@ -2213,11 +2214,7 @@ fn every_result_comes_back_from_the_chain() {
         length: 2,
     };
     assert_eq!(b.recorded(last), Ok(Ok(shown)));
-    assert_eq!(b.recorded(last - 1), Ok(Ok(())));
-    // The disclosure of the read, then the access and the publication.
-    for position in [last - 2, last - 3] {
-        assert_eq!(b.recorded::<SegmentHandle>(position), Ok(Ok(handle)));
-    }
+    assert_eq!(b.recorded::<SegmentHandle>(last - 1), Ok(Ok(handle)));
 }
 #[test]
 fn a_published_object_comes_back_from_the_chain() {
@@ -2410,10 +2407,13 @@ fn a_store_refusal_keeps_its_code_and_words() {
     let last = b.position().unwrap().sequence;
     let shown = b.recorded::<()>(last).unwrap().unwrap_err();
     assert_eq!(shown, Refusal::Segment(refused.clone()));
-    let Ok(Err(Refusal::Store(inner))) = b.recorded::<()>(last - 1) else {
-        panic!("the store change has no refusal of the store");
+    let SegmentError::Unavailable(words) = refused else {
+        panic!("not a refusal of the store: {refused:?}");
     };
-    assert_eq!(refused, SegmentError::Unavailable(inner.to_string()));
+    assert!(words.contains("MF60"), "{words}");
+    // The refused release keeps its row in the log and the pin.
+    assert_eq!(log_rows(&d).last(), Some(&("release".into(), false)));
+    assert_eq!(pins(&d), 1);
 }
 #[test]
 fn a_refused_seal_binds_the_submitted_bytes() {
@@ -2624,9 +2624,7 @@ fn an_identical_retry_gives_back_the_first_receipt() {
         let opened = again!(d, b, c => b.delegate(c, 0, node, child.clone()));
         assert_eq!(opened, Answer::Opened);
     }
-    // The ledger keeps the time of a stop, so these ask at one time.
-    let now = c;
-    again!(d, b, c => b.stop(now, 1));
+    again!(d, b, c => b.stop(c, 1));
     let closed = again!(d, b, c => b.close_budget(c, 1, true));
     assert_eq!(closed, Answer::Closed);
     // The node is closed now. The receipt of its stop stays the first one.
@@ -2839,4 +2837,225 @@ fn a_review_of_many_cells_stays_in_the_quota() {
             .action,
         Action::Reject
     );
+}
+
+fn pins(d: &Dir) -> i64 {
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    db.query_row("SELECT count(*) FROM pin", [], |r| r.get(0))
+        .unwrap()
+}
+#[test]
+fn a_pin_changes_only_together_with_its_record() {
+    use mf_types::segment::{SealRequest, SegmentError, SegmentStore};
+    let (d, b) = setup();
+    let mut s = b.segments(call());
+    let request = SealRequest {
+        request: RequestId::from_raw(48),
+        bytes: b"ab",
+        expected: ObjectType::AIR_SEGMENT.id_of(b"ab"),
+    };
+    let hex = request.expected.to_hex();
+    let folder = format!("catalog/domains/1/b3-v1/objects/{}", &hex[..2]);
+    let file = d.0.join(folder).join(&hex);
+    let first = last(&d);
+    deny(&d, "INSERT ON access_log");
+    assert_eq!(s.seal(request), Err(SegmentError::UnknownHandle));
+    permit_again(&d);
+    // One position holds the request and its abort. Nothing was pinned.
+    let kept = last(&d);
+    assert_eq!((kept.2.as_str(), kept.3), ("Aborted.Unavailable", first.3));
+    assert_eq!((pins(&d), file.exists()), (0, false));
+    let count = entries(&d).len();
+    let handle = s.seal(request).unwrap();
+    assert_eq!((entries(&d).len(), pins(&d)), (count + 1, 1));
+    let sealed = last(&d);
+    deny(&d, "INSERT ON access_log");
+    assert_eq!(s.release(handle), Err(SegmentError::UnknownHandle));
+    permit_again(&d);
+    let kept = last(&d);
+    assert_eq!((kept.2.as_str(), kept.3), ("Aborted.Unavailable", sealed.3));
+    assert_eq!(pins(&d), 1);
+    assert_eq!(s.read(&handle), Ok(b"ab".to_vec()));
+    let count = entries(&d).len();
+    s.release(handle).unwrap();
+    assert_eq!((entries(&d).len(), pins(&d)), (count + 1, 0));
+}
+#[test]
+fn an_access_uses_its_allowance_only_together_with_its_record() {
+    use mf_types::segment::{SealRequest, SegmentError, SegmentStore};
+    let (d, mut b) = running();
+    let c = call();
+    let a = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+    let receipt = b.decide(c, RequestId::from_raw(1), &a, Action::Accept);
+    let object = receipt.unwrap().cells[&1].object.unwrap();
+    let state = last(&d).3;
+    deny(&d, "INSERT ON access_log");
+    // A later time, so a budget state would move the clock of the ledger.
+    let late = Call { now: 12, ..c };
+    assert_eq!(b.read(c, object, 0..1), Err(Error::Unavailable));
+    assert_eq!(b.budget_state(late, 0), Err(Error::Unavailable));
+    permit_again(&d);
+    for kept in entries(&d).iter().rev().take(2) {
+        assert_eq!((kept.2.as_str(), kept.3), ("Aborted.Unavailable", state));
+    }
+    let mut s = b.segments(c);
+    let bytes = b"ab";
+    let expected = ObjectType::AIR_SEGMENT.id_of(bytes);
+    let request = RequestId::from_raw(48);
+    let handle = s
+        .seal(SealRequest {
+            request,
+            bytes,
+            expected,
+        })
+        .unwrap();
+    let state = last(&d).3;
+    deny(&d, "INSERT ON access_log");
+    assert_eq!(s.read(&handle), Err(SegmentError::UnknownHandle));
+    permit_again(&d);
+    let kept = last(&d);
+    assert_eq!((kept.2.as_str(), kept.3), ("Aborted.Unavailable", state));
+}
+/// The digest of every durable record outside the chain.
+fn durable(d: &Dir) -> [u8; 32] {
+    last(d).3
+}
+#[test]
+fn a_repeated_report_gives_back_its_first_holds() {
+    let (d, mut b) = running();
+    let c = call();
+    b.submit(c, 5, key()).unwrap();
+    let mut first = Vec::new();
+    for report in [GONE, QUIET, BILL] {
+        first.push(b.ack_quiesced(c, fact(report)).unwrap());
+    }
+    // Another amount under the same identity is still a dispute.
+    first.push(b.ack_quiesced(c, changed_bill(5)).unwrap());
+    assert!(first[3].quarantined);
+    assert_ne!(first[0], first[1]);
+    let state = durable(&d);
+    drop(b);
+    let mut b = d.open();
+    let reports = [fact(GONE), fact(QUIET), fact(BILL), changed_bill(5)];
+    for (report, holds) in reports.into_iter().zip(first) {
+        let late = Call { now: 60, ..c };
+        assert_eq!(b.ack_quiesced(late, report), Ok(holds));
+        assert_eq!(durable(&d), state);
+    }
+    // The holds of now come from their own request.
+    assert!(b.resolve(c, key()).unwrap().quarantined);
+}
+#[test]
+fn a_later_retry_leaves_unrelated_work_alone() {
+    let (d, mut b) = with_child();
+    let c = call();
+    let k = key();
+    let other = Call { grant: 20, ..c };
+    b.grant(other, permit(&[Right::Read, Right::Execute]))
+        .unwrap();
+    // It waits for room and its deadline comes before the retries.
+    let waiter = Key { attempt: 42, ..k };
+    let pending = Request {
+        key: waiter,
+        upper: [(Meter::Money, 4)].into(),
+        deadline: 30,
+        covered_by: None,
+    };
+    let hold = Occupancy::default();
+    let waits = Ok(Answer::Waits);
+    assert_eq!(b.reserve(c, 0, pending.clone(), hold), waits);
+    let mut upper = budget(8);
+    upper.insert(Meter::Fuel, 1);
+    let admitted = Request {
+        key: k,
+        upper,
+        deadline: 80,
+        covered_by: None,
+    };
+    let held = Occupancy {
+        cpu: 1,
+        plain: 200,
+        shared: 80,
+    };
+    let conflict = Ok(Answer::SettlementConflict);
+    assert_eq!(b.settle(c, k, packet(1, 2)), Ok(Answer::Posted));
+    assert_eq!(b.settle(c, k, packet(1, 3)), conflict);
+    let holds = b.ack_quiesced(c, fact(GONE)).unwrap();
+    assert_eq!(b.stop(c, 1), Ok(Answer::Stopped));
+    let asked = b.ack_quiesced(c, stop_fact(k.attempt)).unwrap();
+    assert_eq!(b.close_budget(c, 1, true), Ok(Answer::Closed));
+    let state = durable(&d);
+    drop(b);
+    let mut b = d.open();
+    for now in [11, 40] {
+        let c = Call { now, ..c };
+        let other = Call { now, ..other };
+        assert_eq!(b.reserve(c, 0, pending.clone(), hold), waits);
+        let running = b.reserve(c, 0, admitted.clone(), held);
+        assert_eq!(running, Ok(Answer::CancelRequested));
+        for caller in [c, other] {
+            assert_eq!(b.settle(caller, k, packet(1, 2)), Ok(Answer::Replay));
+            assert_eq!(b.settle(caller, k, packet(1, 3)), conflict);
+        }
+        assert_eq!(b.ack_quiesced(c, fact(GONE)), Ok(holds));
+        assert_eq!(b.ack_quiesced(c, stop_fact(k.attempt)), Ok(asked));
+        assert_eq!(b.stop(c, 1), Ok(Answer::Stopped));
+        assert_eq!(b.close_budget(c, 1, true), Ok(Answer::Closed));
+        // The same record sent by another caller changes nothing either.
+        assert_eq!(b.close_budget(other, 1, true), Ok(Answer::Replay));
+        b.ack_quiesced(other, fact(GONE)).unwrap();
+        assert_eq!(durable(&d), state, "{now}");
+    }
+    let s = b.budget_state(Call { now: 40, ..c }, 0).unwrap();
+    assert_eq!(s.ops[&waiter], Answer::DeadlinePassed);
+}
+#[test]
+fn an_old_request_does_not_reach_a_newer_record() {
+    let (d, mut b) = setup();
+    let c = call();
+    b.expire_reviews(90).unwrap();
+    let review = b.review(c, &proposal(1, Cell::default(), 1)).unwrap();
+    let state = durable(&d);
+    drop(b);
+    let mut b = d.open();
+    b.expire_reviews(90).unwrap();
+    assert_eq!(durable(&d), state);
+    b.decide(c, RequestId::from_raw(1), &review, Action::Accept)
+        .unwrap();
+    // Nothing was withdrawn, so no receipt says so and none can hide a
+    // later withdrawal of a real grant.
+    assert_eq!(b.revoke(20), Err(Error::NotFound));
+    let other = Call { grant: 20, ..c };
+    b.grant(other, permit(&[Right::Read])).unwrap();
+    b.list(other).unwrap();
+    b.revoke(20).unwrap();
+    assert_eq!(b.list(other), Err(Error::NotFound));
+    let state = durable(&d);
+    b.revoke(20).unwrap();
+    assert_eq!(durable(&d), state);
+}
+#[test]
+fn a_policy_change_comes_back_from_the_chain() {
+    let (d, mut b) = setup();
+    let admin = Call {
+        grant: 18,
+        ..call()
+    };
+    b.grant(admin, permit(&[Right::PolicyAdmin])).unwrap();
+    b.advance_policy(admin, 2).unwrap();
+    let at = b.position().unwrap().sequence;
+    drop(b);
+    let b = d.open();
+    assert_eq!(b.recorded::<()>(at), Ok(Ok(())));
+    let (request, body, outcome, _) = last(&d);
+    let name = b"advance policy";
+    assert_eq!(&request[8..8 + name.len()], name);
+    // The epoch is the ID, and the time is the whole body.
+    assert_eq!(request_id(&request), 2u64.to_le_bytes());
+    assert_eq!(body[8..], admin.now.to_le_bytes());
+    assert_eq!(outcome, "Done");
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    let query = "SELECT policy,evidence FROM writer_scope";
+    let epochs = db.query_row(query, [], |r| Ok((r.get(0)?, r.get(1)?)));
+    assert_eq!(epochs, Ok((2i64, 1i64)));
 }

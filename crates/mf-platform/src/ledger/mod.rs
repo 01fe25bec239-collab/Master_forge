@@ -536,6 +536,15 @@ impl Ledger {
         self.recheck();
         if conflict { SettlementConflict } else { Posted }
     }
+    /// The answer to a packet which this operation already keeps.
+    pub(crate) fn kept(&self, n: u64, k: Key, p: &Posting) -> Option<Answer> {
+        let op = self.nodes.get(&n)?.records.get(&k)?;
+        if op.posts.get(&p.measurement) == Some(p) {
+            Some(Replay)
+        } else {
+            op.conflicts.contains(p).then_some(SettlementConflict)
+        }
+    }
     /// Watermark from a trusted verifier, separate from the packet's final flag.
     pub fn release(&mut self, n: u64, k: Key, watermark: u64) -> Answer {
         let Some(node) = self.nodes.get_mut(&n) else {

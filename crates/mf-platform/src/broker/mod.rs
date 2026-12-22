@@ -297,10 +297,23 @@ impl Broker {
             permit.issue(db, c)
         })
     }
+    /// Withdraw one grant and all below it. A grant is withdrawn once, so a retry
+    /// changes nothing. A missing grant is refused, for a success would stand in
+    /// the way of the withdrawal when that grant is issued later.
     pub fn revoke(&mut self, id: u128) -> Result<()> {
         self.ready()?;
         let entry = Entry::new("revoke", None, &id.to_le_bytes());
         self.control()?.update(&self.store.db, &entry, |db| {
+            if entry.receipt::<()>(db, "Done")?.is_some() {
+                return Ok(());
+            }
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM permission WHERE id=?)",
+                [id.to_le_bytes()],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::NotFound);
+            }
             db.execute(
                 "WITH RECURSIVE withdrawn(id) AS (SELECT ? UNION SELECT p.id FROM permission p
             JOIN withdrawn w ON p.parent=w.id) UPDATE permission SET revoked=1 WHERE id IN
@@ -523,18 +536,19 @@ impl Broker {
         if intent == Right::Unspecified {
             return Err(Error::NotFound);
         }
-        self.logged(
-            c,
-            intent.as_str_name(),
-            &fresh()?,
-            &[],
-            check(&self.store.db, c, intent),
-        )
+        self.logged(c, intent.as_str_name(), &fresh()?, &[], |db| {
+            check(db, c, intent)
+        })
     }
+    /// End every review whose deadline has passed. A retry for the same time
+    /// changes nothing. A decision checks the deadline again.
     pub fn expire_reviews(&mut self, now: u64) -> Result<()> {
         self.ready()?;
         let entry = Entry::new("expire reviews", None, &now.to_le_bytes());
         self.control()?.update(&self.store.db, &entry, |db| {
+            if entry.receipt::<()>(db, "Done")?.is_some() {
+                return Ok(());
+            }
             db.execute(
                 "UPDATE proposal SET status='Expired' WHERE status='Pending' AND deadline<=?",
                 [now.to_be_bytes()],

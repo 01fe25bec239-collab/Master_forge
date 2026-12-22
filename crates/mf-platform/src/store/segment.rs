@@ -1,14 +1,10 @@
 //! Sealed AIR segments within the broker-owned domain.
 use super::*;
-use crate::broker::{
-    control::Entry,
-    outcome::{Answered, Outcome},
-};
 use catalog::sql;
 use commit::{finish, write};
 use handles::add_pin;
 use mf_types::segment::{SealRequest, SegmentError, SegmentHandle, SegmentStore};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::io::Read;
 
 type SegmentResult<T> = std::result::Result<T, SegmentError>;
@@ -17,29 +13,18 @@ fn unavailable(e: Diagnostic) -> SegmentError {
     SegmentError::Unavailable(e.to_string())
 }
 
-impl From<crate::broker::Error> for Diagnostic {
-    fn from(_: crate::broker::Error) -> Self {
-        error(43, "Unconfirmed segment. Recover the catalog before use.")
-    }
-}
-/// Change the catalog as one request. Under a broker its position in the
-/// control chain is reserved first.
-fn publish<T: Outcome>(
-    control: Option<&crate::broker::control::Control>,
-    db: &rusqlite::Connection,
-    entry: &Entry,
-    effect: impl FnOnce(&rusqlite::Connection) -> Result<T>,
-) -> Result<T> {
-    if let Some(c) = control {
-        return c.settle(db, entry, effect, Answered::store);
-    }
-    let tx = db.unchecked_transaction().map_err(sql)?;
-    let value = effect(&tx)?;
-    finish(tx)?;
-    Ok(value)
+/// What a seal has ready before its transaction.
+pub(crate) enum Staged {
+    /// The request already has this handle.
+    Known(SegmentHandle),
+    /// Durable bytes without a pin. `existed` tells whether they were there before.
+    Bytes {
+        object: VerifiedObject,
+        existed: bool,
+    },
 }
 impl Store {
-    fn active(&self, handle: &SegmentHandle) -> SegmentResult<()> {
+    pub(crate) fn active(&self, handle: &SegmentHandle) -> SegmentResult<()> {
         let state = self.db.query_row("SELECT s.released, p.owner IS NOT NULL FROM segment_request s
             LEFT JOIN pin p USING(domain,digest,owner) WHERE s.domain=? AND s.digest=? AND s.owner=?",
             params![self.domain(),handle.id().as_bytes(),handle.pin() as i64],
@@ -50,10 +35,27 @@ impl Store {
             _ => Err(SegmentError::UnknownHandle),
         }
     }
-}
-
-impl SegmentStore for Store {
-    fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
+    pub(crate) fn knows_segment(&self, request: RequestId) -> SegmentResult<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM segment_request WHERE domain=? AND request=?)",
+                params![self.domain(), request.raw().to_le_bytes()],
+                |r| r.get(0),
+            )
+            .map_err(sql)
+            .map_err(unavailable)
+    }
+    fn registered(&self, id: ObjectId) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM object WHERE domain=? AND digest=?)",
+                params![self.domain(), id.as_bytes()],
+                |r| r.get(0),
+            )
+            .map_err(sql)
+    }
+    /// Check a request and make its bytes durable. Nothing is pinned yet.
+    pub(crate) fn stage_segment(&mut self, request: &SealRequest<'_>) -> SegmentResult<Staged> {
         let key = request.request.raw().to_le_bytes();
         let domain = self.domain();
         let prior = self
@@ -96,7 +98,7 @@ impl SegmentStore for Store {
         if let Some((id, pin, _)) = prior {
             let handle = SegmentHandle::new(id, pin);
             SegmentStore::read(self, &handle)?;
-            return Ok(handle);
+            return Ok(Staged::Known(handle));
         }
         let spec = ObjectSpec {
             kind,
@@ -106,16 +108,7 @@ impl SegmentStore for Store {
         // The root lock excludes any competing publication until cleanup ends.
         // A new request may add a pin, but it cannot repair previously
         // registered bytes. Check them before doing any staging or rename.
-        let registered: bool = self
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM object WHERE domain=? AND digest=?)",
-                params![domain, actual.as_bytes()],
-                |r| r.get(0),
-            )
-            .map_err(sql)
-            .map_err(unavailable)?;
-        if registered {
+        if self.registered(actual).map_err(unavailable)? {
             self.files
                 .verified(VerifiedObject {
                     domain: self.files.domain,
@@ -125,48 +118,129 @@ impl SegmentStore for Store {
         }
         let path = self.files.path(actual);
         let existed = path.try_exists().map_err(|e| unavailable(io_error(e)))?;
-        let result = (|| -> Result<SegmentHandle> {
-            let object = self.put(spec, request.bytes, limit)?;
-            self.reap();
-            let entry = Entry::new("seal segment", None, &key)
-                .with(actual.as_bytes())
-                .with(size.get().to_le_bytes());
-            publish(self.control.as_ref(), &self.db, &entry, |tx| {
-                let pin = add_pin(tx, object)?;
-                write(
-                    tx,
-                    "segment_request",
-                    "INSERT INTO segment_request VALUES(?,?,?,?,0)",
-                    params![domain, key, actual.as_bytes(), pin.owner],
-                )?;
-                Ok(SegmentHandle::new(actual, pin.owner as u64))
-            })
-        })();
-        // A failed commit may be ambiguous. Remove only an unregistered new
-        // publication after the transaction has ended and rollback is observable.
-        if result.is_err() && !existed && self.db.is_autocommit() {
-            let registered: bool = self
-                .db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM object WHERE domain=? AND digest=?)",
-                    params![domain, actual.as_bytes()],
-                    |row| row.get(0),
-                )
-                .map_err(sql)
-                .map_err(unavailable)?;
-            if !registered && path.try_exists().map_err(|e| unavailable(io_error(e)))? {
-                self.files.used = None;
-                std::fs::remove_file(&path).map_err(|e| unavailable(io_error(e)))?;
-                files::sync_dir(path.parent().unwrap()).map_err(unavailable)?;
+        match self.put(spec, request.bytes, limit) {
+            Ok(object) => {
+                self.reap();
+                Ok(Staged::Bytes { object, existed })
+            }
+            Err(e) => {
+                if !existed {
+                    self.drop_segment(actual).map_err(unavailable)?;
+                }
+                Err(sealed(actual)(e))
             }
         }
-        result.map_err(|e| {
-            if e.code == ErrorCode::of(Area::Store, 4) {
-                SegmentError::Damaged { id: actual }
-            } else {
-                unavailable(e)
-            }
-        })
+    }
+    /// Pin the staged bytes for one request inside the transaction of the caller.
+    pub(crate) fn pin_segment(
+        &self,
+        tx: &Connection,
+        request: RequestId,
+        staged: &Staged,
+    ) -> SegmentResult<SegmentHandle> {
+        let object = match staged {
+            Staged::Known(handle) => return self.active(handle).map(|()| *handle),
+            Staged::Bytes { object, .. } => *object,
+        };
+        let id = object.id();
+        let pin = add_pin(tx, object).map_err(sealed(id))?;
+        write(
+            tx,
+            "segment_request",
+            "INSERT INTO segment_request VALUES(?,?,?,?,0)",
+            params![
+                self.domain(),
+                request.raw().to_le_bytes(),
+                id.as_bytes(),
+                pin.owner
+            ],
+        )
+        .map_err(unavailable)?;
+        Ok(SegmentHandle::new(id, pin.owner as u64))
+    }
+    /// Take back the bytes which a seal without a pin brought.
+    pub(crate) fn unstage_segment(&mut self, staged: &Staged) -> Result<()> {
+        match staged {
+            Staged::Bytes {
+                object,
+                existed: false,
+            } => self.drop_segment(object.id()),
+            _ => Ok(()),
+        }
+    }
+    // A failed commit may be ambiguous. Remove only an unregistered new
+    // publication after the transaction has ended and rollback is observable.
+    fn drop_segment(&mut self, id: ObjectId) -> Result<()> {
+        if !self.db.is_autocommit() || self.registered(id)? {
+            return Ok(());
+        }
+        let path = self.files.path(id);
+        if path.try_exists().map_err(io_error)? {
+            self.files.used = None;
+            std::fs::remove_file(&path).map_err(io_error)?;
+            files::sync_dir(path.parent().unwrap())?;
+        }
+        Ok(())
+    }
+    /// End the pin of one handle inside the transaction of the caller.
+    pub(crate) fn unpin_segment(
+        &self,
+        tx: &Connection,
+        handle: &SegmentHandle,
+    ) -> SegmentResult<()> {
+        self.active(handle)?;
+        for (name, statement) in [
+            (
+                "release segment",
+                "UPDATE segment_request SET released=1 WHERE domain=? AND owner=?",
+            ),
+            (
+                "drop segment pin",
+                "DELETE FROM pin WHERE domain=? AND owner=?",
+            ),
+        ] {
+            write(
+                tx,
+                name,
+                statement,
+                params![self.domain(), handle.pin() as i64],
+            )
+            .map_err(unavailable)?;
+        }
+        Ok(())
+    }
+}
+fn sealed(id: ObjectId) -> impl Fn(Diagnostic) -> SegmentError {
+    move |e| {
+        if e.code == ErrorCode::of(Area::Store, 4) {
+            SegmentError::Damaged { id }
+        } else {
+            unavailable(e)
+        }
+    }
+}
+
+// The store alone. A broker runs the same steps inside its own transaction,
+// which also records the request.
+impl SegmentStore for Store {
+    fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
+        let staged = self.stage_segment(&request)?;
+        if let Staged::Known(handle) = staged {
+            return Ok(handle);
+        }
+        let result = (|| {
+            let tx = self
+                .db
+                .unchecked_transaction()
+                .map_err(|e| unavailable(sql(e)))?;
+            let handle = self.pin_segment(&tx, request.request, &staged)?;
+            finish(tx).map_err(unavailable)?;
+            Ok(handle)
+        })();
+        if result.is_err() {
+            self.unstage_segment(&staged).map_err(unavailable)?;
+        }
+        result
     }
 
     fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
@@ -200,26 +274,12 @@ impl SegmentStore for Store {
     }
 
     fn release(&mut self, handle: SegmentHandle) -> SegmentResult<()> {
-        self.active(&handle)?;
         self.reap();
-        let domain = self.domain();
-        let entry = Entry::new("release segment", None, &handle.pin().to_le_bytes())
-            .with(handle.id().as_bytes());
-        publish(self.control.as_ref(), &self.db, &entry, |tx| {
-            write(
-                tx,
-                "release segment",
-                "UPDATE segment_request SET released=1 WHERE domain=? AND owner=?",
-                params![domain, handle.pin() as i64],
-            )?;
-            write(
-                tx,
-                "drop segment pin",
-                "DELETE FROM pin WHERE domain=? AND owner=?",
-                params![domain, handle.pin() as i64],
-            )?;
-            Ok(())
-        })
-        .map_err(unavailable)
+        let tx = self
+            .db
+            .unchecked_transaction()
+            .map_err(|e| unavailable(sql(e)))?;
+        self.unpin_segment(&tx, &handle)?;
+        finish(tx).map_err(unavailable)
     }
 }

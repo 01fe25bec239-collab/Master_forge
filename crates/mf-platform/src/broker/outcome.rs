@@ -3,7 +3,7 @@
 use super::*;
 use crate::ledger::{Answer, Balance, Key, Phase, State};
 use mf_types::{
-    Bytes, Diagnostic, ErrorCode,
+    Bytes,
     segment::{SegmentError, SegmentHandle},
 };
 use mf_wire::record::{Meter, Pin};
@@ -32,16 +32,6 @@ impl Answered {
         match result {
             Ok(value) => Self::of("Allowed", value),
             Err(e) => Self::of(&format!("Refused.{}", e.name()), &()),
-        }
-    }
-    /// A store change keeps the code and the words of its refusal.
-    pub(crate) fn store<T: Outcome>(result: &std::result::Result<T, Diagnostic>) -> Self {
-        match result {
-            Ok(value) => Self::of(value.name(), value),
-            Err(e) => Self {
-                outcome: format!("Aborted.{}", e.code.get()),
-                result: e.message.clone().into_bytes(),
-            },
         }
     }
     /// A refused segment call keeps its kind and every value that came with it.
@@ -88,23 +78,17 @@ impl Answered {
         let &(_, route) = T::OPERATIONS.iter().find(|(name, _)| *name == operation)?;
         let mut input = self.result.as_slice();
         let answer = if let Some(kind) = self.outcome.strip_prefix("Aborted.") {
-            Err(match route {
-                Route::Store => Refusal::Store(Diagnostic::new(
-                    ErrorCode::from_number(kind.parse().ok()?)?,
-                    text(&mut input)?,
-                )),
-                _ => Refusal::Broker(Error::named(kind)?),
-            })
+            Err(Refusal::Broker(Error::named(kind)?))
         } else if let Some(kind) = self.outcome.strip_prefix("Refused.") {
             Err(match route {
                 Route::Access => Refusal::Broker(Error::named(kind)?),
                 Route::Segment => Refusal::Segment(segment_error(kind, &mut input)?),
-                Route::Update | Route::Store => return None,
+                Route::Update => return None,
             })
         } else {
             let value = T::read(&mut input)?;
             let name = match route {
-                Route::Update | Route::Store => value.name(),
+                Route::Update => value.name(),
                 Route::Access | Route::Segment => "Allowed",
             };
             if self.outcome != name {
@@ -146,7 +130,6 @@ fn segment_error(kind: &str, input: &mut &[u8]) -> Option<SegmentError> {
 pub enum Refusal {
     Broker(Error),
     Segment(SegmentError),
-    Store(Diagnostic),
 }
 /// How an operation enters the chain. It fixes which dispositions the
 /// operation can have.
@@ -158,8 +141,6 @@ pub enum Route {
     Access,
     /// An access to a segment with the typed refusals of the segment store.
     Segment,
-    /// A change inside the store with the diagnostics of the store.
-    Store,
 }
 
 const ERRORS: [(Error, &str); 4] = [
@@ -236,10 +217,6 @@ impl Outcome for () {
         ("invalidate campaign", Route::Update),
         ("submit", Route::Update),
         ("fund", Route::Update),
-        ("refresh budget", Route::Update),
-        ("disclose", Route::Update),
-        ("disclose segment", Route::Update),
-        ("release segment", Route::Store),
         ("release", Route::Segment),
         ("RIGHT_READ", Route::Access),
         ("RIGHT_EXECUTE", Route::Access),
@@ -443,11 +420,8 @@ impl Outcome for Pin {
     }
 }
 impl Outcome for SegmentHandle {
-    const OPERATIONS: &'static [(&'static str, Route)] = &[
-        ("seal segment", Route::Store),
-        ("seal", Route::Segment),
-        ("seal replay", Route::Segment),
-    ];
+    const OPERATIONS: &'static [(&'static str, Route)] =
+        &[("seal", Route::Segment), ("seal replay", Route::Segment)];
     fn write(&self, out: &mut Vec<u8>) {
         self.id().write(out);
         self.pin().write(out);
@@ -546,10 +520,4 @@ fn an_answer_is_read_only_as_its_operation_gives_it() {
             Some(Err(Refusal::Segment(refused)))
         );
     }
-    let refused = Diagnostic::new(ErrorCode::of(mf_types::Area::Store, 11), "why");
-    let kept = Answered::store::<()>(&Err(refused.clone()));
-    assert_eq!(
-        kept.recover::<()>("release segment"),
-        Some(Err(Refusal::Store(refused)))
-    );
 }

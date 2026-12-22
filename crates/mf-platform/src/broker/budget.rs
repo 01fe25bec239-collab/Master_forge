@@ -1,5 +1,5 @@
 use super::*;
-use crate::ledger::{Amounts, Answer, Key, Ledger, Posting, Request, State};
+use crate::ledger::{Amounts, Answer, Key, Ledger, Phase, Posting, Request, State};
 use mf_wire::{
     Codec, Frame, Message,
     record::{Certainty, Fact, FactKind, Meter},
@@ -173,12 +173,16 @@ impl Broker {
         let entry = Entry::new("stop", Some(c), &node.to_le_bytes());
         let mut resolved = false;
         let answer = self.authorized_update(c, Right::Cancel, &entry, |db| {
+            // A repeat moves nothing. Only a local stop still has to be recorded.
+            if local.is_empty()
+                && let Some(kept) = repeated(db, c, &entry, "Stopped")?
+            {
+                return Ok(kept);
+            }
             let mut ledger = Ledger::load(db)?;
             ledger.expire_waiters(c.now);
             if !record_stop(db, &mut ledger, node, recovery)? {
-                // A node can close after its stop. The stop keeps its receipt.
-                let kept = repeated(db, c, &entry, "Stopped")?;
-                return Ok(kept.unwrap_or(Answer::Refused));
+                return Ok(Answer::Refused);
             }
             if !recovery {
                 fence_issuers(db, &mut ledger, c.now)?;
@@ -245,7 +249,6 @@ impl Broker {
             entry = entry.with(cover.to_le_bytes());
         }
         self.write(c, Right::Execute, &entry, |db| {
-            let mut l = live_ledger(db, c.now)?;
             let fresh = db.execute(
                 "INSERT OR IGNORE INTO assignment(attempt, epoch, node, lease, operation,
             grant_id, cpu, plain, shared) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -284,6 +287,12 @@ impl Broker {
             if (node, k, hold) != (n, found, prior) {
                 return Ok(Answer::OpConflict);
             }
+            // A repeat reads the ledger as it stands and never moves its time.
+            let mut l = if fresh {
+                live_ledger(db, c.now)?
+            } else {
+                Ledger::load(db)?
+            };
             let answer = l.admit_op(node, request);
             if !l.state(node).is_some_and(|s| s.ops.contains_key(&k)) {
                 if fresh && answer == Answer::Invalid {
@@ -295,12 +304,15 @@ impl Broker {
                 }
                 return Err(Error::Conflict);
             }
+            if fresh {
+                l.save(db)?;
+                return Ok(answer);
+            }
             // The answer to a repeat is the current record of the operation.
-            if !fresh && answer != Answer::OpConflict {
+            if answer != Answer::OpConflict {
                 check(db, c, Right::Read)?;
             }
-            l.save(db)?;
-            Ok(if !fresh && answer == Answer::Admitted {
+            Ok(if answer == Answer::Admitted {
                 Answer::Replay
             } else {
                 answer
@@ -317,32 +329,34 @@ impl Broker {
             .with([p.final_packet as u8, p.reconciled as u8])
             .with(amount_bytes(&p.delta));
         self.write(c, Right::Execute, &entry, |db| {
-            let mut l = live_ledger(db, c.now)?;
             let (n, found, _, _, _) = assignment(db, k.attempt, k.generation)?;
             if found != k {
                 return Err(Error::NotFound);
             }
-            let answer = l.settle(n, k, p);
-            if answer == Answer::Replay {
+            // A packet that is kept, posted or disputed, moves nothing again.
+            if let Some(kept) = Ledger::load(db)?.kept(n, k, &p) {
                 check(db, c, Right::Read)?;
+                return Ok(kept);
             }
+            let mut l = live_ledger(db, c.now)?;
+            let answer = l.settle(n, k, p);
             l.save(db)?;
             Ok(answer)
         })
     }
     pub fn budget_state(&mut self, c: Call, n: u64) -> Result<State> {
-        let (id, about) = (fresh()?, n.to_le_bytes());
-        let entry = Entry::new("refresh budget", Some(c), &id).with(about);
-        let mut state = None;
-        let refreshed = self.write(c, Right::Read, &entry, |db| {
+        self.ready()?;
+        // This moves the ledger, so it takes turns with a cancellation.
+        let local = self.local_stops();
+        if !local.is_empty() {
+            return Err(Error::RecoveryOnly);
+        }
+        self.logged(c, "budget", &fresh()?, &n.to_le_bytes(), |db| {
+            check(db, c, Right::Read)?;
             let l = live_ledger(db, c.now)?;
             l.save(db)?;
-            state = l.state(n).cloned();
-            state.as_ref().map(|_| ()).ok_or(Error::NotFound)
-        });
-        // The answer of the access beside it holds the state.
-        let outcome = refreshed.and(state.ok_or(Error::NotFound));
-        self.logged(c, "budget", &id, &about, outcome)
+            l.state(n).cloned().ok_or(Error::NotFound)
+        })
     }
     pub fn close_budget(&mut self, c: Call, n: u64, verified: bool) -> Result<Answer> {
         let mut id = n.to_le_bytes().to_vec();
@@ -353,32 +367,31 @@ impl Broker {
             if let Some(kept) = repeated(db, c, &entry, given)? {
                 return Ok(kept);
             }
+            // Another caller closed this node.
+            let closed = |s: &State| s.phase == Phase::Closed;
+            if verified && Ledger::load(db)?.state(n).is_some_and(closed) {
+                check(db, c, Right::Read)?;
+                return Ok(Answer::Replay);
+            }
             let mut l = live_ledger(db, c.now)?;
             let result = if verified {
                 l.close(n)
             } else {
                 l.mark_uncertain(n)
             };
-            // Another caller closed this node.
-            if result == Answer::Replay {
-                check(db, c, Right::Read)?;
-            }
             l.save(db)?;
             Ok(result)
         })
     }
     pub fn resolve(&self, c: Call, k: Key) -> Result<Holds> {
         self.ready()?;
-        let db = &self.store.db;
-        self.logged(
-            c,
-            "holds",
-            &fresh()?,
-            &key_bytes(k),
-            check(db, c, Right::Read).and_then(|_| holds(db, &fenced_ledger(db, c.now)?, k)),
-        )
+        self.logged(c, "holds", &fresh()?, &key_bytes(k), |db| {
+            check(db, c, Right::Read)?;
+            holds(db, &fenced_ledger(db, c.now)?, k)
+        })
     }
     /// JOIN: the trusted supervisor supplies a validated report, never a release command.
+    /// A repeat gives back the first holds. `resolve` gives those of now.
     pub fn ack_quiesced(&mut self, c: Call, f: Fact) -> Result<Holds> {
         let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL)
             .map_err(|_| Error::Unavailable)?;
@@ -409,8 +422,27 @@ impl Broker {
         id.extend(f.sequence().to_le_bytes());
         let entry = Entry::new("fact", Some(c), &id).with(&body);
         let result = self.authorized_update(c, right, &entry, |db| {
-            let mut ledger = fenced_ledger(db, c.now)?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
+            // A repeat moves nothing. Only a local stop still has to be recorded.
+            if local.is_empty() {
+                match repeated(db, c, &entry, "Done") {
+                    Ok(None) => (),
+                    // Another body under this ID is a dispute and judged below.
+                    Err(Error::Conflict) => (),
+                    kept => return kept?.ok_or(Error::RecoveryOnly),
+                }
+                // Another caller sent this report.
+                if db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM supervisor_fact WHERE attempt=? AND epoch=?
+                    AND kind=? AND body=?)",
+                    params![attempt, f.epoch() as i64, f.kind() as i32, body],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    check(db, c, Right::Read)?;
+                    return holds(db, &fenced_ledger(db, c.now)?, k);
+                }
+            }
+            let mut ledger = fenced_ledger(db, c.now)?;
             if stopping {
                 // A local request may have outlived the handle which made it.
                 // Reconcile only the ancestors covered by this attempt.
@@ -458,10 +490,6 @@ impl Broker {
                     || v.certainty() != f.certainty()
                     || v.object != f.object
                     || charges(&v) != charges(&f);
-            }
-            // A repeat with no local stop to record gives back the current holds.
-            if duplicate && local.is_empty() {
-                check(db, c, Right::Read)?;
             }
             if !duplicate {
                 db.execute(

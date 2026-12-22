@@ -49,7 +49,7 @@ fn part(h: &mut blake3::Hasher, bytes: &[u8]) {
 ///   scope. The root budget has the fixed node 0. A close and an uncertain end
 ///   of one node are two requests.
 /// - A fresh ID for each access. It repeats no effect, so a retry is another
-///   access. All entries of one access carry the same ID.
+///   access.
 ///
 /// The body holds the time and every other input.
 pub(crate) struct Entry {
@@ -86,22 +86,27 @@ impl Entry {
     }
     /// The first receipt of this request, if it has one. A receipt is an answer
     /// which had an effect, and `given` names that answer. Only the time of a
-    /// retry may differ, the first field of the body. Any other body under the
-    /// same ID is a conflict.
+    /// retry may differ, the first field of the body of a caller. If only other
+    /// bodies have a receipt under this ID, it is a conflict.
     pub(super) fn receipt<T: Outcome>(&self, db: &Connection, given: &str) -> Result<Option<T>> {
-        const TIME: usize = 16;
+        let name = operation(&self.request).ok_or(Error::RecoveryOnly)?;
+        let time = match self.request.get(8 + name.len()) {
+            Some(1) => 16,
+            _ => 0,
+        };
         let kept = db.query_row(
-            "SELECT outcome,result,body FROM chain WHERE request=? AND outcome=? ORDER BY seq LIMIT 1",
-            params![self.request, given],
-            |row| Ok((answered(row, 0)?, row.get::<_, Vec<u8>>(2)?)),
+            "SELECT outcome,result,coalesce(substr(body,?3),x'')=?4 AS same FROM chain
+            WHERE request=?1 AND outcome=?2 ORDER BY same DESC,seq LIMIT 1",
+            params![self.request, given, time as i64 + 1, &self.body[time..]],
+            |row| Ok((answered(row, 0)?, row.get::<_, bool>(2)?)),
         );
-        let Some((answered, body)) = kept.optional()? else {
+        let Some((answered, same)) = kept.optional()? else {
             return Ok(None);
         };
-        if body.get(TIME..) != self.body.get(TIME..) {
+        if !same {
             return Err(Error::Conflict);
         }
-        let read = operation(&self.request).and_then(|name| answered.recover(name));
+        let read = answered.recover(name);
         read.and_then(std::result::Result::ok)
             .map(Some)
             .ok_or(Error::RecoveryOnly)
