@@ -233,7 +233,7 @@ impl AirBuilder {
         }
         let (out, visited) = self.reachable(vec![root])?;
         let mut unused = vec![];
-        for (i, (row, visited)) in self.rows.iter().zip(visited).enumerate() {
+        for (i, (row, visited)) in self.rows.iter().zip(&visited).enumerate() {
             if visited.is_some() || i < original_rows {
                 continue;
             }
@@ -264,25 +264,49 @@ impl AirBuilder {
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
         if !unused.is_empty() {
-            self.check_unused_slots(root, &unused)?;
-            let (mut graph, _) = self.reachable(unused)?;
+            let (mut graph, places) = self.reachable(unused.clone())?;
+            // The rows that read one of the design. A row comes after its links.
+            let mut reads = vec![false; graph.rows.len()];
+            for (&used, place) in visited.iter().zip(&places) {
+                if let Some(place) = *place {
+                    reads[place] = used.is_some()
+                }
+            }
+            for (i, row) in graph.rows.iter().enumerate() {
+                reads[i] |= row.links.iter().any(|&j| reads[j])
+            }
             graph.region(&[], &[]);
-            graph.check_graph()?;
+            graph.check_rows()?;
+            let others = self.other_designs(root, original_rows);
+            unused.retain(|&i| {
+                let reads = places[i].is_some_and(|place| reads[place]);
+                others.is_empty() || reads && !others.contains(&i)
+            });
+            // A slot holds one value for the rows in use and the unused ones.
+            if let Ok(mut ranges) = out.ranges() {
+                let (own, _) = self.reachable(unused.clone())?;
+                for (name, (min, max)) in own.ranges()? {
+                    let range = ranges.entry(name).or_insert((min, max));
+                    let both = (min.max(range.0), max.min(range.1));
+                    if both.0 <= both.1 {
+                        *range = both
+                    }
+                }
+                let (all, _) = self.reachable([root].into_iter().chain(unused).collect())?;
+                all.check_slots(&ranges)?
+            }
         }
         Ok(out)
     }
-    /// A slot holds one value for the rows in use and the unused ones together.
-    /// What only another root in this builder reads has slots of its own.
-    fn check_unused_slots(&self, root: usize, unused: &[usize]) -> Result<(), Error> {
-        let mut roots: std::collections::HashSet<_> = (0..self.rows.len())
+    /// The rows that other roots in this builder read. Each has its own slots.
+    fn other_designs(&self, root: usize, start: usize) -> std::collections::HashSet<usize> {
+        let mut todo: Vec<_> = (start..self.rows.len())
             .filter(|&i| i != root && matches!(self.rows[i].kind, Kind::Region(_)))
             .collect();
-        for row in &self.rows {
-            for child in row.links.iter().take(row.regions) {
-                roots.remove(child);
-            }
-        }
-        let mut todo: Vec<_> = roots.into_iter().collect();
+        let named = |row: &Row| row.links.iter().take(row.regions).copied().collect();
+        let named: std::collections::HashSet<_> =
+            self.rows.iter().flat_map::<Vec<_>, _>(named).collect();
+        todo.retain(|i| !named.contains(i));
         let mut others = std::collections::HashSet::new();
         while let Some(i) = todo.pop() {
             if let Some(row) = self.rows.get(i)
@@ -291,9 +315,7 @@ impl AirBuilder {
                 todo.extend(&row.links)
             }
         }
-        let own = unused.iter().copied().filter(|i| !others.contains(i));
-        let (graph, _) = self.reachable([root].into_iter().chain(own).collect())?;
-        graph.check_slots()
+        others
     }
     /// Copy these rows and everything they read. Also say where each row went.
     fn reachable(&self, starts: Vec<usize>) -> Result<(Self, Vec<Option<usize>>), Error> {

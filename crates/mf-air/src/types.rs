@@ -70,7 +70,7 @@ impl FloatBits {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Dim {
     Var(String),
     Lit(u32),
@@ -81,7 +81,7 @@ pub enum Dim {
     /// Both factors have a declared inclusive finite range.
     Product(BoundedDim, BoundedDim),
 }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoundedDim {
     pub name: String,
     pub min: u32,
@@ -281,12 +281,12 @@ impl Type {
 // Signed affine comparison only. Overflow or a genuinely nonlinear term
 // leaves the equality undecided, never equal by cancellation of errors.
 #[derive(Default, PartialEq)]
-pub(crate) struct Affine<'a> {
-    pub(crate) constant: i128,
-    pub(crate) coefficients: std::collections::BTreeMap<&'a str, i128>,
+struct Affine<'a> {
+    constant: i128,
+    coefficients: std::collections::BTreeMap<&'a str, i128>,
 }
 impl<'a> Affine<'a> {
-    pub(crate) fn add(
+    fn add(
         &mut self,
         d: &'a Dim,
         scale: i128,

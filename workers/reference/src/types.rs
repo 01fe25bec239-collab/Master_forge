@@ -595,7 +595,7 @@ impl<'a> Check<'a> {
         let y = match (n.op.as_str(), args, n.regions.as_slice()) {
             ("input", [], []) => {
                 let ty = declared()?;
-                self.table.add(if place != Place::Main || ty != *pair() {
+                self.table.add(if ty != *pair() {
                     Full::Array(ty)
                 } else if self.keys.contains(&n.word) {
                     Full::Key(Source::Input(n.word))
