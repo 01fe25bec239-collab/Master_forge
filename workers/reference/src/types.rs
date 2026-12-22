@@ -10,7 +10,11 @@
 //! field of a parameter. Each operation that runs a region puts the field of its
 //! own operand in that place, so two keys never change places unseen.
 use super::{
-    Element, Error::*, MAX_TYPE_DEPTH, Node, Number, Program, Region, Result, Type, nested, ops,
+    Element,
+    Error::*,
+    MAX_TYPE_DEPTH, Node, Number, Program, Region, Result, Type,
+    inspection::{self, DType},
+    nested, ops,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -33,7 +37,7 @@ enum Source {
 enum Full {
     Array(Type),
     /// The form of a key, read from these inputs. No use as a key is seen yet.
-    Open(BTreeSet<usize>),
+    Open(BTreeSet<u32>),
     Key(Source),
     State {
         ty: Type,
@@ -168,8 +172,10 @@ struct Check<'a> {
     program: &'a Program,
     table: Table,
     done: Done<'a>,
-    /// The inputs that a random operation uses, by their node in main.
-    keys: BTreeSet<usize>,
+    /// The input slots that a random operation uses.
+    keys: BTreeSet<u32>,
+    /// The type that each slot of the given values is read with.
+    slots: HashMap<u32, &'a Type>,
     /// Another input became a key. All types that depend on it are read again.
     again: bool,
     fuel: usize,
@@ -182,6 +188,7 @@ pub(super) fn check(program: &Program) -> Result<()> {
         table: Table::default(),
         done: HashMap::new(),
         keys: BTreeSet::new(),
+        slots: HashMap::new(),
         again: false,
         fuel: FUEL,
     };
@@ -201,6 +208,28 @@ pub(super) fn check(program: &Program) -> Result<()> {
 }
 fn same(b: bool) -> Result<()> {
     if b { Ok(()) } else { Err(ShapeMismatch) }
+}
+/// The name of the element in the registry.
+fn dtype(e: Element) -> Result<DType> {
+    use Element as E;
+    Ok(match e {
+        E::Bool => DType::Bool,
+        E::U8 => DType::U8,
+        E::U16 => DType::U16,
+        E::U32 => DType::U32,
+        E::U64 => DType::U64,
+        E::I8 => DType::I8,
+        E::I16 => DType::I16,
+        E::I32 => DType::I32,
+        E::I64 => DType::I64,
+        E::F8e4m3 => DType::F8E4M3,
+        E::F8e5m2 => DType::F8E5M2,
+        E::F16 => DType::F16,
+        E::Bf16 => DType::BF16,
+        E::F32 => DType::F32,
+        E::F64 => DType::F64,
+        E::Unspecified => return Err(ShapeMismatch),
+    })
 }
 fn legal(b: bool) -> Result<()> {
     if b { Ok(()) } else { Err(InvalidProgram) }
@@ -284,7 +313,7 @@ impl<'a> Check<'a> {
     }
     /// Take these inputs as keys. This pass goes on to find the others, and the
     /// next one gives the answer.
-    fn need(&mut self, inputs: &BTreeSet<usize>) -> Result<usize> {
+    fn need(&mut self, inputs: &BTreeSet<u32>) -> Result<usize> {
         self.keys.extend(inputs);
         self.again = true;
         self.table.add(Full::Key(Source::Choice))
@@ -402,7 +431,7 @@ impl<'a> Check<'a> {
                 .map(|s| env.get(s.as_str()).copied().ok_or(InvalidProgram))
                 .collect::<Result<Vec<_>>>()?;
             let types: Vec<_> = args.iter().map(|&(i, k)| infos[i].results[k]).collect();
-            let place = (place, at, linked == Some(at));
+            let place = (place, linked == Some(at));
             let mut info = self.node(n, place, &types, params, depth + 1)?;
             info.args = args;
             let count = info.results.len();
@@ -414,8 +443,13 @@ impl<'a> Check<'a> {
                     Full::Tuple(_) => &Type::Tuple,
                 };
                 same(actual == ty)?;
-                if let Type::Array(e, _) = ty {
-                    super::numbers::supported(*e, &n.op)?
+                if let Type::Array(e, d) = ty {
+                    super::numbers::supported(*e, &n.op)?;
+                    inspection::array(dtype(*e)?, d).map_err(|_| Budget)?
+                }
+                // One given value has one type, wherever it is read.
+                if matches!(n.op.as_str(), "input" | "weight") {
+                    same(*self.slots.entry(n.word).or_insert(ty) == ty)?
                 }
                 legal(env.insert(name, (at, k)).is_none())?;
             }
@@ -533,7 +567,7 @@ impl<'a> Check<'a> {
     fn node(
         &mut self,
         n: &'a Node,
-        (place, at, reads_state): (Place, usize, bool),
+        (place, reads_state): (Place, bool),
         args: &[usize],
         params: &[usize],
         depth: usize,
@@ -563,10 +597,10 @@ impl<'a> Check<'a> {
                 let ty = declared()?;
                 self.table.add(if place != Place::Main || ty != *pair() {
                     Full::Array(ty)
-                } else if self.keys.contains(&at) {
+                } else if self.keys.contains(&n.word) {
                     Full::Key(Source::Input(n.word))
                 } else {
-                    Full::Open([at].into())
+                    Full::Open([n.word].into())
                 })?
             }
             ("weight", [], []) => self.table.add(Full::Array(declared()?))?,

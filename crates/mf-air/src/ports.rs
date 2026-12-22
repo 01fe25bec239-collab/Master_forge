@@ -49,6 +49,15 @@ pub(crate) fn same<'a, 'b>(
 pub(crate) fn marker(ty: &Type) -> bool {
     matches!(ty, Type::Tensor(_,dims) if dims==&[Dim::Lit(u32::MAX)] && *ty==Type::f32([Dim::Lit(u32::MAX)]))
 }
+/// A legacy aggregate has no scalar value or independently typed fields.
+pub(crate) fn unreserved(ty: &Type) -> Result<(), Error> {
+    if marker(ty) {
+        return Err(Error::Invalid(
+            "use the legacy marker only at aggregate ports",
+        ));
+    }
+    Ok(())
+}
 fn numeric(t: &Type) -> bool {
     matches!(t,Type::Tensor(p,_)|Type::Scalar(p) if p.requested!=DType::Bool)
 }
@@ -195,14 +204,12 @@ impl AirBuilder {
         {
             return Err(Error::Invalid("select two distinct operand ports"));
         }
-        // A legacy aggregate has no scalar value or independently typed
-        // fields. Only a projection may read it, never another aggregate.
-        if (name != "proj" && args.iter().any(|t| marker(t)))
-            || (marker(ty) && !op.external && !matches!(name, "tuple" | "scan" | "while"))
-        {
-            return Err(Error::Invalid(
-                "use the legacy marker only at aggregate ports",
-            ));
+        // Only a projection may read a legacy aggregate, never another one.
+        if name != "proj" {
+            args.iter().try_for_each(|t| unreserved(t))?
+        }
+        if !op.external && !matches!(name, "tuple" | "scan" | "while") {
+            unreserved(ty)?
         }
         let simple = children.is_empty() && op.control.is_none();
         let value = ordinary(ty) && args.iter().all(|t| ordinary(t));
