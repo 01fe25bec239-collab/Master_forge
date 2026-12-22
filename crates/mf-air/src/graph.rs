@@ -238,6 +238,23 @@ impl AirBuilder {
                 unused.push(i);
             }
         }
+        // Line 3409. What such a row runs is an occurrence of its own, also in a
+        // region that an operation in use names too. A region is closed, so
+        // this never comes to a row outside of it.
+        let regions = |i: usize| self.rows[i].links.iter().take(self.rows[i].regions);
+        let mut run: Vec<_> = unused.iter().copied().flat_map(regions).collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(&i) = run.pop() {
+            if let Some(row) = self.rows.get(i)
+                && seen.insert(i)
+            {
+                if let Kind::Op(op) = &row.kind {
+                    let rule = crate::registry::entry(&op.def.name, op.def.version.into());
+                    self.check_unused(row, op, rule)?;
+                }
+                run.extend(&row.links)
+            }
+        }
         // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.

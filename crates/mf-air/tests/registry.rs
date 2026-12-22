@@ -529,6 +529,57 @@ fn an_unused_row_meets_the_same_rules_as_a_used_one() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A call that nobody reads is a possible fault of its own (3409), also when
+/// another operation in use names the same region. The answer does not depend on
+/// who shares the region.
+#[test]
+fn an_unused_call_may_not_hide_a_fault_in_a_shared_region() {
+    let int = |dims: &[u32]| {
+        let p = Precision {
+            requested: DType::I32,
+            floor: None,
+            unit: None,
+        };
+        Type::Tensor(p, dims.iter().copied().map(Dim::Lit).collect())
+    };
+    let new = |name: &str, ty: Type| Op::new(lookup(name, 1).unwrap().clone(), ty, [0, 0]);
+    for (body, nested, accepted) in [
+        ("neg", false, false),
+        ("neg", true, false),
+        ("stop_gradient", false, true),
+        ("stop_gradient", true, true),
+    ] {
+        for shared in [false, true] {
+            let mut g = AirBuilder::new();
+            let x = g.op(Op::builtin("input", int(&[2]), 0), &[]);
+            let region = |g: &mut AirBuilder| {
+                let p = g.op(Op::builtin("param", int(&[2]), 0), &[]);
+                let y = g.op(new(body, int(&[2])), &[p]);
+                let inner = g.region(&[int(&[2])], &[y]);
+                if !nested {
+                    return inner;
+                }
+                let y = g.apply(new("call", int(&[2])), &[inner], &[p]);
+                g.region(&[int(&[2])], &[y])
+            };
+            let used = region(&mut g);
+            let other = if shared { used } else { region(&mut g) };
+            let y = g.apply(new("call", int(&[2])), &[used], &[x]);
+            g.apply(new("call", int(&[2])), &[other], &[y]);
+            let root = g.region(&[], &[y]);
+            let expected = if accepted {
+                Ok(())
+            } else {
+                Err(Error::Invalid(
+                    "return the terminal dependency of each mandatory effect",
+                ))
+            };
+            let case = format!("{body}, nested {nested}, shared {shared}");
+            assert_eq!(g.validate(root), expected, "{case}");
+        }
+    }
+}
+
 /// The reference has the same limit. A tuple, a state and a shape each add one
 /// level to the value inside.
 #[test]
@@ -550,6 +601,63 @@ fn a_tuple_has_at_most_64_levels() {
             let root = g.region(&[], &[y]);
             let expected = if accepted { Ok(()) } else { Err(Error::Limit) };
             assert_eq!(g.validate(root), expected, "{leaf:?} {levels}");
+        }
+    }
+}
+
+/// The results of an operation that runs a region are the parts of one more
+/// tuple, so the deepest value it can give back has one level less.
+#[test]
+fn the_result_of_a_region_adds_a_level() {
+    for name in ["call", "cond", "while", "scan"] {
+        for (levels, expected) in [(62, Ok(())), (63, Err(Error::Limit))] {
+            let mut g = AirBuilder::new();
+            let (scalar, items) = match Type::f32([]) {
+                Type::Tensor(p, _) => (Type::Scalar(p), Type::f32([Dim::Lit(0)])),
+                _ => unreachable!(),
+            };
+            let mut ty = scalar.clone();
+            let mut y = g.op(Op::builtin("input", ty.clone(), 0), &[]);
+            for _ in 0..levels {
+                ty = Type::Tuple(vec![ty]);
+                y = g.op(Op::builtin("tuple", ty.clone(), 0), &[y]);
+            }
+            let flag = g.op(Op::builtin("const", Type::boolean(), 0), &[]);
+            let no = g.region(std::slice::from_ref(&ty), &[flag]);
+            let carry = g.op(Op::builtin("param", ty.clone(), 0), &[]);
+            let body = g.region(std::slice::from_ref(&ty), &[carry]);
+            let mut results = vec![ty.clone()];
+            let (control, regions, args) = match name {
+                "call" => (None, vec![body], vec![y]),
+                "cond" => (Some(Control::Cond), vec![body, body], vec![flag, y]),
+                "while" => {
+                    let control = Control::While {
+                        maximum: 0,
+                        carry: 1,
+                    };
+                    (Some(control), vec![no, body], vec![y])
+                }
+                _ => {
+                    results.push(items.clone());
+                    let xs = g.op(Op::builtin("input", items.clone(), 1), &[]);
+                    let item = Type::f32([]);
+                    let x = g.op(Op::builtin("param", item.clone(), 1), &[]);
+                    let step = g.region(&[ty.clone(), item], &[carry, x]);
+                    let control = Control::Scan {
+                        steps: Dim::Lit(0),
+                        axis: 0,
+                        reverse: false,
+                        carry: 1,
+                    };
+                    (Some(control), vec![step], vec![y, xs])
+                }
+            };
+            let mut op = Op::builtin(name, Type::Tuple(results), 0);
+            op.control = control;
+            let all = g.apply(op, &regions, &args);
+            let z = g.op(Op::builtin("proj", ty.clone(), 0), &[all]);
+            let root = g.region(&[], &[z]);
+            assert_eq!(g.validate(root), expected, "{name} {levels}");
         }
     }
 }
