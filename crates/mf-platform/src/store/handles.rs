@@ -140,11 +140,13 @@ impl Store {
 
     /// Reclaim only unpublished or unreferenced bytes. The writer lock fences put,
     /// commit and collection. A kill between catalog removal and unlink leaves an orphan.
+    /// The trash keeps the bytes, so its folders need room before anything moves.
     pub fn gc(&mut self, epoch: u64) -> Result<u64> {
         self.reap();
         self.files.used = None;
         let mut removed = 0;
         let domain = self.domain();
+        let quota = self.quota()?;
         for bucket in fs::read_dir(&self.files.objects).map_err(io_error)? {
             let bucket = bucket.map_err(io_error)?;
             if !bucket.file_type().map_err(io_error)?.is_dir() {
@@ -182,20 +184,15 @@ impl Store {
                 if referenced {
                     continue;
                 }
-                write(
-                    &self.db,
-                    "unregister",
-                    "DELETE FROM object WHERE domain=? AND digest=?",
-                    args,
-                )?;
-                let domain_root = self.files.objects.parent().unwrap().parent().unwrap();
-                let trash =
-                    files::directory(&files::directory(domain_root, "trash")?, &epoch.to_string())?;
-                cut("before tombstone");
-                fs::rename(entry.path(), trash.join(hex)).map_err(io_error)?;
-                files::sync_dir(&trash)?;
-                files::sync_dir(&bucket.path())?;
-                cut("after tombstone");
+                self.files.discard(&entry.path(), epoch, quota, || {
+                    write(
+                        &self.db,
+                        "unregister",
+                        "DELETE FROM object WHERE domain=? AND digest=?",
+                        args,
+                    )
+                    .map(drop)
+                })?;
                 removed += 1;
             }
         }

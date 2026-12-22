@@ -282,7 +282,7 @@ impl Store {
     }
 
     // Even an abandoned reader must release its WAL position as writes continue.
-    pub(super) fn reap(&mut self) {
+    pub(crate) fn reap(&mut self) {
         reap_path(&self.path);
     }
 
@@ -326,15 +326,17 @@ impl Store {
         input: impl io::Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
-        let quota: i64 = self
-            .db
+        self.files.reserve(spec, self.quota()?)?;
+        self.files.put(spec, input, limit)
+    }
+
+    pub(super) fn quota(&self) -> Result<u64> {
+        self.db
             .query_row(
                 "SELECT quota_bytes FROM domain WHERE id=?",
                 [self.domain()],
-                |r| r.get(0),
+                |r| r.get::<_, i64>(0).map(|quota| quota as u64),
             )
-            .map_err(sql)?;
-        self.files.reserve(spec, quota as u64)?;
-        self.files.put(spec, input, limit)
+            .map_err(sql)
     }
 }

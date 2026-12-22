@@ -324,6 +324,12 @@ impl Files {
             .zip(spec.length.get().checked_next_multiple_of(unit))
             .and_then(|(folders, bytes)| folders.checked_add(bytes))
             .unwrap_or(u64::MAX);
+        self.room(growth, quota).map(drop)
+    }
+
+    /// Check that this growth fits the quota and the volume, and give the use
+    /// before it.
+    fn room(&mut self, growth: u64, quota: u64) -> Result<u64> {
         let fits = |used: u64| used.checked_add(growth).is_some_and(|n| n <= quota);
         // The trash may have been swept since the last measure.
         let used = match self.used.filter(|&used| fits(used)) {
@@ -341,7 +347,81 @@ impl Files {
                 "The volume has too little free space. Free some space and retry.",
             ));
         }
-        Ok(())
+        Ok(used)
+    }
+
+    /// Move one object into the trash of this epoch. That frees no bytes, and the
+    /// trash, its epoch and the names in them can take more. Each folder which
+    /// is made or gets a name is expected to take one unit. The growth that
+    /// really came is checked before `unregister` and after the move. Beyond the
+    /// quota the object goes back. A row that is gone by then leaves an orphan,
+    /// as a kill at that point does.
+    pub(super) fn discard(
+        &mut self,
+        object: &Path,
+        epoch: u64,
+        quota: u64,
+        unregister: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let domain = self.incoming.parent().unwrap().to_path_buf();
+        let trash = domain.join("trash");
+        let place = trash.join(epoch.to_string());
+        let folders = || -> Result<u64> {
+            [&domain, &trash, &place]
+                .into_iter()
+                .try_fold(0u64, |sum, folder| Ok(sum.saturating_add(held(folder)?)))
+        };
+        let mut growing = 1;
+        for folder in [&trash, &place] {
+            growing += u64::from(!folder.try_exists().map_err(io_error)?);
+        }
+        let unit = mf_os::storage_unit(&domain).map_err(io_error)?;
+        let used = self.room(growing * unit, quota)?;
+        let before = folders()?;
+        // Unknown again until this move has ended well.
+        self.used = None;
+        let within = || -> Result<u64> {
+            let used = used.saturating_sub(before).saturating_add(folders()?);
+            if used > quota { Err(full()) } else { Ok(used) }
+        };
+        let bucket = object.parent().unwrap();
+        let target = place.join(object.file_name().unwrap());
+        let mut moved = false;
+        let result = (|| -> Result<u64> {
+            directory(&directory(&domain, "trash")?, &epoch.to_string())?;
+            within()?;
+            unregister()?;
+            cut("before tombstone");
+            fs::rename(object, &target).map_err(io_error)?;
+            moved = true;
+            sync_dir(&place)?;
+            sync_dir(bucket)?;
+            let used = within()?;
+            cut("after tombstone");
+            Ok(used)
+        })();
+        match result {
+            Ok(used) => {
+                self.used = Some(used);
+                Ok(())
+            }
+            Err(e) => {
+                if e.code == full().code {
+                    if moved {
+                        fs::rename(&target, object).map_err(io_error)?;
+                        sync_dir(bucket)?;
+                        sync_dir(&place)?;
+                    }
+                    // This removes the folders only if they are empty.
+                    for (folder, parent) in [(&place, &trash), (&trash, &domain)] {
+                        if fs::remove_dir(folder).is_ok() {
+                            sync_dir(parent)?;
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     pub(super) fn path(&self, id: ObjectId) -> PathBuf {

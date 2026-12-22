@@ -430,3 +430,50 @@ pub(super) fn assert_sync_count(path: &Path, expected: usize) {
         );
     });
 }
+
+#[test]
+fn collection_stays_in_the_quota() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    put(&mut store);
+    let dest = store.files.path(blob().expected);
+    let domain = dest.ancestors().nth(4).unwrap().to_owned();
+    let trash = domain.join("trash");
+    let before = store.files.measure().unwrap();
+    let limit = |store: &Store, bytes: u64| {
+        let set = "UPDATE domain SET quota_bytes=?";
+        store.db.execute(set, [bytes as i64]).unwrap();
+    };
+    let unchanged = |store: &Store| {
+        assert!(dest.exists() && !trash.exists());
+        assert_eq!(store.files.measure().unwrap(), before);
+    };
+    // The trash, its epoch and the names in both need room.
+    let room = 3 * mf_os::storage_unit(&root.0).unwrap();
+    limit(&store, before + room - 1);
+    assert_eq!(store.gc(1).unwrap_err().code.get(), 6008);
+    unchanged(&store);
+    // A folder that takes more than expected, before and after the move.
+    limit(&store, QUOTA);
+    for (point, folder) in [
+        ("after stage", trash.clone()),
+        ("after stage", trash.join("1")),
+        ("before tombstone", trash.join("1")),
+    ] {
+        EVENTS.with_borrow_mut(|events| {
+            events.retain(|e| e != Path::new("before tombstone"));
+        });
+        GROWTH.set(vec![(point, folder, QUOTA)]);
+        let refused = store.gc(1);
+        GROWTH.take();
+        assert_eq!(refused.unwrap_err().code.get(), 6008, "{point}");
+        unchanged(&store);
+    }
+    limit(&store, before + room);
+    assert_eq!(store.gc(1).unwrap(), 1);
+    assert!(store.files.measure().unwrap() <= before + room);
+    // Without anything to collect, a full domain is no obstacle.
+    limit(&store, 1);
+    assert_eq!(store.gc(2).unwrap(), 0);
+}
