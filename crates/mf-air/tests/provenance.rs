@@ -170,7 +170,7 @@ fn selector(swap: bool, mechanism: bool) -> (AirBuilder, usize) {
     let body = b.region(&[f(), f()], &[first]);
     let mut call = Op::builtin("call", f(), 0);
     if mechanism {
-        call.role = Role::Mechanism("slot".into())
+        call.role = Role::mechanism("slot", InfoFlow::Tokenwise)
     }
     let args = if swap { [right, left] } else { [left, right] };
     let n = b.apply(call, &[body], &args);
@@ -210,7 +210,7 @@ fn mechanism_slot_requires_call() {
     let id = a.intern(&b, r).unwrap();
     let mut c = AirBuilder::new();
     let mut op = Op::builtin("const", f(), 0);
-    op.role = Role::Mechanism("slot".into());
+    op.role = Role::mechanism("slot", InfoFlow::Tokenwise);
     let n = c.op(op, &[]);
     assert!(a.replace(id, &[0], (&c, n)).is_err());
 }

@@ -5,7 +5,7 @@ use crate::*;
 
 /// Information flow from the closed signature table. It is derived metadata,
 /// never a new field in an ordered identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InfoFlow {
     Tokenwise,
     CausalMix,
@@ -16,14 +16,22 @@ pub enum InfoFlow {
     DerivedFromRegions,
 }
 
+impl Definition {
+    pub(crate) fn external_flow(&self) -> InfoFlow {
+        // A closed leaf's rule text names its boundary, never a flow.
+        if self.rule.ends_with(" elementwise") {
+            InfoFlow::Tokenwise
+        } else {
+            InfoFlow::Opaque
+        }
+    }
+}
+
 impl Op {
     pub fn info_flow(&self) -> InfoFlow {
         use InfoFlow::*;
         if self.external {
-            if self.opaque.is_none() && self.def.rule.ends_with(" elementwise") {
-                return Tokenwise;
-            }
-            return Opaque;
+            return self.def.external_flow();
         }
         registry::entry(&self.def.name, self.def.version.into()).map_or(Opaque, |e| e.flow)
     }
@@ -38,7 +46,7 @@ pub(crate) fn same<'a, 'b>(
         .all(|x| b.next().is_some_and(|y| x.compatible(y)))
         && b.next().is_none()
 }
-fn marker(ty: &Type) -> bool {
+pub(crate) fn marker(ty: &Type) -> bool {
     matches!(ty, Type::Tensor(_,dims) if dims==&[Dim::Lit(u32::MAX)] && *ty==Type::f32([Dim::Lit(u32::MAX)]))
 }
 fn numeric(t: &Type) -> bool {

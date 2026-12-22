@@ -420,11 +420,32 @@ enum RoleKind {
   ROLE_KIND_OBJECTIVE = 10;
   ROLE_KIND_METRIC = 11;
 }
+// The information flow that the contract of a mechanism slot permits.
+enum FlowClass {
+  FLOW_CLASS_UNSPECIFIED = 0;
+  FLOW_CLASS_TOKENWISE = 1;
+  FLOW_CLASS_CAUSAL_MIX = 2;
+  FLOW_CLASS_SCAN_STATE = 3;
+  FLOW_CLASS_GLOBAL = 4;
+  FLOW_CLASS_STOCHASTIC = 5;
+  FLOW_CLASS_OPAQUE = 6;
+}
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_FORWARD = 1;          // first position to last
+  DIRECTION_BACKWARD = 2;
+}
 message Role {
   optional RoleKind kind = 1;
   optional uint32 slot = 2;
   optional uint32 instance = 3;
-  optional string name = 4;
+  optional string name = 4;       // for MECHANISM its kind, such as attention
+  optional FlowClass class = 5;   // exactly with MECHANISM
+  // An autoregressive MECHANISM names its writing axis at one of its operands.
+  // All three fields or none.
+  optional uint32 writing_port = 6;
+  optional uint32 writing_axis = 7;
+  optional Direction writing = 8;
 }
 enum FlowKind {
   FLOW_KIND_UNSPECIFIED = 0;
@@ -503,6 +524,14 @@ message Learning {
   repeated Context contexts = 5;
   repeated Update updates = 6;
 }
+// A library mechanism from which this design is built. Provenance only. It
+// never enters an ordered identity.
+message LibraryOrigin {
+  optional string name = 1;
+  optional uint32 version = 2;
+  optional bytes reference = 3;   // 32 bytes, ID of the library row
+  optional string licence = 4;
+}
 message Proposal {
   repeated Dimension dimensions = 1;
   repeated ValueType types = 2;
@@ -512,6 +541,7 @@ message Proposal {
   repeated Region regions = 6;
   optional uint32 root = 7;       // a region
   Learning learning = 8;          // may be missing
+  repeated LibraryOrigin origins = 9;    // each library mechanism once
 }
 // Answer of the test transport. These are test values and never a stored root.
 message ProposalAnswer {

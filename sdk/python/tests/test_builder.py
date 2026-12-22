@@ -93,6 +93,55 @@ class Cases(unittest.TestCase):
             b.op("roll", t, 256, [x])
             self.assertEqual(b.validate(), before)
 
+    def test_unused_checked_integer_arithmetic(self):
+        for name, count in [("add", 2), ("sub", 2), ("mul", 2), ("neg", 1), ("square", 1)]:
+            for element, integer in [("i32", True), ("u8", True), ("f32", False)]:
+                with self.subTest(name=name, element=element), Builder() as b:
+                    t = b.scalar(element, None)
+                    x = b.input(t, 0)
+                    b.region([], [x])
+                    before = b.validate()
+                    y = b.op(name, t, 0, [x] * count)
+                    if integer:
+                        with self.assertRaisesRegex(Refused, "return the terminal dependency"):
+                            b.submit()
+                    else:
+                        self.assertEqual(b.validate(), before)
+                    b.region([], [y])
+                    b.validate()
+
+    def test_a_slot_declares_kind_class_and_writing_direction(self):
+        for direction, reverse, fits in [
+            (None, True, True), ("forward", False, True), ("forward", True, False),
+            ("backward", True, True), ("backward", False, False),
+        ]:
+            with self.subTest(direction=direction, reverse=reverse), Builder() as b:
+                steps = b.variable("T")
+                item = b.tensor("f32", None, [])
+                xs = b.tensor("f32", None, [steps])
+                body = b.region([item, item], [b.param(item, 0)])
+                y = b.scan(item, body, steps, 0, reverse, 1, [b.input(item, 0), b.input(xs, 1)])
+                b.slot(y, "memory", "scanstate")
+                if direction:
+                    b.writes(y, 1, 0, direction)
+                b.region([], [y])
+                with Builder() as copy:
+                    copy.reopen(b.regenerate())
+                    for draft in (b, copy):
+                        if fits:
+                            self.assertIsNone(draft.validate()["root"])
+                        else:
+                            with self.assertRaisesRegex(Refused, "writing direction"):
+                                draft.validate()
+
+    def test_a_submitted_design_carries_its_licence(self):
+        with Builder() as b:
+            entry = next(e for e in b.library() if e["name"] == "leaky")
+            b.mechanism(entry["name"], entry["reference"], entry["licence"])
+            frame = b.submit()
+        self.assertIn(entry["licence"].encode(), frame)
+        self.assertIn(bytes.fromhex(entry["reference"]), frame)
+
     def test_add(self):
         with Builder() as b:
             ty = b.tensor("f32", None, [b.variable("T")])

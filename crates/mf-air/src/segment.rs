@@ -2,6 +2,7 @@
 //! preimage. Opening a segment requires the original operation definitions.
 use crate::{
     encoding::{count, type_bytes},
+    registry::Entry,
     *,
 };
 use mf_types::{ObjectId, ObjectType};
@@ -115,15 +116,19 @@ impl Cursor<'_> {
     }
     fn op(
         &mut self,
-        lock: &HashMap<MeaningDigest, &Definition>,
+        lock: &HashMap<MeaningDigest, (&Definition, Option<&Entry>)>,
         external: bool,
     ) -> Result<Op, Error> {
         let m = MeaningDigest::from_bytes(self.get()?);
-        let original = *lock
+        let (original, row) = *lock
             .get(&m)
             .ok_or(Error::Unsupported("unknown meaning, inspect only"))?;
         if external != original.external_outputs.is_some() {
             return Err(Error::Binding);
+        }
+        // Only the used projection of the lock counts for reuse.
+        if let Some(row) = row {
+            row.check_reuse()?;
         }
         let mut def = original.clone();
         def.numerics = match (self.get()?, self.num()?) {
@@ -161,10 +166,27 @@ pub fn inspect(bytes: &[u8], id: ObjectId, limit: usize) -> Result<&[u8], Error>
     Ok(bytes)
 }
 
+/// Open a segment for reuse with the lock of its producer. Each used row must
+/// equal the row of this build. Other rows of the lock do not matter.
 pub fn decode(
     bytes: &[u8],
     id: ObjectId,
-    definitions: &[Definition],
+    lock: &[Entry],
+    limit: Limits,
+) -> Result<AirBuilder, Error> {
+    read(
+        bytes,
+        id,
+        lock.iter().map(|e| (&e.definition, Some(e))),
+        limit,
+    )
+}
+
+/// A row without its entry supports inspection only.
+pub(crate) fn read<'a>(
+    bytes: &[u8],
+    id: ObjectId,
+    rows: impl Iterator<Item = (&'a Definition, Option<&'a Entry>)>,
     limit: Limits,
 ) -> Result<AirBuilder, Error> {
     inspect(bytes, id, limit.bytes)?;
@@ -183,8 +205,8 @@ pub fn decode(
     }
     let mut lock = HashMap::new();
     let mut bindings = HashMap::new();
-    for d in definitions {
-        if lock.insert(d.meaning(), d).is_some()
+    for (d, row) in rows {
+        if lock.insert(d.meaning(), (d, row)).is_some()
             || bindings.insert((&d.name, d.version), d).is_some()
         {
             return Err(input.error("duplicate operation binding"));
@@ -248,13 +270,17 @@ impl Arena {
         &mut self,
         bytes: &[u8],
         id: ObjectId,
-        lock: &[Definition],
+        lock: &[Entry],
         limits: Limits,
     ) -> Result<RootId, Error> {
         if bytes.len() > limits.bytes {
             return Err(Error::Limit);
         }
-        let _work = self.reserve(memory::decode_work(bytes.len(), lock, limits))?;
+        let _work = self.reserve(memory::decode_work(
+            bytes.len(),
+            lock.iter().map(|e| &e.definition),
+            limits,
+        ))?;
         let b = decode(bytes, id, lock, limits)?;
         self.intern(&b, b.rows.len() - 1)
     }

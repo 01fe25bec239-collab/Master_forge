@@ -4,7 +4,8 @@
 #[cfg(test)]
 mod tests;
 
-use mf_types::{ObjectId, ObjectType, Reason};
+pub use mf_types::ObjectType;
+use mf_types::{ObjectId, Reason};
 pub use mf_wire::record::Call;
 use mf_wire::{
     Codec, Frame, Message, StreamError,
@@ -30,6 +31,8 @@ pub struct Answer {
 /// Load returns the exact input names for the design. Run receives one
 /// repeat at a time. An operation error belongs to that capture.
 pub trait Worker {
+    /// The object type of the design. The loop checks the bytes under it.
+    const ARTIFACT: ObjectType;
     fn load(&mut self, bytes: &[u8]) -> Result<Vec<String>, String>;
     fn run(&mut self, call: &Call, repeat: u32) -> Result<Answer, String>;
     fn unload(&mut self);
@@ -38,7 +41,7 @@ pub trait Worker {
     }
 }
 
-fn blob(dir: &Path, a: &Assignment, id: &[u8]) -> io::Result<Vec<u8>> {
+fn object(dir: &Path, a: &Assignment, kind: ObjectType, id: &[u8]) -> io::Result<Vec<u8>> {
     let denied = io::ErrorKind::PermissionDenied;
     let input = a.inputs.iter().find(|i| i.object() == id).ok_or(denied)?;
     let id = ObjectId::from_bytes(id.try_into().map_err(|_| denied)?);
@@ -51,17 +54,17 @@ fn blob(dir: &Path, a: &Assignment, id: &[u8]) -> io::Result<Vec<u8>> {
     File::open(path)?
         .take(input.length())
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != input.length() || ObjectType::BLOB.id_of(&bytes) != id {
+    if bytes.len() as u64 != input.length() || kind.id_of(&bytes) != id {
         return Err(denied.into());
     }
     Ok(bytes)
 }
 
-pub fn serve(
+pub fn serve<W: Worker>(
     input: &mut impl Read,
     out: &mut impl Write,
     dir: &Path,
-    worker: &mut impl Worker,
+    worker: &mut W,
 ) -> Result<(), StreamError> {
     let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, &[mf_wire::JOBS])
         .map_err(StreamError::Refused)?;
@@ -110,7 +113,7 @@ pub fn serve(
                 if loaded.is_some() {
                     break refuse("AlreadyLoaded");
                 }
-                let Ok(bytes) = blob(dir, &a, c.artifact()) else {
+                let Ok(bytes) = object(dir, &a, W::ARTIFACT, c.artifact()) else {
                     break refuse("Input unavailable or changed");
                 };
                 let names = match worker.load(&bytes) {

@@ -42,7 +42,7 @@ fn collected_dependency_prohibits_commit() {
     let mut store = seeded(&root);
     let dependency = put(&mut store);
     assert_eq!(store.gc(1).unwrap(), 1);
-    let kind = ObjectType::MANIFEST;
+    let kind = ObjectType::BLOB;
     let data = b"valid body";
     let length = Bytes::new(data.len() as u64);
     let body = store
@@ -246,6 +246,11 @@ fn stalled_query_does_not_hold_other_catalogs() {
     let cfg = Config::new(Some(0.2), Bytes::new(64), Bytes::new(4096)).unwrap();
     let mut first = Store::open(&a.0, Grant::fixed(DOMAIN), cfg.clone()).unwrap();
     let mut second = Store::open(&b.0, Grant::fixed(DOMAIN), cfg).unwrap();
+    let now = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+    for store in [&mut first, &mut second] {
+        let control = now.clone();
+        store.clock = std::sync::Arc::new(move || *control.lock().unwrap());
+    }
     let stalled = first.snapshot().unwrap();
     let untouched = second.snapshot().unwrap();
     second.create_project(PROJECT).unwrap();
@@ -257,13 +262,20 @@ fn stalled_query_does_not_hold_other_catalogs() {
         let busy = scope.spawn(move || {
             stalled.query(|_, _| {
                 began.send(()).unwrap();
-                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                paused.recv_timeout(Duration::from_secs(30)).unwrap();
                 Ok(())
             })
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::thread::sleep(Duration::from_millis(550));
-        let checkpoint = truncate(&second.db);
+        // Both readers are too old now, and one of them is inside its query.
+        // The timer of this process releases the other one.
+        *now.lock().unwrap() += Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut checkpoint = truncate(&second.db);
+        while checkpoint.0 != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            checkpoint = truncate(&second.db);
+        }
         resume.send(()).unwrap();
         assert_eq!(busy.join().unwrap().unwrap_err().code.get(), 6012);
         checkpoint
@@ -296,4 +308,140 @@ fn retry_timer_start_in_another_catalog() {
     let mut second = open(&b);
     assert!(!second.snapshot().unwrap().has_project(PROJECT).unwrap());
     assert!(first.snapshot().is_ok());
+}
+
+fn upload(store: &mut Store, data: &[u8]) -> Result<VerifiedObject> {
+    let spec = ObjectSpec {
+        kind: ObjectType::BLOB,
+        length: Bytes::new(data.len() as u64),
+        expected: ObjectType::BLOB.id_of(data),
+    };
+    store.put(spec, data, spec.length)
+}
+fn quota(root: &Fixture, bytes: u64) -> Store {
+    let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(bytes)).unwrap();
+    Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap()
+}
+
+#[test]
+fn the_quota_counts_allocated_storage() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = quota(&root, i64::MAX as u64);
+    let unit = mf_os::storage_unit(&root.0).unwrap();
+    let held = |path: &Path| mf_os::allocated(&fs::metadata(path).unwrap()).unwrap();
+    // One byte takes a whole unit, and one byte more than a unit takes two.
+    let long = vec![7; unit as usize + 1];
+    let mut before = store.files.measure().unwrap();
+    for (data, units) in [(&b"a"[..], 1), (&long, 2)] {
+        let object = upload(&mut store, data).unwrap();
+        let path = store.files.path(object.id());
+        assert!(held(&path) >= units * unit);
+        // The sum kept from upload to upload equals a new measure.
+        let after = store.files.measure().unwrap();
+        assert_eq!(store.files.used, Some(after));
+        assert!(after >= before + units * unit);
+        before = after;
+        // Known bytes leave nothing behind.
+        upload(&mut store, data).unwrap();
+        assert_eq!(store.files.used, Some(after));
+    }
+    // A long file with no storage behind it takes none.
+    let hole = root.0.join("domains/1/incoming/hole");
+    fs::File::create(&hole).unwrap().set_len(1 << 30).unwrap();
+    assert_eq!(store.files.measure().unwrap(), before + held(&hole));
+    assert!(held(&hole) < 1 << 30);
+}
+
+#[test]
+fn more_storage_than_reserved_is_refused_before_publication() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let before = store.files.measure().unwrap();
+    store.files.reserve(blob(), QUOTA).unwrap();
+    // As if the volume had taken all of the room for the staged bytes.
+    store.files.used = Some(QUOTA);
+    let refused = store.files.put(blob(), &b"abc"[..], blob().length);
+    assert_eq!(refused.unwrap_err().code.get(), 6008);
+    assert!(!store.files.path(blob().expected).exists());
+    assert_eq!(store.files.measure().unwrap(), before);
+    assert_eq!(store.files.used, None);
+    upload(&mut store, b"abc").unwrap();
+}
+
+#[test]
+fn quota_and_free_space_are_checked_before_staging() {
+    require_local_store!();
+    let root = Fixture::new();
+    drop(open(&root));
+    let unit = mf_os::storage_unit(&root.0).unwrap();
+    // One unit for the bytes and one for each of the four folders.
+    let growth = 5 * unit;
+    let used = || {
+        let store = quota(&root, i64::MAX as u64);
+        store.files.measure().unwrap()
+    };
+    let refused = |store: &mut Store, data: &[u8]| {
+        let there = store.files.path(ObjectType::BLOB.id_of(data)).exists();
+        assert_eq!(upload(store, data).unwrap_err().code.get(), 6008);
+        let after = store.files.path(ObjectType::BLOB.id_of(data)).exists();
+        assert_eq!(after, there);
+    };
+    let enough = used() + growth;
+    refused(&mut quota(&root, enough - 1), b"abc");
+    upload(&mut quota(&root, enough), b"abc").unwrap();
+    // Uncommitted bytes count as well. The same bytes again need room for
+    // their staged copy alone and give it back.
+    let enough = used() + growth;
+    refused(&mut quota(&root, enough - 1), b"abc");
+    let mut store = quota(&root, enough);
+    for _ in 0..3 {
+        upload(&mut store, b"abc").unwrap();
+    }
+    upload(&mut store, b"defg").unwrap();
+    refused(&mut store, b"hij");
+    // Collection moves the bytes to the trash, where they are recoverable and
+    // still count. Reopening measures the same use.
+    assert_eq!(store.gc(1).unwrap(), 2);
+    refused(&mut store, b"h");
+    drop(store);
+    let mut store = quota(&root, enough);
+    refused(&mut store, b"h");
+    // The final sweep returns the use, and an open store finds it before it
+    // refuses. An open upload counts until it ends.
+    let trash = root.0.join("domains/1/trash");
+    assert_eq!(fs::read_dir(trash.join("1")).unwrap().count(), 2);
+    fs::remove_dir_all(&trash).unwrap();
+    let open = root.0.join("domains/1/incoming/open");
+    fs::write(&open, vec![1; 2 * unit as usize]).unwrap();
+    refused(&mut store, b"h");
+    fs::remove_file(open).unwrap();
+    upload(&mut store, b"h").unwrap();
+    // The quota permits this length, the disk does not.
+    drop(store);
+    let mut store = quota(&root, i64::MAX as u64);
+    let huge = ObjectSpec {
+        length: Bytes::new(1 << 62),
+        ..blob()
+    };
+    let refused = store.put(huge, &b"abc"[..], huge.length).unwrap_err();
+    assert_eq!(refused.code.get(), 6009);
+}
+
+#[test]
+fn a_manifest_waits_for_its_checker() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    let kind = ObjectType::MANIFEST;
+    let data = b"second revision";
+    let spec = ObjectSpec {
+        kind,
+        length: Bytes::new(data.len() as u64),
+        expected: kind.id_of(data),
+    };
+    let refused = store.put(spec, &data[..], spec.length).unwrap_err();
+    assert_eq!(refused.code.get(), 6002);
+    assert!(!store.files.path(spec.expected).exists());
 }

@@ -1,4 +1,4 @@
-use mf_air::{AirBuilder, Definition, Dim, Limits, Op, Type};
+use mf_air::{AirBuilder, Dim, Limits, Op, Type, registry::Entry};
 use mf_platform::{
     authority::{Actor, Call, Constraint, Factor, Permit, Policy, Right, Scope},
     broker::{Broker, Local, Segments},
@@ -99,13 +99,13 @@ pub const LIMITS: Limits = Limits {
     depth: 8,
 };
 
-pub fn sum(second: u32, renumber: bool) -> (AirBuilder, usize, [Definition; 2]) {
+pub fn sum(second: u32, renumber: bool) -> (AirBuilder, usize, [Entry; 2]) {
     let mut b = AirBuilder::new();
     let ty = Type::f32([Dim::Lit(1)]);
     let x = Op::builtin("input", ty.clone(), 1);
     let y = Op::builtin("input", ty.clone(), second);
     let add = Op::builtin("add", ty, 0);
-    let lock = [x.def.clone(), add.def.clone()];
+    let lock = [&x, &add].map(|op| Entry::record(op.def.clone()).unwrap());
     // Change allocation order while preserving the ordered operand ports.
     let args = if renumber {
         let rhs = b.op(y, &[]);

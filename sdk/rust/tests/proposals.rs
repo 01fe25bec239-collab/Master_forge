@@ -226,3 +226,40 @@ fn pruning_observes_exact_conversion_ranges() {
         assert_eq!(b.finish().is_ok(), total, "{from:?} to {to:?}");
     }
 }
+
+#[test]
+fn unused_checked_integer_arithmetic_refuses_before_submission() {
+    for (name, inputs) in [
+        ("add", 2),
+        ("sub", 2),
+        ("mul", 2),
+        ("neg", 1),
+        ("square", 1),
+    ] {
+        for (element, integer) in [
+            (ElementType::I32, true),
+            (ElementType::U8, true),
+            (ElementType::F32, false),
+        ] {
+            let mut b = Builder::default();
+            let t = b.scalar(element, None);
+            let x = b.input(t, 0);
+            let y = b.op(name, t, 0, &vec![x; inputs]);
+            b.region(&[], &[x]);
+            let mut bytes = Vec::new();
+            let sent = b.submit(&mut bytes);
+            if integer {
+                assert_eq!(
+                    sent.unwrap_err(),
+                    "return the terminal dependency of each mandatory effect"
+                );
+                assert!(bytes.is_empty());
+            } else {
+                sent.unwrap();
+                assert_eq!(b.clone().finish().unwrap().nodes.len(), 1);
+            }
+            b.region(&[], &[y]);
+            assert_eq!(b.finish().unwrap().nodes.len(), 2);
+        }
+    }
+}

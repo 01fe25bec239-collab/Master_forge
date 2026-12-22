@@ -166,8 +166,81 @@ fn project_only_reachable_dependencies() {
     let deps = b.dependencies(root).unwrap();
     assert_eq!(deps.len(), 2);
     for name in ["input", "add"] {
-        assert_eq!(deps.get(&(name.into(), 1)), lookup(name, 1));
+        assert_eq!(deps.get(&(name.into(), 1)), entry(name, 1));
     }
+}
+
+#[test]
+fn a_flow_only_change_is_a_different_dependency() {
+    let mut b = AirBuilder::new();
+    let t = Type::f32([Dim::Lit(3)]);
+    let x = b.op(Op::builtin("input", t.clone(), 0), &[]);
+    let def = lookup("roll", 1).unwrap().clone();
+    let y = b.op(Op::new(def, t, [256, 0]), &[x]);
+    let root = b.region(&[], &[y]);
+    let used = b.dependencies(root).unwrap();
+    let roll = &used[&("roll".into(), 1)];
+    assert_eq!(roll.flow, InfoFlow::Global);
+    assert_eq!(Some(roll), entry("roll", 1));
+
+    // The bytes and the ordered digest do not depend on the flow column. Only
+    // the recorded projection can tell two such builds apart.
+    let bytes = b.encode_segment(root).unwrap();
+    let id = mf_types::ObjectType::AIR_SEGMENT.id_of(&bytes);
+    let limits = Limits {
+        bytes: bytes.len(),
+        nodes: 8,
+        items: 64,
+        depth: 8,
+    };
+    let open = |lock: &[Entry]| inspection::decode(&bytes, id, lock, limits);
+    let reader = open(&inspection::lock()).unwrap();
+    assert_eq!(inspection::digest(&reader), b.ordered(root));
+    let recorded: Vec<Entry> = used.values().cloned().collect();
+    assert!(open(&recorded).is_ok());
+    let changed: Vec<Entry> = recorded
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            if e.definition.name == "roll" {
+                e.flow = InfoFlow::Tokenwise;
+            }
+            e
+        })
+        .collect();
+    assert_ne!(changed, recorded);
+    assert_eq!(open(&changed).err(), Some(Error::Binding));
+    assert_eq!(
+        decode(&bytes, id, &changed, limits).err(),
+        Some(Error::Binding)
+    );
+    assert_eq!(
+        Arena::default().load(&bytes, id, &changed, limits),
+        Err(Error::Binding)
+    );
+    // The definitions alone still open the old bytes for inspection.
+    let definitions: Vec<_> = changed.iter().map(|e| e.definition.clone()).collect();
+    let old = inspection::history(&bytes, id, &definitions, limits).unwrap();
+    assert_eq!(inspection::digest(&old), b.ordered(root));
+
+    // A change to a row the design does not use leaves it open for reuse.
+    for edit in [
+        |e: &mut Entry| e.flow = InfoFlow::Global,
+        |e: &mut Entry| e.meaning = "another meaning",
+        |e: &mut Entry| e.definition.reference[0] ^= 1,
+        |e: &mut Entry| e.definition.name = "later".into(),
+    ] {
+        let mut whole = inspection::lock();
+        let other = whole
+            .iter_mut()
+            .find(|e| e.definition.name == "exp")
+            .unwrap();
+        edit(other);
+        let reader = open(&whole).unwrap();
+        assert_eq!(inspection::digest(&reader), b.ordered(root));
+        assert!(Arena::default().load(&bytes, id, &whole, limits).is_ok());
+    }
+    assert_eq!(changed.iter().try_for_each(register), Err(Error::Binding));
 }
 
 #[test]
@@ -253,6 +326,50 @@ fn pruning_preserves_possible_axis_failures_and_used_roots() {
                 );
                 assert!(Arena::default().intern(&g, before).is_err());
             }
+        }
+    }
+}
+
+#[test]
+fn an_unused_checked_integer_row_is_refused_by_its_real_entry() {
+    let scalar = |requested| {
+        Type::Scalar(Precision {
+            requested,
+            floor: None,
+            unit: None,
+        })
+    };
+    for (name, inputs) in [
+        ("add", 2),
+        ("sub", 2),
+        ("mul", 2),
+        ("neg", 1),
+        ("square", 1),
+    ] {
+        for (dtype, integer) in [(DType::I32, true), (DType::U8, true), (DType::F32, false)] {
+            let mut g = AirBuilder::new();
+            let t = scalar(dtype);
+            let x = g.op(Op::builtin("input", t.clone(), 0), &[]);
+            let before = g.region(&[], &[x]);
+            let alone = Arena::default().intern(&g, before);
+            assert!(alone.is_ok());
+            let def = lookup(name, 1).unwrap().clone();
+            let y = g.op(Op::new(def, t, [0, 0]), &vec![x; inputs]);
+            let result = Arena::default().intern(&g, before);
+            if integer {
+                assert_eq!(
+                    result,
+                    Err(Error::Invalid(
+                        "return the terminal dependency of each mandatory effect"
+                    )),
+                    "{name}"
+                );
+            } else {
+                assert_eq!(result, alone, "{name}");
+            }
+            // The same row in use is accepted for every element type.
+            let used = g.region(&[], &[y]);
+            assert!(Arena::default().intern(&g, used).is_ok(), "{name}");
         }
     }
 }

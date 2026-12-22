@@ -40,11 +40,84 @@ impl From<std::io::Error> for Error {
 fn part(h: &mut blake3::Hasher, bytes: &[u8]) {
     h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
 }
+/// One request as the chain keeps it. The request names the operation, its
+/// caller and an ID that is never empty. The ID is one of these.
+/// - The caller's request ID: decide, publish, seal.
+/// - The key which makes the operation idempotent, the record it creates or
+///   moves: the grant, proposal, campaign, work, run with its epoch, budget node,
+///   assignment with its measurement or fact, the next epoch, the pin or the
+///   scope. The root budget has the fixed node 0. A close and an uncertain end
+///   of one node are two requests, and so are a stop and the later record of a
+///   stop which only a process held.
+/// - A fresh ID for each access. It repeats no effect, so a retry is another
+///   access.
+///
+/// The body holds the time and every other input.
+pub(crate) struct Entry {
+    request: Vec<u8>,
+    body: Vec<u8>,
+}
+fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend((bytes.len() as u64).to_le_bytes());
+    out.extend(bytes);
+}
+/// The operation which a kept request names.
+fn operation(request: &[u8]) -> Option<&str> {
+    let (length, rest) = request.split_first_chunk::<8>()?;
+    let name = rest.get(..usize::try_from(u64::from_le_bytes(*length)).ok()?)?;
+    std::str::from_utf8(name).ok()
+}
+impl Entry {
+    pub(crate) fn new(operation: &str, caller: Option<Call>, id: &[u8]) -> Self {
+        debug_assert!(!id.is_empty(), "{operation} needs a request ID");
+        let (mut request, mut body) = (Vec::new(), Vec::new());
+        field(&mut request, operation.as_bytes());
+        request.push(caller.is_some() as u8);
+        if let Some(c) = caller {
+            request.extend(c.actor.bytes());
+            request.extend(c.grant.to_le_bytes());
+            field(&mut body, &c.now.to_le_bytes());
+        }
+        request.extend(id);
+        Self { request, body }
+    }
+    pub(crate) fn with(mut self, value: impl AsRef<[u8]>) -> Self {
+        field(&mut self.body, value.as_ref());
+        self
+    }
+    /// The first receipt of this request, if it has one. A receipt is an answer
+    /// which had an effect, and `given` names that answer. Only the time of a
+    /// retry may differ, the first field of the body of a caller. If only other
+    /// bodies have a receipt under this ID, it is a conflict.
+    pub(super) fn receipt<T: Outcome>(&self, db: &Connection, given: &str) -> Result<Option<T>> {
+        let name = operation(&self.request).ok_or(Error::RecoveryOnly)?;
+        let time = match self.request.get(8 + name.len()) {
+            Some(1) => 16,
+            _ => 0,
+        };
+        let kept = db.query_row(
+            "SELECT outcome,result,coalesce(substr(body,?3),x'')=?4 AS same FROM chain
+            WHERE request=?1 AND outcome=?2 ORDER BY same DESC,seq LIMIT 1",
+            params![self.request, given, time as i64 + 1, &self.body[time..]],
+            |row| Ok((answered(row, 0)?, row.get::<_, bool>(2)?)),
+        );
+        let Some((answered, same)) = kept.optional()? else {
+            return Ok(None);
+        };
+        if !same {
+            return Err(Error::Conflict);
+        }
+        let read = answered.recover(name);
+        read.and_then(std::result::Result::ok)
+            .map(Some)
+            .ok_or(Error::RecoveryOnly)
+    }
+}
 fn snapshot(db: &Connection) -> Result<Digest> {
     let mut h = blake3::Hasher::new();
     let mut tables = db.prepare(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name!='prefix' AND name
-            NOT LIKE 'sqlite_%' ORDER BY name",
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN
+            ('prefix','chain') AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )?;
     for table in tables.query_map([], |r| r.get::<_, String>(0))? {
         let name = table?;
@@ -83,12 +156,41 @@ fn snapshot(db: &Connection) -> Result<Digest> {
     }
     Ok(*h.finalize().as_bytes())
 }
-fn link(previous: Digest, sequence: i64, command: &[u8], state: Digest) -> Digest {
+/// The first form of a link. Catalogs of the first version keep their entries
+/// in it. No new entry uses it.
+fn first_link(previous: Digest, sequence: i64, command: &[u8], state: Digest) -> Digest {
     let mut h = blake3::Hasher::new();
     h.update(&previous).update(&sequence.to_le_bytes());
     part(&mut h, command);
     h.update(&state);
     *h.finalize().as_bytes()
+}
+fn link(
+    previous: Digest,
+    sequence: i64,
+    entry: &Entry,
+    answered: &Answered,
+    state: Digest,
+) -> Digest {
+    let mut h = blake3::Hasher::new_derive_key("mf-platform control link 2");
+    h.update(&previous).update(&sequence.to_le_bytes());
+    part(&mut h, &entry.request);
+    h.update(blake3::hash(&entry.body).as_bytes());
+    part(&mut h, answered.outcome.as_bytes());
+    part(&mut h, &answered.result);
+    h.update(&state);
+    *h.finalize().as_bytes()
+}
+// The settled position beside a reservation is its predecessor. Each local
+// transaction carries one request. More would follow in order. The answer is
+// not known yet, so the reservation cannot hold a link.
+fn reservation(sequence: i64, entry: &Entry) -> Vec<u8> {
+    let mut out = sequence.to_le_bytes().to_vec();
+    let mut bodies = blake3::Hasher::new();
+    part(&mut bodies, &entry.body);
+    out.extend(bodies.finalize().as_bytes());
+    field(&mut out, &entry.request);
+    out
 }
 impl Control {
     pub(super) fn new(root: &Path, scope: Scope, l: Local) -> Result<Self> {
@@ -126,23 +228,34 @@ impl Control {
         scopes.entry(self.identity).or_default().clone()
     }
     fn read(&self) -> Result<(Position, bool)> {
+        const FIXED: usize = 32 + 8 + 32;
+        // The first form ends in a flag and the reserved digest. A present
+        // reservation is always longer.
+        const FIRST: usize = FIXED + 1 + 32;
         let meta = self.path.symlink_metadata()?;
-        if !meta.is_file() || meta.len() != 32 + 8 + 32 + 1 + 32 + 32 {
+        if !meta.is_file() || !(FIXED as u64 + 32..=4096).contains(&meta.len()) {
             return Err(Error::RecoveryOnly);
         }
         let bytes = fs::read(&self.path)?;
-        if bytes.len() != 137
-            || blake3::keyed_hash(&self.key, &bytes[..105]) != bytes[105..]
-            || bytes[..32] != self.identity
+        let Some((body, tag)) = bytes.split_last_chunk::<32>() else {
+            return Err(Error::RecoveryOnly);
+        };
+        if body.len() < FIXED
+            || blake3::keyed_hash(&self.key, body) != *tag
+            || body[..32] != self.identity
         {
             return Err(Error::RecoveryOnly);
         }
         Ok((
             Position {
-                sequence: i64::from_le_bytes(bytes[32..40].try_into().unwrap()),
-                digest: bytes[40..72].try_into().unwrap(),
+                sequence: i64::from_le_bytes(body[32..40].try_into().unwrap()),
+                digest: body[40..FIXED].try_into().unwrap(),
             },
-            bytes[72] != 0,
+            match body.len() {
+                FIXED => false,
+                FIRST => body[FIXED] != 0,
+                _ => true,
+            },
         ))
     }
     // The directory inode survives atomic replacement of the position file.
@@ -174,12 +287,11 @@ impl Control {
         }
         Ok(())
     }
-    fn save(&self, pos: Position, pending: Option<Digest>, create: bool) -> Result<()> {
+    fn save(&self, pos: Position, pending: &[u8], create: bool) -> Result<()> {
         let mut body = self.identity.to_vec();
         body.extend(pos.sequence.to_le_bytes());
         body.extend(pos.digest);
-        body.push(pending.is_some() as u8);
-        body.extend(pending.unwrap_or_default());
+        body.extend(pending);
         self.publish(&self.path, &body, create)?;
         self.confirmed.set(Some(pos));
         Ok(())
@@ -216,19 +328,15 @@ impl Control {
         if self.path.try_exists()? {
             return Err(Error::Conflict);
         }
-        let state = snapshot(&tx)?;
-        let digest = link(self.identity, 0, b"create", state);
-        tx.execute(
-            "INSERT INTO prefix VALUES(0,?,?,?)",
-            params![b"create", state, digest],
-        )?;
+        let entry = Entry::new("create", None, &self.identity);
+        let digest = append(&tx, 0, self.identity, &entry, &Answered::of("Done", &()))?;
         tx.commit()?;
         self.save(
             Position {
                 sequence: 0,
                 digest,
             },
-            None,
+            &[],
             true,
         )
     }
@@ -264,21 +372,37 @@ impl Control {
         }
         let mut previous = self.identity;
         let mut state = None;
-        let mut query = db.prepare("SELECT seq,command,state,digest FROM prefix ORDER BY seq")?;
-        let mut rows = query.query([])?;
         let mut i = 0;
-        while let Some(row) = rows.next()? {
-            let body: Vec<u8> = row.get(1)?;
-            let next: Digest = row.get(2)?;
-            previous = link(previous, i, &body, next);
-            if row.get::<_, i64>(0)? != i
-                || previous != row.get::<_, Digest>(3)?
-                || prior.is_some_and(|p| p.sequence == i && p.digest != previous)
-            {
-                return Err(Error::RecoveryOnly);
+        // The entries of a catalog made by the first version come first. The
+        // present chain continues their digest and position.
+        for (table, columns) in [
+            ("prefix", "command"),
+            ("chain", "request,body,outcome,result"),
+        ] {
+            let mut query = db.prepare(&format!(
+                "SELECT seq,digest,state,{columns} FROM {table} ORDER BY seq"
+            ))?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let next: Digest = row.get(2)?;
+                previous = if table == "prefix" {
+                    first_link(previous, i, &row.get::<_, Vec<u8>>(3)?, next)
+                } else {
+                    let entry = Entry {
+                        request: row.get(3)?,
+                        body: row.get(4)?,
+                    };
+                    link(previous, i, &entry, &answered(row, 5)?, next)
+                };
+                if row.get::<_, i64>(0)? != i
+                    || previous != row.get::<_, Digest>(1)?
+                    || prior.is_some_and(|p| p.sequence == i && p.digest != previous)
+                {
+                    return Err(Error::RecoveryOnly);
+                }
+                state = Some(next);
+                i += 1;
             }
-            state = Some(next);
-            i += 1;
         }
         if previous != pos.digest || i - 1 != pos.sequence || state != Some(snapshot(db)?) {
             return Err(Error::RecoveryOnly);
@@ -290,59 +414,142 @@ impl Control {
     pub(super) fn position(&self) -> Option<Position> {
         self.confirmed.get()
     }
-    pub(super) fn update<T>(
+    /// Give back the answer which the chain keeps at one position.
+    pub(super) fn recorded<T: Outcome>(
         &self,
         db: &Connection,
-        command: &[u8],
+        sequence: i64,
+    ) -> Result<std::result::Result<T, Refusal>> {
+        self.verify(db)?;
+        let kept = db.query_row(
+            "SELECT outcome,result,request FROM chain WHERE seq=?",
+            [sequence],
+            |row| Ok((answered(row, 0)?, row.get::<_, Vec<u8>>(2)?)),
+        );
+        let (answered, request) = kept.optional()?.ok_or(Error::NotFound)?;
+        answered
+            .recover(operation(&request).ok_or(Error::RecoveryOnly)?)
+            .ok_or(Error::RecoveryOnly)
+    }
+    pub(super) fn update<T: Outcome>(
+        &self,
+        db: &Connection,
+        entry: &Entry,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
+        self.settle(db, entry, effect, Answered::update)
+    }
+    /// Run one request. Its position is reserved durably before the first
+    /// effect, and nothing is answered before that position is settled. A
+    /// refusal rolls its effects back and settles the position as an abort.
+    pub(crate) fn settle<T, E: From<Error>>(
+        &self,
+        db: &Connection,
+        entry: &Entry,
+        effect: impl FnOnce(&Connection) -> std::result::Result<T, E>,
+        record: impl FnOnce(&std::result::Result<T, E>) -> Answered,
+    ) -> std::result::Result<T, E> {
+        let (reserved, _guard) = self.reserve(db, entry)?;
+        let result = effect(&reserved.tx);
+        let answered = record(&result);
+        self.conclude(reserved, entry, &answered, result.is_ok())?;
+        result
+    }
+    fn reserve<'a>(&self, db: &'a Connection, entry: &Entry) -> Result<(Reserved<'a>, File)> {
         // Take SQLite's writer slot before the publication lock everywhere.
+        // The transaction is empty and only serializes until the reservation.
         let tx = Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-        let _guard = self.lock()?;
+        let guard = self.lock()?;
         self.verify_locked(&tx)?;
-        let value = effect(&tx)?;
-        self.commit_locked(tx, command)?;
-        Ok(value)
-    }
-    pub(crate) fn commit(&self, tx: Transaction<'_>, command: &[u8]) -> Result<()> {
-        let _guard = self.lock()?;
-        self.commit_locked(tx, command)
-    }
-    fn commit_locked(&self, tx: Transaction<'_>, command: &[u8]) -> Result<()> {
         let previous = self.confirmed.get().ok_or(Error::RecoveryOnly)?;
-        if self.blocked.get() || self.read()? != (previous, false) {
-            return Err(Error::RecoveryOnly);
-        }
         let sequence = previous
             .sequence
             .checked_add(1)
             .ok_or(Error::RecoveryOnly)?;
-        let state = snapshot(&tx)?;
-        let digest = link(previous.digest, sequence, command, state);
-        if self.read()? != (previous, false) {
-            return Err(Error::RecoveryOnly);
-        }
+        // Every way out before the settlement leaves the position unresolved.
         self.blocked.set(true);
-        self.save(previous, Some(digest), false)?;
-        tx.execute(
-            "INSERT INTO prefix VALUES(?,?,?,?)",
-            params![sequence, command, state, digest],
-        )?;
+        self.save(previous, &reservation(sequence, entry), false)?;
+        tx.execute_batch("SAVEPOINT effect")?;
+        let reserved = Reserved {
+            tx,
+            previous,
+            sequence,
+        };
+        Ok((reserved, guard))
+    }
+    fn conclude(
+        &self,
+        reserved: Reserved<'_>,
+        entry: &Entry,
+        answered: &Answered,
+        keep: bool,
+    ) -> Result<()> {
+        let Reserved {
+            tx,
+            previous,
+            sequence,
+        } = reserved;
+        if !keep {
+            tx.execute_batch("ROLLBACK TO effect")?;
+        }
+        tx.execute_batch("RELEASE effect")?;
+        let digest = append(&tx, sequence, previous.digest, entry, answered)?;
         tx.commit()?;
-        self.save(Position { sequence, digest }, None, false)?;
+        self.save(Position { sequence, digest }, &[], false)?;
         self.blocked.set(false);
         Ok(())
     }
 }
+/// A local transaction whose position is durably reserved.
+struct Reserved<'a> {
+    tx: Transaction<'a>,
+    previous: Position,
+    sequence: i64,
+}
+fn answered(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Answered> {
+    Ok(Answered {
+        outcome: row.get(at)?,
+        result: row.get(at + 1)?,
+    })
+}
+fn append(
+    tx: &Connection,
+    sequence: i64,
+    previous: Digest,
+    entry: &Entry,
+    answered: &Answered,
+) -> Result<Digest> {
+    let state = snapshot(tx)?;
+    let digest = link(previous, sequence, entry, answered, state);
+    tx.execute(
+        "INSERT INTO chain VALUES(?,?,?,?,?,?,?)",
+        params![
+            sequence,
+            entry.request,
+            entry.body,
+            answered.outcome,
+            answered.result,
+            state,
+            digest
+        ],
+    )?;
+    Ok(digest)
+}
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[test]
-fn unresolved_before_and_after_local_commit() {
+fn a_reservation_precedes_every_effect() {
     let root = std::env::temp_dir().join(format!("mf-prefix-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    for committed in [false, true] {
-        let file = root.join(format!("position-{committed}"));
-        let catalog = root.join(format!("catalog-{committed}"));
+    #[derive(PartialEq, Debug)]
+    enum Cut {
+        BeforeEffect,
+        AfterEffect,
+        AfterCommit,
+    }
+    for cut in [Cut::BeforeEffect, Cut::AfterEffect, Cut::AfterCommit] {
+        let file = root.join(format!("position-{cut:?}"));
+        let catalog = root.join(format!("catalog-{cut:?}"));
         let open = || Control {
             path: file.clone(),
             key: [23; 32],
@@ -351,25 +558,60 @@ fn unresolved_before_and_after_local_commit() {
             blocked: Slot::new(false),
         };
         let mut db = Connection::open(&catalog).unwrap();
-        db.execute_batch("CREATE TABLE prefix(seq INTEGER PRIMARY KEY,command BLOB,state BLOB,digest BLOB);CREATE TABLE effect(id INTEGER PRIMARY KEY)").unwrap();
+        db.execute_batch(concat!(
+            "CREATE TABLE prefix(seq INTEGER PRIMARY KEY,command BLOB,state BLOB,digest BLOB);",
+            "CREATE TABLE effect(id INTEGER PRIMARY KEY);",
+            include_str!("../store/chain.sql")
+        ))
+        .unwrap();
         let record = open();
         record.initialize(db.transaction().unwrap()).unwrap();
         let initial = record.position().unwrap();
-        let tx = db.transaction().unwrap();
-        tx.execute("INSERT INTO effect VALUES(1)", []).unwrap();
-        let state = snapshot(&tx).unwrap();
-        let digest = link(initial.digest, 1, b"effect", state);
-        record.save(initial, Some(digest), false).unwrap();
-        if committed {
-            tx.execute(
-                "INSERT INTO prefix VALUES(1,?,?,?)",
-                params![b"effect", state, digest],
-            )
-            .unwrap();
-            tx.commit().unwrap();
+        let entry = Entry::new("effect", None, &[7; 16]).with(b"body");
+        let write = |db: &Connection| {
+            // The durable file already names the position, its predecessor,
+            // the request and the body, while the catalog is unchanged.
+            let held = fs::read(&file).unwrap();
+            let mut body = blake3::Hasher::new();
+            part(&mut body, &entry.body);
+            for part in [
+                &initial.digest[..],
+                &1i64.to_le_bytes(),
+                body.finalize().as_bytes(),
+                &entry.request,
+            ] {
+                assert!(held.windows(part.len()).any(|bytes| bytes == part));
+            }
+            assert_eq!(record.read(), Ok((initial, true)));
+            let count = |table| {
+                let query = format!("SELECT count(*) FROM {table}");
+                db.query_row(&query, [], |r| r.get::<_, i64>(0)).unwrap()
+            };
+            assert_eq!((count("effect"), count("chain")), (0, 1));
+            if cut == Cut::BeforeEffect {
+                panic!("stopped before the effect");
+            }
+            db.execute("INSERT INTO effect VALUES(1)", [])?;
+            if cut == Cut::AfterEffect {
+                panic!("stopped after the effect");
+            }
+            Ok(())
+        };
+        if cut == Cut::AfterCommit {
+            let (reserved, _guard) = record.reserve(&db, &entry).unwrap();
+            write(&reserved.tx).unwrap();
+            let done = Answered::of("Done", &());
+            append(&reserved.tx, 1, initial.digest, &entry, &done).unwrap();
+            reserved.tx.commit().unwrap();
         } else {
-            drop(tx);
+            let run = std::panic::AssertUnwindSafe(|| record.update(&db, &entry, write));
+            std::panic::catch_unwind(run).unwrap_err();
         }
+        // Neither this handle nor a new one may use the held position.
+        assert_eq!(
+            record.update(&db, &entry, |_| Ok(())),
+            Err(Error::RecoveryOnly)
+        );
         drop(db);
         let db = Connection::open(&catalog).unwrap();
         let restored = open();
@@ -378,7 +620,7 @@ fn unresolved_before_and_after_local_commit() {
         assert_eq!(
             db.query_row("SELECT count(*) FROM effect", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            i64::from(committed)
+            i64::from(cut == Cut::AfterCommit)
         );
     }
     fs::remove_dir_all(root).unwrap();

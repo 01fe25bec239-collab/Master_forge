@@ -321,6 +321,35 @@ pub(super) fn retained(p: Preset, o: &Obligation) -> bool {
             .any(|r| r.checked_label(o.class()) == Ok(&State::Proven))
 }
 
+/// Compare the preset's classes with the generated checks, so that a class
+/// without any check cannot pass in silence.
+fn uncovered(p: Preset, g: &ObligationGraph, action: Action) -> BTreeMap<String, Outcome> {
+    ROWS.iter()
+        .filter(|row| row.action == action && !g.covers(row.class))
+        // The generator emits one equivalence check per applied rewrite.
+        // Without a rewrite there is no transformation to compare.
+        .filter(|row| row.class != Class::Equivalence)
+        .filter_map(|row| {
+            let (decision, name) = match required(p, action, row.class) {
+                Requirement::Required(_) => (Decision::Deny, "MissingRequired"),
+                Requirement::Optional(_) => (Decision::AllowWithWarning, "MissingOptional"),
+                Requirement::Disabled | Requirement::Absent => return None,
+            };
+            let class = row.class;
+            Some((
+                format!("{}/{name}.{class:?}", g.root()),
+                Outcome {
+                    decision,
+                    satisfied: false,
+                    reason: format!(
+                        "{name}: no {class:?} check covers the whole design. Add this clause to its contract."
+                    ),
+                },
+            ))
+        })
+        .collect()
+}
+
 pub fn explain(p: Preset, g: &ObligationGraph, request: Request, id: &str) -> Outcome {
     let deny = |reason: &str| Outcome {
         decision: Decision::Deny,
@@ -331,7 +360,11 @@ pub fn explain(p: Preset, g: &ObligationGraph, request: Request, id: &str) -> Ou
         return deny("Policy changed. Regenerate checks under the current preset.");
     }
     let Some(o) = g.checks().get(id) else {
-        return deny("Unknown check. Select an obligation from the current design.");
+        return uncovered(p, g, request.action)
+            .remove(id)
+            .unwrap_or_else(|| {
+                deny("Unknown check. Select an obligation from the current design.")
+            });
     };
     let req = required(p, request.action, o.class());
     let rule = match req {
@@ -384,6 +417,7 @@ pub fn gate(p: Preset, g: &ObligationGraph, request: Request) -> Report {
         .checks()
         .keys()
         .map(|id| (id.clone(), explain(p, g, request, id)))
+        .chain(uncovered(p, g, request.action))
         .collect();
     let decision = outcomes
         .values()

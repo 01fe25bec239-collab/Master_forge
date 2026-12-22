@@ -38,6 +38,23 @@ impl Builder {
     pub fn origins(&self) -> &[Mechanism] {
         &self.origins
     }
+    /// The library rows behind a design, each once, in order of first use. An
+    /// origin counts while one of its nodes is still part of the design.
+    pub(super) fn used_origins(&self, kept: &[u32]) -> Vec<LibraryOrigin> {
+        let mut used: Vec<LibraryOrigin> = Vec::new();
+        for (row, nodes) in self.origins.iter().zip(&self.origin_nodes) {
+            let origin = LibraryOrigin {
+                name: Some(row.name.into()),
+                version: Some(row.version),
+                reference: Some(row.reference.into()),
+                licence: Some(row.licence.into()),
+            };
+            if kept.iter().any(|n| nodes.contains(n)) && !used.contains(&origin) {
+                used.push(origin);
+            }
+        }
+        used
+    }
     fn number(&mut self, t: Ty, n: f32) -> Port {
         self.node("const", t, n.to_bits(), &[])
     }

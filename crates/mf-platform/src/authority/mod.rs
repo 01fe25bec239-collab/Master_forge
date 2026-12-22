@@ -1,5 +1,5 @@
 //! Who may do what: the effective right, grants and their withdrawal.
-use crate::broker::{Error, Result};
+use crate::broker::{Error, Result, control::Entry};
 use mf_types::{DomainId, ProjectId};
 pub use mf_wire::record::Right;
 use rusqlite::{Connection, params};
@@ -108,6 +108,33 @@ pub struct Permit {
     pub quota: u64,
 }
 impl Permit {
+    /// Every field in a fixed order, for the control chain.
+    pub(crate) fn entry(&self, c: Call) -> Entry {
+        let mut entry = Entry::new("grant", Some(c), &c.grant.to_le_bytes());
+        for (&factor, constraint) in &self.policy.factors {
+            entry = entry.with([factor as u8]);
+            entry = match constraint {
+                Constraint::Rights(set) => {
+                    entry.with(set.iter().fold(0, |n, &r| n | bit(r)).to_le_bytes())
+                }
+                Constraint::Inapplicable(reason) => entry.with(b"-").with(reason),
+            };
+        }
+        entry = entry
+            .with([self.policy.extension as u8, self.policy.campaign as u8])
+            .with(self.policy.revision.to_le_bytes())
+            .with(self.expires.to_le_bytes())
+            .with(self.quota.to_le_bytes())
+            .with(self.parent.map_or(Vec::new(), |p| p.to_le_bytes().to_vec()))
+            .with([self.objects.is_some() as u8]);
+        for (id, range) in self.objects.iter().flatten() {
+            entry = entry
+                .with(id.as_bytes())
+                .with(range.start.to_le_bytes())
+                .with(range.end.to_le_bytes());
+        }
+        entry
+    }
     pub(crate) fn issue(self, db: &Connection, c: Call) -> Result<()> {
         let mut rights = self.policy.intersection()?;
         let mut expiry = self.expires;
@@ -244,4 +271,15 @@ pub(crate) fn access(
 }
 pub(crate) fn check(db: &Connection, c: Call, right: Right) -> Result<()> {
     access(db, c, right, None, false)
+}
+/// Whether the grant of this caller still stands, whatever its rights are. A
+/// withdrawal and an expiry of a parent are kept in the grant itself.
+pub(crate) fn standing(db: &Connection, c: Call) -> Result<()> {
+    let ok: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM permission WHERE id=? AND actor=? AND expiry>? AND
+            revoked=0 AND revision=(SELECT policy FROM writer_scope))",
+        params![c.grant.to_le_bytes(), c.actor.bytes(), c.now.to_be_bytes()],
+        |r| r.get(0),
+    )?;
+    if ok { Ok(()) } else { Err(Error::NotFound) }
 }

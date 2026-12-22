@@ -233,8 +233,10 @@ fn publication_boundaries() {
     );
 }
 
+/// Room for a few uploads on a volume with units of some kilobytes.
+const QUOTA: u64 = 1 << 20;
 fn config() -> Config {
-    Config::new(Some(2.0), Bytes::new(64), Bytes::new(4096)).unwrap()
+    Config::new(Some(2.0), Bytes::new(64), Bytes::new(QUOTA)).unwrap()
 }
 
 fn open(root: &Fixture) -> Store {

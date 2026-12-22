@@ -155,7 +155,8 @@ fn payload(k: &Kind) -> usize {
         Kind::Region(ts) => types(ts),
         Kind::Op(op) => {
             let role = match &op.role {
-                Role::State(s) | Role::Mechanism(s) => s.len(),
+                Role::State(s) => s.len(),
+                Role::Mechanism(slot) => slot.kind.len(),
                 _ => 0,
             };
             let control = match &op.control {
@@ -191,11 +192,15 @@ impl AirBuilder {
 pub(crate) fn scratch(bytes: usize) -> usize {
     bytes.saturating_mul(5)
 }
-pub(crate) fn decode_work(len: usize, lock: &[Definition], limits: Limits) -> usize {
+pub(crate) fn decode_work<'a>(
+    len: usize,
+    lock: impl ExactSizeIterator<Item = &'a Definition>,
+    limits: Limits,
+) -> usize {
     let rows = limits.nodes.min(len / (1 + 4 + 1 + 4 + 4));
     let fields = limits.items.min(len);
-    let largest = lock.iter().map(definition).max().unwrap_or(0);
     let index = lock.len().saturating_mul(size_of::<Definition>());
+    let largest = lock.map(definition).max().unwrap_or(0);
     let item = size_of::<Type>().max(size_of::<Dim>());
     scratch(
         len.saturating_add(index)

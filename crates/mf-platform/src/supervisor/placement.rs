@@ -1,3 +1,4 @@
+use super::Observation;
 use mf_wire::record::Control;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
@@ -63,13 +64,18 @@ pub struct Refused {
 pub struct Row {
     pub control: Control,
     pub needed: bool,
-    pub found: bool,
+    /// This system can offer a mechanism for the control, as far as its kind
+    /// and version tell.
+    pub candidate: bool,
+    /// The mechanism was seen or seen to be missing on this computer.
+    pub observed: Option<bool>,
+    /// A named test passed on this system. Only this column opens a route.
     pub tested: bool,
     pub test: Option<&'static str>,
 }
 
-/// Found on other platforms means a candidate mechanism, never qualification.
-pub fn table(host: Host, tier: Tier, needs: &[Control]) -> Vec<Row> {
+/// Neither a candidate nor an observed mechanism qualifies a route.
+pub fn table(host: Host, tier: Tier, needs: &[Control], seen: &Observation) -> Vec<Row> {
     use Control::*;
     [
         TreeStop,
@@ -90,7 +96,8 @@ pub fn table(host: Host, tier: Tier, needs: &[Control]) -> Vec<Row> {
             control,
             WallTime | OutputSize | HandleScope | EmptyEnvironment
         );
-        let found = tier == Tier::Process
+        let candidate = tier == Tier::Process
+            && seen.offered.get(&control) != Some(&false)
             && match host {
                 Host::Mac => base,
                 Host::Linux => {
@@ -119,8 +126,9 @@ pub fn table(host: Host, tier: Tier, needs: &[Control]) -> Vec<Row> {
         Row {
             control,
             needed: needs.contains(&control) || (base && tier == Tier::Process),
-            found,
-            tested: found && test.is_some(),
+            candidate,
+            observed: seen.controls.get(&control).copied(),
+            tested: candidate && test.is_some(),
             test,
         }
     })
@@ -129,13 +137,13 @@ pub fn table(host: Host, tier: Tier, needs: &[Control]) -> Vec<Row> {
 pub fn place(request: PlacementRequest) -> Result<Placed, Refused> {
     let tier = request.tier;
     let host = Host::current();
-    let evidence = table(host, tier, &request.needs);
+    let evidence = table(host, tier, &request.needs, &Observation::default());
     let mut required = Vec::new();
     let mut missing = Vec::new();
     for row in &evidence {
         if row.needed {
             required.push(row.control);
-            if !row.found || !row.tested {
+            if !row.candidate || !row.tested {
                 missing.push(row.control)
             }
         }
@@ -222,9 +230,16 @@ mod tests {
                 assert!(err.missing.contains(&c));
             }
             for host in [Host::Linux, Host::Windows] {
-                assert!(table(host, tier, &[]).iter().all(|row| !row.tested));
+                assert!(
+                    table(host, tier, &[], &Observation::default())
+                        .iter()
+                        .all(|row| !row.tested)
+                );
             }
-            println!("{tier:?} {:?}", table(Host::current(), tier, &[]));
+            println!(
+                "{tier:?} {:?}",
+                table(Host::current(), tier, &[], &Observation::current())
+            );
         }
     }
 }

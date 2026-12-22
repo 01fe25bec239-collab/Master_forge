@@ -94,6 +94,7 @@ setting = "0"
 meaning = "y[i] = a[i] + b[i], rounded once. Integers are checked."
 derivative = "yes"
 reference = true
+errors = ["IntegerOverflow"]
 
 [[op]]
 name = "sub"
@@ -103,6 +104,7 @@ setting = "0"
 meaning = "y[i] = a[i] - b[i], rounded once. Integers are checked."
 derivative = "yes"
 reference = true
+errors = ["IntegerOverflow"]
 
 [[op]]
 name = "mul"
@@ -112,6 +114,7 @@ setting = "0"
 meaning = "y[i] = a[i] * b[i], rounded once. Integers are checked."
 derivative = "yes"
 reference = true
+errors = ["IntegerOverflow"]
 
 [[op]]
 name = "div"
@@ -130,6 +133,7 @@ setting = "0"
 meaning = "y[i] = -a[i]. A float only changes its sign. Integers are checked."
 derivative = "yes"
 reference = true
+errors = ["IntegerOverflow"]
 
 [[op]]
 name = "square"
@@ -139,6 +143,7 @@ setting = "0"
 meaning = "y[i] = a[i] * a[i], rounded once. Integers are checked."
 derivative = "yes"
 reference = true
+errors = ["IntegerOverflow"]
 
 [[op]]
 name = "lt"

@@ -51,6 +51,7 @@ mod ports;
 mod tensor;
 pub use ports::InfoFlow;
 mod edit;
+mod writing;
 pub use control::*;
 mod opaque;
 pub use opaque::*;
@@ -58,25 +59,48 @@ mod validate;
 
 /// Inspection surface for consumers that never execute or lower an operation.
 pub mod inspection {
-    pub use crate::registry::lock;
+    pub use crate::registry::{Entry, lock};
     use crate::{Arena, SemDigest};
     pub use crate::{Definition, Error, Kind, Limits, Reader, View, inspect};
     use mf_types::ObjectId;
 
+    /// Open a design with the lock of its producer, as for reuse.
     pub fn decode(
         bytes: &[u8],
         id: ObjectId,
-        lock: &[Definition],
+        lock: &[Entry],
         limits: Limits,
     ) -> Result<Reader, Error> {
         let mut arena = Arena::default();
         let root = arena.load(bytes, id, lock, limits)?;
         arena.read(root)
     }
+    /// Look at an old segment of which only the definitions are known. The
+    /// result is bounded by the limits and never enters an arena of the caller.
+    pub fn history(
+        bytes: &[u8],
+        id: ObjectId,
+        definitions: &[Definition],
+        limits: Limits,
+    ) -> Result<Reader, Error> {
+        let rows = definitions.iter().map(|d| (d, None));
+        let graph = crate::segment::read(bytes, id, rows, limits)?;
+        let mut arena = Arena::default();
+        let root = arena.intern(&graph, graph.rows().len() - 1)?;
+        arena.read(root)
+    }
     pub fn validate(reader: &Reader) -> Result<(), Error> {
         reader.graph().check_graph()
     }
-    /// Tensor dimensions of an operation occurrence. None denotes T.
+    /// Whether an occurrence returns several values, in the typed or the
+    /// legacy form. Only a projection reads them.
+    pub fn aggregate(reader: &Reader, index: usize) -> bool {
+        reader.views().nth(index).is_some_and(|view| {
+            matches!(view.kind, Kind::Op(op)
+                if matches!(op.ty, crate::Type::Tuple(_)) || crate::ports::marker(&op.ty))
+        })
+    }
+    /// Dimensions of an occurrence which returns one f32 tensor. None denotes T.
     pub fn dimensions(reader: &Reader, index: usize) -> Result<Vec<Option<usize>>, Error> {
         let view = reader
             .views()
@@ -88,6 +112,9 @@ pub mod inspection {
         let crate::Type::Tensor(_, dims) = &op.ty else {
             return Err(Error::Unsupported("expected a tensor"));
         };
+        if op.ty != crate::Type::f32(dims.clone()) || crate::ports::marker(&op.ty) {
+            return Err(Error::Unsupported("expected one f32 tensor"));
+        }
         dims.iter()
             .map(|dim| match dim {
                 crate::Dim::Lit(n) => Ok(Some(*n as usize)),

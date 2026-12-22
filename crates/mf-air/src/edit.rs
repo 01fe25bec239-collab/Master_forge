@@ -18,20 +18,26 @@ impl InfoFlow {
 const FLOW: Error = Error::Invalid("keep information flow within the site's class");
 const CHANNELS: Error = Error::Invalid("use only effect channels available at the site");
 
-fn declared(role: &Role) -> Option<u8> {
-    use InfoFlow::*;
+const UNDECLARED: Error =
+    Error::Invalid("declare the information-flow class of the mechanism slot");
+const AUTOREGRESSIVE: Error =
+    Error::Invalid("keep an autoregressive slot tokenwise, causal-mix or scan/state");
+
+/// The ceiling of a slot comes from its declared class alone. A writing axis
+/// makes the slot autoregressive, and no declared class widens that.
+fn declared(role: &Role) -> Result<Option<u8>, Error> {
     match role {
-        Role::Mechanism(name) => Some(
-            match name.as_str() {
-                "global" | "opaque" => Global,
-                "scan/state" => ScanState,
-                "causal-mix" => CausalMix,
-                "stochastic" => Stochastic,
-                _ => Tokenwise,
-            }
-            .level(),
-        ),
-        _ => None,
+        Role::Mechanism(Slot {
+            class: InfoFlow::DerivedFromRegions,
+            ..
+        }) => Err(UNDECLARED),
+        Role::Mechanism(slot)
+            if slot.writing.is_some() && slot.class.level() > InfoFlow::ScanState.level() =>
+        {
+            Err(AUTOREGRESSIVE)
+        }
+        Role::Mechanism(slot) => Ok(Some(slot.class.level())),
+        _ => Ok(None),
     }
 }
 
@@ -45,13 +51,20 @@ enum Channel<'a> {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Port<'a> {
     Call(u32),
-    Slot(&'a str, u32),
+    Slot(&'a Slot, u32),
     Source(u32),
     State(&'a str, bool),
     Named(&'a Role),
 }
 
 impl Op {
+    pub(crate) fn writing(&self) -> Option<&Writing> {
+        match &self.role {
+            Role::Mechanism(slot) => slot.writing.as_ref(),
+            _ => None,
+        }
+    }
+
     // Param annotations belong to a call signature, never to the local
     // expression boundary of a control arm.
     fn boundary_role(&self) -> &Role {
@@ -72,7 +85,7 @@ impl Op {
             _ => None,
         };
         let binding = match (&self.role, kind) {
-            (Role::Mechanism(name), _) => Some(Port::Slot(name, self.words[1])),
+            (Role::Mechanism(slot), _) => Some(Port::Slot(slot, self.words[1])),
             (Role::State(name), "state_in" | "state_out") => {
                 Some(Port::State(name, kind == "state_out"))
             }
@@ -139,7 +152,7 @@ impl AirBuilder {
             };
             if let Kind::Op(op) = &row.kind {
                 let implementation = op.info_flow().level().max(level(children));
-                let class = declared(&op.role).unwrap_or(implementation);
+                let class = declared(&op.role)?.unwrap_or(implementation);
                 if implementation > class {
                     return Err(FLOW);
                 }
@@ -153,7 +166,8 @@ impl AirBuilder {
     }
 
     pub(crate) fn check_classes(&self) -> Result<(), Error> {
-        self.facts().map(drop)
+        self.facts()?;
+        self.check_writing()
     }
 
     // A formal is identified by its argument number within its own call.

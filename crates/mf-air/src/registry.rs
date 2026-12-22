@@ -48,9 +48,45 @@ pub fn lookup(name: &str, version: u32) -> Option<&'static Definition> {
 pub fn names() -> impl Iterator<Item = &'static str> {
     TABLE.keys().map(String::as_str)
 }
-/// Every definition, for opening a sealed design.
-pub fn lock() -> Vec<Definition> {
-    TABLE.values().map(|e| e.definition.clone()).collect()
+/// Every entry, for opening a sealed design.
+pub fn lock() -> Vec<Entry> {
+    TABLE.values().cloned().collect()
+}
+
+impl Entry {
+    /// The row this build records for a definition. A declaration outside the
+    /// table has no more than its definition and the flow derived from it.
+    pub fn record(definition: Definition) -> Result<Self, Error> {
+        if let Some(original) = entry(&definition.name, definition.version.into()) {
+            original.definition.check_registration(&definition)?;
+            return Ok(original.clone());
+        }
+        if definition.external_outputs.is_none() {
+            return Err(Error::Binding);
+        }
+        Ok(Self {
+            flow: definition.external_flow(),
+            definition,
+            ports: "",
+            setting: "",
+            meaning: "",
+            derivative: "",
+            reference: false,
+            errors: "[]",
+            cost: "",
+            state: "",
+            check: "external",
+        })
+    }
+
+    /// The segment bytes name only the meaning of an operation. Compare the
+    /// whole row of the producing lock with this build before reuse.
+    pub(crate) fn check_reuse(&self) -> Result<(), Error> {
+        if Self::record(self.definition.clone())? != *self {
+            return Err(Error::Binding);
+        }
+        Ok(())
+    }
 }
 
 /// The inventory keeps one key on each line and no escapes in its text.
@@ -139,19 +175,19 @@ fn new(name: &str, fields: &BTreeMap<&str, &str>) -> Option<Definition> {
 
 impl crate::AirBuilder {
     /// Projection of the lock used by this root, including child regions.
-    /// Keep the policy fields outside the historical meaning digest.
-    pub fn dependencies(&self, root: usize) -> Result<BTreeMap<(String, u16), Definition>, Error> {
+    /// Each row is the whole entry with its information flow. Keep these
+    /// fields outside the historical meaning digest.
+    pub fn dependencies(&self, root: usize) -> Result<BTreeMap<(String, u16), Entry>, Error> {
         let graph = self.project(root)?;
         graph.check_graph()?;
         let mut used = BTreeMap::new();
         for row in graph.rows {
             if let crate::Kind::Op(op) = row.kind {
-                let d = op.def;
-                let key = (d.name.clone(), d.version);
-                if let Some(original) = lookup(&d.name, d.version.into()) {
-                    original.check_registration(&d)?;
+                let key = (op.def.name.clone(), op.def.version);
+                let row = Entry::record(op.def)?;
+                if used.insert(key, row.clone()).is_some_and(|old| old != row) {
+                    return Err(Error::Binding);
                 }
-                used.insert(key, d);
             }
         }
         Ok(used)

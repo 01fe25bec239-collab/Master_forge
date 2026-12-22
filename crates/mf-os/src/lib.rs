@@ -126,9 +126,10 @@ impl ReadHandle {
     }
 
     /// Writes before verification finishes. Discard the entire destination
-    /// on any error, including a length or digest mismatch.
-    pub fn copy_blob(
+    /// on any error, including a type, length or digest mismatch.
+    pub fn copy_object(
         mut self,
+        kind: mf_types::ObjectType,
         id: mf_types::ObjectId,
         len: u64,
         mut dest: impl io::Write,
@@ -138,7 +139,7 @@ impl ReadHandle {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.0.rewind()?;
-        let mut hash = mf_types::ObjectIdHasher::new(mf_types::ObjectType::BLOB, len);
+        let mut hash = mf_types::ObjectIdHasher::new(kind, len);
         let mut buf = [0; 8192];
         let mut input = self.0.take(len);
         loop {
@@ -219,6 +220,48 @@ pub fn with_number_mode<T>(_: bool, _: impl FnOnce() -> T) -> io::Result<T> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn peer_uid<T>(_: &T) -> io::Result<u32> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Bytes that this user can still write on the volume of `path`.
+#[cfg(unix)]
+pub fn free_bytes(path: &std::path::Path) -> io::Result<u64> {
+    let volume = rustix::fs::statvfs(path)?;
+    Ok(volume.f_bavail.saturating_mul(volume.f_frsize))
+}
+#[cfg(not(unix))]
+pub fn free_bytes(_: &std::path::Path) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// The unit in which the volume of `path` gives out storage.
+#[cfg(unix)]
+pub fn storage_unit(path: &std::path::Path) -> io::Result<u64> {
+    Ok(rustix::fs::statvfs(path)?.f_frsize)
+}
+#[cfg(not(unix))]
+pub fn storage_unit(_: &std::path::Path) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Bytes that the volume holds for this file or folder, whatever its length.
+#[cfg(unix)]
+pub fn allocated(info: &std::fs::Metadata) -> io::Result<u64> {
+    // The unit of this count is always 512 bytes, on every volume.
+    Ok(std::os::unix::fs::MetadataExt::blocks(info).saturating_mul(512))
+}
+#[cfg(not(unix))]
+pub fn allocated(_: &std::fs::Metadata) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Whether this user may write to `path`. This asks and writes nothing.
+#[cfg(unix)]
+pub fn writable(path: &std::path::Path) -> bool {
+    rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok()
+}
+#[cfg(not(unix))]
+pub fn writable(_: &std::path::Path) -> bool {
+    false
 }
 
 pub fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {

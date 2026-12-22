@@ -4,10 +4,12 @@ use mf_types::ObjectId;
 use std::collections::BTreeSet;
 
 /// The inspection reader owns graph validity and identity. The only sealed
-/// shape profile is f32 with literal dimensions or T.
+/// shape profile is f32 with literal dimensions or T. A tuple holds such
+/// tensors. Sealed loops have no binding here and are refused by name.
 pub struct Design {
     reader: inspection::Reader,
-    shapes: Vec<Vec<Option<usize>>>,
+    /// None at a tuple, whose projections carry their own shapes.
+    shapes: Vec<Option<Vec<Option<usize>>>>,
     words: Vec<u32>,
 }
 
@@ -39,12 +41,18 @@ impl Design {
                     let word = setting_word(name, op.words)?;
                     Node::new(name, word).setting()?;
                     words.push(word);
-                    shapes
-                        .push(inspection::dimensions(&reader, index).map_err(|_| InvalidArtifact)?);
+                    shapes.push(
+                        if name == "tuple" && inspection::aggregate(&reader, index) {
+                            None
+                        } else {
+                            let dims = inspection::dimensions(&reader, index);
+                            Some(dims.map_err(|_| Unsupported(name.clone()))?)
+                        },
+                    );
                 }
                 Kind::Region(_) => {
                     words.push(0);
-                    shapes.push(vec![]);
+                    shapes.push(None);
                 }
             }
         }
@@ -80,10 +88,11 @@ impl Design {
                 let key = format!("{kind}.{}", self.words[i]);
                 let value = inputs.get(&key).ok_or(SettingInvalid)?;
                 let (e, d) = value.ty.array()?;
-                if e != Element::F32 || d.len() != self.shapes[i].len() {
+                let shape = self.shapes[i].as_ref().ok_or(InvalidArtifact)?;
+                if e != Element::F32 || d.len() != shape.len() {
                     return Err(ShapeMismatch);
                 }
-                for (&size, dim) in d.iter().zip(&self.shapes[i]) {
+                for (&size, dim) in d.iter().zip(shape) {
                     if size != dim.unwrap_or_else(|| *t.get_or_insert(size)) {
                         return Err(ShapeMismatch);
                     }
@@ -131,13 +140,16 @@ impl Design {
                         n.op = "input".into()
                     }
                 }
-                n.types.push(Type::Array(
-                    Element::F32,
-                    self.shapes[i]
-                        .iter()
-                        .map(|v| v.or(t).ok_or(ShapeMismatch))
-                        .collect::<Result<_>>()?,
-                ));
+                n.types.push(match &self.shapes[i] {
+                    None => Type::Tuple,
+                    Some(shape) => Type::Array(
+                        Element::F32,
+                        shape
+                            .iter()
+                            .map(|v| v.or(t).ok_or(ShapeMismatch))
+                            .collect::<Result<_>>()?,
+                    ),
+                });
                 n.results.push(i.to_string());
                 n.args = view.operands.iter().map(usize::to_string).collect();
                 n.regions = view.children.iter().map(usize::to_string).collect();

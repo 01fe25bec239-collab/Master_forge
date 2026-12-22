@@ -139,3 +139,73 @@ fn ordered_library_equations() {
         );
     }
 }
+
+// The receiver has only the frame. The builder that made it is gone.
+#[test]
+fn licences_and_references_reach_the_receiver() {
+    use mf_wire::{Codec, DESIGNS, MAX_BYTES, MAX_DEPTH, Message};
+    use proposal_harness::ORIGIN;
+    let add = |b: &mut Builder, name: &str| {
+        let e = library().find(|e| e.name == name).unwrap();
+        (b.mechanism(name, e.reference, e.licence), e)
+    };
+    let send = |mut b: Builder| {
+        let mut bytes = vec![];
+        b.submit(&mut bytes).unwrap();
+        drop(b);
+        let codec = Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS]).unwrap();
+        match codec.receive(&mut &bytes[..]).unwrap().unwrap().body {
+            Message::Proposal(p) => p,
+            other => panic!("{other:?}"),
+        }
+    };
+    let derived = |scratch: bool| {
+        let mut b = Builder::default();
+        if scratch {
+            add(&mut b, "rms");
+        }
+        let (cell, entry) = add(&mut b, "leaky");
+        let (_, second) = add(&mut b, "leaky");
+        assert_eq!(entry, second);
+        let four = b.literal(4);
+        let v = b.tensor(ElementType::F32, None, &[four]);
+        let (h, x) = (b.param(v, 0), b.param(v, 1));
+        let y = b.call(v, cell, 0, &[h, x]);
+        let y = b.op("neg", v, 0, &[y]);
+        b.region(&[v, v], &[y]);
+        for lang in [Lang::Python, Lang::Rust] {
+            let copy = regenerate(&b, lang).unwrap().reopen().unwrap();
+            assert_eq!(copy.finish().unwrap(), b.clone().finish().unwrap());
+        }
+        (b, entry)
+    };
+    let (b, entry) = derived(true);
+    let received = send(b);
+    let [origin] = &received.origins[..] else {
+        panic!("{:?}", received.origins)
+    };
+    assert_eq!(
+        (origin.name(), origin.version(), origin.licence()),
+        ("leaky", 1, entry.licence)
+    );
+    assert_eq!(origin.reference(), entry.reference);
+
+    // Provenance stays outside the design's identity.
+    let answer = check(&received).unwrap();
+    assert!(answer.test_root.is_some());
+    let mut bare = received.clone();
+    bare.origins.clear();
+    assert_eq!(check(&bare).unwrap(), answer);
+
+    let forged: [fn(&mut mf_wire::record::LibraryOrigin); 4] = [
+        |o| o.name = Some("rms".into()),
+        |o| o.version = Some(2),
+        |o| o.licence = Some("unknown".into()),
+        |o| o.reference = Some(vec![0; 32]),
+    ];
+    for change in forged {
+        let mut p = received.clone();
+        change(&mut p.origins[0]);
+        assert_eq!(check(&p).unwrap_err().code, ORIGIN);
+    }
+}

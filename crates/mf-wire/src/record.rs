@@ -7,11 +7,11 @@
 use crate::Message;
 pub use crate::pb::{
     Admission, Assignment, Call, CallKind, Capture, Certainty, Charge, CheckClass, CheckState,
-    Chunk, Closed, Context, Contract, Control, Definition, Dimension, DimensionKind, ElementType,
-    Evidence, Fact, FactKind, Final, Flow, FlowKind, Grant, Heartbeat, Learning, Lease, Meter,
-    NamedObject, Node, NumericClass, Obligation, Outcome, Part, PartGroup, Pin, Proposal,
-    ProposalAnswer, Region, Reservation, Right, Role, RoleKind, Route, Scope, Setting, Signal,
-    SignalKind, Update, Value, ValueKind, ValueType,
+    Chunk, Closed, Context, Contract, Control, Definition, Dimension, DimensionKind, Direction,
+    ElementType, Evidence, Fact, FactKind, Final, Flow, FlowClass, FlowKind, Grant, Heartbeat,
+    Learning, Lease, LibraryOrigin, Meter, NamedObject, Node, NumericClass, Obligation, Outcome,
+    Part, PartGroup, Pin, Proposal, ProposalAnswer, Region, Reservation, Right, Role, RoleKind,
+    Route, Scope, Setting, Signal, SignalKind, Update, Value, ValueKind, ValueType,
 };
 use mf_types::Reason;
 
@@ -138,6 +138,28 @@ pub(crate) fn check(body: &Message) -> Result<(), Reason> {
             );
             if told && o.reason().is_empty() {
                 return Err(Reason::Missing);
+            }
+            Ok(())
+        }
+        Message::Proposal(p) => {
+            for role in p.nodes.iter().filter_map(|n| n.role.as_ref()) {
+                let slot = role.kind() == RoleKind::Mechanism;
+                only(role.class.is_some(), slot)?;
+                let written = role.writing.is_some();
+                if written && !slot {
+                    return Err(Reason::Surplus);
+                }
+                only(role.writing_port.is_some(), written)?;
+                only(role.writing_axis.is_some(), written)?;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for o in &p.origins {
+                if o.name().is_empty() || o.licence().trim().is_empty() {
+                    return Err(Reason::Missing);
+                }
+                if !seen.insert((o.name(), o.version())) {
+                    return Err(Reason::Duplicate);
+                }
             }
             Ok(())
         }

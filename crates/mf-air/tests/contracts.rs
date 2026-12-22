@@ -371,7 +371,7 @@ fn empty_mechanism_slot() {
         let mut b = AirBuilder::new();
         let r = b.region(&[], &[]);
         let mut op = Op::builtin(if call { "call" } else { "const" }, Type::Tuple(vec![]), 0);
-        op.role = Role::Mechanism("gate".into());
+        op.role = Role::mechanism("gate", InfoFlow::Tokenwise);
         let x = if call {
             b.apply(op, &[r], &[])
         } else {

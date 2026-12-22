@@ -60,7 +60,15 @@ macro_rules! tag {
         },|x:$t| Value::String(format!("{x:?}").to_lowercase()));
     )*};
 }
-tag!(ElementType, RoleKind, SignalKind, PartGroup, Scope);
+tag!(
+    ElementType,
+    RoleKind,
+    SignalKind,
+    PartGroup,
+    Scope,
+    FlowClass,
+    Direction
+);
 impl Field for String {
     type View<'a> = &'a str;
     fn read(v: &Value) -> Option<Self> {

@@ -31,6 +31,9 @@ pub(super) fn child(root: &Path, action: &str) {
     match action {
         "open" => (),
         "stream" => {
+            drop(store);
+            let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(1 << 20)).unwrap();
+            store = Store::open(root, Grant::fixed(DOMAIN), cfg).unwrap();
             let data = vec![17; 131_072];
             let kind = ObjectType::BLOB;
             let length = Bytes::new(data.len() as u64);
@@ -298,7 +301,7 @@ fn migration_publication() {
 
 fn advance(store: &mut Store) -> Head {
     let data = b"second revision";
-    let kind = ObjectType::MANIFEST;
+    let kind = ObjectType::BLOB;
     let length = Bytes::new(data.len() as u64);
     let body = store
         .put(

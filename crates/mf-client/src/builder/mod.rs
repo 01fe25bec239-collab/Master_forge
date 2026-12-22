@@ -1,7 +1,9 @@
 //! Inactive proposal builder. All languages use the same typed calls.
 use mf_types::{Reason, RequestId};
 use mf_wire::record::*;
-pub use mf_wire::record::{ElementType, PartGroup, RoleKind, Scope, SignalKind};
+pub use mf_wire::record::{
+    Direction, ElementType, FlowClass, PartGroup, RoleKind, Scope, SignalKind,
+};
 use mf_wire::{Codec, DESIGNS, Frame, MAX_BYTES, MAX_DEPTH, Message};
 use serde_json::Value;
 mod args;
@@ -35,6 +37,8 @@ pub struct Builder {
     withdrawn: bool,
     pending: Pending,
     origins: Vec<Mechanism>,
+    /// The draft nodes that each origin added.
+    origin_nodes: Vec<std::ops::Range<u32>>,
     // Draft handles survive root edits and source replay. Bind labels to
     // positions only once the caller selects the current roots.
     source_labels: std::collections::BTreeMap<u32, Annotation>,
@@ -142,7 +146,8 @@ impl Builder {
         if self.error.is_some() {
             return Err(Reason::Malformed.into());
         }
-        reachable::compact(&mut self.proposal)?;
+        let kept = reachable::compact(&mut self.proposal)?;
+        self.proposal.origins = self.used_origins(&kept);
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])?.encode(Frame {
             request: RequestId::from_raw(1),
             body: Message::Proposal(self.proposal.clone()),
@@ -164,7 +169,9 @@ calls! {
         };
         self.origins.push(entry);
         let keep=self.calls.len();
+        let first=self.proposal.nodes.len() as u32;
         let block=self.build_entry(name);
+        self.origin_nodes.push(first..self.proposal.nodes.len() as u32);
         // Regeneration replays the pinned library call once.
         self.calls.truncate(keep);
         block
@@ -344,7 +351,7 @@ calls! {
                 kind: Some(RoleKind::Parameter as i32),
                 slot: Some(slot),
                 instance: Some(instance),
-                name: None,
+                ..Default::default()
             })
         });
         p
@@ -363,6 +370,34 @@ calls! {
                 ..Default::default()
             })
         })
+    }
+    /// Tag a part as a mechanism slot. The kind names it, such as attention.
+    /// The class is the information flow that every replacement must keep.
+    fn slot(self, port: Port, kind: String, class: FlowClass) -> () {
+        self.edit(port, |n| {
+            n.role = Some(Role {
+                kind: Some(RoleKind::Mechanism as i32),
+                name: Some(kind.into()),
+                class: Some(class as i32),
+                ..Default::default()
+            })
+        })
+    }
+    /// Declare a slot autoregressive. It writes over one axis of one of its
+    /// operands. Every scan over that axis must run in the same direction.
+    fn writes(self, port: Port, operand: u32, axis: u32, direction: Direction) -> () {
+        let mut found = false;
+        self.edit(port, |n| {
+            if let Some(role) = n.role.as_mut().filter(|r| r.kind() == RoleKind::Mechanism) {
+                role.writing_port = Some(operand);
+                role.writing_axis = Some(axis);
+                role.writing = Some(direction as i32);
+                found = true;
+            }
+        });
+        if !found {
+            self.error = Some("declare the mechanism slot first")
+        }
     }
     fn state_in(self, state: State, name: String) -> Port {
         let p = self.node("state_in", Ty(state.0), 0, &[]);
