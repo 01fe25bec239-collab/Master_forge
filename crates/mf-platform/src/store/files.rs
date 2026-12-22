@@ -18,6 +18,11 @@ impl Drop for WriterLock {
     }
 }
 
+/// The charge of one stored file for its catalog rows, its folder entry and the
+/// rounding to disk blocks.
+// ponytail: a flat charge. Measured row sizes would need a use column per domain.
+const METADATA: u64 = 1024;
+
 /// Only the broker chooses the root. Hold its writer lock through publication
 /// and catalog commit, including orphan collection.
 pub(super) struct Files {
@@ -25,8 +30,9 @@ pub(super) struct Files {
     pub(super) domain: DomainId,
     pub(super) objects: PathBuf,
     incoming: PathBuf,
-    /// Published bytes, including objects without a catalog row. Measured on
-    /// first use and again after a removal or a failed publication.
+    /// Physical use of the domain: published objects, open uploads and the
+    /// trash up to its final sweep. Measured on first use and again after a
+    /// collection, a failed publication or a use that seems too large.
     pub(super) used: Option<u64>,
 }
 
@@ -240,46 +246,50 @@ impl Files {
 
     fn measure(&self) -> Result<u64> {
         let mut total = 0u64;
-        for bucket in fs::read_dir(&self.objects).map_err(io_error)? {
-            let bucket = bucket.map_err(io_error)?;
-            if !bucket.file_type().map_err(io_error)?.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(bucket.path()).map_err(io_error)? {
-                let size = entry.and_then(|e| e.metadata()).map_err(io_error)?.len();
-                total = total.saturating_add(size);
+        let mut folders = vec![self.incoming.parent().unwrap().to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).map_err(io_error)? {
+                let entry = entry.map_err(io_error)?;
+                let info = entry.metadata().map_err(io_error)?;
+                if info.is_dir() {
+                    folders.push(entry.path());
+                } else {
+                    total = total.saturating_add(info.len().saturating_add(METADATA));
+                }
             }
         }
         Ok(total)
     }
 
-    /// Reserve growth before staging. Return the use after publication.
+    /// Reserve the growth of an upload before staging: its bytes and the
+    /// metadata of one object. Return the use after publication.
     // Another program can still fill the disk. The write then fails as before.
     pub(super) fn reserve(&mut self, spec: ObjectSpec, quota: u64) -> Result<u64> {
-        let length = spec.length.get();
         let mut used = match self.used {
             Some(used) => used,
             None => self.measure()?,
         };
-        // Known bytes do not grow the domain, but their staged copy needs space.
-        if !self.path(spec.expected).try_exists().map_err(io_error)? {
-            used = used
-                .checked_add(length)
-                .filter(|&n| n <= quota)
-                .ok_or_else(|| {
-                    error(
-                        8,
-                        "The domain quota is exhausted. Reclaim objects or raise the quota.",
-                    )
-                })?;
+        let growth = spec.length.get().saturating_add(METADATA);
+        let fits = |used: u64| used.checked_add(growth).filter(|&n| n <= quota);
+        if fits(used).is_none() && self.used.is_some() {
+            // The trash may have been swept since the last measure.
+            used = self.measure()?;
         }
-        if length > mf_os::free_bytes(&self.incoming).map_err(io_error)? {
+        let full = fits(used).ok_or_else(|| {
+            error(
+                8,
+                "The domain quota is exhausted. Sweep the trash, reclaim objects or raise the quota.",
+            )
+        })?;
+        if growth > mf_os::free_bytes(&self.incoming).map_err(io_error)? {
             return Err(error(
                 9,
                 "The volume has too little free space. Free some space and retry.",
             ));
         }
-        Ok(used)
+        // A staged copy of known bytes needs the room and leaves with the upload.
+        let known = self.path(spec.expected).try_exists().map_err(io_error)?;
+        Ok(if known { used } else { full })
     }
 
     pub(super) fn path(&self, id: ObjectId) -> PathBuf {
@@ -336,7 +346,7 @@ impl Files {
         let upload = self.incoming.join(upload_uuid()?);
         fs::create_dir(&upload).map_err(io_error)?;
         let pending = upload.join("pending");
-        let result = (|| {
+        let result = (|| -> Result<_> {
             let mut stage = File::create_new(&pending).map_err(io_error)?;
             cut("after stage");
             stream(input, &mut stage, spec)?;

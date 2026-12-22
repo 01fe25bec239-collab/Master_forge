@@ -319,19 +319,47 @@ fn quota_and_free_space_are_checked_before_staging() {
         let path = root.0.join("domains/1/b3-v1/objects").join(&hex[..2]);
         path.join(hex).exists()
     };
-    let mut store = reopen(7);
+    // Each file takes its bytes and a fixed share of metadata.
+    let quota = |files: u64, bytes| files * 1024 + bytes;
+    let refused = |store: &mut Store, data: &[u8]| {
+        assert_eq!(add(store, data).unwrap_err().code.get(), 6008);
+        assert!(!stored(data) || data == b"abc");
+    };
+    // Bytes alone would fit. The metadata of the first object does not.
+    refused(&mut reopen(1023 + 3), b"abc");
+    let mut store = reopen(quota(3, 3 + 4 + 3));
     add(&mut store, b"abc").unwrap();
     add(&mut store, b"defg").unwrap();
-    // Uncommitted bytes count as well. The same bytes again add nothing.
-    assert_eq!(add(&mut store, b"h").unwrap_err().code.get(), 6008);
-    assert!(!stored(b"h"));
-    add(&mut store, b"abc").unwrap();
-    // Reopening measures the same use. Collection returns it.
+    // Uncommitted bytes count as well. The same bytes again need room for
+    // their staged copy alone and give it back.
+    for _ in 0..3 {
+        add(&mut store, b"abc").unwrap();
+    }
+    refused(&mut store, b"four");
+    add(&mut store, b"hij").unwrap();
+    refused(&mut store, b"abc");
+    // Collection moves the bytes to the trash, where they are recoverable and
+    // still count. Reopening measures the same use.
+    assert_eq!(store.gc(1).unwrap(), 3);
+    refused(&mut store, b"h");
     drop(store);
-    let mut store = reopen(7);
-    assert_eq!(add(&mut store, b"h").unwrap_err().code.get(), 6008);
-    assert_eq!(store.gc(1).unwrap(), 2);
+    let mut store = reopen(quota(3, 3 + 4 + 3));
+    refused(&mut store, b"h");
+    // The final sweep returns the use. An open upload counts until it ends.
+    let trash = root.0.join("domains/1/trash/1");
+    assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 3);
+    std::fs::remove_dir_all(&trash).unwrap();
+    let upload = root.0.join("domains/1/incoming/open");
+    std::fs::write(&upload, [0; 2000]).unwrap();
+    refused(&mut store, b"h");
+    std::fs::remove_file(upload).unwrap();
     add(&mut store, b"h").unwrap();
+    // A sweep behind an open store is found before it refuses.
+    assert_eq!(store.gc(2).unwrap(), 1);
+    add(&mut store, b"i").unwrap();
+    add(&mut store, b"j").unwrap();
+    std::fs::remove_dir_all(root.0.join("domains/1/trash")).unwrap();
+    add(&mut store, b"k").unwrap();
     // The quota permits this length, the disk does not.
     drop(store);
     let mut store = reopen(i64::MAX as u64);
