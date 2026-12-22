@@ -7,12 +7,12 @@ use crate::{
     store::{Config, Store},
 };
 use access::fresh;
-pub use access::{Listing, Segments};
+pub use access::{Disclosed, Listing, Segments};
 use control::Entry;
 pub use control::{Local, Position};
 use mf_types::{ObjectId, RequestId};
 use outcome::Answered;
-pub use outcome::Outcome;
+pub use outcome::{Outcome, Refusal};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, path::Path};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +56,57 @@ pub struct Proposal {
     pub cells: BTreeMap<u64, (Cell, Vec<u8>)>,
     pub evidence: Vec<u8>,
 }
-#[derive(Clone)]
+/// A registered proposal. It names the bytes of every cell and of the evidence,
+/// and the store keeps those bytes pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
-    proposal: Proposal,
+    id: u64,
+    policy: u64,
+    evidence_epoch: u64,
+    deadline: u64,
+    cells: BTreeMap<u64, (Cell, ObjectId)>,
+    evidence: ObjectId,
     binding: [u8; 32],
+}
+impl Review {
+    fn of(scope: Scope, c: Call, p: &Proposal) -> Self {
+        let blob = |bytes: &[u8]| mf_types::ObjectType::BLOB.id_of(bytes);
+        let evidence = blob(&p.evidence);
+        let mut hash = blake3::Hasher::new();
+        for n in [
+            scope.domain.raw(),
+            scope.project.raw(),
+            scope.incarnation,
+            p.id,
+            p.policy,
+            p.evidence_epoch,
+            p.deadline,
+        ] {
+            hash.update(&n.to_le_bytes());
+        }
+        hash.update(&c.actor.bytes()).update(&c.grant.to_le_bytes());
+        hash.update(evidence.as_bytes());
+        let mut cells = BTreeMap::new();
+        for (&id, (expected, data)) in &p.cells {
+            let object = blob(data);
+            let prior = expected.object.unwrap_or(ObjectId::from_bytes([0; 32]));
+            hash.update(&id.to_le_bytes())
+                .update(&expected.generation.to_le_bytes())
+                .update(&[u8::from(expected.object.is_some())])
+                .update(prior.as_bytes())
+                .update(object.as_bytes());
+            cells.insert(id, (*expected, object));
+        }
+        Self {
+            id: p.id,
+            policy: p.policy,
+            evidence_epoch: p.evidence_epoch,
+            deadline: p.deadline,
+            cells,
+            evidence,
+            binding: *hash.finalize().as_bytes(),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -100,10 +147,10 @@ fn read_cell(r: &rusqlite::Row<'_>) -> rusqlite::Result<Cell> {
         object: r.get::<_, Option<[u8; 32]>>(1)?.map(ObjectId::from_bytes),
     })
 }
-fn validate(db: &Connection, p: &Proposal, c: Call) -> Result<()> {
+fn validate(db: &Connection, p: &Review, c: Call) -> Result<()> {
     if c.now >= p.deadline
         || p.cells.is_empty()
-        || p.evidence.is_empty()
+        || p.evidence == mf_types::ObjectType::BLOB.id_of(&[])
         || !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM writer_scope WHERE policy=? AND evidence=?)",
             params![p.policy as i64, p.evidence_epoch as i64],
@@ -120,7 +167,7 @@ fn validate(db: &Connection, p: &Proposal, c: Call) -> Result<()> {
     Ok(())
 }
 /// Whether this caller already registered exactly this proposal.
-fn reviewed(db: &Connection, p: &Proposal, c: Call, binding: [u8; 32]) -> Result<bool> {
+fn reviewed(db: &Connection, p: &Review, c: Call) -> Result<bool> {
     let stored = db
         .query_row(
             "SELECT binding, grant_id FROM proposal WHERE id=?",
@@ -131,7 +178,7 @@ fn reviewed(db: &Connection, p: &Proposal, c: Call, binding: [u8; 32]) -> Result
     match stored {
         None => Ok(false),
         Some((_, owner)) if owner != c.grant.to_le_bytes() => Err(Error::NotFound),
-        Some((stored, _)) if stored != binding => Err(Error::Conflict),
+        Some((stored, _)) if stored != p.binding => Err(Error::Conflict),
         Some(_) => Ok(true),
     }
 }
@@ -218,9 +265,10 @@ impl Broker {
     pub fn position(&self) -> Option<Position> {
         self.store.control.as_ref()?.position()
     }
-    /// Give back the full answer kept at one position, or its refusal. This is
-    /// for the controller itself and discloses to no caller.
-    pub fn recorded<T: Outcome>(&self, sequence: i64) -> Result<T> {
+    /// Give back the full answer kept at one position, or its full refusal. A
+    /// position whose operation gives no `T` is an error. This is for the
+    /// controller itself and discloses to no caller.
+    pub fn recorded<T: Outcome>(&self, sequence: i64) -> Result<std::result::Result<T, Refusal>> {
         self.control()?.recorded(&self.store.db, sequence)
     }
     pub fn grant(&mut self, c: Call, permit: Permit) -> Result<()> {
@@ -252,37 +300,11 @@ impl Broker {
         let db = &self.store.db;
         check(db, c, Right::WriteNew)?;
         check(db, c, Right::Read)?;
-        let mut hash = blake3::Hasher::new();
-        for n in [
-            self.scope.domain.raw(),
-            self.scope.project.raw(),
-            self.scope.incarnation,
-            p.id,
-            p.policy,
-            p.evidence_epoch,
-            p.deadline,
-        ] {
-            hash.update(&n.to_le_bytes());
-        }
-        hash.update(&c.actor.bytes()).update(&c.grant.to_le_bytes());
-        hash.update(mf_types::ObjectType::BLOB.id_of(&p.evidence).as_bytes());
-        for (&id, (expected, data)) in &p.cells {
-            let object = mf_types::ObjectType::BLOB.id_of(data);
-            hash.update(&id.to_le_bytes())
-                .update(&expected.generation.to_le_bytes())
-                .update(&[u8::from(expected.object.is_some())])
-                .update(
-                    expected
-                        .object
-                        .unwrap_or(ObjectId::from_bytes([0; 32]))
-                        .as_bytes(),
-                )
-                .update(object.as_bytes());
-        }
-        let binding = *hash.finalize().as_bytes();
+        let review = Review::of(self.scope, c, p);
         // Stage outside the transaction, and only for a proposal that is new
         // and current. The transaction below decides and records the answer.
-        let fresh = matches!(reviewed(db, p, c, binding), Ok(false)) && validate(db, p, c).is_ok();
+        let fresh =
+            matches!(reviewed(db, &review, c), Ok(false)) && validate(db, &review, c).is_ok();
         let mut objects = Vec::new();
         if fresh {
             objects.push(self.store.stage(&p.evidence)?);
@@ -290,13 +312,13 @@ impl Broker {
                 objects.push(self.store.stage(data)?);
             }
         }
-        let entry = Entry::new("review", Some(c), &p.id.to_le_bytes()).with(binding);
+        let entry = Entry::new("review", Some(c), &p.id.to_le_bytes()).with(review.binding);
         self.control()?.update(&self.store.db, &entry, |tx| {
-            if reviewed(tx, p, c, binding)? {
-                return Ok(());
+            if reviewed(tx, &review, c)? {
+                return Ok(review);
             }
             check(tx, c, Right::WriteNew)?;
-            validate(tx, p, c)?;
+            validate(tx, &review, c)?;
             if !fresh {
                 return Err(Error::Conflict);
             }
@@ -304,7 +326,7 @@ impl Broker {
                 "INSERT INTO proposal VALUES(?,?,?,?,'Pending')",
                 params![
                     p.id as i64,
-                    binding,
+                    review.binding,
                     c.grant.to_le_bytes(),
                     p.deadline.to_be_bytes()
                 ],
@@ -318,11 +340,7 @@ impl Broker {
             for object in objects {
                 Store::retain(tx, object)?;
             }
-            Ok(())
-        })?;
-        Ok(Review {
-            proposal: p.clone(),
-            binding,
+            Ok(review)
         })
     }
     pub fn decide(
@@ -333,7 +351,6 @@ impl Broker {
         action: Action,
     ) -> Result<DecisionReceipt> {
         self.ready()?;
-        let p = &review.proposal;
         let right = if action == Action::Cancel {
             Right::Cancel
         } else {
@@ -351,7 +368,7 @@ impl Broker {
             let status = tx
                 .query_row(
                     "SELECT status FROM proposal WHERE id=? AND binding=? AND grant_id=?",
-                    params![p.id as i64, review.binding, c.grant.to_le_bytes()],
+                    params![review.id as i64, review.binding, c.grant.to_le_bytes()],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
@@ -383,19 +400,18 @@ impl Broker {
             if status != "Pending" {
                 return Err(Error::Conflict);
             }
-            validate(tx, p, c)?;
+            validate(tx, review, c)?;
             tx.execute(
                 "UPDATE proposal SET status=? WHERE id=?",
-                params![action_name, p.id as i64],
+                params![action_name, review.id as i64],
             )?;
             tx.execute(
                 "INSERT INTO decision(request,binding,action,proposal) VALUES(?,?,?,?)",
-                params![req, review.binding, action_name, p.id as i64],
+                params![req, review.binding, action_name, review.id as i64],
             )?;
             tx.execute("INSERT INTO delivery VALUES(last_insert_rowid())", [])?;
             if action == Action::Accept {
-                for (&id, (prior, data)) in &p.cells {
-                    let object = mf_types::ObjectType::BLOB.id_of(data);
+                for (&id, (prior, object)) in &review.cells {
                     let generation = prior
                         .generation
                         .checked_add(1)
@@ -426,7 +442,7 @@ impl Broker {
                         id,
                         Cell {
                             generation,
-                            object: Some(object),
+                            object: Some(*object),
                         },
                     );
                 }

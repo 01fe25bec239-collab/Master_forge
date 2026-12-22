@@ -13,11 +13,18 @@ pub(super) fn fresh() -> Result<Vec<u8>> {
     Ok(crate::store::upload_uuid()?.into_bytes())
 }
 /// The ID and length of the bytes that left.
-fn disclosed(bytes: &[u8]) -> (ObjectId, u64) {
-    let id = mf_types::ObjectType::BLOB.id_of(bytes);
-    (id, bytes.len() as u64)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disclosed {
+    pub object: ObjectId,
+    pub length: u64,
 }
-#[derive(Debug, PartialEq, Eq)]
+fn disclosed(bytes: &[u8]) -> Disclosed {
+    Disclosed {
+        object: mf_types::ObjectType::BLOB.id_of(bytes),
+        length: bytes.len() as u64,
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
     pub generation: u64,
     pub entries: Vec<ObjectId>,
@@ -40,8 +47,12 @@ impl Broker {
             )?;
             Ok(())
         };
+        // An access whose log row failed is an abort and never `Allowed`.
         self.control()?
-            .settle(&self.store.db, entry, effect, |_| answered)
+            .settle(&self.store.db, entry, effect, |logged| match logged {
+                Ok(()) => answered,
+                Err(_) => Answered::update(logged),
+            })
     }
     pub(super) fn logged<T: Outcome>(
         &self,

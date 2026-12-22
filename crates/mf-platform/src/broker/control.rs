@@ -44,9 +44,9 @@ fn part(h: &mut blake3::Hasher, bytes: &[u8]) {
 /// caller and an ID that is never empty. The ID is one of these.
 /// - The caller's request ID: decide, publish, seal.
 /// - The key which makes the operation idempotent, the record it creates or
-///   moves: the grant, proposal, campaign, work, run, budget node, assignment
-///   with its measurement or fact, the next epoch, the pin or the scope. The
-///   root budget has the fixed node 0.
+///   moves: the grant, proposal, campaign, work, run with its epoch, budget node,
+///   assignment with its measurement or fact, the next epoch, the pin or the
+///   scope. The root budget has the fixed node 0.
 /// - A fresh ID for each access. It repeats no effect, so a retry is another
 ///   access. All entries of one access carry the same ID.
 ///
@@ -58,6 +58,12 @@ pub(crate) struct Entry {
 fn field(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend((bytes.len() as u64).to_le_bytes());
     out.extend(bytes);
+}
+/// The operation which a kept request names.
+fn operation(request: &[u8]) -> Option<&str> {
+    let (length, rest) = request.split_first_chunk::<8>()?;
+    let name = rest.get(..usize::try_from(u64::from_le_bytes(*length)).ok()?)?;
+    std::str::from_utf8(name).ok()
 }
 impl Entry {
     pub(crate) fn new(operation: &str, caller: Option<Call>, id: &[u8]) -> Self {
@@ -397,14 +403,21 @@ impl Control {
         self.confirmed.get()
     }
     /// Give back the answer which the chain keeps at one position.
-    pub(super) fn recorded<T: Outcome>(&self, db: &Connection, sequence: i64) -> Result<T> {
+    pub(super) fn recorded<T: Outcome>(
+        &self,
+        db: &Connection,
+        sequence: i64,
+    ) -> Result<std::result::Result<T, Refusal>> {
         self.verify(db)?;
         let kept = db.query_row(
-            "SELECT outcome,result FROM chain WHERE seq=?",
+            "SELECT outcome,result,request FROM chain WHERE seq=?",
             [sequence],
-            |row| answered(row, 0),
+            |row| Ok((answered(row, 0)?, row.get::<_, Vec<u8>>(2)?)),
         );
-        kept.optional()?.ok_or(Error::NotFound)?.recover()
+        let (answered, request) = kept.optional()?.ok_or(Error::NotFound)?;
+        answered
+            .recover(operation(&request).ok_or(Error::RecoveryOnly)?)
+            .ok_or(Error::RecoveryOnly)
     }
     pub(super) fn update<T: Outcome>(
         &self,

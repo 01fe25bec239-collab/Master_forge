@@ -2129,12 +2129,16 @@ fn every_result_comes_back_from_the_chain() {
             drop(b);
             b = d.open();
             let read = b.recorded(position);
-            assert_eq!(read.as_ref(), Ok(&value));
+            assert_eq!(read, Ok(Ok(value.clone())));
             value
         }};
     }
+    kept!(b.grant(Call { grant: 9, ..c }, permit(&[Right::Read])));
+    kept!(b.authorize(c, Right::Read));
+    kept!(b.revoke(9));
+    kept!(b.expire_reviews(5));
     kept!(b.submit(c, 5, k));
-    let first = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+    let first = kept!(b.review(c, &proposal(1, Cell::default(), 42)));
     let id = RequestId::from_raw(1);
     let receipt = kept!(b.decide(c, id, &first, Action::Accept));
     let cell = kept!(b.cell(c, 1));
@@ -2151,7 +2155,7 @@ fn every_result_comes_back_from_the_chain() {
     assert_eq!(kept!(b.list(c)).entries.len(), 1);
     kept!(b.pin_campaign(c, 11, 1, cell));
     kept!(b.start_under(c, 11, 21));
-    b.invalidate(c, 11).unwrap();
+    kept!(b.invalidate(c, 11));
     assert!(!kept!(b.campaign(c, 11)).valid());
     kept!(b.running_pin(c, 21));
     kept!(b.delegate(c, 0, 1, [(Meter::Money, 1)].into()));
@@ -2177,14 +2181,19 @@ fn every_result_comes_back_from_the_chain() {
         Err(Error::Conflict)
     );
     let refused = b.position().unwrap().sequence;
-    assert_eq!(b.recorded::<ObjectId>(refused), Err(Error::Conflict));
+    let conflict = Ok(Err(Refusal::Broker(Error::Conflict)));
+    assert_eq!(b.recorded::<ObjectId>(refused), conflict);
     // An access that finds nothing keeps its real reason.
     assert_eq!(b.campaign(c, 99), Err(Error::NotFound));
     let refused = b.position().unwrap().sequence;
-    assert_eq!(b.recorded::<Cell>(refused), Err(Error::NotFound));
-    // An answer of another kind is not read as this one.
-    assert_eq!(b.recorded::<Cell>(refused - 1), Err(Error::Conflict));
+    let missing = Ok(Err(Refusal::Broker(Error::NotFound)));
+    assert_eq!(b.recorded::<mf_wire::record::Pin>(refused), missing);
+    // The refusal belongs to its operation. It is no refusal of another one.
+    assert_eq!(b.recorded::<Cell>(refused), Err(Error::RecoveryOnly));
+    // The bytes of `create` fit every empty answer, and only one operation.
+    assert_eq!(b.recorded::<()>(0), Ok(Ok(())));
     assert_eq!(b.recorded::<bool>(0), Err(Error::RecoveryOnly));
+    kept!(b.advance_evidence(c, 2));
 
     let bytes = b"ab";
     let request = SealRequest {
@@ -2198,11 +2207,15 @@ fn every_result_comes_back_from_the_chain() {
     drop(s);
     let b = d.open();
     let last = b.position().unwrap().sequence;
-    let shown = (ObjectType::BLOB.id_of(bytes), 2u64);
-    assert_eq!(b.recorded::<(ObjectId, u64)>(last), Ok(shown));
+    let shown = Disclosed {
+        object: ObjectType::BLOB.id_of(bytes),
+        length: 2,
+    };
+    assert_eq!(b.recorded(last), Ok(Ok(shown)));
+    assert_eq!(b.recorded(last - 1), Ok(Ok(())));
     // The disclosure of the read, then the access and the publication.
     for position in [last - 2, last - 3] {
-        assert_eq!(b.recorded::<SegmentHandle>(position), Ok(handle));
+        assert_eq!(b.recorded::<SegmentHandle>(position), Ok(Ok(handle)));
     }
 }
 #[test]
@@ -2216,12 +2229,147 @@ fn a_published_object_comes_back_from_the_chain() {
     let id = b.publish(c, 5, k, RequestId::from_raw(42), b"x").unwrap();
     drop(b);
     let b = d.open();
-    assert_eq!(b.recorded::<Holds>(at), Ok(holds));
-    assert_eq!(b.recorded::<ObjectId>(at + 1), Ok(id));
+    assert_eq!(b.recorded::<Holds>(at), Ok(Ok(holds)));
+    assert_eq!(b.recorded::<ObjectId>(at + 1), Ok(Ok(id)));
+}
+#[test]
+fn each_epoch_of_a_run_is_another_submission() {
+    let (d, mut b) = running();
+    let (c, k) = (call(), key());
+    b.submit(c, 5, k).unwrap();
+    let first = entries(&d).pop().unwrap();
+    b.ack_quiesced(c, capture(b"x")).unwrap();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let next = Key {
+        generation: 4,
+        attempt: 42,
+        ..k
+    };
+    let request = Request {
+        key: next,
+        upper: [(Meter::Money, 3), (Meter::Fuel, 1)].into(),
+        covered_by: None,
+        deadline: 80,
+    };
+    b.reserve(c, 0, request, Occupancy::default()).unwrap();
+    b.submit(c, 5, next).unwrap();
+    let second = entries(&d).pop().unwrap();
+    assert_eq!((first.2.as_str(), second.2.as_str()), ("Done", "Done"));
+    assert_ne!(request_id(&first.0), request_id(&second.0));
+    // A repeat of one submission keeps its ID.
+    assert_eq!(b.submit(c, 5, next), Err(Error::Conflict));
+    assert_eq!(entries(&d).pop().unwrap().0, second.0);
+}
+#[test]
+fn a_repeated_publication_needs_no_room() {
+    use mf_types::segment::{SealRequest, SegmentError, SegmentStore};
+    let (d, mut b) = running();
+    let (c, k, id) = (call(), key(), RequestId::from_raw(42));
+    b.submit(c, 5, k).unwrap();
+    b.ack_quiesced(c, capture(b"x")).unwrap();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    let first = b.publish(c, 5, k, id, b"x").unwrap();
+    let mut s = b.segments(c);
+    let refused = (0..1000u128).find_map(|n| {
+        let bytes = n.to_le_bytes();
+        let request = SealRequest {
+            request: RequestId::from_raw(n),
+            bytes: &bytes,
+            expected: ObjectType::AIR_SEGMENT.id_of(&bytes),
+        };
+        s.seal(request).err()
+    });
+    let Some(SegmentError::Unavailable(why)) = refused else {
+        panic!("the quota never ran out: {refused:?}");
+    };
+    assert!(why.contains("quota"), "{why}");
+    drop(s);
+    let mut b = d.open();
+    assert_eq!(b.publish(c, 5, k, id, b"x"), Ok(first));
+    assert_eq!(b.publish(c, 5, k, id, b"y"), Err(Error::Conflict));
+    assert_eq!(entries(&d).pop().unwrap().2, "Aborted.Conflict");
+    // The caller may still see only what it can see today.
+    b.revoke(c.grant).unwrap();
+    assert_eq!(b.publish(c, 5, k, id, b"x"), Err(Error::NotFound));
+}
+#[test]
+fn a_review_comes_back_whole_after_reopening() {
+    let (d, mut b) = setup();
+    let c = call();
+    let mut p = proposal(1, Cell::default(), 42);
+    p.cells.insert(91, (Cell::default(), vec![3]));
+    let review = b.review(c, &p).unwrap();
+    let at = b.position().unwrap().sequence;
+    drop((b, p));
+    let mut b = d.open();
+    let kept: Review = b.recorded(at).unwrap().unwrap();
+    assert_eq!(kept, review);
+    // The kept review alone carries the decision and every new cell.
+    let id = RequestId::from_raw(1);
+    let receipt = b.decide(c, id, &kept, Action::Accept).unwrap();
+    for (cell, bytes) in [(1, vec![42]), (91, vec![3])] {
+        let object = receipt.cells[&cell].object.unwrap();
+        assert_eq!(b.read(c, object, 0..1), Ok(bytes));
+    }
+}
+/// Let every write of this kind to one table fail.
+fn deny(d: &Dir, write: &str) {
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER deny BEFORE {write} BEGIN SELECT RAISE(ABORT,'denied'); END;"
+    ))
+    .unwrap();
+}
+fn permit_again(d: &Dir) {
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER deny").unwrap();
+}
+#[test]
+fn a_failed_log_row_is_an_abort_and_not_allowed() {
+    let (d, b) = setup();
+    let c = call();
+    b.list(c).unwrap();
+    let rows = log_rows(&d);
+    deny(&d, "INSERT ON access_log");
+    assert_eq!(b.cell(c, 1), Err(Error::Unavailable));
+    let at = b.position().unwrap().sequence;
+    permit_again(&d);
+    assert_eq!(entries(&d).pop().unwrap().2, "Aborted.Unavailable");
+    assert_eq!(log_rows(&d), rows);
+    drop(b);
+    let b = d.open();
+    let aborted = Ok(Err(Refusal::Broker(Error::Unavailable)));
+    assert_eq!(b.recorded::<Cell>(at), aborted);
+    // The position is settled, so the next access works.
+    assert_eq!(b.cell(c, 1), Ok(Cell::default()));
+}
+#[test]
+fn a_store_refusal_keeps_its_code_and_words() {
+    use mf_types::segment::{SealRequest, SegmentError, SegmentStore};
+    let (d, b) = setup();
+    let mut s = b.segments(call());
+    let request = SealRequest {
+        request: RequestId::from_raw(48),
+        bytes: b"ab",
+        expected: ObjectType::AIR_SEGMENT.id_of(b"ab"),
+    };
+    let handle = s.seal(request).unwrap();
+    deny(&d, "DELETE ON pin");
+    let refused = s.release(handle).unwrap_err();
+    permit_again(&d);
+    drop(s);
+    let b = d.open();
+    let last = b.position().unwrap().sequence;
+    let shown = b.recorded::<()>(last).unwrap().unwrap_err();
+    assert_eq!(shown, Refusal::Segment(refused.clone()));
+    let Ok(Err(Refusal::Store(inner))) = b.recorded::<()>(last - 1) else {
+        panic!("the store change has no refusal of the store");
+    };
+    assert_eq!(refused, SegmentError::Unavailable(inner.to_string()));
 }
 #[test]
 fn a_refused_seal_binds_the_submitted_bytes() {
-    use mf_types::segment::{SealRequest, SegmentStore};
+    use mf_types::segment::{SealRequest, SegmentError, SegmentHandle, SegmentStore};
     let (d, b) = setup();
     let mut s = b.segments(call());
     let id = |bytes: &[u8]| ObjectType::AIR_SEGMENT.id_of(bytes);
@@ -2265,6 +2413,12 @@ fn a_refused_seal_binds_the_submitted_bytes() {
     let conflict = seal(b"ba", id(b"ba"));
     assert_eq!(conflict.1, "Refused.Conflict");
     assert_eq!(conflict.2, 48u128.to_le_bytes());
+    drop(s);
+    let b = d.open();
+    let last = b.position().unwrap().sequence;
+    let request = RequestId::from_raw(48);
+    let refused = Refusal::Segment(SegmentError::Conflict { request });
+    assert_eq!(b.recorded::<SegmentHandle>(last), Ok(Err(refused)));
 }
 
 const FIRST_CONTROL: &str = concat!(
@@ -2325,7 +2479,7 @@ fn a_catalog_of_the_first_version_keeps_its_chain_and_pins() {
     assert_eq!(cell.object, Some(ObjectType::BLOB.id_of(&[42])));
     // The present chain takes the next position. The old entries stay.
     assert_eq!(b.position().unwrap().sequence, tip.0 + 1);
-    assert_eq!(b.recorded(tip.0 + 1), Ok(cell));
+    assert_eq!(b.recorded(tip.0 + 1), Ok(Ok(cell)));
     assert_eq!(b.recorded::<Cell>(tip.0), Err(Error::NotFound));
     assert_eq!(first_entries(&d), before);
     assert!(b.running_pin(c, 21).unwrap().valid());

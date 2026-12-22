@@ -31,10 +31,7 @@ fn publish<T: Outcome>(
     effect: impl FnOnce(&rusqlite::Connection) -> Result<T>,
 ) -> Result<T> {
     if let Some(c) = control {
-        return c.settle(db, entry, effect, |result| match result {
-            Ok(value) => Answered::of("Done", value),
-            Err(e) => Answered::of(&format!("Aborted.{}", e.code.get()), &()),
-        });
+        return c.settle(db, entry, effect, Answered::store);
     }
     let tx = db.unchecked_transaction().map_err(sql)?;
     let value = effect(&tx)?;

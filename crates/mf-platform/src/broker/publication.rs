@@ -3,6 +3,36 @@ use crate::ledger::Key;
 use budget::{assignment, holds, key_bytes, live_ledger};
 use mf_wire::{Codec, Message, record::FactKind};
 
+/// The receipt of this request, if it has one. The same request ID with another
+/// run, epoch, attempt or result is a conflict.
+fn receipt(db: &Connection, req: [u8; 16], run: u64, k: Key, id: ObjectId) -> Result<bool> {
+    let kept = db
+        .query_row(
+            "SELECT p.run, p.epoch, p.digest, i.attempt FROM publication p JOIN issued i
+            USING(run, epoch) WHERE request=?",
+            [req],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, [u8; 8]>(1)?,
+                    r.get::<_, [u8; 32]>(2)?,
+                    r.get::<_, u32>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let asked = (
+        run as i64,
+        k.generation.to_be_bytes(),
+        *id.as_bytes(),
+        k.attempt,
+    );
+    match kept {
+        None => Ok(false),
+        Some(kept) if kept == asked => Ok(true),
+        Some(_) => Err(Error::Conflict),
+    }
+}
 fn owner(db: &Connection, c: Call, k: Key) -> Result<()> {
     let (_, stored, _, _, grant) = assignment(db, k.attempt, k.generation)?;
     if stored != k || grant != c.grant {
@@ -13,7 +43,9 @@ fn owner(db: &Connection, c: Call, k: Key) -> Result<()> {
 impl Broker {
     /// Record the current epoch before handing the attempt to the supervisor.
     pub fn submit(&mut self, c: Call, run: u64, k: Key) -> Result<()> {
-        let entry = Entry::new("submit", Some(c), &run.to_le_bytes()).with(key_bytes(k));
+        // One run has one submission in each epoch.
+        let id = [run, k.generation].map(u64::to_le_bytes).concat();
+        let entry = Entry::new("submit", Some(c), &id).with(key_bytes(k));
         self.write(c, Right::Execute, &entry, |db| {
             owner(db, c, k)?;
             let ledger = live_ledger(db, c.now)?;
@@ -57,9 +89,14 @@ impl Broker {
         for right in [Right::Read, Right::WriteNew, Right::Promote] {
             check(db, c, right)?;
         }
-        let result = self.store.stage(data)?;
-        let id = result.id();
+        let id = mf_types::ObjectType::BLOB.id_of(data);
         let req = request.raw().to_le_bytes();
+        // Stage only the bytes of a new request. A repeat needs no room, and the
+        // transaction below decides and records its answer.
+        let staged = match receipt(db, req, run, k, id) {
+            Ok(false) => Some(self.store.stage(data)?),
+            _ => None,
+        };
         let epoch = k.generation.to_be_bytes();
         let entry = Entry::new("publish", Some(c), &req)
             .with(run.to_le_bytes())
@@ -69,29 +106,8 @@ impl Broker {
             owner(db, c, k)?;
             check(db, c, Right::Read)?;
             check(db, c, Right::WriteNew)?;
-            if let Some((old, prior, digest, attempt)) = db
-                .query_row(
-                    "SELECT p.run, p.epoch, p.digest, i.attempt FROM publication p JOIN issued i
-            USING(run, epoch) WHERE request=?",
-                    [req],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, [u8; 8]>(1)?,
-                            r.get::<_, [u8; 32]>(2)?,
-                            r.get::<_, u32>(3)?,
-                        ))
-                    },
-                )
-                .optional()?
-            {
-                return if (old, prior, &digest, attempt)
-                    == (run as i64, epoch, id.as_bytes(), k.attempt)
-                {
-                    Ok(id)
-                } else {
-                    Err(Error::Conflict)
-                };
+            if receipt(db, req, run, k, id)? {
+                return Ok(id);
             }
             let ledger = live_ledger(db, c.now)?;
             let h = holds(db, &ledger, k)?;
@@ -127,7 +143,7 @@ impl Broker {
             {
                 return Err(Error::Conflict);
             }
-            Store::retain(db, result)?;
+            Store::retain(db, staged.ok_or(Error::Conflict)?)?;
             ledger.save(db)?;
             db.execute(
                 "INSERT INTO publication(request,run,epoch,digest) VALUES(?,?,?,?)",
