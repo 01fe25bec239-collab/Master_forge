@@ -1728,3 +1728,85 @@ fn a_shared_region_nests_at_most_64_levels() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The deepest part of a shared region counts, wherever it stands: in one of the
+/// two regions of an operation, or in one of two operations. Nothing here runs.
+#[test]
+fn the_deepest_part_of_a_shared_region_counts() {
+    let deep = Err(Error::Unsupported(
+        "regions run one another more than 64 levels deep, \
+         put the inner ones into the regions that run them"
+            .into(),
+    ));
+    let cond = |regions| format!("node b const 1 -> bool[]\nnode y cond 0 b c -> f64[] {regions}");
+    let calls = |first, last| {
+        format!("node x call 0 c -> f64[] @{first}\nnode y call 0 x -> f64[] @{last}")
+    };
+    // The region d1 has 20 levels. The predicate runs d2, so it has 20 too.
+    let forks = [
+        ("cond, first branch", cond("@d1 @plain")),
+        ("cond, last branch", cond("@plain @d1")),
+        (
+            "while, predicate",
+            "node y while 0 c -> f64[] @test @plain bound=0".into(),
+        ),
+        (
+            "while, body",
+            "node y while 0 c -> f64[] @no @d1 bound=0".into(),
+        ),
+        ("first operation", calls("d1", "plain")),
+        ("last operation", calls("plain", "d1")),
+    ];
+    let mut wrong = vec![];
+    for (place, fork) in forks {
+        for (levels, expected) in [(43, Ok(())), (44, deep.clone())] {
+            let mut regions = format!(
+                "region plain
+node c param 0 -> f64[]
+return c
+region no
+node b const 0 -> bool[]
+return b
+region test
+node c param 0 -> f64[]
+node x call 0 c -> f64[] @d2
+node b const 0 -> bool[]
+return b
+region d20
+node c param 0 -> f64[]
+return c
+region fork
+node c param 0 -> f64[]
+{fork}
+return y
+"
+            );
+            // The chain p runs the fork.
+            for (chain, count, end) in [("d", 19, "d20"), ("p", levels, "fork")] {
+                for level in 1..=count {
+                    let next = format!("{chain}{}", level + 1);
+                    let next = if level < count { &next } else { end };
+                    regions += &format!(
+                        "region {chain}{level}\nnode c param 0 -> f64[]\nnode y call 0 c -> f64[] @{next}\nreturn y\n"
+                    )
+                }
+            }
+            for order in [["fork", "p1"], ["p1", "fork"]] {
+                let [first, last] = order;
+                let actual = outcome(&format!(
+                    "in f64[] 3ff0000000000000
+{regions}region main
+node c input 0 -> f64[]
+node b const 1 -> bool[]
+node x cond 0 b c -> f64[] @plain @{first}
+node y cond 0 b c -> f64[] @plain @{last}
+return x y"
+                ));
+                if actual != expected {
+                    wrong.push(format!("{place}, {first} first, {levels}: {actual:?}"))
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
