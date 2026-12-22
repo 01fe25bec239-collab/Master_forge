@@ -8,34 +8,51 @@ fn span_id(id: ObjectId, range: &Range<u64>) -> Vec<u8> {
     out.extend(range.end.to_le_bytes());
     out
 }
+/// A fresh ID for one access.
+pub(super) fn fresh() -> Result<Vec<u8>> {
+    Ok(crate::store::upload_uuid()?.into_bytes())
+}
+/// The ID and length of the bytes that left.
+fn disclosed(bytes: &[u8]) -> (ObjectId, u64) {
+    let id = mf_types::ObjectType::BLOB.id_of(bytes);
+    (id, bytes.len() as u64)
+}
 #[derive(Debug, PartialEq, Eq)]
 pub struct Listing {
     pub generation: u64,
     pub entries: Vec<ObjectId>,
 }
 impl Broker {
-    fn log(&self, c: Call, operation: &str, about: &[u8], allowed: bool) -> Result<()> {
-        self.ready()?;
-        let tx = self.store.db.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO access_log(actor, grant_id, at_ms, operation, allowed) VALUES(?,
+    fn log(&self, c: Call, operation: &str, entry: &Entry, answered: Answered) -> Result<()> {
+        self.available()?;
+        let allowed = answered.outcome == "Allowed";
+        let effect = |db: &Connection| {
+            db.execute(
+                "INSERT INTO access_log(actor, grant_id, at_ms, operation, allowed) VALUES(?,
             ?, ?, ?, ?)",
-            params![
-                c.actor.bytes(),
-                c.grant.to_le_bytes(),
-                c.now.to_be_bytes(),
-                operation,
-                allowed
-            ],
-        )?;
-        self.control()?.commit(
-            tx,
-            &Entry::new(operation, Some(c), about),
-            if allowed { "Allowed" } else { "Refused" },
-        )
+                params![
+                    c.actor.bytes(),
+                    c.grant.to_le_bytes(),
+                    c.now.to_be_bytes(),
+                    operation,
+                    allowed
+                ],
+            )?;
+            Ok(())
+        };
+        self.control()?
+            .settle(&self.store.db, entry, effect, |_| answered)
     }
-    pub(super) fn logged<T>(&self, c: Call, op: &str, about: &[u8], value: Result<T>) -> Result<T> {
-        self.log(c, op, about, value.is_ok())?;
+    pub(super) fn logged<T: Outcome>(
+        &self,
+        c: Call,
+        op: &str,
+        id: &[u8],
+        about: &[u8],
+        value: Result<T>,
+    ) -> Result<T> {
+        let entry = Entry::new(op, Some(c), id).with(about);
+        self.log(c, op, &entry, Answered::access(&value))?;
         value.map_err(|_| Error::NotFound)
     }
     pub fn list(&self, c: Call) -> Result<Listing> {
@@ -58,7 +75,7 @@ impl Broker {
                 entries,
             })
         })();
-        self.logged(c, "list", &[], result)
+        self.logged(c, "list", &fresh()?, &[], result)
     }
     pub fn cell(&self, c: Call, id: u64) -> Result<Cell> {
         self.ready()?;
@@ -68,11 +85,12 @@ impl Broker {
             check(&self.store.db, c, Right::Read)?;
             Ok(cell)
         })();
-        self.logged(c, "cell", &id.to_le_bytes(), result)
+        self.logged(c, "cell", &fresh()?, &id.to_le_bytes(), result)
     }
     /// Only independently verified bytes leave this process. No revocable file descriptors.
     pub fn read(&mut self, c: Call, id: ObjectId, range: Range<u64>) -> Result<Vec<u8>> {
         self.ready()?;
+        let request = fresh()?;
         let hit = self
             .cache
             .as_ref()
@@ -93,22 +111,23 @@ impl Broker {
             } else {
                 self.store.excerpt(id, range.clone())?
             };
-            let tx = self.store.db.unchecked_transaction()?;
-            access(&tx, c, Right::Read, Some((id, range.clone())), true)?;
-            self.control()?.commit(
-                tx,
-                &Entry::new("disclose", Some(c), &span_id(id, &range)),
-                "Allowed",
-            )?;
+            let entry = Entry::new("disclose", Some(c), &request).with(span_id(id, &range));
+            self.control()?.update(&self.store.db, &entry, |db| {
+                access(db, c, Right::Read, Some((id, range.clone())), true)
+            })?;
             self.cache = Some((id, range.clone(), bytes.clone()));
             Ok(bytes)
         })();
+        // The chain names the disclosed bytes and never holds them.
+        let shown = result.as_ref().map(|bytes| disclosed(bytes));
         self.logged(
             c,
             if hit { "cache" } else { "read" },
+            &request,
             &span_id(id, &range),
-            result,
-        )
+            shown.map_err(|&e| e),
+        )?;
+        result
     }
     pub fn segments(self, caller: Call) -> Segments {
         Segments {
@@ -134,39 +153,25 @@ impl Segments {
             .and_then(|_| check(&self.broker.store.db, self.caller, right))
             .map_err(|_| SegmentError::UnknownHandle)
     }
-    fn finish<T>(&self, op: &str, about: &[u8], outcome: SegmentResult<T>) -> SegmentResult<T> {
+    fn finish<T: Outcome>(
+        &self,
+        op: &str,
+        entry: &Entry,
+        outcome: &SegmentResult<T>,
+    ) -> SegmentResult<()> {
         self.broker
-            .log(self.caller, op, about, outcome.is_ok())
-            .map_err(|_| SegmentError::UnknownHandle)?;
-        outcome
+            .log(self.caller, op, entry, Answered::segment(outcome))
+            .map_err(|_| SegmentError::UnknownHandle)
     }
-    fn read_checked(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
+    fn read_checked(&self, request: &[u8], handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
         self.gate(Right::Read)?;
         let bytes = SegmentStore::read(&self.broker.store, handle)?;
-        let tx = self
-            .broker
-            .store
-            .db
-            .unchecked_transaction()
-            .map_err(|_| SegmentError::UnknownHandle)?;
-        access(
-            &tx,
-            self.caller,
-            Right::Read,
-            Some((handle.id(), 0..bytes.len() as u64)),
-            true,
-        )
-        .map_err(|_| SegmentError::UnknownHandle)?;
+        let entry = Entry::new("disclose segment", Some(self.caller), request).with(pin_id(handle));
+        let span = (handle.id(), 0..bytes.len() as u64);
+        let consume = |db: &Connection| access(db, self.caller, Right::Read, Some(span), true);
         self.broker
-            .store
-            .control
-            .as_ref()
-            .ok_or(SegmentError::UnknownHandle)?
-            .commit(
-                tx,
-                &Entry::new("disclose segment", Some(self.caller), &pin_id(handle)),
-                "Allowed",
-            )
+            .control()
+            .and_then(|control| control.update(&self.broker.store.db, &entry, consume))
             .map_err(|_| SegmentError::UnknownHandle)?;
         Ok(bytes)
     }
@@ -174,8 +179,10 @@ impl Segments {
 impl SegmentStore for Segments {
     fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
         let mut op = "seal";
-        let mut about = request.request.raw().to_le_bytes().to_vec();
-        about.extend(request.expected.as_bytes());
+        // Bind the bytes that came in, whether or not they are kept.
+        let (key, size) = (request.request.raw(), request.bytes.len() as u64);
+        let submitted = mf_types::ObjectType::AIR_SEGMENT.id_of(request.bytes);
+        let expected = request.expected;
         let outcome = (|| {
             self.gate(Right::WriteNew)?;
             self.gate(Right::Read)?;
@@ -197,16 +204,27 @@ impl SegmentStore for Segments {
             }
             self.broker.store.seal(request)
         })();
-        self.finish(op, &about, outcome)
+        let entry = Entry::new(op, Some(self.caller), &key.to_le_bytes())
+            .with(expected.as_bytes())
+            .with(submitted.as_bytes())
+            .with(size.to_le_bytes());
+        self.finish(op, &entry, &outcome)?;
+        outcome
     }
     fn read(&self, handle: &SegmentHandle) -> SegmentResult<Vec<u8>> {
-        self.finish("segment", &pin_id(handle), self.read_checked(handle))
+        let request = fresh().map_err(|_| SegmentError::UnknownHandle)?;
+        let outcome = self.read_checked(&request, handle);
+        let entry = Entry::new("segment", Some(self.caller), &request).with(pin_id(handle));
+        let shown = outcome.as_ref().map(|bytes| disclosed(bytes));
+        self.finish("segment", &entry, &shown.map_err(Clone::clone))?;
+        outcome
     }
     fn release(&mut self, handle: SegmentHandle) -> SegmentResult<()> {
-        let about = pin_id(&handle);
+        let entry = Entry::new("release", Some(self.caller), &pin_id(&handle));
         let result = self
             .gate(Right::WriteNew)
             .and_then(|()| SegmentStore::release(&mut self.broker.store, handle));
-        self.finish("release", &about, result)
+        self.finish("release", &entry, &result)?;
+        result
     }
 }

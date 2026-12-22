@@ -69,13 +69,15 @@ pub(super) fn rebuild(db: &Connection, statement: &str) -> Result<()> {
     Ok(())
 }
 
-const WRITER: &str = include_str!("writer.sql");
+// The first managed version kept its control entries in one column. They stay
+// as they are, and the chain of the second version continues them.
+const WRITER: &[&str] = &[include_str!("writer.sql"), include_str!("chain.sql")];
 
 fn validate(db: &Connection, version: usize) -> Result<()> {
     let mut schema = std::collections::BTreeMap::new();
     for definition in STEPS
         .iter()
-        .chain([&WRITER])
+        .chain(WRITER)
         .take(version)
         .flat_map(|script| definitions(script))
     {
@@ -134,14 +136,14 @@ pub(super) fn upgrade(
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql)?;
-    let latest = STEPS.len() + usize::from(managed);
+    let latest = STEPS.len() + if managed { WRITER.len() } else { 0 };
     if !(0..=latest as i64).contains(&version) {
         return Err(incompatible());
     }
     let version = version as usize;
     // Only an empty database can become a new managed catalog. A plain
     // catalog has no authenticated prefix to authorize that transition.
-    if managed && version != 0 && version != latest {
+    if managed && (1..=STEPS.len()).contains(&version) {
         return Err(incompatible());
     }
     validate(db, version)?;
@@ -168,7 +170,7 @@ pub(super) fn upgrade(
     cut("migration begin");
     for (i, script) in STEPS
         .iter()
-        .chain([&WRITER])
+        .chain(WRITER)
         .take(latest)
         .enumerate()
         .skip(version)

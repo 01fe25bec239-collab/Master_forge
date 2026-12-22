@@ -1,14 +1,18 @@
 //! The only way to the catalog and the store for a caller.
 mod access;
 pub(crate) mod control;
+pub(crate) mod outcome;
 use crate::{
     authority::{Call, Permit, Right, Scope, check},
     store::{Config, Store},
 };
+use access::fresh;
 pub use access::{Listing, Segments};
 use control::Entry;
 pub use control::{Local, Position};
 use mf_types::{ObjectId, RequestId};
+use outcome::Answered;
+pub use outcome::Outcome;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, path::Path};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,14 +205,23 @@ impl Broker {
         self.store.control.as_ref().ok_or(Error::RecoveryOnly)
     }
     fn ready(&self) -> Result<()> {
+        self.available()?;
+        self.control()?.verify(&self.store.db)
+    }
+    // Everything but the chain, for a use which verifies the chain itself.
+    fn available(&self) -> Result<()> {
         if self.store.stop_only || !self.local_stops().is_empty() {
             return Err(Error::RecoveryOnly);
         }
-        self.control()?.verify(&self.store.db)?;
         self.store.verify_pins().map_err(|_| Error::RecoveryOnly)
     }
     pub fn position(&self) -> Option<Position> {
         self.store.control.as_ref()?.position()
+    }
+    /// Give back the full answer kept at one position, or its refusal. This is
+    /// for the controller itself and discloses to no caller.
+    pub fn recorded<T: Outcome>(&self, sequence: i64) -> Result<T> {
+        self.control()?.recorded(&self.store.db, sequence)
     }
     pub fn grant(&mut self, c: Call, permit: Permit) -> Result<()> {
         self.ready()?;
@@ -425,7 +438,7 @@ impl Broker {
 
 mod campaign;
 impl Broker {
-    fn write<T: control::Outcome>(
+    fn write<T: Outcome>(
         &mut self,
         c: Call,
         right: Right,
@@ -440,7 +453,7 @@ impl Broker {
         }
         self.authorized_update(c, right, entry, effect)
     }
-    fn authorized_update<T: control::Outcome>(
+    fn authorized_update<T: Outcome>(
         &self,
         c: Call,
         right: Right,
@@ -464,6 +477,7 @@ impl Broker {
         self.logged(
             c,
             intent.as_str_name(),
+            &fresh()?,
             &[],
             check(&self.store.db, c, intent),
         )
@@ -596,7 +610,7 @@ fn decision_needs_current_read() {
         )
         .unwrap();
     // Isolate removal of just the read right after dispatch, keeping promotion.
-    let entry = Entry::new("withdraw read", Some(c), &[]);
+    let entry = Entry::new("withdraw read", Some(c), &[1]);
     b.write(c, Right::WriteNew, &entry, |db| {
         db.execute(
             "UPDATE permission SET rights=rights & ~?",

@@ -1,6 +1,9 @@
 //! Sealed AIR segments within the broker-owned domain.
 use super::*;
-use crate::broker::control::Entry;
+use crate::broker::{
+    control::Entry,
+    outcome::{Answered, Outcome},
+};
 use catalog::sql;
 use commit::{finish, write};
 use handles::add_pin;
@@ -14,17 +17,29 @@ fn unavailable(e: Diagnostic) -> SegmentError {
     SegmentError::Unavailable(e.to_string())
 }
 
-fn publish(
-    control: Option<&crate::broker::control::Control>,
-    tx: rusqlite::Transaction<'_>,
-    entry: &Entry,
-) -> Result<()> {
-    if let Some(c) = control {
-        c.commit(tx, entry, "Done")
-            .map_err(|_| error(43, "Unconfirmed segment. Recover the catalog before use."))
-    } else {
-        finish(tx)
+impl From<crate::broker::Error> for Diagnostic {
+    fn from(_: crate::broker::Error) -> Self {
+        error(43, "Unconfirmed segment. Recover the catalog before use.")
     }
+}
+/// Change the catalog as one request. Under a broker its position in the
+/// control chain is reserved first.
+fn publish<T: Outcome>(
+    control: Option<&crate::broker::control::Control>,
+    db: &rusqlite::Connection,
+    entry: &Entry,
+    effect: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+) -> Result<T> {
+    if let Some(c) = control {
+        return c.settle(db, entry, effect, |result| match result {
+            Ok(value) => Answered::of("Done", value),
+            Err(e) => Answered::of(&format!("Aborted.{}", e.code.get()), &()),
+        });
+    }
+    let tx = db.unchecked_transaction().map_err(sql)?;
+    let value = effect(&tx)?;
+    finish(tx)?;
+    Ok(value)
 }
 impl Store {
     fn active(&self, handle: &SegmentHandle) -> SegmentResult<()> {
@@ -116,19 +131,19 @@ impl SegmentStore for Store {
         let result = (|| -> Result<SegmentHandle> {
             let object = self.put(spec, request.bytes, limit)?;
             self.reap();
-            let tx = self.db.transaction().map_err(sql)?;
-            let pin = add_pin(&tx, object)?;
-            write(
-                &tx,
-                "segment_request",
-                "INSERT INTO segment_request VALUES(?,?,?,?,0)",
-                params![domain, key, actual.as_bytes(), pin.owner],
-            )?;
             let entry = Entry::new("seal segment", None, &key)
                 .with(actual.as_bytes())
                 .with(size.get().to_le_bytes());
-            publish(self.control.as_ref(), tx, &entry)?;
-            Ok(SegmentHandle::new(actual, pin.owner as u64))
+            publish(self.control.as_ref(), &self.db, &entry, |tx| {
+                let pin = add_pin(tx, object)?;
+                write(
+                    tx,
+                    "segment_request",
+                    "INSERT INTO segment_request VALUES(?,?,?,?,0)",
+                    params![domain, key, actual.as_bytes(), pin.owner],
+                )?;
+                Ok(SegmentHandle::new(actual, pin.owner as u64))
+            })
         })();
         // A failed commit may be ambiguous. Remove only an unregistered new
         // publication after the transaction has ended and rollback is observable.
@@ -191,23 +206,23 @@ impl SegmentStore for Store {
         self.active(&handle)?;
         self.reap();
         let domain = self.domain();
-        let tx = self.db.transaction().map_err(sql).map_err(unavailable)?;
-        write(
-            &tx,
-            "release segment",
-            "UPDATE segment_request SET released=1 WHERE domain=? AND owner=?",
-            params![domain, handle.pin() as i64],
-        )
-        .map_err(unavailable)?;
-        write(
-            &tx,
-            "drop segment pin",
-            "DELETE FROM pin WHERE domain=? AND owner=?",
-            params![domain, handle.pin() as i64],
-        )
-        .map_err(unavailable)?;
         let entry = Entry::new("release segment", None, &handle.pin().to_le_bytes())
             .with(handle.id().as_bytes());
-        publish(self.control.as_ref(), tx, &entry).map_err(unavailable)
+        publish(self.control.as_ref(), &self.db, &entry, |tx| {
+            write(
+                tx,
+                "release segment",
+                "UPDATE segment_request SET released=1 WHERE domain=? AND owner=?",
+                params![domain, handle.pin() as i64],
+            )?;
+            write(
+                tx,
+                "drop segment pin",
+                "DELETE FROM pin WHERE domain=? AND owner=?",
+                params![domain, handle.pin() as i64],
+            )?;
+            Ok(())
+        })
+        .map_err(unavailable)
     }
 }

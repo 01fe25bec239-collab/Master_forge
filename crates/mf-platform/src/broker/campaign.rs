@@ -48,6 +48,7 @@ impl Broker {
         self.logged(
             c,
             "campaign",
+            &fresh()?,
             &id.to_le_bytes(),
             check(&self.store.db, c, Right::Read).and_then(|_| lookup(&self.store.db, id)),
         )
@@ -83,6 +84,7 @@ impl Broker {
         self.logged(
             c,
             "running pin",
+            &fresh()?,
             &work.to_le_bytes(),
             check(db, c, Right::Read).and_then(|_| {
                 let id = db.query_row(

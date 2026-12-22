@@ -19,6 +19,7 @@ fn amount_bytes(amounts: &Amounts) -> Vec<u8> {
     }
     out
 }
+const ROOT: u64 = 0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Occupancy {
     pub cpu: u64,
@@ -170,34 +171,43 @@ impl Broker {
         let recovery =
             self.store.stop_only || self.store.verify_pins().is_err() || !local.is_empty();
         let entry = Entry::new("stop", Some(c), &node.to_le_bytes());
-        let (answer, resolved) = self.authorized_update(c, Right::Cancel, &entry, |db| {
+        let mut resolved = false;
+        let answer = self.authorized_update(c, Right::Cancel, &entry, |db| {
             let mut ledger = Ledger::load(db)?;
             ledger.expire_waiters(c.now);
             if !record_stop(db, &mut ledger, node, recovery)? {
-                return Ok((Answer::Refused, false));
+                return Ok(Answer::Refused);
             }
             if !recovery {
                 fence_issuers(db, &mut ledger, c.now)?;
                 ledger.advance(c.now);
             }
             ledger.save(db)?;
-            Ok((Answer::Stopped, finish_delivery(db, &ledger, node)?))
+            resolved = finish_delivery(db, &ledger, node)?;
+            Ok(Answer::Stopped)
         })?;
         if resolved {
             local.remove(&node);
         }
         Ok(answer)
     }
+    /// Open the one root budget of this scope. A retry with the same limits
+    /// changes nothing. Any other second request is refused.
     pub fn fund(&mut self, c: Call, limit: Amounts) -> Result<()> {
-        let entry = Entry::new("fund", Some(c), &[]).with(amount_bytes(&limit));
+        let entry = Entry::new("fund", Some(c), &ROOT.to_le_bytes()).with(amount_bytes(&limit));
         self.write(c, Right::Execute, &entry, |db| {
+            if entry.repeats(db)? {
+                return Ok(());
+            }
             if db.query_row("SELECT EXISTS(SELECT 1 FROM ledger_node)", [], |r| {
                 r.get::<_, bool>(0)
             })? || !limit.contains_key(&Meter::Fuel)
             {
                 return Err(Error::Conflict);
             }
-            Ledger::new(0, limit).map_err(|_| Error::Conflict)?.save(db)
+            Ledger::new(ROOT, limit)
+                .map_err(|_| Error::Conflict)?
+                .save(db)
         })
     }
     pub fn delegate(&mut self, c: Call, parent: u64, n: u64, limit: Amounts) -> Result<Answer> {
@@ -309,14 +319,18 @@ impl Broker {
         })
     }
     pub fn budget_state(&mut self, c: Call, n: u64) -> Result<State> {
-        let about = n.to_le_bytes();
-        let entry = Entry::new("refresh budget", Some(c), &about);
-        let outcome = self.write(c, Right::Read, &entry, |db| {
+        let (id, about) = (fresh()?, n.to_le_bytes());
+        let entry = Entry::new("refresh budget", Some(c), &id).with(about);
+        let mut state = None;
+        let refreshed = self.write(c, Right::Read, &entry, |db| {
             let l = live_ledger(db, c.now)?;
             l.save(db)?;
-            l.state(n).cloned().ok_or(Error::NotFound)
+            state = l.state(n).cloned();
+            state.as_ref().map(|_| ()).ok_or(Error::NotFound)
         });
-        self.logged(c, "budget", &about, outcome)
+        // The answer of the access beside it holds the state.
+        let outcome = refreshed.and(state.ok_or(Error::NotFound));
+        self.logged(c, "budget", &id, &about, outcome)
     }
     pub fn close_budget(&mut self, c: Call, n: u64, verified: bool) -> Result<Answer> {
         let entry = Entry::new("close", Some(c), &n.to_le_bytes()).with([verified as u8]);
@@ -337,6 +351,7 @@ impl Broker {
         self.logged(
             c,
             "holds",
+            &fresh()?,
             &key_bytes(k),
             check(db, c, Right::Read).and_then(|_| holds(db, &fenced_ledger(db, c.now)?, k)),
         )

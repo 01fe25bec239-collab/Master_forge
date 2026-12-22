@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use mf_platform::{authority::*, broker::*, store::Config};
-use mf_types::{Bytes, DomainId, ObjectType, ProjectId, RequestId};
+use mf_types::{Bytes, DomainId, ObjectId, ObjectType, ProjectId, RequestId};
 use std::{fs, path::PathBuf};
 struct Dir(PathBuf, u128);
 impl Dir {
@@ -1506,7 +1506,7 @@ fn damaged_stop_prefix_holds_issue() {
         if remove {
             let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
             db.execute(
-                "DELETE FROM prefix WHERE seq=(SELECT max(seq) FROM prefix)",
+                "DELETE FROM chain WHERE seq=(SELECT max(seq) FROM chain)",
                 [],
             )
             .unwrap();
@@ -1961,7 +1961,7 @@ type Entry = (Vec<u8>, Vec<u8>, String, [u8; 32]);
 fn entries(d: &Dir) -> Vec<Entry> {
     let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
     let mut query = db
-        .prepare("SELECT request,body,outcome,state FROM prefix ORDER BY seq")
+        .prepare("SELECT request,body,outcome,state FROM chain ORDER BY seq")
         .unwrap();
     let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
     rows.unwrap().map(|row| row.unwrap()).collect()
@@ -2040,7 +2040,7 @@ fn aborted_requests_take_a_position() {
 }
 #[test]
 fn a_changed_entry_holds_the_scope() {
-    for column in ["request", "body", "outcome"] {
+    for column in ["request", "body", "outcome", "result"] {
         let (d, mut b) = running();
         b.settle(call(), key(), packet(1, 2)).unwrap();
         drop(b);
@@ -2051,9 +2051,325 @@ fn a_changed_entry_holds_the_scope() {
             "x'00'"
         };
         let edit =
-            format!("UPDATE prefix SET {column}={value} WHERE seq=(SELECT max(seq) FROM prefix)");
+            format!("UPDATE chain SET {column}={value} WHERE seq=(SELECT max(seq) FROM chain)");
         assert_eq!(db.execute(&edit, []).unwrap(), 1);
         drop(db);
         assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly));
+    }
+}
+
+/// The ID which ends the request of an entry.
+fn request_id(request: &[u8]) -> &[u8] {
+    let (length, rest) = request.split_first_chunk::<8>().unwrap();
+    let rest = &rest[u64::from_le_bytes(*length) as usize..];
+    let caller = if rest[0] == 1 { 6 * 8 + 16 } else { 0 };
+    &rest[1 + caller..]
+}
+#[test]
+fn a_retry_keeps_its_request_and_adds_no_effect() {
+    let (d, mut b) = setup();
+    let c = call();
+    b.fund(c, budget(10)).unwrap();
+    let first = entries(&d).pop().unwrap();
+    // The answer was lost, and the caller asks again at a later time.
+    drop(b);
+    let mut b = d.open();
+    b.fund(Call { now: 11, ..c }, budget(10)).unwrap();
+    let retry = entries(&d).pop().unwrap();
+    assert_eq!((&retry.0, &retry.2, retry.3), (&first.0, &first.2, first.3));
+    assert_eq!(b.budget_state(c, 0).unwrap().meters.len(), 3);
+    // Another request for the same root changes nothing.
+    assert_eq!(b.fund(c, budget(9)), Err(Error::Conflict));
+    let other = entries(&d).pop().unwrap();
+    assert_eq!((&other.0, other.2.as_str()), (&first.0, "Aborted.Conflict"));
+    assert_ne!(other.1, first.1);
+    let next = Call { grant: 8, ..c };
+    b.grant(next, permit(&[Right::Execute])).unwrap();
+    assert_eq!(b.fund(next, budget(10)), Err(Error::Conflict));
+    assert_ne!(entries(&d).pop().unwrap().0, first.0);
+}
+#[test]
+fn every_entry_carries_a_request_id() {
+    let (d, mut b) = running();
+    let c = call();
+    let review = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+    let id = RequestId::from_raw(1);
+    let cell = b.decide(c, id, &review, Action::Accept).unwrap().cells[&1];
+    for _ in 0..2 {
+        b.list(c).unwrap();
+        b.cell(c, 1).unwrap();
+        b.authorize(c, Right::Read).unwrap();
+        b.resolve(c, key()).unwrap();
+        b.budget_state(c, 0).unwrap();
+        b.read(c, cell.object.unwrap(), 0..1).unwrap();
+    }
+    b.expire_reviews(5).unwrap();
+    b.advance_evidence(c, 2).unwrap();
+    b.revoke(9).unwrap();
+    let rows = entries(&d);
+    assert!(rows.iter().all(|row| !request_id(&row.0).is_empty()));
+    // Two equal reads are two accesses. The parts of one access share an ID.
+    let last: Vec<_> = rows.iter().rev().skip(3).take(16).collect();
+    let mut ids: Vec<_> = last.iter().map(|row| request_id(&row.0)).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), 12);
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 12);
+}
+#[test]
+fn every_result_comes_back_from_the_chain() {
+    use mf_types::segment::{SealRequest, SegmentHandle, SegmentStore};
+    let (d, mut b) = running();
+    let (c, k) = (call(), key());
+    macro_rules! kept {
+        ($value:expr) => {{
+            let value = $value.unwrap();
+            let position = b.position().unwrap().sequence;
+            drop(b);
+            b = d.open();
+            let read = b.recorded(position);
+            assert_eq!(read.as_ref(), Ok(&value));
+            value
+        }};
+    }
+    kept!(b.submit(c, 5, k));
+    let first = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+    let id = RequestId::from_raw(1);
+    let receipt = kept!(b.decide(c, id, &first, Action::Accept));
+    let cell = kept!(b.cell(c, 1));
+    assert_eq!(receipt.cells[&1], cell);
+    let next = b.review(c, &proposal(2, cell, 43)).unwrap();
+    for (n, action) in [(2, Action::Reject), (3, Action::Cancel)] {
+        let review = if n == 2 {
+            next.clone()
+        } else {
+            b.review(c, &proposal(3, cell, 44)).unwrap()
+        };
+        kept!(b.decide(c, RequestId::from_raw(n), &review, action));
+    }
+    assert_eq!(kept!(b.list(c)).entries.len(), 1);
+    kept!(b.pin_campaign(c, 11, 1, cell));
+    kept!(b.start_under(c, 11, 21));
+    b.invalidate(c, 11).unwrap();
+    assert!(!kept!(b.campaign(c, 11)).valid());
+    kept!(b.running_pin(c, 21));
+    kept!(b.delegate(c, 0, 1, [(Meter::Money, 1)].into()));
+    kept!(b.settle(c, k, packet(1, 2)));
+    kept!(b.resolve(c, k));
+    kept!(b.ack_quiesced(c, capture(b"x")));
+    // A state with a running and a waiting operation.
+    let request = Request {
+        key: Key { attempt: 42, ..k },
+        upper: [(Meter::Money, 4), (Meter::Fuel, 1)].into(),
+        covered_by: None,
+        deadline: 80,
+    };
+    let given = kept!(b.reserve(c, 0, request, Occupancy::default()));
+    assert_eq!(given, Answer::Waits);
+    let state = kept!(b.budget_state(c, 0));
+    assert_eq!((state.waiting.len(), state.ops.len()), (1, 2));
+    kept!(b.stop(c, 1));
+    let bill = kept!(b.ack_quiesced(c, fact(BILL)));
+    assert!(bill.quarantined || bill.billed);
+    assert_eq!(
+        b.publish(c, 6, k, RequestId::from_raw(42), b"x"),
+        Err(Error::Conflict)
+    );
+    let refused = b.position().unwrap().sequence;
+    assert_eq!(b.recorded::<ObjectId>(refused), Err(Error::Conflict));
+    // An access that finds nothing keeps its real reason.
+    assert_eq!(b.campaign(c, 99), Err(Error::NotFound));
+    let refused = b.position().unwrap().sequence;
+    assert_eq!(b.recorded::<Cell>(refused), Err(Error::NotFound));
+    // An answer of another kind is not read as this one.
+    assert_eq!(b.recorded::<Cell>(refused - 1), Err(Error::Conflict));
+    assert_eq!(b.recorded::<bool>(0), Err(Error::RecoveryOnly));
+
+    let bytes = b"ab";
+    let request = SealRequest {
+        request: RequestId::from_raw(48),
+        bytes,
+        expected: ObjectType::AIR_SEGMENT.id_of(bytes),
+    };
+    let mut s = b.segments(c);
+    let handle = s.seal(request).unwrap();
+    s.read(&handle).unwrap();
+    drop(s);
+    let b = d.open();
+    let last = b.position().unwrap().sequence;
+    let shown = (ObjectType::BLOB.id_of(bytes), 2u64);
+    assert_eq!(b.recorded::<(ObjectId, u64)>(last), Ok(shown));
+    // The disclosure of the read, then the access and the publication.
+    for position in [last - 2, last - 3] {
+        assert_eq!(b.recorded::<SegmentHandle>(position), Ok(handle));
+    }
+}
+#[test]
+fn a_published_object_comes_back_from_the_chain() {
+    let (d, mut b) = running();
+    let (c, k) = (call(), key());
+    b.submit(c, 5, k).unwrap();
+    b.ack_quiesced(c, capture(b"x")).unwrap();
+    let holds = b.ack_quiesced(c, fact(BILL)).unwrap();
+    let at = b.position().unwrap().sequence;
+    let id = b.publish(c, 5, k, RequestId::from_raw(42), b"x").unwrap();
+    drop(b);
+    let b = d.open();
+    assert_eq!(b.recorded::<Holds>(at), Ok(holds));
+    assert_eq!(b.recorded::<ObjectId>(at + 1), Ok(id));
+}
+#[test]
+fn a_refused_seal_binds_the_submitted_bytes() {
+    use mf_types::segment::{SealRequest, SegmentStore};
+    let (d, b) = setup();
+    let mut s = b.segments(call());
+    let id = |bytes: &[u8]| ObjectType::AIR_SEGMENT.id_of(bytes);
+    let mut seal = |bytes: &[u8], expected| {
+        let request = RequestId::from_raw(48);
+        let answer = s.seal(SealRequest {
+            request,
+            bytes,
+            expected,
+        });
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        let result: Vec<u8> = db
+            .query_row(
+                "SELECT result FROM chain ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (request, body, outcome, _) = entries(&d).pop().unwrap();
+        assert_eq!(request_id(&request), 48u128.to_le_bytes());
+        for part in [
+            expected.as_bytes().as_slice(),
+            id(bytes).as_bytes(),
+            &(bytes.len() as u64).to_le_bytes(),
+        ] {
+            assert!(body.windows(part.len()).any(|held| held == part));
+        }
+        (answer.is_ok(), outcome, result, body)
+    };
+    let mismatch = [id(b"ab"), id(b"ba")].map(|id| *id.as_bytes()).concat();
+    let wrong = seal(b"ba", id(b"ab"));
+    assert_eq!(wrong.1, "Refused.DigestMismatch");
+    assert_eq!(wrong.2, mismatch);
+    // Other bytes under the same request ID and expectation are another body.
+    assert_ne!(seal(b"bb", id(b"ab")).3, wrong.3);
+    let big = vec![0; 4097];
+    let large = seal(&big, id(&big));
+    assert_eq!(large.1, "Refused.TooLarge");
+    assert_eq!(large.2, [4096u64, 4097].map(u64::to_le_bytes).concat());
+    assert_eq!(seal(b"ab", id(b"ab")).1, "Allowed");
+    let conflict = seal(b"ba", id(b"ba"));
+    assert_eq!(conflict.1, "Refused.Conflict");
+    assert_eq!(conflict.2, 48u128.to_le_bytes());
+}
+
+const FIRST_CONTROL: &str = concat!(
+    "61ce0cf2d2a4e1019cd437ededae9adfef126e4f214c372ce464fd57ddbb2a3b",
+    "0c00000000000000d65a25ba8e934c1eab6aea6ab222b2bed255050281cde23a",
+    "c2a5fa7cf10101c0000000000000000000000000000000000000000000000000",
+    "000000000000000000ecba18f9f4816619ecbfde11ab541970c0ddc6de215193",
+    "55cf416da08d7735eb"
+);
+/// The files of a scope as the first managed version left them.
+fn first_version() -> Dir {
+    let mut d = Dir::new();
+    d.1 = 77;
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    db.execute_batch(include_str!("data/first_catalog.sql"))
+        .unwrap();
+    for (kind, bytes) in [
+        (ObjectType::BLOB, &[42][..]),
+        (ObjectType::BLOB, &[43]),
+        (ObjectType::AIR_SEGMENT, b"ab"),
+    ] {
+        let hex = kind.id_of(bytes).to_hex();
+        let folder = "catalog/domains/1/b3-v1/objects";
+        let folder = d.0.join(folder).join(&hex[..2]);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(hex), bytes).unwrap();
+    }
+    let control: Vec<u8> = (0..FIRST_CONTROL.len() / 2)
+        .map(|i| u8::from_str_radix(&FIRST_CONTROL[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let name = "011c4c020a55ac191c3a43d1b2c86d048f079f8d972244373cb5ba6c265b3caa";
+    fs::write(d.0.join("control").join(name), control).unwrap();
+    d
+}
+type First = (i64, Vec<u8>, [u8; 32], [u8; 32]);
+fn first_entries(d: &Dir) -> (Vec<First>, i64) {
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    let mut query = db
+        .prepare("SELECT seq,command,state,digest FROM prefix ORDER BY seq")
+        .unwrap();
+    let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
+    let rows = rows.unwrap().map(|row| row.unwrap()).collect();
+    let pins = db.query_row("SELECT count(*) FROM pin", [], |r| r.get(0));
+    (rows, pins.unwrap())
+}
+#[test]
+fn a_catalog_of_the_first_version_keeps_its_chain_and_pins() {
+    use mf_types::segment::{SegmentHandle, SegmentStore};
+    let d = first_version();
+    let before = first_entries(&d);
+    assert_eq!((before.0.len(), before.1), (13, 6));
+    let tip = before.0.last().unwrap();
+    let c = call();
+    let mut b = d.open();
+    let position = b.position().unwrap();
+    assert_eq!((position.sequence, position.digest), (tip.0, tip.3));
+    let cell = b.cell(c, 1).unwrap();
+    assert_eq!(cell.object, Some(ObjectType::BLOB.id_of(&[42])));
+    // The present chain takes the next position. The old entries stay.
+    assert_eq!(b.position().unwrap().sequence, tip.0 + 1);
+    assert_eq!(b.recorded(tip.0 + 1), Ok(cell));
+    assert_eq!(b.recorded::<Cell>(tip.0), Err(Error::NotFound));
+    assert_eq!(first_entries(&d), before);
+    assert!(b.running_pin(c, 21).unwrap().valid());
+    assert_eq!(b.resolve(c, key()).unwrap().money, 8);
+    let review = b.review(c, &proposal(2, cell, 43)).unwrap();
+    let id = RequestId::from_raw(2);
+    b.decide(c, id, &review, Action::Accept).unwrap();
+    let handle = SegmentHandle::new(ObjectType::AIR_SEGMENT.id_of(b"ab"), 1725301766010804217);
+    assert_eq!(b.segments(c).read(&handle), Ok(b"ab".to_vec()));
+    let b = d.open();
+    assert_eq!(b.cell(c, 1).unwrap().generation, 2);
+    assert_eq!(first_entries(&d).0, before.0);
+    drop(b);
+
+    // A changed old entry holds the scope like a changed new one.
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    db.execute("UPDATE prefix SET command=x'00' WHERE seq=4", [])
+        .unwrap();
+    assert_eq!(d.open().list(c), Err(Error::RecoveryOnly));
+}
+#[test]
+fn an_unverified_first_version_stays_held_and_complete() {
+    for case in ["pending", "missing", "older"] {
+        let d = first_version();
+        let before = first_entries(&d);
+        let file = control_file(&d);
+        let mut control = fs::read(&file).unwrap();
+        control.truncate(105);
+        match case {
+            "pending" => control[72] = 1,
+            "older" => {
+                control[32] = 11;
+                control[40..72].copy_from_slice(&before.0[11].3);
+            }
+            _ => {}
+        }
+        let tag = blake3::keyed_hash(&[0x42; 32], &control);
+        control.extend(tag.as_bytes());
+        fs::write(&file, control).unwrap();
+        if case == "missing" {
+            fs::remove_file(&file).unwrap();
+        }
+        assert_eq!(d.open().list(call()), Err(Error::RecoveryOnly), "{case}");
+        assert_eq!(first_entries(&d), before, "{case}");
+        assert!(entries(&d).is_empty(), "{case}");
     }
 }
