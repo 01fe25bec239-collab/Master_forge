@@ -216,7 +216,7 @@ impl<'a> Solver<'a> {
     /// set are equal, which is a system of linear equations in the terms. Its
     /// reduced form says which symbols have a value, and with these the products,
     /// quotients and remainders become linear one after the other.
-    fn solve(&mut self, sets: &[BTreeSet<&'a Dim>]) -> Result<bool, Error> {
+    fn solve(&mut self, sets: &BTreeSet<BTreeSet<&'a Dim>>) -> Result<bool, Error> {
         for (name, (min, max)) in self.ranges {
             if min == max {
                 self.known.insert(name, (*min).into());
@@ -305,7 +305,7 @@ impl<'a> Solver<'a> {
 }
 
 /// The rule on the sizes with symbols.
-pub(crate) fn solve(sets: Vec<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(), Error> {
+pub(crate) fn solve(sets: BTreeSet<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(), Error> {
     let mut solver = Solver {
         ranges,
         known: BTreeMap::new(),
@@ -331,9 +331,9 @@ fn slot(row: &Row) -> Option<((&str, [u32; 2]), &Type)> {
 }
 
 impl AirBuilder {
-    /// The different sizes that belong together. The types agree in all else,
-    /// and no two of these sizes are different numbers.
-    pub(crate) fn slot_sizes(&self) -> Result<Vec<BTreeSet<&Dim>>, Error> {
+    /// The different sizes that belong together, each such set once. The types
+    /// agree in all else, and no two of these sizes are different numbers.
+    pub(crate) fn slot_sizes(&self) -> Result<BTreeSet<BTreeSet<&Dim>>, Error> {
         let mut seen = std::collections::HashSet::new();
         // The first type of each slot and all that it has for each of its sizes.
         let mut slots = BTreeMap::<_, (&Type, Vec<BTreeSet<&Dim>>)>::new();
@@ -360,7 +360,7 @@ impl AirBuilder {
             }
         }
         let sets = slots.into_values().flat_map(|(_, sets)| sets);
-        let sets: Vec<_> = sets.filter(|set| set.len() > 1).collect();
+        let sets: BTreeSet<_> = sets.filter(|set| set.len() > 1).collect();
         for set in &sets {
             let mut length = None;
             for d in set {
@@ -373,9 +373,13 @@ impl AirBuilder {
         }
         Ok(sets)
     }
-    /// The rule on the slots for a root together with the unread rows of its
-    /// design. All other rules hold for these rows already.
-    pub(crate) fn check_design(&self, root: usize, unread: Vec<usize>) -> Result<(), Error> {
+    /// Whether the unread rows of a design contradict its root. All other rules
+    /// hold for these rows already. This accepts nothing: what an unread row
+    /// says about a symbol may also make the question easier.
+    pub(crate) fn check_unread(&self, root: usize, unread: Vec<usize>) -> Result<(), Error> {
+        if unread.is_empty() {
+            return Ok(());
+        }
         let (live, _) = self.reachable(vec![root])?;
         let (unread_rows, _) = self.reachable(unread.clone())?;
         let (all, _) = self.reachable([root].into_iter().chain(unread).collect())?;

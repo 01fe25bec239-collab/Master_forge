@@ -1260,3 +1260,81 @@ fn the_slot_rule_speaks_last() {
         assert!(matches!(g.validate(at), Err(Error::Invalid(why)) if why.contains("slot")));
     }
 }
+
+/// A sealed design has only the rows in use. What an unread row says about a
+/// symbol does not help it, and a design that is accepted opens again.
+#[test]
+fn an_unread_row_does_not_help_the_design_in_use() {
+    let t = || Dim::Var("T".into());
+    // One is the only value of T.
+    let pinned = || {
+        let one = |name: &str| BoundedDim {
+            name: name.into(),
+            min: 1,
+            max: 1,
+        };
+        let ty = Type::f32([Dim::Product(one("T"), one("B"))]);
+        Op::builtin("weight", ty, 9)
+    };
+    // These need too much work, or numbers that are too large, unless T is one.
+    let deep = |i| {
+        let start = Dim::Add(Box::new(t()), Box::new(Dim::Lit(i)));
+        (0..60).fold(start, |d, _| d.floor_div(2).unwrap())
+    };
+    let large = 1 << 62;
+    let scaled = Dim::Scale(large, Box::new(Dim::Scale(large, Box::new(t()))));
+    let back = scaled.floor_div(large).unwrap().floor_div(large).unwrap();
+    let work: [Vec<Dim>; 2] = [
+        (0..1500).map(deep).collect(),
+        (1500..3000).map(deep).collect(),
+    ];
+    for sizes in [work, [vec![t()], vec![back]]] {
+        for (used, unread) in [(true, false), (false, true), (false, false)] {
+            let mut g = AirBuilder::new();
+            let mut ids: Vec<_> = sizes
+                .iter()
+                .map(|d| g.op(Op::builtin("weight", Type::f32(d.clone()), 0), &[]))
+                .collect();
+            if used {
+                ids.push(g.op(pinned(), &[]))
+            }
+            if unread {
+                g.op(pinned(), &[]);
+            }
+            let root = g.region(&[], &ids);
+            let expected = if used { Ok(()) } else { Err(Error::Limit) };
+            assert_eq!(g.validate(root), expected, "{used} {unread}");
+            let mut arena = Arena::default();
+            match arena.intern(&g, root) {
+                Ok(id) => {
+                    let reader = arena.read(id).unwrap();
+                    assert_eq!(mf_air::inspection::validate(&reader), Ok(()));
+                    assert_eq!(arena.se_root(id), g.ordered(root));
+                }
+                Err(e) => assert_eq!(Err(e), expected),
+            }
+        }
+    }
+    // Equal pairs of sizes are one question, so a long type is no work.
+    let rank = 900_000;
+    let mut g = AirBuilder::new();
+    let x = g.op(Op::builtin("weight", Type::f32(vec![t(); rank]), 0), &[]);
+    let y = g.op(
+        Op::builtin("weight", Type::f32(vec![Dim::Lit(1); rank]), 0),
+        &[],
+    );
+    g.op(pinned(), &[]);
+    let root = g.region(&[], &[x, y]);
+    let bytes = g.encode_segment(root).unwrap();
+    let lock: Vec<_> = g.dependencies(root).unwrap().into_values().collect();
+    let limits = Limits {
+        bytes: bytes.len(),
+        nodes: 10,
+        items: 10 * rank,
+        depth: 10,
+    };
+    let id = mf_types::ObjectType::AIR_SEGMENT.id_of(&bytes);
+    let opened = mf_air::inspection::decode(&bytes, id, &lock, limits).unwrap();
+    assert_eq!(mf_air::inspection::validate(&opened), Ok(()));
+    assert_eq!(mf_air::inspection::digest(&opened), g.ordered(root));
+}

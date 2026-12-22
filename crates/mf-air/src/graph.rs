@@ -224,11 +224,14 @@ impl AirBuilder {
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
         Ok(self.project_edit(root, 0)?.0)
     }
-    /// The projection after every check, the rule on the slots last.
+    /// The projection after every check, the rule on the slots last. The
+    /// projection is all that a sealed design has, so it has to pass alone, with
+    /// the check that meets it again when it is opened. Unread rows can only
+    /// refuse it.
     pub(crate) fn checked(&self, root: usize) -> Result<Self, Error> {
         let (graph, unread) = self.project_edit(root, 0)?;
-        graph.check_rows()?;
-        self.check_design(root, unread)?;
+        graph.check_graph()?;
+        self.check_unread(root, unread)?;
         Ok(graph)
     }
     /// Also name the unread rows that belong to this design.
@@ -612,7 +615,7 @@ impl Arena {
         graph
             .resolved_types()?
             .check_edit(path, edited.resolved_types()?.as_ref())?;
-        new.0.check_design(new.1, unread)?;
+        new.0.check_unread(new.1, unread)?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }
