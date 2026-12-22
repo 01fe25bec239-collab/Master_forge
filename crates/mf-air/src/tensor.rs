@@ -5,6 +5,13 @@ use Error::Invalid;
 
 const SETTING: Error = Invalid("SettingInvalid");
 const SHAPE: Error = Invalid("ShapeMismatch");
+const ORDER: Error =
+    Invalid("lt and ge need an order, which Boolean operands lack, compare numbers");
+const FLOATS: Error =
+    Invalid("a reduction takes floats only, convert an integer operand to a float first");
+const ARRAYS: Error = Invalid(
+    "where chooses between elements of arrays, not whole tuple or opaque values, apply it to each array",
+);
 
 fn tensor(t: &Type) -> Result<(&Precision, &[Dim]), Error> {
     match t {
@@ -39,10 +46,10 @@ fn boolean(p: &Precision) -> bool {
 pub(crate) fn comparison(ty: &Type, args: &[&Type]) -> Result<(), Error> {
     let [a, b] = args else { return Err(SHAPE) };
     let ((p, x), (q, y)) = (tensor(a)?, tensor(ty)?);
-    if p.requested != DType::Bool
-        && a.compatible(b)
-        && equal(x, y)
-        && (boolean(q) || q.requested.floating() && p.unit == q.unit)
+    if p.requested == DType::Bool {
+        return Err(ORDER);
+    }
+    if a.compatible(b) && equal(x, y) && (boolean(q) || q.requested.floating() && p.unit == q.unit)
     {
         Ok(())
     } else {
@@ -53,13 +60,13 @@ pub(crate) fn comparison(ty: &Type, args: &[&Type]) -> Result<(), Error> {
 /// zero. It has the shape of the values, or is one scalar for all of them.
 pub(crate) fn selection(ty: &Type, args: &[&Type]) -> Result<(), Error> {
     let [c, a, b] = args else { return Err(SHAPE) };
+    let (_, y) = tensor(ty).map_err(|_| ARRAYS)?;
     let (p, x) = tensor(c)?;
-    let shaped = match tensor(ty) {
-        Ok((_, y)) => x.is_empty() || equal(x, y),
-        // A value that is not an array has no elements to choose one by one.
-        Err(_) => **c == Type::boolean(),
-    };
-    if shaped && (boolean(p) || p.requested.floating()) && a.compatible(ty) && b.compatible(ty) {
+    if (x.is_empty() || equal(x, y))
+        && (boolean(p) || p.requested.floating())
+        && a.compatible(ty)
+        && b.compatible(ty)
+    {
         Ok(())
     } else {
         Err(SHAPE)
@@ -140,9 +147,10 @@ impl Entry {
                         return Err(Invalid("EmptyAxis"));
                     }
                 }
-                equal(&kept, out)
-                    && p.requested.floating()
-                    && (arity == 1 || args[1].compatible(&op.ty))
+                if !p.requested.floating() {
+                    return Err(FLOATS);
+                }
+                equal(&kept, out) && (arity == 1 || args[1].compatible(&op.ty))
             }
             "expand" => {
                 let mut src = x.iter();

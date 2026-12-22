@@ -401,10 +401,51 @@ err ShapeMismatch",
             if e == "f64" { "3ff0000000000000" } else { "1" }
         ));
     }
+    for e in integers.into_iter().chain(["bool"]) {
+        refuse(&format!(
+            "node x const 1 -> {e}[2]
+node y reduce_max 1 x -> {e}[]"
+        ));
+    }
+    for e in ["u64", "i64"] {
+        run(&format!(
+            "domain test word 0
+in {e}[2] 1 2
+region main
+node x input 0 -> {e}[2]
+node y reduce_max 1 x -> {e}[]
+return y
+err ShapeMismatch"
+        ));
+    }
     // This would leave u8. It is refused before any value is added.
     refuse(
         "node x const 255 -> u8[2]
 node s const 0 -> u8[]
 node y reduce_sum 1 x s -> u8[]",
     );
+}
+
+#[test]
+fn a_boolean_has_no_order() {
+    let mut admitted = vec![];
+    for name in ["lt", "ge"] {
+        for y in ["bool", "f16", "bf16", "f32", "f64"] {
+            let mut p = Program::default();
+            let main = p.regions.entry("main".into()).or_default();
+            let mut x = Node::new("const", 1);
+            x.results = names("x");
+            x.types.push(ty("bool[2]"));
+            let mut n = Node::new(name, 0);
+            n.args = names("x,x");
+            n.results = names("y");
+            n.types.push(ty(&format!("{y}[2]")));
+            main.nodes = vec![x, n];
+            main.returns = names("y");
+            if reference(&p, &[]).err() != Some(Error::ShapeMismatch) {
+                admitted.push(format!("{name} -> {y}"))
+            }
+        }
+    }
+    assert!(admitted.is_empty(), "{admitted:?}");
 }

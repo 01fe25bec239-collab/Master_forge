@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const CASES: &str = include_str!("../../../schemas/inventory/golden-v1.txt");
 const PORTS: Error = Error::Invalid("match operand types, arity and result ports");
 const SHAPE: Error = Error::Invalid("ShapeMismatch");
+const ORDER: Error =
+    Error::Invalid("lt and ge need an order, which Boolean operands lack, compare numbers");
+const FLOATS: Error =
+    Error::Invalid("a reduction takes floats only, convert an integer operand to a float first");
 
 fn array(requested: DType, dims: &[u32], scalar: bool) -> Type {
     let p = Precision {
@@ -277,7 +281,8 @@ impl Build<'_> {
 /// What a type rule can say about the frozen answer.
 fn outcome(case: &Case) -> Result<(), Error> {
     let Some(error) = case.error else {
-        // The registry has no operation that turns a stored state into a value.
+        // registry: refused until a state-read rule exists. No operation turns
+        // the stored state of this case into the value that its scan needs.
         return if case.label == "scan cell-linked" {
             Err(PORTS)
         } else {
@@ -443,6 +448,14 @@ fn a_comparison_answers_each_element() {
         let y = array(DType::Bool, &[2], false);
         assert_eq!(admit(name, &[a.clone(), b], &y), Err(SHAPE));
         assert_eq!(admit(name, &[a], &y), Err(SHAPE));
+        for shape in SHAPES {
+            let flag = array(DType::Bool, shape, false);
+            for result in ELEMENTS {
+                let y = array(result, shape, false);
+                let actual = admit(name, &[flag.clone(), flag.clone()], &y);
+                assert_eq!(actual, Err(ORDER), "{name} -> {y:?}");
+            }
+        }
     }
 }
 
@@ -504,7 +517,8 @@ fn a_selection_keeps_the_type_of_both_values() {
 }
 
 /// These speak of rounding or of floats and integers. A Boolean is neither, and
-/// a sum of integers has no declared overflow. The reference has the same list.
+/// a sum of integers has no declared overflow. The largest element is defined
+/// by the rules for NaN and the two zeros. The reference has the same list.
 #[test]
 fn conversions_and_rounded_sums_have_a_domain() {
     use DType::*;
@@ -533,7 +547,9 @@ fn conversions_and_rounded_sums_have_a_domain() {
             let [m, s] = [&[2, 2][..], &[]].map(|d| array(e, d, false));
             let three = [m.clone(), m.clone(), m.clone()];
             assert_eq!(admit("matmul", 0, &three, m), Err(SHAPE), "{e:?}");
-            assert_eq!(admit("reduce_sum", 1, &[x, s.clone()], s), Err(SHAPE));
+            let sum = admit("reduce_sum", 1, &[x.clone(), s.clone()], s.clone());
+            assert_eq!(sum, Err(FLOATS), "{e:?}");
+            assert_eq!(admit("reduce_max", 1, &[x], s), Err(FLOATS), "{e:?}");
         }
     }
 }

@@ -275,7 +275,7 @@ impl AirBuilder {
             }
             "where" => {
                 crate::tensor::selection(ty, args)?;
-                simple && pure && value
+                simple && pure
             }
             "tuple" => {
                 simple
