@@ -115,7 +115,13 @@ fn a_sealed_tuple_binds_each_field() {
 #[test]
 fn a_sealed_float_condition_selects_each_element() {
     let bytes = include_bytes!("where.air");
-    let design = Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes)).unwrap();
+    let id = ObjectType::AIR_SEGMENT.id_of(bytes);
+    // The registry test seals the same bytes.
+    assert_eq!(
+        id.to_string(),
+        "d235f82a921ce76737b0337b2329312dfd3c135a527a453a2c86836cd896998e"
+    );
+    let design = Design::decode(bytes, id).unwrap();
     let field = |v: [f64; 3]| Tensor {
         ty: Type::Array(Element::F32, vec![3]),
         data: v.map(Number::Float).into(),

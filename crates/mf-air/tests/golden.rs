@@ -418,8 +418,11 @@ fn a_form_without_an_encoding_has_no_root() {
         assert!(roots.insert(b.ordered(root).unwrap().to_string()));
         assert!(b.encode_segment(root).is_ok());
     }
-    // The worker test of the reference opens and runs these bytes.
+    // The reference worker opens and runs the bytes with this same identity.
     let (b, root) = graph("where", &[t(F32), t(F32), t(F32)], &t(F32));
-    let sealed = include_bytes!("../../../workers/reference/tests/where.air");
-    assert_eq!(b.encode_segment(root).unwrap(), sealed);
+    let bytes = b.encode_segment(root).unwrap();
+    assert_eq!(
+        mf_types::ObjectType::AIR_SEGMENT.id_of(&bytes).to_string(),
+        "d235f82a921ce76737b0337b2329312dfd3c135a527a453a2c86836cd896998e"
+    );
 }
