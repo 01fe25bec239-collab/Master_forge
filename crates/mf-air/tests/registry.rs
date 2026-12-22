@@ -1338,3 +1338,112 @@ fn an_unread_row_does_not_help_the_design_in_use() {
     assert_eq!(mf_air::inspection::validate(&opened), Ok(()));
     assert_eq!(mf_air::inspection::digest(&opened), g.ordered(root));
 }
+
+type Part<'a> = &'a dyn Fn(&mut AirBuilder) -> usize;
+
+fn weight(g: &mut AirBuilder, ty: Type, slot: u32) -> usize {
+    g.op(Op::builtin("weight", ty, slot), &[])
+}
+
+/// An edit has to give the answer of the finished design. `kept` stays, `new`
+/// takes the place of `old`, and the `unread` rows come with it.
+fn edit(kept: Part, old: Part, new: Part, unread: Part, expected: Result<(), Error>) {
+    let mut g = AirBuilder::new();
+    let ids = [kept(&mut g), old(&mut g)];
+    let root = g.region(&[], &ids);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let mut finished = AirBuilder::new();
+    let ids = [kept(&mut finished), new(&mut finished)];
+    unread(&mut finished);
+    let root = finished.region(&[], &ids);
+    assert_eq!(finished.validate(root), expected);
+    for unread_first in [false, true] {
+        let mut g = AirBuilder::new();
+        if unread_first {
+            unread(&mut g);
+        }
+        let at = new(&mut g);
+        if !unread_first {
+            unread(&mut g);
+        }
+        let edited = arena.replace(id, &[1], (&g, at));
+        assert_eq!(edited.clone().map(drop), expected, "{unread_first}");
+        if let Ok(next) = edited {
+            assert_eq!(arena.se_root(next), finished.ordered(root));
+        }
+    }
+}
+
+#[test]
+fn an_unread_row_of_an_edit_meets_the_rows_that_stay() {
+    let f = |n| Type::f32([Dim::Lit(n)]);
+    let refused = Err(Error::Invalid(
+        "an input or weight slot holds one value, read it with one type or use another slot",
+    ));
+    for (size, expected) in [(2, Ok(())), (3, refused)] {
+        edit(
+            &|g| weight(g, f(2), 1),
+            &|g| weight(g, f(4), 0),
+            &|g| weight(g, f(4), 2),
+            &|g| weight(g, f(size), 1),
+            expected,
+        );
+    }
+}
+
+/// The numbers of the new part are too large unless T is one. The row that
+/// stays may say so, an unread row may not.
+#[test]
+fn an_edit_knows_the_lengths_of_the_rows_that_stay() {
+    let t = || Dim::Var("T".into());
+    let one = |name: &str| BoundedDim {
+        name: name.into(),
+        min: 1,
+        max: 1,
+    };
+    let pinned = || Type::f32([Dim::Product(one("T"), one("B"))]);
+    let large = 1 << 62;
+    let scaled = Dim::Scale(large, Box::new(Dim::Scale(large, Box::new(t()))));
+    let back = scaled.floor_div(large).unwrap().floor_div(large).unwrap();
+    let both = |g: &mut AirBuilder, slots: [u32; 2]| {
+        let types = [Type::f32([t()]), Type::f32([back.clone()])];
+        let ids = [0, 1].map(|i| weight(g, types[i].clone(), slots[i]));
+        g.op(Op::builtin("tuple", Type::Tuple(types.into()), 0), &ids)
+    };
+    let unrelated = || Type::f32([Dim::Lit(2)]);
+    for (kept, unread, expected) in [
+        (pinned(), unrelated(), Ok(())),
+        (pinned(), pinned(), Ok(())),
+        (unrelated(), pinned(), Err(Error::Limit)),
+    ] {
+        edit(
+            &|g| weight(g, kept.clone(), 9),
+            &|g| both(g, [1, 2]),
+            &|g| both(g, [0, 0]),
+            &|g| weight(g, unread.clone(), 8),
+            expected,
+        );
+    }
+}
+
+/// A link without a row in the replacement does not find a row that stays.
+#[test]
+fn an_edit_does_not_fill_a_missing_row() {
+    let ty = || Type::f32([Dim::Lit(2)]);
+    let mut g = AirBuilder::new();
+    let ids = [0, 1, 2].map(|slot| weight(&mut g, ty(), slot));
+    let root = g.region(&[], &ids);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let missing = Err(Error::Invalid("replace a dangling link"));
+    for far in [0, 1, 2, 3, usize::MAX - 2] {
+        let mut new = AirBuilder::new();
+        let x = new.op(Op::builtin("square", ty(), 0), &[2 + far]);
+        let y = weight(&mut new, ty(), 3);
+        for at in [x, 2 + far] {
+            assert_eq!(arena.replace(id, &[0], (&new, at)), missing, "{at}");
+        }
+        assert_eq!(arena.replace(id, &[0], (&new, y)), missing);
+    }
+}
