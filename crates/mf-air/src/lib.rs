@@ -59,6 +59,7 @@ mod pruning;
 pub mod registry;
 pub use encoding::*;
 mod segment;
+mod slots;
 pub use segment::*;
 mod control;
 mod flow;

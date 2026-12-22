@@ -802,3 +802,198 @@ fn a_row_of_calls_is_not_nested() {
     let root = g.region(&[], &[y]);
     assert_eq!(g.validate(root), Ok(()));
 }
+
+/// A slot holds one given value, so all who read it need one type for it. A row
+/// that nobody reads and a region that never runs count too.
+#[test]
+fn a_slot_is_read_with_one_type() {
+    let refused = Err(Error::Invalid(
+        "an input or weight slot holds one value, read it with one type or use another slot",
+    ));
+    let plain = |requested| Precision {
+        requested,
+        floor: None,
+        unit: None,
+    };
+    let f = |dims: &[Dim]| Type::f32(dims.to_vec());
+    let n = Dim::Lit;
+    let var = |name: &str| Dim::Var(name.into());
+    let t = || var("T");
+    let plus = |a, b| Dim::Add(Box::new(a), Box::new(b));
+    let twice = |a| Dim::Scale(2, Box::new(a));
+    let factor = |name: &str| BoundedDim {
+        name: name.into(),
+        min: 1,
+        max: 9,
+    };
+    let product = || Dim::Product(factor("A"), factor("B"));
+    let of = |requested| Type::Tensor(plain(requested), vec![n(2)]);
+    let floor = Type::Tensor(
+        Precision {
+            floor: Some(DType::F32),
+            ..plain(DType::F16)
+        },
+        vec![n(2)],
+    );
+    let key = |name: &str| Type::Key(name.into(), 1);
+    let pair = |ty: Type| Type::Tuple(vec![f(&[n(2)]), ty]);
+    // The slots of a design, each with the types it is read with.
+    let cases: Vec<(&str, bool, Vec<Vec<Type>>)> = vec![
+        ("one type", true, vec![vec![f(&[n(2)]), f(&[n(2)])]]),
+        ("two slots", true, vec![vec![f(&[n(2)])], vec![f(&[n(3)])]]),
+        ("two sizes", false, vec![vec![f(&[n(2)]), f(&[n(3)])]]),
+        ("two ranks", false, vec![vec![f(&[n(2)]), f(&[n(2), n(1)])]]),
+        (
+            "two element types",
+            false,
+            vec![vec![of(DType::F32), of(DType::I32)]],
+        ),
+        ("a floor", true, vec![vec![of(DType::F16), floor]]),
+        (
+            "both forms of rank zero",
+            true,
+            vec![vec![f(&[]), Type::Scalar(plain(DType::F32))]],
+        ),
+        (
+            "a key and its words",
+            false,
+            vec![vec![key("threefry2x32"), of(DType::U32)]],
+        ),
+        (
+            "two kinds of keys",
+            false,
+            vec![vec![key("rbg"), key("unsafe_rbg")]],
+        ),
+        (
+            "a part of a tuple",
+            false,
+            vec![vec![pair(f(&[n(2)])), pair(f(&[n(3)]))]],
+        ),
+        ("a length", true, vec![vec![f(&[t()]), f(&[n(3)])]]),
+        ("two lengths", true, vec![vec![f(&[t()]), f(&[var("U")])]]),
+        (
+            "a length and two sizes",
+            false,
+            vec![vec![f(&[t()]), f(&[n(2)]), f(&[n(3)])]],
+        ),
+        (
+            "one length for two sizes of a type",
+            false,
+            vec![vec![f(&[t(), t()]), f(&[n(2), n(3)])]],
+        ),
+        (
+            "one length for two slots",
+            false,
+            vec![vec![f(&[t()]), f(&[n(2)])], vec![f(&[t()]), f(&[n(3)])]],
+        ),
+        (
+            "a length through another",
+            false,
+            vec![
+                vec![f(&[t()]), f(&[var("U")])],
+                vec![f(&[var("U")]), f(&[n(2)])],
+                vec![f(&[t()]), f(&[n(3)])],
+            ],
+        ),
+        (
+            "a length and the next one",
+            false,
+            vec![vec![f(&[t()]), f(&[plus(t(), n(1))])]],
+        ),
+        (
+            "an even size",
+            true,
+            vec![vec![f(&[twice(t())]), f(&[n(4)])]],
+        ),
+        (
+            "an odd size",
+            false,
+            vec![vec![f(&[twice(t())]), f(&[n(3)])]],
+        ),
+        (
+            "a length below zero",
+            false,
+            vec![vec![f(&[plus(t(), n(4))]), f(&[n(3)])]],
+        ),
+        (
+            "a product that may fit",
+            true,
+            vec![vec![f(&[product()]), f(&[n(6)])]],
+        ),
+        (
+            "two sizes beside a product",
+            false,
+            vec![vec![f(&[product()]), f(&[n(6)]), f(&[n(8)])]],
+        ),
+        (
+            "a product of known factors",
+            false,
+            vec![
+                vec![f(&[product()]), f(&[n(6)])],
+                vec![f(&[var("A"), var("B")]), f(&[n(2), n(4)])],
+            ],
+        ),
+    ];
+    let mut wrong = vec![];
+    for (name, accepted, slots) in cases {
+        let expected = if accepted { Ok(()) } else { refused.clone() };
+        for op in ["input", "weight"] {
+            for place in ["read", "unread", "last first", "branch"] {
+                let mut g = AirBuilder::new();
+                let (mut yields, mut weights) = (vec![], vec![]);
+                for (slot, types) in slots.iter().enumerate() {
+                    if op == "weight" && types.iter().any(|t| matches!(t, Type::Key(..))) {
+                        continue;
+                    }
+                    for (i, ty) in types.iter().enumerate() {
+                        let y = g.op(Op::builtin(op, ty.clone(), slot as u32), &[]);
+                        match place {
+                            "unread" if i > 0 => (),
+                            "branch" if i > 0 => weights.push((y, ty)),
+                            _ => yields.push(y),
+                        }
+                    }
+                }
+                if yields.is_empty() || place == "branch" && op == "input" {
+                    continue;
+                }
+                if place == "last first" {
+                    yields.reverse()
+                }
+                for (y, ty) in weights {
+                    let body = g.region(&[], &[y]);
+                    yields.push(g.apply(Op::builtin("call", ty.clone(), 0), &[body], &[]));
+                }
+                let root = g.region(&[], &yields);
+                let actual = g.validate(root);
+                if actual != expected {
+                    wrong.push(format!("{name}, {op}, {place}: {actual:?}"))
+                }
+            }
+        }
+    }
+    // An input and a weight of one number are two slots, and another design in
+    // the same builder has its own.
+    let mut g = AirBuilder::new();
+    let x = g.op(Op::builtin("input", f(&[n(2)]), 0), &[]);
+    let w = g.op(Op::builtin("weight", f(&[n(3)]), 0), &[]);
+    let root = g.region(&[], &[x, w]);
+    let other = g.op(Op::builtin("input", f(&[n(3)]), 0), &[]);
+    let second = g.region(&[], &[other]);
+    assert_eq!((g.validate(root), g.validate(second)), (Ok(()), Ok(())));
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    // An edit may not bring such a type in, read or unread.
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let reshape = Op::new(lookup("reshape", 1).unwrap().clone(), f(&[n(2)]), [0, 0]);
+    for (slot, accepted) in [(1, true), (0, false)] {
+        let mut new = AirBuilder::new();
+        let w = new.op(Op::builtin("weight", f(&[n(2), n(1)]), slot), &[]);
+        let y = new.op(reshape.clone(), &[w]);
+        assert_eq!(arena.replace(id, &[0], (&new, y)).is_ok(), accepted);
+        let mut new = AirBuilder::new();
+        let y = new.op(Op::builtin("weight", f(&[n(3)]), 0), &[]);
+        new.op(Op::builtin("weight", f(&[n(4)]), slot), &[]);
+        assert_eq!(arena.replace(id, &[1], (&new, y)).is_ok(), accepted);
+    }
+}

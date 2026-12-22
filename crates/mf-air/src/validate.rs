@@ -100,6 +100,7 @@ impl AirBuilder {
 
     pub(crate) fn check_graph(&self) -> Result<(), Error> {
         let graph = self.resolved_types()?;
+        graph.check_slots()?;
         graph.check_resolved_ports()?;
         self.check_opaque()
     }

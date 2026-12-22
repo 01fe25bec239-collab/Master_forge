@@ -281,12 +281,12 @@ impl Type {
 // Signed affine comparison only. Overflow or a genuinely nonlinear term
 // leaves the equality undecided, never equal by cancellation of errors.
 #[derive(Default, PartialEq)]
-struct Affine<'a> {
-    constant: i128,
-    coefficients: std::collections::BTreeMap<&'a str, i128>,
+pub(crate) struct Affine<'a> {
+    pub(crate) constant: i128,
+    pub(crate) coefficients: std::collections::BTreeMap<&'a str, i128>,
 }
 impl<'a> Affine<'a> {
-    fn add(
+    pub(crate) fn add(
         &mut self,
         d: &'a Dim,
         scale: i128,

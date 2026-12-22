@@ -264,11 +264,36 @@ impl AirBuilder {
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
         if !unused.is_empty() {
+            self.check_unused_slots(root, &unused)?;
             let (mut graph, _) = self.reachable(unused)?;
             graph.region(&[], &[]);
             graph.check_graph()?;
         }
         Ok(out)
+    }
+    /// A slot holds one value for the rows in use and the unused ones together.
+    /// What only another root in this builder reads has slots of its own.
+    fn check_unused_slots(&self, root: usize, unused: &[usize]) -> Result<(), Error> {
+        let mut roots: std::collections::HashSet<_> = (0..self.rows.len())
+            .filter(|&i| i != root && matches!(self.rows[i].kind, Kind::Region(_)))
+            .collect();
+        for row in &self.rows {
+            for child in row.links.iter().take(row.regions) {
+                roots.remove(child);
+            }
+        }
+        let mut todo: Vec<_> = roots.into_iter().collect();
+        let mut others = std::collections::HashSet::new();
+        while let Some(i) = todo.pop() {
+            if let Some(row) = self.rows.get(i)
+                && others.insert(i)
+            {
+                todo.extend(&row.links)
+            }
+        }
+        let own = unused.iter().copied().filter(|i| !others.contains(i));
+        let (graph, _) = self.reachable([root].into_iter().chain(own).collect())?;
+        graph.check_slots()
     }
     /// Copy these rows and everything they read. Also say where each row went.
     fn reachable(&self, starts: Vec<usize>) -> Result<(Self, Vec<Option<usize>>), Error> {
