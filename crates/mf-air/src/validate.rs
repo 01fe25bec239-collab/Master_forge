@@ -101,6 +101,9 @@ impl AirBuilder {
 
     pub(crate) fn check_graph(&self) -> Result<(), Error> {
         self.check_rows()?;
+        self.check_slots()
+    }
+    pub(crate) fn check_slots(&self) -> Result<(), Error> {
         solve(self.slot_sizes()?, &self.ranges()?)
     }
     /// All rules but the one on the slots, which binds the rows of one design.

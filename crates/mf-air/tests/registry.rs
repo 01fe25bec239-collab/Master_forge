@@ -1447,3 +1447,41 @@ fn an_edit_does_not_fill_a_missing_row() {
         assert_eq!(arena.replace(id, &[0], (&new, y)), missing);
     }
 }
+
+/// The rule on the slots comes after all others, also after the boundary of an
+/// edit. Any other mistake keeps its message.
+#[test]
+fn an_edit_names_the_other_mistake_first() {
+    let f = |n| Type::f32([Dim::Lit(n)]);
+    let mut g = AirBuilder::new();
+    let ids = [weight(&mut g, f(2), 1), weight(&mut g, f(4), 0)];
+    let root = g.region(&[], &ids);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    // The new part does not fit its port. It, or an unread row, reads slot 1.
+    let boundary = Err(Error::Invalid("match the replacement port type and role"));
+    for (slot, unread) in [(2, 3), (1, 3), (2, 1), (1, 1)] {
+        let mut new = AirBuilder::new();
+        let at = weight(&mut new, f(3), slot);
+        weight(&mut new, f(3), unread);
+        let edited = arena.replace(id, &[1], (&new, at));
+        assert_eq!(edited, boundary, "{slot} {unread}");
+    }
+}
+
+/// The replacement answers for its own unread rows before the design does.
+#[test]
+fn an_edit_checks_the_unread_rows_before_the_depth() {
+    let (g, root) = nested("call", true, 40);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let (mut new, inner) = nested("call", true, 40);
+    let at = new.rows()[inner].links[0];
+    let path = [0; 2 * 40 + 1];
+    let deep = arena.replace(id, &path, (&new, at)).unwrap_err();
+    assert_eq!(deep.to_string(), NESTED);
+    let x = new.op(Op::builtin("weight", Type::f32([]), 0), &[]);
+    new.op(Op::builtin("add", Type::f32([]), 9), &[x, x]);
+    let setting = arena.replace(id, &path, (&new, at)).unwrap_err();
+    assert_eq!(setting, Error::Invalid("SettingInvalid"));
+}

@@ -229,8 +229,18 @@ impl AirBuilder {
     /// the check that meets it again when it is opened. Unread rows can only
     /// refuse it.
     pub(crate) fn checked(&self, root: usize) -> Result<Self, Error> {
+        self.checked_with(root, |_| Ok(()))
+    }
+    /// The same with one more rule on the projection, just before the slots.
+    fn checked_with(
+        &self,
+        root: usize,
+        rule: impl FnOnce(&Self) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let (graph, unread) = self.split(root)?;
-        graph.check_graph()?;
+        graph.check_rows()?;
+        rule(&graph)?;
+        graph.check_slots()?;
         self.check_unread(root, unread)?;
         Ok(graph)
     }
@@ -594,6 +604,9 @@ impl Arena {
                 .get(edge)
                 .ok_or(Error::Invalid("edit path runs past a port"))?;
         }
+        // Only for the order of the messages. The finished design has the same
+        // rows and meets the same rules again.
+        new.0.split(new.1)?;
         // The finished design: every row of the replacement, also the unread
         // ones, then the rows that stay. What the edit takes away is not there.
         let mut design = new.0.clone();
@@ -624,9 +637,10 @@ impl Arena {
             at = design.push(r);
         }
         // It is a design like any other. An edit also keeps its boundary.
-        let edited = design.checked(at)?;
-        old.resolved_types()?
-            .check_edit(path, edited.resolved_types()?.as_ref())?;
+        let edited = design.checked_with(at, |edited| {
+            old.resolved_types()?
+                .check_edit(path, edited.resolved_types()?.as_ref())
+        })?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }
