@@ -187,7 +187,16 @@ fn proposal() -> Proposal {
                 after: None,
             }],
         }),
+        origins: vec![origin()],
         ..Default::default()
+    }
+}
+fn origin() -> LibraryOrigin {
+    LibraryOrigin {
+        name: text("affine"),
+        version: Some(1),
+        reference: digest(9),
+        licence: text("MIT"),
     }
 }
 
@@ -394,7 +403,7 @@ fn each_missing_or_repeated_field_is_refused() {
                 | ("Final", 4)
                 | ("Capture", 7 | 8)
                 | ("Obligation", 5)
-                | ("Proposal", 1..=6 | 8)
+                | ("Proposal", 1..=6 | 8 | 9)
         )
     };
     for (name, _, body) in samples() {
@@ -584,6 +593,64 @@ fn fields_stand_only_where_they_belong() {
         }),
         Reason::Missing,
     );
+}
+
+#[test]
+fn a_slot_declares_its_class_and_a_whole_writing_axis() {
+    let send = |change: fn(&mut Role)| {
+        let mut p = proposal();
+        let mut role = Role {
+            kind: Some(RoleKind::Mechanism as i32),
+            name: text("memory"),
+            class: Some(FlowClass::ScanState as i32),
+            ..Default::default()
+        };
+        change(&mut role);
+        p.nodes[1].role = Some(role);
+        Message::Proposal(p)
+    };
+    let written = |r: &mut Role| {
+        r.writing_port = Some(1);
+        r.writing_axis = Some(0);
+        r.writing = Some(Direction::Backward as i32);
+    };
+    for message in [send(|_| ()), send(written)] {
+        let whole = frame(message);
+        let bytes = codec().encode(whole.clone()).unwrap();
+        assert_eq!(codec().decode(&bytes).unwrap(), whole);
+    }
+    refuse(send(|r| r.class = None), Reason::Missing);
+    refuse(
+        send(|r| r.writing = Some(Direction::Forward as i32)),
+        Reason::Missing,
+    );
+    refuse(send(|r| r.writing_axis = Some(0)), Reason::Surplus);
+    refuse(
+        send(|r| r.kind = Some(RoleKind::Buffer as i32)),
+        Reason::Surplus,
+    );
+}
+
+#[test]
+fn origins_are_complete_and_named_once() {
+    for (change, reason) in [
+        (
+            (|o| o[0].licence = text(" ")) as fn(&mut Vec<LibraryOrigin>),
+            Reason::Missing,
+        ),
+        (|o| o[0].name = text(""), Reason::Missing),
+        (|o| o.push(origin()), Reason::Duplicate),
+    ] {
+        let mut p = proposal();
+        change(&mut p.origins);
+        refuse(Message::Proposal(p), reason);
+    }
+    let mut p = proposal();
+    p.origins.push(LibraryOrigin {
+        version: Some(2),
+        ..origin()
+    });
+    codec().encode(frame(Message::Proposal(p))).unwrap();
 }
 
 #[test]

@@ -45,7 +45,7 @@ fn metadata_constraints() {
     assert_eq!(
         db.query_row("SELECT quota_bytes FROM domain", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        4096
+        QUOTA as i64
     );
     assert_eq!(
         db.query_row("SELECT license_id FROM artifact", [], |r| r
@@ -73,7 +73,7 @@ fn legacy_catalog_constraints_upgrade() {
             .db
             .query_row("SELECT quota_bytes FROM domain", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        4096
+        QUOTA as i64
     );
     assert!(
         store
@@ -420,7 +420,7 @@ fn migrate_explicit_domain_quotas() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(quotas, [4096, 1000, 123]);
+    assert_eq!(quotas, [QUOTA as i64, 1000, 123]);
 }
 
 #[test]

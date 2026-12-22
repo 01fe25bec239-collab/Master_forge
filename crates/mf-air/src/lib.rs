@@ -40,6 +40,7 @@ pub use graph::*;
 pub use mf_types::{MeaningDigest, RootId, SemDigest};
 mod encoding;
 mod meaning;
+mod pruning;
 pub mod registry;
 pub use encoding::*;
 mod segment;
@@ -47,8 +48,10 @@ pub use segment::*;
 mod control;
 mod flow;
 mod ports;
+mod tensor;
 pub use ports::InfoFlow;
 mod edit;
+mod writing;
 pub use control::*;
 mod opaque;
 pub use opaque::*;
@@ -56,23 +59,69 @@ mod validate;
 
 /// Inspection surface for consumers that never execute or lower an operation.
 pub mod inspection {
-    pub use crate::registry::lock;
+    pub use crate::registry::{Entry, lock};
     use crate::{Arena, SemDigest};
     pub use crate::{Definition, Error, Kind, Limits, Reader, View, inspect};
     use mf_types::ObjectId;
 
+    /// Open a design with the lock of its producer, as for reuse.
     pub fn decode(
         bytes: &[u8],
         id: ObjectId,
-        lock: &[Definition],
+        lock: &[Entry],
         limits: Limits,
     ) -> Result<Reader, Error> {
         let mut arena = Arena::default();
         let root = arena.load(bytes, id, lock, limits)?;
         arena.read(root)
     }
+    /// Look at an old segment of which only the definitions are known. The
+    /// result is bounded by the limits and never enters an arena of the caller.
+    pub fn history(
+        bytes: &[u8],
+        id: ObjectId,
+        definitions: &[Definition],
+        limits: Limits,
+    ) -> Result<Reader, Error> {
+        let rows = definitions.iter().map(|d| (d, None));
+        let graph = crate::segment::read(bytes, id, rows, limits)?;
+        let mut arena = Arena::default();
+        let root = arena.intern(&graph, graph.rows().len() - 1)?;
+        arena.read(root)
+    }
     pub fn validate(reader: &Reader) -> Result<(), Error> {
         reader.graph().check_graph()
+    }
+    /// Whether an occurrence returns several values, in the typed or the
+    /// legacy form. Only a projection reads them.
+    pub fn aggregate(reader: &Reader, index: usize) -> bool {
+        reader.views().nth(index).is_some_and(|view| {
+            matches!(view.kind, Kind::Op(op)
+                if matches!(op.ty, crate::Type::Tuple(_)) || crate::ports::marker(&op.ty))
+        })
+    }
+    /// Dimensions of an occurrence which returns one f32 tensor. None denotes T.
+    pub fn dimensions(reader: &Reader, index: usize) -> Result<Vec<Option<usize>>, Error> {
+        let view = reader
+            .views()
+            .nth(index)
+            .ok_or(Error::Invalid("unknown occurrence"))?;
+        let Kind::Op(op) = view.kind else {
+            return Err(Error::Invalid("expected an operation"));
+        };
+        let crate::Type::Tensor(_, dims) = &op.ty else {
+            return Err(Error::Unsupported("expected a tensor"));
+        };
+        if op.ty != crate::Type::f32(dims.clone()) || crate::ports::marker(&op.ty) {
+            return Err(Error::Unsupported("expected one f32 tensor"));
+        }
+        dims.iter()
+            .map(|dim| match dim {
+                crate::Dim::Lit(n) => Ok(Some(*n as usize)),
+                crate::Dim::Var(name) if name == "T" => Ok(None),
+                _ => Err(Error::Unsupported("expected a literal dimension or T")),
+            })
+            .collect()
     }
     pub fn digest(reader: &Reader) -> Result<SemDigest, Error> {
         let b = reader.graph();
@@ -81,4 +130,6 @@ pub mod inspection {
 }
 mod memory;
 mod storage;
+pub use edit::{Coverage, Size};
 pub use storage::*;
+pub mod learning;

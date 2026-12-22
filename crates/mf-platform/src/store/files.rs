@@ -5,6 +5,7 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
+use std::sync::{Arc, Mutex, Weak};
 
 // A concurrent process launch can briefly duplicate the descriptor until
 // exec. Release the lock explicitly when this writer closes, including on
@@ -20,10 +21,38 @@ impl Drop for WriterLock {
 /// Only the broker chooses the root. Hold its writer lock through publication
 /// and catalog commit, including orphan collection.
 pub(super) struct Files {
-    _lock: WriterLock,
+    _lock: Arc<WriterLock>,
     pub(super) domain: DomainId,
     pub(super) objects: PathBuf,
     incoming: PathBuf,
+    /// The storage which the volume holds for this domain: its folders, published
+    /// objects, open uploads and the trash up to its final sweep. Measured on
+    /// first use and again after a collection, a failed publication or a use
+    /// that seems too large.
+    pub(super) used: Option<u64>,
+    /// The limit of the last reservation.
+    quota: u64,
+}
+
+/// The storage held by one file or folder. A missing one holds nothing.
+fn held(path: &Path) -> Result<u64> {
+    match path.symlink_metadata() {
+        Ok(info) => {
+            let held = mf_os::allocated(&info).map_err(io_error)?;
+            #[cfg(test)]
+            let held = held + tests::publication::growth(path);
+            Ok(held)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io_error(e)),
+    }
+}
+
+fn full() -> Diagnostic {
+    error(
+        8,
+        "The domain quota is exhausted. Sweep the trash, reclaim objects or raise the quota.",
+    )
 }
 
 fn local(root: &Path) -> Result<()> {
@@ -142,6 +171,45 @@ impl Files {
         self._lock.0.try_clone().unwrap()
     }
 
+    // A second local broker may submit cancellations to the same writer.
+    // Retain its lock and paths without starting a second staging cleanup.
+    pub(super) fn managed(root: &Path, grant: Grant) -> Result<(Self, bool)> {
+        struct Lease {
+            lock: Weak<WriterLock>,
+            objects: PathBuf,
+            incoming: PathBuf,
+        }
+        static WRITERS: Mutex<std::collections::BTreeMap<(PathBuf, DomainId), Lease>> =
+            Mutex::new(std::collections::BTreeMap::new());
+        let key = (root.canonicalize().map_err(io_error)?, grant.domain);
+        let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        writers.retain(|_, lease| lease.lock.strong_count() != 0);
+        if let Some(lease) = writers.get(&key)
+            && let Some(lock) = lease.lock.upgrade()
+        {
+            return Ok((
+                Self {
+                    _lock: lock,
+                    domain: grant.domain,
+                    objects: lease.objects.clone(),
+                    incoming: lease.incoming.clone(),
+                    used: None,
+                    quota: 0,
+                },
+                true,
+            ));
+        }
+        let files = Self::open(root, grant)?;
+        writers.insert(
+            key,
+            Lease {
+                lock: Arc::downgrade(&files._lock),
+                objects: files.objects.clone(),
+                incoming: files.incoming.clone(),
+            },
+        );
+        Ok((files, false))
+    }
     pub(super) fn open(root: &Path, grant: Grant) -> Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(error(
@@ -170,7 +238,7 @@ impl Files {
                 "Cannot lock the catalog. Close the other writer and retry.",
             )
         })?;
-        let lock = WriterLock(lock);
+        let lock = Arc::new(WriterLock(lock));
         let domains = directory(&root, "domains")?;
         let domain = directory(&domains, &grant.domain.raw().to_string())?;
         let incoming = directory(&domain, "incoming")?;
@@ -192,7 +260,168 @@ impl Files {
             domain: grant.domain,
             objects,
             incoming,
+            used: None,
+            quota: 0,
         })
+    }
+
+    pub(super) fn measure(&self) -> Result<u64> {
+        let root = self.incoming.parent().unwrap().to_path_buf();
+        let mut total = held(&root)?;
+        let mut folders = vec![root];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).map_err(io_error)? {
+                let entry = entry.map_err(io_error)?;
+                let info = entry.metadata().map_err(io_error)?;
+                total = total.saturating_add(mf_os::allocated(&info).map_err(io_error)?);
+                if info.is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// The folders which keep a name of this object or of its upload.
+    fn folders(&self, id: ObjectId) -> Result<u64> {
+        let bucket = self.path(id).parent().unwrap().to_path_buf();
+        [&self.incoming, &self.objects, &bucket]
+            .into_iter()
+            .try_fold(0u64, |sum, folder| Ok(sum.saturating_add(held(folder)?)))
+    }
+
+    /// The use with these new bytes and with the folders as they are now, given
+    /// the use and the folders before. It is an error beyond the quota.
+    fn grown(
+        &self,
+        used: Option<u64>,
+        before: u64,
+        id: ObjectId,
+        bytes: u64,
+    ) -> Result<Option<u64>> {
+        let Some(used) = used else { return Ok(None) };
+        let used = used
+            .saturating_sub(before)
+            .saturating_add(self.folders(id)?)
+            .saturating_add(bytes);
+        if used > self.quota {
+            return Err(full());
+        }
+        Ok(Some(used))
+    }
+
+    /// Reserve the highest use of an upload before staging. The volume gives out
+    /// whole units. The bytes take as many as they need. Each folder which the
+    /// upload makes or writes a name into is expected to take one more: the
+    /// upload itself, incoming, objects and the bucket. All of them are there
+    /// at one moment. `put` checks the growth that really came.
+    // Another program can still fill the disk. The write then fails as before.
+    // The catalog is shared by all domains, so its rows count for none of them.
+    pub(super) fn reserve(&mut self, spec: ObjectSpec, quota: u64) -> Result<()> {
+        let unit = mf_os::storage_unit(&self.incoming).map_err(io_error)?;
+        let growth = unit
+            .checked_mul(4)
+            .zip(spec.length.get().checked_next_multiple_of(unit))
+            .and_then(|(folders, bytes)| folders.checked_add(bytes))
+            .unwrap_or(u64::MAX);
+        self.room(growth, quota).map(drop)
+    }
+
+    /// Check that this growth fits the quota and the volume, and give the use
+    /// before it.
+    fn room(&mut self, growth: u64, quota: u64) -> Result<u64> {
+        let fits = |used: u64| used.checked_add(growth).is_some_and(|n| n <= quota);
+        // The trash may have been swept since the last measure.
+        let used = match self.used.filter(|&used| fits(used)) {
+            Some(used) => used,
+            None => self.measure()?,
+        };
+        self.used = Some(used);
+        self.quota = quota;
+        if !fits(used) {
+            return Err(full());
+        }
+        if growth > mf_os::free_bytes(&self.incoming).map_err(io_error)? {
+            return Err(error(
+                9,
+                "The volume has too little free space. Free some space and retry.",
+            ));
+        }
+        Ok(used)
+    }
+
+    /// Move one object into the trash of this epoch. That frees no bytes, and the
+    /// trash, its epoch and the names in them can take more. Each folder which
+    /// is made or gets a name is expected to take one unit. The growth that
+    /// really came is checked before `unregister` and after the move. Beyond the
+    /// quota the object goes back. A row that is gone by then leaves an orphan,
+    /// as a kill at that point does.
+    pub(super) fn discard(
+        &mut self,
+        object: &Path,
+        epoch: u64,
+        quota: u64,
+        unregister: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let domain = self.incoming.parent().unwrap().to_path_buf();
+        let trash = domain.join("trash");
+        let place = trash.join(epoch.to_string());
+        let folders = || -> Result<u64> {
+            [&domain, &trash, &place]
+                .into_iter()
+                .try_fold(0u64, |sum, folder| Ok(sum.saturating_add(held(folder)?)))
+        };
+        let mut growing = 1;
+        for folder in [&trash, &place] {
+            growing += u64::from(!folder.try_exists().map_err(io_error)?);
+        }
+        let unit = mf_os::storage_unit(&domain).map_err(io_error)?;
+        let used = self.room(growing * unit, quota)?;
+        let before = folders()?;
+        // Unknown again until this move has ended well.
+        self.used = None;
+        let within = || -> Result<u64> {
+            let used = used.saturating_sub(before).saturating_add(folders()?);
+            if used > quota { Err(full()) } else { Ok(used) }
+        };
+        let bucket = object.parent().unwrap();
+        let target = place.join(object.file_name().unwrap());
+        let mut moved = false;
+        let result = (|| -> Result<u64> {
+            directory(&directory(&domain, "trash")?, &epoch.to_string())?;
+            within()?;
+            unregister()?;
+            cut("before tombstone");
+            fs::rename(object, &target).map_err(io_error)?;
+            moved = true;
+            sync_dir(&place)?;
+            sync_dir(bucket)?;
+            let used = within()?;
+            cut("after tombstone");
+            Ok(used)
+        })();
+        match result {
+            Ok(used) => {
+                self.used = Some(used);
+                Ok(())
+            }
+            Err(e) => {
+                if e.code == full().code {
+                    if moved {
+                        fs::rename(&target, object).map_err(io_error)?;
+                        sync_dir(bucket)?;
+                        sync_dir(&place)?;
+                    }
+                    // This removes the folders only if they are empty.
+                    for (folder, parent) in [(&place, &trash), (&trash, &domain)] {
+                        if fs::remove_dir(folder).is_ok() {
+                            sync_dir(parent)?;
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     pub(super) fn path(&self, id: ObjectId) -> PathBuf {
@@ -229,6 +458,12 @@ impl Files {
         input: impl Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
+        if spec.kind == ObjectType::MANIFEST {
+            return Err(error(
+                2,
+                "Manifests are not accepted yet. Supply blob or air-segment bytes.",
+            ));
+        }
         if spec.length > limit {
             return Err(error(
                 7,
@@ -239,39 +474,83 @@ impl Files {
             domain: self.domain,
             spec,
         };
+        // Unknown again until this upload has ended well.
+        let used = self.used.take();
+        let id = object.id();
+        let folders = self.folders(id)?;
+        let dest = self.path(id);
+        let mut moved = false;
         cut("before stage");
         let upload = self.incoming.join(upload_uuid()?);
         fs::create_dir(&upload).map_err(io_error)?;
         let pending = upload.join("pending");
-        let result = (|| {
+        // The use of the open upload with every folder as it is now.
+        let within = |files: &Self, moved: bool| -> Result<()> {
+            let published = if moved { held(&dest)? } else { 0 };
+            let open = held(&upload)?.saturating_add(held(&pending)?);
+            let bytes = open.saturating_add(published);
+            files.grown(used, folders, id, bytes).map(drop)
+        };
+        let result = (|| -> Result<_> {
             let mut stage = File::create_new(&pending).map_err(io_error)?;
             cut("after stage");
             stream(input, &mut stage, spec)?;
             cut("after write");
             sync_file(stage, &pending)?;
             cut("after sync");
-            let dest = self.path(object.id());
-            let bucket = directory(&self.objects, &object.id().to_hex()[..2])?;
+            // The volume can take more than the reserved units. Nothing is
+            // published yet, so the staged bytes go away again.
+            within(self, false)?;
+            let bucket = directory(&self.objects, &id.to_hex()[..2])?;
             if dest.try_exists().map_err(io_error)? {
                 self.verified(object)?;
             } else {
+                // The bucket now stands beside the whole upload.
+                within(self, false)?;
                 cut("before rename");
                 fs::rename(&pending, &dest).map_err(io_error)?;
+                moved = true;
                 cut("after rename");
             }
             sync_dir(&bucket)?;
             cut("after directory sync");
+            // The new name can make the bucket grow, and the upload is still
+            // there. The use is highest here.
+            within(self, moved)?;
             Ok(object)
         })();
         // Attempt both cleanup steps, preserving the first error.
         let cleanup = clean_upload(&upload).and(sync_dir(&self.incoming));
-        let object = result?;
-        cleanup?;
-        Ok(object)
+        let result = result.and_then(|object| {
+            cleanup?;
+            let kept = if moved { held(&dest)? } else { 0 };
+            Ok((object, self.grown(used, folders, id, kept)?))
+        });
+        match result {
+            Ok((object, used)) => {
+                self.used = used;
+                Ok(object)
+            }
+            Err(e) => {
+                // Beyond the quota, take back what this upload brought.
+                if e.code == full().code {
+                    let bucket = dest.parent().unwrap();
+                    if moved {
+                        fs::remove_file(&dest).map_err(io_error)?;
+                        sync_dir(bucket)?;
+                    }
+                    // This removes the bucket only if it is empty.
+                    if fs::remove_dir(bucket).is_ok() {
+                        sync_dir(&self.objects)?;
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 }
 
-fn upload_uuid() -> Result<String> {
+pub(crate) fn upload_uuid() -> Result<String> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -289,7 +568,7 @@ fn upload_uuid() -> Result<String> {
     ))
 }
 
-fn is_upload(name: &str) -> bool {
+pub(crate) fn is_upload(name: &str) -> bool {
     name.len() == 36
         && name.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',

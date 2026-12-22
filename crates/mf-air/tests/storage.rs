@@ -119,12 +119,12 @@ fn recorded_contract() {
         assert_eq!(result, expected, "step {i}")
     }
 }
-fn sample() -> (AirBuilder, Definition) {
+fn sample() -> (AirBuilder, registry::Entry) {
     let mut b = AirBuilder::new();
     let op = Op::builtin("const", Type::f32([]), 0x80000000);
     let x = b.op(op.clone(), &[]);
     b.region(&[], &[x]);
-    (b, op.def)
+    (b, registry::Entry::record(op.def).unwrap())
 }
 #[test]
 fn old_reader_survives_sealing_and_reinterning() {
@@ -161,6 +161,16 @@ fn old_reader_survives_sealing_and_reinterning() {
     drop(reader);
     assert_eq!(arena.used() + pinned, before);
     assert!(arena.peak() <= arena.limit());
+    // The producer recorded another flow for the same definition.
+    let mut other = lock.clone();
+    other.flow = InfoFlow::Global;
+    assert_ne!(other, lock);
+    let count = arena.node_count();
+    assert_eq!(
+        arena.restore(&sealed, &s, &[other], limits),
+        Err(StorageError::Graph(Error::Binding))
+    );
+    assert_eq!(arena.node_count(), count);
     s.pins[0].2[0] ^= 1;
     assert!(
         arena

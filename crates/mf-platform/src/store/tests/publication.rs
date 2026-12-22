@@ -4,6 +4,9 @@ use std::collections::VecDeque;
 
 thread_local! {
     static READ_ONLY_AT: RefCell<Option<(&'static str, PathBuf)>> = const { RefCell::new(None) };
+    // Storage that folders take at one step, as another volume would. The name
+    // `*` stands for every entry of its folder.
+    static GROWTH: RefCell<Vec<(&'static str, PathBuf, u64)>> = const { RefCell::new(Vec::new()) };
     static EVENTS: RefCell<Vec<PathBuf>> = const {RefCell::new(Vec::new())};
 }
 
@@ -47,6 +50,107 @@ pub(super) fn with_read_only_bucket<T>(
     let result = operation();
     assert!(READ_ONLY_AT.take().is_none(), "never reached {point}");
     result
+}
+
+pub(in crate::store) fn growth(path: &Path) -> u64 {
+    let reached = |point| EVENTS.with_borrow(|events| events.iter().any(|e| e == Path::new(point)));
+    GROWTH.with_borrow(|slots| {
+        let grown = slots.iter().filter(|(point, folder, _)| {
+            (path == folder || folder.ends_with("*") && path.parent() == folder.parent())
+                && reached(*point)
+        });
+        grown.map(|(_, _, bytes)| bytes).sum()
+    })
+}
+
+#[test]
+fn folder_growth_beyond_the_quota_is_refused() {
+    require_local_store!();
+    let bucket = |files: &Files| files.path(blob().expected).parent().unwrap().to_owned();
+    let incoming = |files: &Files| files.objects.ancestors().nth(2).unwrap().join("incoming");
+    type Folder<'a> = &'a dyn Fn(&Files) -> PathBuf;
+    let cases: [(&'static str, Folder); 4] = [
+        ("after stage", &incoming),
+        ("before rename", &|files| files.objects.clone()),
+        ("after rename", &bucket),
+        ("after directory sync", &incoming),
+    ];
+    for (point, folder) in cases {
+        let root = Fixture::new();
+        let mut store = open(&root);
+        let before = store.files.measure().unwrap();
+        // The reservation expects one unit for each folder. This one takes more.
+        for (growth, fits) in [(QUOTA, false), (QUOTA / 2, true)] {
+            EVENTS.with_borrow_mut(Vec::clear);
+            GROWTH.set(vec![(point, folder(&store.files), growth)]);
+            let result = store.put(blob(), &b"abc"[..], blob().length);
+            GROWTH.take();
+            assert_eq!(store.files.path(blob().expected).exists(), fits, "{point}");
+            if fits {
+                result.unwrap();
+                assert!(store.files.used.unwrap() >= before + growth, "{point}");
+            } else {
+                assert_eq!(result.unwrap_err().code.get(), 6008, "{point}");
+                assert_eq!(store.files.used, None);
+                assert_eq!(store.files.measure().unwrap(), before, "{point}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_highest_use_of_one_upload_stays_in_the_quota() {
+    require_local_store!();
+    let half = QUOTA / 2;
+    // The open upload and the bucket fit one at a time and not together. The
+    // upload folder is gone again when the call ends.
+    for (point, known) in [
+        ("after sync", false),
+        ("before rename", false),
+        ("after rename", false),
+        ("after directory sync", true),
+    ] {
+        let root = Fixture::new();
+        let mut store = open(&root);
+        if known {
+            put(&mut store);
+        }
+        let dest = store.files.path(blob().expected);
+        let bucket = dest.parent().unwrap().to_owned();
+        let upload = bucket.ancestors().nth(3).unwrap().join("incoming/*");
+        let before = store.files.measure().unwrap();
+        for growth in [
+            vec![("after stage", upload.clone(), half)],
+            vec![(point, bucket.clone(), half)],
+            vec![
+                ("after stage", upload.clone(), half),
+                (point, bucket.clone(), half),
+            ],
+        ] {
+            let fits = growth.len() == 1;
+            EVENTS.with_borrow_mut(Vec::clear);
+            GROWTH.set(growth);
+            let result = store.put(blob(), &b"abc"[..], blob().length);
+            let events = EVENTS.take();
+            GROWTH.take();
+            if fits {
+                result.unwrap();
+                if !known {
+                    fs::remove_dir_all(&bucket).unwrap();
+                    store.files.used = None;
+                }
+                continue;
+            }
+            assert_eq!(result.unwrap_err().code.get(), 6008, "{point}");
+            // Nothing stays behind, and a use known too high publishes nothing.
+            assert_eq!(dest.exists(), known, "{point}");
+            assert_eq!(store.files.used, None);
+            assert_eq!(store.files.measure().unwrap(), before, "{point}");
+            let renamed = events.iter().any(|e| e == Path::new("after rename"));
+            assert_eq!(renamed, point.ends_with("rename"), "{point}");
+        }
+        put(&mut store);
+    }
 }
 
 fn assert_order(bucket: &Path, start: usize, end: &str) {
@@ -325,4 +429,69 @@ pub(super) fn assert_sync_count(path: &Path, expected: usize) {
             "sync count for {path:?}: {events:?}"
         );
     });
+}
+
+#[test]
+fn collection_stays_in_the_quota() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    // A registered object whose only pin has ended.
+    let register = |store: &mut Store| {
+        let object = put(store);
+        let pin = store.pin(object).unwrap();
+        store.release(pin).unwrap();
+    };
+    let registered = |store: &Store| -> i64 {
+        let query = "SELECT count(*) FROM object";
+        store.db.query_row(query, [], |r| r.get(0)).unwrap()
+    };
+    register(&mut store);
+    let dest = store.files.path(blob().expected);
+    let domain = dest.ancestors().nth(4).unwrap().to_owned();
+    let trash = domain.join("trash");
+    let before = store.files.measure().unwrap();
+    let limit = |store: &Store, bytes: u64| {
+        let set = "UPDATE domain SET quota_bytes=?";
+        store.db.execute(set, [bytes as i64]).unwrap();
+    };
+    let unchanged = |store: &Store| {
+        assert!(dest.exists() && !trash.exists());
+        assert_eq!(store.files.measure().unwrap(), before);
+    };
+    // The trash, its epoch and the names in both need room.
+    let room = 3 * mf_os::storage_unit(&root.0).unwrap();
+    limit(&store, before + room - 1);
+    assert_eq!(store.gc(1).unwrap_err().code.get(), 6008);
+    unchanged(&store);
+    assert_eq!(registered(&store), 1);
+    // A folder that takes more than expected, before and after the move.
+    limit(&store, QUOTA);
+    for (point, folder) in [
+        ("after stage", trash.clone()),
+        ("after stage", trash.join("1")),
+        ("before tombstone", trash.join("1")),
+    ] {
+        EVENTS.with_borrow_mut(|events| {
+            events.retain(|e| e != Path::new("before tombstone"));
+        });
+        GROWTH.set(vec![(point, folder, QUOTA)]);
+        let refused = store.gc(1);
+        GROWTH.take();
+        assert_eq!(refused.unwrap_err().code.get(), 6008, "{point}");
+        unchanged(&store);
+        // Before the move the object keeps its registration. After it the
+        // bytes come back as an orphan, which a later put registers again.
+        let moved = point == "before tombstone";
+        assert_eq!(registered(&store), i64::from(!moved), "{point}");
+    }
+    register(&mut store);
+    assert_eq!(registered(&store), 1);
+    limit(&store, before + room);
+    assert_eq!(store.gc(1).unwrap(), 1);
+    assert_eq!(registered(&store), 0);
+    assert!(store.files.measure().unwrap() <= before + room);
+    // Without anything to collect, a full domain is no obstacle.
+    limit(&store, 1);
+    assert_eq!(store.gc(2).unwrap(), 0);
 }

@@ -89,7 +89,7 @@ fn conditional(mode: u32, extra: bool, rev: bool, tag: bool) -> (AirBuilder, usi
     let sum = op(&mut b, "add", f(), 0, &xs);
     let body = b.region(&[f(), v(3), Type::boolean(), Type::boolean()], &[sum]);
     let mut o = Op::builtin("call", f(), 0);
-    o.role = Role::Mechanism("global".into());
+    o.role = Role::mechanism("global", InfoFlow::Global);
     let c = b.apply(o, &[body], &[x, seq, ga, gb]);
     let r = b.region(&[], &[c]);
     b.validate(r).unwrap();
@@ -134,7 +134,7 @@ fn siblings(spec: &[(u32, u32, u32)]) -> (AirBuilder, usize) {
             let x = op(&mut b, "const", v(width), 0, &[]);
             let body = b.region(&[v(width)], &[y]);
             let mut o = Op::builtin("call", f(), 0);
-            o.role = Role::Mechanism("gate".into());
+            o.role = Role::mechanism("gate", InfoFlow::Tokenwise);
             o.words[1] = id;
             b.apply(o, &[body], &[x])
         };
@@ -227,7 +227,7 @@ fn calls(spec: &[(u32, bool)], tag: bool, chain: bool) -> (AirBuilder, usize) {
     };
     let body = b.region(&[f(), v(3)], &[z]);
     let mut o = Op::builtin("call", f(), 0);
-    o.role = Role::Mechanism("global".into());
+    o.role = Role::mechanism("global", InfoFlow::Global);
     let x = op(&mut b, "input", f(), 0, &[]);
     let seq = op(&mut b, "input", v(3), 1, &[]);
     let c = b.apply(o, &[body], &[x, seq]);
@@ -326,7 +326,7 @@ fn dag(append: bool, rev: bool, tag: bool, other: u32, second: bool) -> (AirBuil
     };
     let body = b.region(&[f(), v(3)], &[z]);
     let mut o = Op::builtin("call", f(), 0);
-    o.role = Role::Mechanism("global".into());
+    o.role = Role::mechanism("global", InfoFlow::Global);
     let c = b.apply(o, &[body], &[x, seq]);
     let r = b.region(&[], &[c]);
     b.validate(r).unwrap();
@@ -414,7 +414,7 @@ fn gate(have: bool) -> (AirBuilder, usize) {
         let neg = op(&mut b, "neg", f(), 0, &[p]);
         let inner = b.region(&[f()], &[neg]);
         let mut gate = Op::builtin("call", f(), 0);
-        gate.role = Role::Mechanism("gate".into());
+        gate.role = Role::mechanism("gate", InfoFlow::Tokenwise);
         gate.words[1] = 7;
         let q = b.apply(gate, &[inner], &[p]);
         let outer = b.region(&[f()], &[q]);

@@ -29,6 +29,9 @@ fn opaque_leaves_observe_and_grant_nothing() {
     let x = b.op(op.clone(), &[start]);
     let y = b.op(op.clone(), &[x]);
     let r = b.region(&[], &[y]);
+    let used = b.dependencies(r).unwrap();
+    let leaf = &used[&("unreadable".into(), 1)];
+    assert_eq!((&leaf.definition, leaf.flow), (&op.def, InfoFlow::Opaque));
     let mut a = Arena::default();
     let id = a.intern(&b, r).unwrap();
     let v = a.read(id).unwrap();

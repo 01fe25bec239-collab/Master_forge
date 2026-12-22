@@ -31,7 +31,7 @@ fn inspect_verified_segment() {
     let id = b.op(op.clone(), &[]);
     let bytes = b.encode_segment(id).unwrap();
     let storage = mf_types::ObjectType::AIR_SEGMENT.id_of(&bytes);
-    let r = inspection::decode(
+    let r = inspection::history(
         &bytes,
         storage,
         &[op.def],

@@ -13,7 +13,7 @@ fn open(bytes: &[u8], def: Definition) -> Result<AirBuilder, Error> {
     decode(
         bytes,
         ObjectType::AIR_SEGMENT.id_of(bytes),
-        &[def],
+        &[registry::Entry::record(def)?],
         Limits {
             nodes: 16,
             depth: 16,
@@ -281,4 +281,45 @@ fn legacy_marker_is_never_a_scalar_operand() {
     let pair = b.op(Op::builtin("tuple", marker(), 0), &[a, a]);
     let bad = b.op(Op::builtin("neg", marker(), 0), &[pair]);
     assert!(b.validate(bad).is_err());
+}
+
+/// The sealed aggregates which the reference worker reads as fixed files.
+#[test]
+fn worker_aggregates_are_current() {
+    let input = |b: &mut AirBuilder, dims, word| b.op(Op::builtin("input", f(dims), word), &[]);
+    let param = |b: &mut AirBuilder, word| b.op(Op::builtin("param", f(1), word), &[]);
+    let mut tuple = AirBuilder::new();
+    let (x, y) = (input(&mut tuple, 1, 0), input(&mut tuple, 1, 1));
+    let pair = tuple.op(Op::builtin("tuple", marker(), 0), &[x, y]);
+    let first = tuple.op(Op::builtin("proj", f(1), 0), &[pair]);
+    let second = tuple.op(Op::builtin("proj", f(1), 1), &[pair]);
+    let tuple_root = tuple.op(Op::builtin("sub", f(1), 0), &[first, second]);
+
+    let mut scan = AirBuilder::new();
+    let (x, xs) = (input(&mut scan, 1, 0), input(&mut scan, 3, 1));
+    let (carry, item) = (param(&mut scan, 0), param(&mut scan, 1));
+    let sum = scan.op(Op::builtin("add", f(1), 0), &[carry, item]);
+    let body = scan.region(&[f(1), f(1)], &[sum]);
+    let run = scan.apply(Op::builtin("scan", marker(), 0), &[body], &[x, xs]);
+    let scan_root = scan.op(Op::builtin("proj", f(1), 0), &[run]);
+
+    let mut repeat = AirBuilder::new();
+    let x = input(&mut repeat, 1, 0);
+    let p = param(&mut repeat, 0);
+    let flag = repeat.op(Op::builtin("lt", f(1), 0), &[p, p]);
+    let test = repeat.region(&[f(1)], &[flag]);
+    let body = repeat.region(&[f(1)], &[p]);
+    let run = repeat.apply(Op::builtin("while", marker(), 0), &[test, body], &[x]);
+    let while_root = repeat.op(Op::builtin("proj", f(1), 0), &[run]);
+
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/../../workers/reference/tests");
+    for (name, b, root) in [
+        ("tuple", tuple, tuple_root),
+        ("scan", scan, scan_root),
+        ("while", repeat, while_root),
+    ] {
+        b.validate(root).unwrap();
+        let bytes = b.encode_segment(root).unwrap();
+        assert_eq!(std::fs::read(format!("{files}/{name}.air")).unwrap(), bytes);
+    }
 }

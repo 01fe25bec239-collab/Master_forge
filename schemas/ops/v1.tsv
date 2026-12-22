@@ -1,0 +1,40 @@
+input	1	core	tokenwise	none	output elements
+param	1	core	tokenwise	none	output elements
+const	1	core	tokenwise	none	output elements
+weight	1	core	tokenwise	none	output elements
+tuple	1	core	tokenwise	none	output elements
+proj	1	core	tokenwise	none	output elements
+add	1	core	tokenwise	none	output elements
+sub	1	core	tokenwise	none	output elements
+mul	1	core	tokenwise	none	output elements
+div	1	core	tokenwise	none	output elements
+neg	1	core	tokenwise	none	output elements
+square	1	core	tokenwise	none	output elements
+lt	1	core	tokenwise	none	output elements
+ge	1	core	tokenwise	none	output elements
+where	1	core	tokenwise	none	output elements
+call	1	core	regions	region	region visits
+cond	1	core	regions	region	region visits
+while	1	core	regions	carry	region visits
+scan	1	core	scan	carry	region visits
+state_in	1	core	scan	read	output elements
+state_out	1	core	scan	write	output elements
+rng_split	1	core	random	none	output elements
+fold_in	1	core	random	none	output elements
+rng_bits	1	core	random	none	output elements
+bernoulli	1	core	random	none	output elements
+sample	1	core	random	none	output elements
+bitcast	1	core	tokenwise	none	output elements
+emit	1	core	tokenwise	none	output elements
+fault	1	core	tokenwise	none	output elements
+roll	1	shift	global	none	output elements
+matmul	1	contract	global	none	2*k*outputs
+reduce_sum	1	reduce-start	global	none	k*outputs
+reduce_max	1	reduce	global	none	max(k-1,0)*outputs
+broadcast	1	expand	tokenwise	none	output elements
+reshape	1	reshape	global	none	output elements
+transpose	1	permute	global	none	output elements
+convert	1	cast	tokenwise	none	output elements
+sqrt	1	float	tokenwise	none	output elements
+exp	1	float	tokenwise	none	output elements
+stop_gradient	1	copy	tokenwise	none	output elements

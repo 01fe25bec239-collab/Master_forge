@@ -1,0 +1,128 @@
+use mf_reference::{Design, Element, Error, Number, Tensor, Type, reference};
+use mf_types::ObjectType;
+
+const SUB: &[u8] = include_bytes!("sub.air");
+
+#[test]
+fn inspected_subtract_with_dynamic_length() {
+    let id = ObjectType::AIR_SEGMENT.id_of(SUB);
+    let design = Design::decode(SUB, id).unwrap();
+    let tensor = |v: [f64; 2]| Tensor {
+        ty: Type::Array(Element::F32, vec![1, 2]),
+        data: v.map(Number::Float).into(),
+    };
+    let mut inputs = std::collections::BTreeMap::from([
+        ("input.0".into(), tensor([0.5, -0.0])),
+        ("weight.1".into(), tensor([0.25, 0.])),
+    ]);
+    let (program, slots) = design.program(&inputs).unwrap();
+    let y = reference(&program, &slots).unwrap();
+    assert_eq!(y.outputs[0].data[0], Number::Float(0.25));
+    assert!(matches!(y.outputs[0].data[1],Number::Float(x) if x.is_sign_negative() && x==0.));
+    inputs.get_mut("weight.1").unwrap().ty = Type::Array(Element::F32, vec![2, 1]);
+    assert_eq!(design.program(&inputs).unwrap_err(), Error::ShapeMismatch);
+    let mut corrupt = SUB.to_vec();
+    corrupt[12] ^= 1;
+    assert!(matches!(
+        Design::decode(&corrupt, id),
+        Err(Error::InvalidArtifact)
+    ));
+    assert!(matches!(
+        Design::decode(&corrupt, ObjectType::AIR_SEGMENT.id_of(&corrupt)),
+        Err(Error::InvalidArtifact)
+    ));
+}
+
+#[test]
+fn supplied_id_must_match_valid_bytes() {
+    let other = ObjectType::AIR_SEGMENT.id_of(b"another segment");
+    assert!(matches!(
+        Design::decode(SUB, other),
+        Err(Error::InvalidArtifact)
+    ));
+}
+
+#[test]
+fn call_instances_survive_inspection() {
+    let input = Tensor {
+        ty: Type::Array(Element::F32, vec![]),
+        data: [Number::Float(1.)].into(),
+    };
+    let inputs = std::collections::BTreeMap::from([("input.0".into(), input)]);
+    for (instance, bytes) in [
+        (0, include_bytes!("call-0.air")),
+        (1, include_bytes!("call-1.air")),
+        (17, include_bytes!("call-17.air")),
+    ] {
+        let design = Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes)).unwrap();
+        let (program, slots) = design.program(&inputs).unwrap();
+        let call = program.regions["main"]
+            .nodes
+            .iter()
+            .find(|n| n.op == "call")
+            .unwrap();
+        assert_eq!(call.word, instance);
+        assert_eq!(
+            reference(&program, &slots).unwrap().outputs[0].data[0],
+            Number::Float(-1.)
+        );
+    }
+}
+
+#[test]
+fn inspection_projects_literal_and_variable_dimensions() {
+    use mf_air::inspection;
+    let limits = inspection::Limits {
+        bytes: SUB.len(),
+        nodes: mf_wire::MAX_NODES,
+        items: SUB.len(),
+        depth: mf_wire::MAX_DEPTH,
+    };
+    let reader = inspection::decode(
+        SUB,
+        ObjectType::AIR_SEGMENT.id_of(SUB),
+        &inspection::lock(),
+        limits,
+    )
+    .unwrap();
+    for (index, view) in reader.views().enumerate() {
+        let dims = inspection::dimensions(&reader, index);
+        match view.kind {
+            inspection::Kind::Op(_) => assert_eq!(dims.unwrap(), [None, Some(2)]),
+            inspection::Kind::Region(_) => assert!(dims.is_err()),
+        }
+    }
+    assert!(inspection::dimensions(&reader, reader.views().len()).is_err());
+}
+
+#[test]
+fn a_sealed_tuple_binds_each_field() {
+    let bytes = include_bytes!("tuple.air");
+    let design = Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes)).unwrap();
+    let field = |x| Tensor {
+        ty: Type::Array(Element::F32, vec![1]),
+        data: [Number::Float(x)].into(),
+    };
+    let inputs = std::collections::BTreeMap::from([
+        ("input.0".into(), field(0.75)),
+        ("input.1".into(), field(0.25)),
+    ]);
+    let (program, slots) = design.program(&inputs).unwrap();
+    let report = reference(&program, &slots).unwrap();
+    assert_eq!(report.outputs[0].data[..], [Number::Float(0.5)]);
+}
+
+#[test]
+fn unbound_forms_are_refused_by_name() {
+    for (name, bytes) in [
+        ("scan", &include_bytes!("scan.air")[..]),
+        ("while", &include_bytes!("while.air")[..]),
+    ] {
+        assert_eq!(
+            Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes))
+                .err()
+                .unwrap(),
+            Error::Unsupported(name.into())
+        );
+    }
+}

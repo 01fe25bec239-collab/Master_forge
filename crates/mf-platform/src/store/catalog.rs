@@ -122,7 +122,9 @@ fn reap_path(path: &Path) {
 
 /// One catalog writer. A reader sees the committed state as of snapshot creation.
 pub struct Store {
-    pub(super) db: Connection,
+    pub(crate) stop_only: bool,
+    pub(crate) control: Option<crate::broker::control::Control>,
+    pub(crate) db: Connection,
     pub(super) files: Files,
     path: PathBuf,
     pub(super) config: Config,
@@ -204,14 +206,36 @@ pub(super) fn project_key(db: &Connection, domain: i64, project: ProjectId) -> R
 
 impl Store {
     /// Open an existing broker-owned directory on a local volume.
-    pub fn open(root: &Path, grant: Grant, mut config: Config) -> Result<Self> {
-        let files = Files::open(root, grant)?;
+    #[cfg(test)]
+    pub(crate) fn open(root: &Path, grant: Grant, config: Config) -> Result<Self> {
+        Self::connect(root, grant, config, false)
+    }
+    pub(crate) fn connect(
+        root: &Path,
+        grant: Grant,
+        mut config: Config,
+        managed: bool,
+    ) -> Result<Self> {
+        let (files, stop_only) = if managed {
+            Files::managed(root, grant)?
+        } else {
+            (Files::open(root, grant)?, false)
+        };
         let path = root
             .canonicalize()
             .map_err(io_error)?
             .join("catalog.sqlite");
         reap_path(&path);
-        let mut db = Connection::open(&path).map_err(sql)?;
+        let mut db = if stop_only {
+            // A second handle cannot create a catalog or run its first migration.
+            let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(sql)?;
+            db.query_row("SELECT 1 FROM writer_scope", [], |_| Ok(()))
+                .map_err(sql)?;
+            db
+        } else {
+            Connection::open(&path).map_err(sql)?
+        };
         let mode: String = db
             .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
             .map_err(sql)?;
@@ -227,15 +251,25 @@ impl Store {
         let conflict = quotas
             .insert(files.domain, local)
             .is_some_and(|q| q != local);
-        migration::upgrade(&mut db, &path, &quotas, conflict)?;
-        commit::write(
-            &db,
-            "domain",
-            "INSERT INTO domain(id,scope,owner,quota_bytes) VALUES(?,'private','local',?) ON CONFLICT(id) DO UPDATE SET quota_bytes=excluded.quota_bytes WHERE quota_bytes<>excluded.quota_bytes",
-            [files.domain.raw() as i64, config.quota],
-        )?;
+        migration::upgrade(&mut db, &path, &quotas, conflict, managed)?;
+        if !managed
+            || !db
+                .query_row("SELECT EXISTS(SELECT 1 FROM writer_scope)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .map_err(sql)?
+        {
+            commit::write(
+                &db,
+                "domain",
+                "INSERT INTO domain(id,scope,owner,quota_bytes) VALUES(?,'private','local',?) ON CONFLICT(id) DO UPDATE SET quota_bytes=excluded.quota_bytes WHERE quota_bytes<>excluded.quota_bytes",
+                [files.domain.raw() as i64, config.quota],
+            )?;
+        }
         Ok(Self {
             db,
+            control: None,
+            stop_only,
             files,
             path,
             config,
@@ -248,7 +282,7 @@ impl Store {
     }
 
     // Even an abandoned reader must release its WAL position as writes continue.
-    pub(super) fn reap(&mut self) {
+    pub(crate) fn reap(&mut self) {
         reap_path(&self.path);
     }
 
@@ -292,6 +326,17 @@ impl Store {
         input: impl io::Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
+        self.files.reserve(spec, self.quota()?)?;
         self.files.put(spec, input, limit)
+    }
+
+    pub(super) fn quota(&self) -> Result<u64> {
+        self.db
+            .query_row(
+                "SELECT quota_bytes FROM domain WHERE id=?",
+                [self.domain()],
+                |r| r.get::<_, i64>(0).map(|quota| quota as u64),
+            )
+            .map_err(sql)
     }
 }

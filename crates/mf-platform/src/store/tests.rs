@@ -233,8 +233,10 @@ fn publication_boundaries() {
     );
 }
 
+/// Room for a few uploads on a volume with units of some kilobytes.
+const QUOTA: u64 = 1 << 20;
 fn config() -> Config {
-    Config::new(Some(2.0), Bytes::new(64), Bytes::new(4096)).unwrap()
+    Config::new(Some(2.0), Bytes::new(64), Bytes::new(QUOTA)).unwrap()
 }
 
 fn open(root: &Fixture) -> Store {
@@ -790,3 +792,18 @@ mod lifecycle;
 mod metadata;
 pub(super) mod publication;
 mod segments;
+
+#[test]
+fn catalog_kinds_do_not_mix() {
+    require_local_store!();
+    let plain = Fixture::new();
+    let managed = Fixture::new();
+    let normal = |p: &Path| Store::open(p, Grant::fixed(DOMAIN), config());
+    let writer = |p: &Path| Store::managed(p, DOMAIN, config());
+    drop(normal(&plain.0).unwrap());
+    drop(writer(&managed.0).unwrap());
+    assert!(normal(&managed.0).is_err());
+    assert!(writer(&plain.0).is_err());
+    drop(normal(&plain.0).unwrap());
+    drop(writer(&managed.0).unwrap());
+}

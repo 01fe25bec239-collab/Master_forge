@@ -69,10 +69,16 @@ pub(super) fn rebuild(db: &Connection, statement: &str) -> Result<()> {
     Ok(())
 }
 
+// The first managed version kept its control entries in one column. They stay
+// as they are, and the chain of the second version continues them.
+const WRITER: &[&str] = &[include_str!("writer.sql"), include_str!("chain.sql")];
+
 fn validate(db: &Connection, version: usize) -> Result<()> {
     let mut schema = std::collections::BTreeMap::new();
-    for definition in STEPS[..version]
+    for definition in STEPS
         .iter()
+        .chain(WRITER)
+        .take(version)
         .flat_map(|script| definitions(script))
     {
         schema.insert(name(&definition)?.to_owned(), definition);
@@ -125,14 +131,21 @@ pub(super) fn upgrade(
     path: &Path,
     quotas: &std::collections::BTreeMap<DomainId, Bytes>,
     conflict: bool,
+    managed: bool,
 ) -> Result<()> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql)?;
-    if !(0..=STEPS.len() as i64).contains(&version) {
+    let latest = STEPS.len() + if managed { WRITER.len() } else { 0 };
+    if !(0..=latest as i64).contains(&version) {
         return Err(incompatible());
     }
     let version = version as usize;
+    // Only an empty database can become a new managed catalog. A plain
+    // catalog has no authenticated prefix to authorize that transition.
+    if managed && (1..=STEPS.len()).contains(&version) {
+        return Err(incompatible());
+    }
     validate(db, version)?;
     if version >= 4 && conflict {
         return Err(error(
@@ -140,7 +153,7 @@ pub(super) fn upgrade(
             "Active domain quotas conflict. Supply one value.",
         ));
     }
-    if version == STEPS.len() {
+    if version == latest {
         return Ok(());
     }
 
@@ -155,7 +168,13 @@ pub(super) fn upgrade(
         .map_err(sql)?;
     let tx = db.transaction().map_err(sql)?;
     cut("migration begin");
-    for (i, script) in STEPS.iter().enumerate().skip(version) {
+    for (i, script) in STEPS
+        .iter()
+        .chain(WRITER)
+        .take(latest)
+        .enumerate()
+        .skip(version)
+    {
         if i == 3 {
             let needs = tx
                 .prepare("SELECT id FROM domain WHERE quota_bytes IS NULL ORDER BY id")
@@ -219,7 +238,7 @@ pub(super) fn upgrade(
         cut(&format!("after version {}", i + 1));
     }
     cut("before validation");
-    validate(&tx, STEPS.len())?;
+    validate(&tx, latest)?;
     check_data(&tx)?;
     cut("after validation");
     tx.commit().map_err(sql)?;

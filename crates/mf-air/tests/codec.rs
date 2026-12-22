@@ -6,6 +6,10 @@ const LIMIT: Limits = Limits {
     items: 128,
     depth: 8,
 };
+fn locked(definitions: &[Definition]) -> Vec<registry::Entry> {
+    let rows = definitions.iter().cloned();
+    rows.map(|d| registry::Entry::record(d).unwrap()).collect()
+}
 fn graph() -> (AirBuilder, Vec<Definition>) {
     let ty = Type::f32([]);
     let mut b = AirBuilder::new();
@@ -54,7 +58,7 @@ fn pinned_single_field_mutants() {
             decode(
                 &corrupt,
                 ObjectType::AIR_SEGMENT.id_of(&corrupt),
-                &lock,
+                &locked(&lock),
                 LIMIT
             ),
             Err(Error::Binding)
@@ -64,6 +68,7 @@ fn pinned_single_field_mutants() {
 #[test]
 fn corrupt_input_never_publishes() {
     let (b, lock) = graph();
+    let lock = locked(&lock);
     let bytes = b.encode_segment(2).unwrap();
     let id = ObjectType::AIR_SEGMENT.id_of(&bytes);
     assert_eq!(decode(&bytes, id, &lock, LIMIT), Ok(b.clone()));
@@ -154,7 +159,7 @@ fn recomputed_storage_id_does_not_authorize_wrong_root_or_extra_row() {
         decode(
             bytes,
             ObjectType::AIR_SEGMENT.id_of(bytes),
-            std::slice::from_ref(&op.def),
+            &locked(std::slice::from_ref(&op.def)),
             LIMIT,
         )
     };

@@ -38,10 +38,38 @@ pub enum Role {
     State(String),
     Decay,
     RuleState,
-    Mechanism(String),
+    Mechanism(Slot),
     Buffer,
     Objective,
     Metric,
+}
+/// The contract of one mechanism slot. The kind (attention, memory, SSM)
+/// names the part and says nothing about its information flow. The class is
+/// the ceiling that a replacement must keep.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Slot {
+    pub kind: String,
+    pub class: crate::InfoFlow,
+    /// Only for an autoregressive part. Part of this use's contract, never
+    /// of an ordered identity.
+    pub writing: Option<Writing>,
+}
+/// The axis over which an autoregressive part writes its output, named at an
+/// operand port of the slot. Backward means from the last position to the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Writing {
+    pub port: usize,
+    pub axis: usize,
+    pub backward: bool,
+}
+impl Role {
+    pub fn mechanism(kind: impl Into<String>, class: crate::InfoFlow) -> Self {
+        Self::Mechanism(Slot {
+            kind: kind.into(),
+            class,
+            writing: None,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Op {
@@ -73,6 +101,20 @@ impl Op {
 pub enum Kind {
     Op(Box<Op>),
     Region(Vec<Type>),
+}
+impl Kind {
+    /// This kind without the class and the writing axis of a slot. Those two
+    /// bind the use of the slot, and no digest may depend on them.
+    pub fn meaning(&self) -> Self {
+        let mut kind = self.clone();
+        if let Self::Op(op) = &mut kind
+            && let Role::Mechanism(slot) = &mut op.role
+        {
+            slot.class = crate::InfoFlow::DerivedFromRegions;
+            slot.writing = None;
+        }
+        kind
+    }
 }
 
 /// Links name positions in the builder, including separate occurrences of
@@ -221,16 +263,37 @@ impl AirBuilder {
             if visited.is_some() || i < original_rows {
                 continue;
             }
-            if let Kind::Op(op) = &row.kind
-                && (matches!(op.def.name.as_str(), "state_in" | "state_out")
-                    || self.must_sequence(row, op))
-            {
-                return Err(Error::Invalid(
-                    "return the terminal dependency of each mandatory effect",
-                ));
+            if let Kind::Op(op) = &row.kind {
+                let rule = crate::registry::entry(&op.def.name, op.def.version.into());
+                self.check_unused(row, op, rule)?;
             }
         }
         Ok(out)
+    }
+
+    // Lines 3409, 3504, 3510. Refuse an unbound fault at projection time
+    // without changing the effect or sequencing of an operation in use.
+    fn check_unused(
+        &self,
+        row: &Row,
+        op: &Op,
+        rule: Option<&crate::registry::Entry>,
+    ) -> Result<(), Error> {
+        let source = row
+            .links
+            .get(row.regions)
+            .and_then(|&i| self.rows.get(i))
+            .and_then(|r| match &r.kind {
+                Kind::Op(input) => Some(&input.ty),
+                Kind::Region(_) => None,
+            });
+        if matches!(op.def.name.as_str(), "state_in" | "state_out")
+            || self.must_sequence(row, op)
+            || rule.is_some_and(|r| r.can_fail(op, source))
+        {
+            return Err(Error::Invalid(crate::pruning::MANDATORY));
+        }
+        Ok(())
     }
 }
 
@@ -539,5 +602,40 @@ impl Reader {
             text.push('\n')
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DType,
+        registry::{Entry, entry},
+    };
+
+    #[test]
+    fn checked_add_depends_on_the_entry_and_element_type() {
+        let mut rule = entry("add", 1).unwrap().clone();
+        for (requested, integer) in [(DType::I32, true), (DType::U8, true), (DType::F32, false)] {
+            let ty = Type::Scalar(crate::Precision {
+                requested,
+                floor: None,
+                unit: None,
+            });
+            let mut graph = AirBuilder::new();
+            let x = graph.op(Op::builtin("input", ty.clone(), 0), &[]);
+            let op = Op::new(rule.definition.clone(), ty, [0; 2]);
+            let y = graph.op(op.clone(), &[x, x]);
+            let check = |entry: &Entry| graph.check_unused(&graph.rows()[y], &op, Some(entry));
+            rule.errors = "[]";
+            assert_eq!(check(&rule), Ok(()));
+            rule.errors = r#"["IntegerOverflow"]"#;
+            let expected = if integer {
+                Err(Error::Invalid(crate::pruning::MANDATORY))
+            } else {
+                Ok(())
+            };
+            assert_eq!(check(&rule), expected);
+        }
     }
 }

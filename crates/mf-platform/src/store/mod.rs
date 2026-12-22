@@ -10,6 +10,7 @@ mod segment;
 pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};
 use files::Files;
+pub(crate) use files::{is_upload, upload_uuid};
 pub use handles::Pin;
 use mf_types::ProjectId;
 use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};
@@ -32,7 +33,7 @@ fn io_error(e: io::Error) -> Diagnostic {
     )
 }
 
-/// JOIN: fixed fixture grant until the broker supplies scoped lifetime grants.
+/// Internal storage boundary. Callers receive only broker projections.
 #[derive(Clone, Copy, Debug)]
 pub struct Grant {
     domain: DomainId,
@@ -40,7 +41,8 @@ pub struct Grant {
 }
 
 impl Grant {
-    pub fn fixed(domain: DomainId) -> Self {
+    #[cfg(test)]
+    pub(crate) fn fixed(domain: DomainId) -> Self {
         Self {
             domain,
             scope: None,
@@ -104,5 +106,89 @@ fn cut(_name: &str) {
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();
         panic!("parent disconnected at {_name}");
+    }
+}
+
+impl Store {
+    pub(crate) fn managed(
+        root: &std::path::Path,
+        domain: DomainId,
+        config: Config,
+    ) -> Result<Self> {
+        Self::connect(
+            root,
+            Grant {
+                domain,
+                scope: None,
+            },
+            config,
+            true,
+        )
+    }
+    pub(crate) fn stage(&mut self, data: &[u8]) -> Result<VerifiedObject> {
+        let kind = ObjectType::BLOB;
+        let length = Bytes::new(data.len() as u64);
+        let object = self.put(
+            ObjectSpec {
+                kind,
+                length,
+                expected: kind.id_of(data),
+            },
+            data,
+            self.config.segment_limit,
+        )?;
+        self.files.durable(object)?;
+        Ok(object)
+    }
+    pub(crate) fn retain(db: &rusqlite::Connection, object: VerifiedObject) -> Result<()> {
+        handles::add_pin(db, object).map(drop)
+    }
+}
+
+impl Store {
+    pub(crate) fn excerpt(&self, id: ObjectId, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let length = self
+            .db
+            .query_row(
+                "SELECT bytes FROM object WHERE domain=? AND digest=? AND kind='blob'",
+                rusqlite::params![self.domain(), id.as_bytes()],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(catalog::sql)?;
+        let domain = self.files.domain;
+        let object = VerifiedObject {
+            domain,
+            spec: ObjectSpec {
+                expected: id,
+                length: Bytes::new(length as u64),
+                kind: ObjectType::BLOB,
+            },
+        };
+        let grant = Grant {
+            domain,
+            scope: Some((id, range.start, range.end)),
+        };
+        let mut bytes = Vec::new();
+        self.read(object, range, grant)?
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        Ok(bytes)
+    }
+}
+impl Store {
+    pub(crate) fn verify_pins(&self) -> Result<()> {
+        let mut stmt=self.db.prepare("SELECT DISTINCT digest,kind,bytes FROM pin JOIN object USING(domain,digest) WHERE domain=?").map_err(catalog::sql)?;
+        let mut rows = stmt.query([self.domain()]).map_err(catalog::sql)?;
+        while let Some(row) = rows.next().map_err(catalog::sql)? {
+            let id = ObjectId::from_bytes(row.get(0).map_err(catalog::sql)?);
+            let kind: String = row.get(1).map_err(catalog::sql)?;
+            let length = Bytes::new(row.get::<_, i64>(2).map_err(catalog::sql)? as u64);
+            self.files.verified(VerifiedObject {
+                domain: self.files.domain,
+                spec: ObjectSpec::new(&kind, length, id)?,
+            })?;
+        }
+        Ok(())
     }
 }

@@ -56,7 +56,7 @@ fn conditionals(both: bool, alter: bool, tag: bool, tagged_control: bool) -> (Ai
             let y = op(&mut b, "const", f(), 0, &[]);
             let body = b.region(&[v(i)], &[y]);
             let mut o = Op::builtin("call", f(), 0);
-            o.role = Role::Mechanism("gate".into());
+            o.role = Role::mechanism("gate", InfoFlow::Tokenwise);
             o.words[1] = i;
             (vec![], b.apply(o, &[body], &[x]))
         };
@@ -73,7 +73,7 @@ fn conditionals(both: bool, alter: bool, tag: bool, tagged_control: bool) -> (Ai
         let mut o = Op::builtin("cond", ty, 0);
         o.control = Some(Control::Cond);
         if tagged_control {
-            o.role = Role::Mechanism("tokenwise".into());
+            o.role = Role::mechanism("tokenwise", InfoFlow::Tokenwise);
         }
         ys.push(b.apply(o, &[arm, alt], &arg));
     }
@@ -185,7 +185,7 @@ fn wrap(keep: bool, add: bool, outline: bool) -> (AirBuilder, usize) {
     }
     let body = b.region(&[word()], &[value]);
     let mut o = Op::builtin("call", word(), 0);
-    o.role = Role::Mechanism("global".into());
+    o.role = Role::mechanism("global", InfoFlow::Global);
     let c = b.apply(o, &[body], &[x]);
     let r = b.region(&[], &[c]);
     (b, r)
@@ -239,7 +239,7 @@ fn causal(keep: bool, add: bool, outline: bool) -> (AirBuilder, usize) {
     }
     let body = b.region(&[f(), v(3)], &[value]);
     let mut o = Op::builtin("call", f(), 0);
-    o.role = Role::Mechanism("causal-mix".into());
+    o.role = Role::mechanism("causal-mix", InfoFlow::CausalMix);
     let c = b.apply(o, &[body], &[x, seq]);
     let r = b.region(&[], &[c]);
     b.validate(r).unwrap();
@@ -352,7 +352,7 @@ fn cond_site(
     let mut o = Op::builtin("cond", f(), 0);
     o.control = Some(Control::Cond);
     if let Some(id) = tag {
-        o.role = Role::Mechanism("tokenwise".into());
+        o.role = Role::mechanism("tokenwise", InfoFlow::Tokenwise);
         o.words[1] = id;
     }
     let y = b.apply(o, &arms, &[guard]);
@@ -363,14 +363,21 @@ fn cond_site(
 
 #[test]
 fn tagged_arm() {
-    let make = |reverse| cond_site(Some(0), Role::Mechanism("gate".into()), 0, reverse);
+    let make = |reverse| {
+        cond_site(
+            Some(0),
+            Role::mechanism("gate", InfoFlow::Tokenwise),
+            0,
+            reverse,
+        )
+    };
     assert!(check_root(make(false), make(false)));
     assert!(!check_root(make(false), make(true)));
 }
 
 #[test]
 fn ordered_by_tag() {
-    for role in [Role::Value, Role::Mechanism("gate".into())] {
+    for role in [Role::Value, Role::mechanism("gate", InfoFlow::Tokenwise)] {
         let make = |tag, reverse| cond_site(tag, role.clone(), 7, reverse);
         // Both arms yield scalars. Only the call's argument width changes sides.
         assert!(!check_root(make(Some(31), false), make(Some(31), true)));
@@ -424,7 +431,7 @@ fn derived(scans: &[bool], tag: bool, in_arm: bool) -> (AirBuilder, usize) {
     }
     let body = b.region(&[f(), v(3)], &[z]);
     let mut o = Op::builtin("call", f(), 0);
-    o.role = Role::Mechanism("global".into());
+    o.role = Role::mechanism("global", InfoFlow::Global);
     let x = op(&mut b, "input", f(), 0, &[]);
     let seq = op(&mut b, "input", v(3), 1, &[]);
     let c = b.apply(o, &[body], &[x, seq]);
@@ -472,7 +479,7 @@ fn pair_of_controls(extra: bool, repeated: bool, tagged: bool, rev: bool) -> (Ai
             let z = b.op(Op::builtin("const", f(), 0), &[]);
             let r = b.region(&[t], &[z]);
             let mut o = Op::builtin("call", f(), 0);
-            o.role = Role::Mechanism("gate".into());
+            o.role = Role::mechanism("gate", InfoFlow::Tokenwise);
             o.words[1] = if repeated { 7 } else { width + 10 };
             let s = b.apply(o, &[r], &[x]);
             b.region(&[], &[s])
@@ -483,7 +490,7 @@ fn pair_of_controls(extra: bool, repeated: bool, tagged: bool, rev: bool) -> (Ai
         let mut c = Op::builtin("cond", f(), 0);
         c.control = Some(Control::Cond);
         if tagged {
-            c.role = Role::Mechanism("tokenwise".into());
+            c.role = Role::mechanism("tokenwise", InfoFlow::Tokenwise);
             c.words[1] = 31 + i
         }
         outputs.push(b.apply(c, &arms, &[guard]));
@@ -630,7 +637,7 @@ fn formal_role_follows_its_index() {
 
 #[test]
 fn mechanism_preserves_formal_roles() {
-    let make = |index| annotated_call(9, Role::Mechanism("gate".into()), index);
+    let make = |index| annotated_call(9, Role::mechanism("gate", InfoFlow::Tokenwise), index);
     assert!(!check_root(make(Some(0)), make(None)));
 }
 
@@ -721,4 +728,99 @@ fn a_fault_in_the_outer_loop_cannot_mask_a_new_inner_fault() {
     let c = op(&mut b, "const", Type::boolean(), 1, &[]);
     assert!(!edit(nested(0), &[2, 0, 0], (b, c)));
     assert!(!edit(nested(0), &[2], bounded_loop(1)));
+}
+
+#[test]
+fn tap_only_node_binds_its_ordered_digest_outside_the_primal() {
+    use learning::{Body, Learning, Mode, Signal};
+    let mut graph = AirBuilder::new();
+    let t = f();
+    let x = op(&mut graph, "input", t.clone(), 0, &[]);
+    let extra = op(&mut graph, "square", t.clone(), 0, &[x]);
+    let digest = graph.ordered(extra).unwrap();
+    let flag = Type::boolean();
+    let other = op(&mut graph, "const", flag.clone(), 1, &[]);
+    let root = graph.region(&[], &[x]);
+    let mut record = Learning {
+        model: Body {
+            graph: &graph,
+            root,
+        },
+        objective: None,
+        signals: vec![
+            Signal {
+                mode: Mode::Tap,
+                site: other,
+                port: 0,
+                ty: &flag,
+            },
+            Signal {
+                mode: Mode::Tap,
+                site: extra,
+                port: 0,
+                ty: &t,
+            },
+        ],
+        parts: vec![],
+        contexts: vec![],
+        updates: vec![],
+    };
+    assert!(matches!(record.check(), Err(Error::Unsupported(_))));
+    record.signals.remove(0);
+    let text = record.check().unwrap();
+    assert!(text.contains("roots=[0]"));
+    assert!(text.contains(&format!("site=1 ordered={digest}")));
+}
+
+#[test]
+fn gradient_diagnostics_do_not_renumber_a_tapped_definition() {
+    use learning::{Body, Learning, Mode, Signal};
+    let make = |reverse| {
+        let t = f();
+        let mut graph = AirBuilder::new();
+        let mut inputs = [0, 1];
+        if reverse {
+            inputs.reverse();
+        }
+        let xs = inputs.map(|j| op(&mut graph, "input", t.clone(), j, &[]));
+        let sqrt = Op::new(
+            registry::lookup("sqrt", 1).unwrap().clone(),
+            t.clone(),
+            [0; 2],
+        );
+        let mut ys = xs.map(|x| graph.op(sqrt.clone(), &[x]));
+        if reverse {
+            ys.reverse();
+        }
+        let root = graph.region(&[], &ys);
+        let mut objective = AirBuilder::new();
+        let mut loss = Op::builtin("param", t.clone(), 0);
+        loss.role = Role::Objective;
+        let l = objective.op(loss, &[]);
+        let o = objective.region(&[t.clone(), t.clone()], &[l]);
+        Learning {
+            model: Body {
+                graph: &graph,
+                root,
+            },
+            objective: Some(Body {
+                graph: &objective,
+                root: o,
+            }),
+            signals: [Mode::Gradient, Mode::Tap]
+                .map(|mode| Signal {
+                    mode,
+                    site: ys[0],
+                    port: 0,
+                    ty: &t,
+                })
+                .into(),
+            parts: vec![],
+            contexts: vec![],
+            updates: vec![],
+        }
+        .check()
+        .unwrap()
+    };
+    assert!(make(false) == make(true));
 }

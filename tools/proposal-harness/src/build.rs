@@ -3,7 +3,7 @@
 //! does not matter. Every entry must be used, and every index must fit.
 use crate::{GRAPH, Refusal, TABLES, UNKNOWN_OPERATION, refuse};
 use mf_air::{
-    AirBuilder, BoundedDim, Control, DType, Dim, Kind, Op, Precision, Row, Type, registry,
+    AirBuilder, BoundedDim, Control, DType, Dim, InfoFlow, Kind, Op, Precision, Row, Type, registry,
 };
 use mf_wire::record::*;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -25,10 +25,17 @@ pub struct Part {
 #[derive(Debug)]
 pub struct Design {
     root: u32,
+    types: Vec<Type>,
     /// By region number: the root and every region of the learning record.
     pub parts: BTreeMap<u32, Part>,
 }
 impl Design {
+    pub(crate) fn root_index(&self) -> u32 {
+        self.root
+    }
+    pub(crate) fn value_type(&self, at: u32) -> Option<&Type> {
+        self.types.get(at as usize)
+    }
     pub fn root(&self) -> &Part {
         &self.parts[&self.root]
     }
@@ -398,7 +405,37 @@ fn role(r: &Role, what: &str) -> Result<mf_air::Role, Refusal> {
             },
         ),
         K::State => (R::State(name()?), named),
-        K::Mechanism => (R::Mechanism(name()?), named),
+        K::Mechanism => (
+            R::Mechanism(mf_air::Slot {
+                kind: name()?,
+                class: match r.class() {
+                    FlowClass::Tokenwise => InfoFlow::Tokenwise,
+                    FlowClass::CausalMix => InfoFlow::CausalMix,
+                    FlowClass::ScanState => InfoFlow::ScanState,
+                    FlowClass::Global => InfoFlow::Global,
+                    FlowClass::Stochastic => InfoFlow::Stochastic,
+                    FlowClass::Opaque => InfoFlow::Opaque,
+                    FlowClass::Unspecified => {
+                        return bad(format!("{what} is a mechanism slot without a class"));
+                    }
+                },
+                writing: match r.writing {
+                    None => None,
+                    Some(_) => Some(mf_air::Writing {
+                        port: need(r.writing_port, what)? as usize,
+                        axis: need(r.writing_axis, what)? as usize,
+                        backward: r.writing() == Direction::Backward,
+                    }),
+                },
+            }),
+            Role {
+                class: r.class,
+                writing_port: r.writing_port,
+                writing_axis: r.writing_axis,
+                writing: r.writing,
+                ..named
+            },
+        ),
         K::Decay => (R::Decay, kind),
         K::RuleState => (R::RuleState, kind),
         K::Buffer => (R::Buffer, kind),
@@ -692,7 +729,38 @@ impl Design {
         let mut parts = BTreeMap::new();
         for r in regions {
             if let Entry::Vacant(place) = parts.entry(r) {
-                place.insert(Part::build(p, r, &mut t)?);
+                // Visit signal-only producers after the primal yields. They
+                // belong to the same scope, but are not model outputs.
+                let mut part = Part::build(p, r, &mut t)?;
+                if r == root
+                    && let Some(l) = &p.learning
+                {
+                    let mut extra = Vec::new();
+                    let mut seen = std::collections::BTreeSet::new();
+                    for signal in &l.signals {
+                        let n = need(signal.node, "signal")?;
+                        if !part.nodes.contains_key(&n) && seen.insert(n) {
+                            extra.push(n);
+                        }
+                    }
+                    if !extra.is_empty() {
+                        let mut extended = p.clone();
+                        let results = &mut extended.regions[r as usize].results;
+                        let count = results.len();
+                        results.extend(extra);
+                        part = Part::build(&extended, r, &mut t).map_err(|mut e| {
+                            e.code = crate::LEARNING;
+                            e
+                        })?;
+                        let row = &part.graph.rows()[part.at];
+                        let Kind::Region(params) = &row.kind else {
+                            unreachable!()
+                        };
+                        let (params, yields) = (params.clone(), row.links[..count].to_vec());
+                        part.at = part.graph.region(&params, &yields);
+                    }
+                }
+                place.insert(part);
             }
         }
         for c in p.learning.iter().flat_map(|l| &l.contexts) {
@@ -710,6 +778,10 @@ impl Design {
                 return bad(format!("{name} {at} is never used"));
             }
         }
-        Ok(Self { root, parts })
+        Ok(Self {
+            root,
+            parts,
+            types: t.types.rows.into_iter().map(|(ty, _, _)| ty).collect(),
+        })
     }
 }
