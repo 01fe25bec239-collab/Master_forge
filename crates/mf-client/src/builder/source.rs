@@ -102,9 +102,10 @@ impl Builder {
         }
     }
 
-    /// Labels by occurrence in the current design. As in submission, scratch
-    /// nodes have no position. Their labels remain in regenerated source and
-    /// reappear here if a later edit makes those nodes reachable.
+    /// Labels by occurrence in the current design. Scratch nodes have no
+    /// position, and a design that has one cannot be submitted. Their labels
+    /// remain in regenerated source and reappear here if a later edit makes
+    /// those nodes reachable.
     pub fn annotations(&self) -> std::collections::BTreeMap<Position, &Annotation> {
         if self.source_labels.is_empty() {
             return Default::default();

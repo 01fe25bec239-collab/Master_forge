@@ -1,8 +1,7 @@
-//! Refuse an unused possible fault before projection (3401, 3405, 3409,
-//! 3510). The proposal harness checks agreement across the crate boundary.
+//! Find an unused possible fault before projection (3401, 3405, 3409, 3510).
+//! A finished design has no unread node at all, so this decides only for a
+//! view of the draft. The proposal harness checks agreement across the crate boundary.
 use super::*;
-
-pub(super) const MANDATORY: &str = "return the terminal dependency of each mandatory effect";
 
 // Evaluate closed expressions in declaration order. Keep signed intermediate
 // values. A variable or an invalid draft reference leaves the length open.

@@ -165,21 +165,29 @@ fn licences_and_references_reach_the_receiver() {
             add(&mut b, "rms");
         }
         let (cell, entry) = add(&mut b, "leaky");
-        let (_, second) = add(&mut b, "leaky");
+        let (again, second) = add(&mut b, "leaky");
         assert_eq!(entry, second);
         let four = b.literal(4);
         let v = b.tensor(ElementType::F32, None, &[four]);
         let (h, x) = (b.param(v, 0), b.param(v, 1));
         let y = b.call(v, cell, 0, &[h, x]);
+        let y = b.call(v, again, 0, &[y, x]);
         let y = b.op("neg", v, 0, &[y]);
         b.region(&[v, v], &[y]);
         for lang in [Lang::Python, Lang::Rust] {
             let copy = regenerate(&b, lang).unwrap().reopen().unwrap();
-            assert_eq!(copy.finish().unwrap(), b.clone().finish().unwrap());
+            assert_eq!(copy.finish(), b.clone().finish());
         }
         (b, entry)
     };
-    let (b, entry) = derived(true);
+    // A mechanism that nothing calls does not leave the draft.
+    let mut bytes = vec![];
+    assert_eq!(
+        derived(true).0.submit(&mut bytes).unwrap_err(),
+        "node 0 is never read; use it or remove it"
+    );
+    assert!(bytes.is_empty());
+    let (b, entry) = derived(false);
     let received = send(b);
     let [origin] = &received.origins[..] else {
         panic!("{:?}", received.origins)

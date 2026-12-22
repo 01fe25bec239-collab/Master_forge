@@ -331,9 +331,9 @@ fn derivative_domains() {
     ] {
         let mut b = Builder::default();
         let t = b.tensor(F32, None, &[]);
-        let x = b.input(t, 0);
+        let x = (op == "div").then(|| b.input(t, 0));
         let c = b.constant(t, bits);
-        let y = if op == "div" {
+        let y = if let Some(x) = x {
             b.op(op, t, 0, &[x, c])
         } else {
             b.op(op, t, 0, &[c])
@@ -367,10 +367,10 @@ fn only_live_gradient_ports() {
             };
             let m = b.region(&[], &[first, second]);
             let y = b.param(t, 0);
-            let z = b.param(t, 1);
             let loss = if route == "first" {
                 y
             } else {
+                let z = b.param(t, 1);
                 let v = if route == "stop" {
                     b.op("stop_gradient", t, 0, &[z])
                 } else {
@@ -396,9 +396,9 @@ fn tap_only_site_preserves_primal() {
     let mut b = Builder::default();
     let t = b.tensor(F32, None, &[]);
     let x = b.input(t, 0);
-    let y = b.op("square", t, 0, &[x]);
     let m = b.region(&[], &[x]);
     let primal = check(&b.clone().finish().unwrap()).unwrap();
+    let y = b.op("square", t, 0, &[x]);
     b.learning(m, None);
     b.signal(SignalKind::Tap, y, 0, t);
     let mut p = b.finish().unwrap();

@@ -64,15 +64,20 @@ fn only_reachable_entries_are_submitted() {
     let mut b = Builder::default();
     let unused = b.literal(999);
     let scratch = b.tensor(ElementType::F64, None, &[unused]);
-    let dead = b.input(scratch, 7);
-    b.region(&[], &[dead]);
     let used = b.literal(2);
     let ty = b.tensor(ElementType::F32, None, &[used]);
     let x = b.input(ty, 0);
     b.region(&[], &[x]);
-    let p = b.finish().unwrap();
+    b.region(&[], &[x]);
+    let p = b.clone().finish().unwrap();
     assert_eq!(p.types.len(), 1);
+    assert_eq!(p.dimensions.len(), 1);
+    assert_eq!(p.regions.len(), 1);
     proposal_harness::check(&p).unwrap();
+    let dead = b.input(scratch, 7);
+    b.region(&[], &[dead]);
+    b.region(&[], &[x]);
+    assert_unread(&b, 1);
 }
 
 #[test]
@@ -143,6 +148,32 @@ fn validate(b: &mut Builder) -> Option<Vec<u8>> {
     b.answer(&reply).unwrap().test_root
 }
 
+// An unread node keeps the design from leaving the draft.
+fn assert_unread(b: &Builder, node: u32) {
+    assert!(b.clone().finish().is_err());
+    let mut out = vec![];
+    assert_eq!(
+        b.clone().submit(&mut out).unwrap_err(),
+        format!("node {node} is never read; use it or remove it")
+    );
+    assert!(out.is_empty());
+}
+
+// The local comparison sends nothing and does not count the unread node. It
+// has no checked root for `b`, so it asks for a recheck.
+fn assert_draft_delta(a: &Builder, b: &Builder, node: u32, editorial: bool) {
+    assert_unread(b, node);
+    let mut a = a.clone();
+    validate(&mut a);
+    let expected = Delta {
+        semantic: true,
+        editorial,
+        floors: vec![],
+    };
+    assert_eq!(a.diff(b), expected);
+    assert_eq!(b.diff(&a), expected);
+}
+
 // Exercise both directions through the same revision-bound wire API as the SDK.
 fn assert_delta(a: &Builder, b: &Builder, semantic: bool, editorial: bool) {
     let (mut a, mut b) = (a.clone(), b.clone());
@@ -178,11 +209,13 @@ fn answers_are_single_use_and_revision_bound() {
 
 #[test]
 fn diff_prunes_scratch_before_validation() {
-    let build = |scratch: bool| {
+    let build = |scratch: bool, node: bool| {
         let mut b = Builder::default();
         if scratch {
             let unused = b.scalar(ElementType::F64, Some(ElementType::F64));
-            b.input(unused, 99);
+            if node {
+                b.input(unused, 99);
+            }
         }
         let t = b.tensor(ElementType::F32, None, &[]);
         let x = b.input(t, 0);
@@ -190,11 +223,15 @@ fn diff_prunes_scratch_before_validation() {
         b.annotate(x, "x", "", "");
         (b, t)
     };
-    let (a, _) = build(false);
-    let (mut b, t) = build(true);
+    let (a, _) = build(false, false);
+    let (mut b, t) = build(true, false);
     assert_delta(&a, &b, false, false);
     b.floor(t, ElementType::F32);
     assert_delta(&a, &b, true, false);
+    let (mut b, t) = build(true, true);
+    assert_draft_delta(&a, &b, 0, false);
+    b.floor(t, ElementType::F32);
+    assert_draft_delta(&a, &b, 0, false);
 }
 
 #[test]
@@ -436,15 +473,26 @@ fn diff_prunes_before_type_resolution() {
 #[test]
 fn diff_rechecks_floors_after_pruning() {
     use ElementType::*;
-    let mut a = Builder::default();
-    let t = a.tensor(F32, Some(F16), &[]);
-    let u = a.tensor(F32, Some(F32), &[]);
-    let x = a.constant(t, "00000000");
-    let y = a.constant(u, "00000000");
-    a.annotate(y, "retained", "", "");
-    a.region(&[], &[x, y]);
+    let build = |both: bool| {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, Some(F16), &[]);
+        let u = b.tensor(F32, Some(F32), &[]);
+        let x = both.then(|| b.constant(t, "00000000"));
+        let y = b.constant(u, "00000000");
+        b.annotate(y, "retained", "", "");
+        b.region(&[], &x.into_iter().chain([y]).collect::<Vec<_>>());
+        (b, u, y)
+    };
+    let (a, u, y) = build(true);
     let mut b = regenerate(&a, Lang::Python).unwrap().reopen().unwrap();
     b.region(&[], &[y]);
+    assert_draft_delta(&a, &b, 0, true);
+    b.floor(u, Bf16);
+    assert_draft_delta(&a, &b, 0, true);
+    let mut b = regenerate(&build(false).0, Lang::Python)
+        .unwrap()
+        .reopen()
+        .unwrap();
     assert_delta(&a, &b, true, true);
     b.floor(u, Bf16);
     assert_delta(&a, &b, true, true);
@@ -453,12 +501,15 @@ fn diff_rechecks_floors_after_pruning() {
 #[test]
 fn diff_rechecks_floors_with_unreachable_repeated_declarations() {
     use ElementType::*;
-    let build = |scratch| {
+    let build = |scratch, node| {
         let mut b = Builder::default();
         let t = b.tensor(F32, Some(F16), &[]);
         let u = b.tensor(F32, Some(F32), &[]);
         if scratch {
-            b.constant(u, "00000000");
+            let u = b.tensor(F32, Some(F32), &[]);
+            if node {
+                b.constant(u, "00000000");
+            }
         }
         let x = b.constant(t, "00000000");
         let y = b.constant(u, "00000000");
@@ -467,7 +518,9 @@ fn diff_rechecks_floors_with_unreachable_repeated_declarations() {
         b.region(&[], &[x, y]);
         b
     };
-    assert_delta(&build(false), &build(true), true, false);
+    let a = build(false, false);
+    assert_delta(&a, &build(true, false), true, false);
+    assert_draft_delta(&a, &build(true, true), 0, false);
 }
 
 #[test]
@@ -516,27 +569,40 @@ fn diff_rechecks_independent_floor_bearing_rows() {
 #[test]
 fn diff_rechecks_replacements_on_reopen() {
     use ElementType::*;
-    let mut a = Builder::default();
-    let t = a.tensor(F32, Some(F16), &[]);
-    let u = a.tensor(F32, Some(F32), &[]);
-    let x = a.constant(t, "00000000");
-    let y = a.constant(u, "00000000");
-    a.annotate(y, "keep", "", "");
-    a.region(&[], &[x, y]);
-    for mut b in [
-        a.clone(),
-        regenerate(&a, Lang::Rust).unwrap().reopen().unwrap(),
-    ] {
-        let z = b.constant(t, "00000000");
-        b.region(&[], &[z, y]);
-        assert_delta(&a, &b, true, false);
-        // Now the survivor has also moved to a different output.
-        b.region(&[], &[y, z]);
-        assert_delta(&a, &b, true, true);
-        b.floor(u, Bf16);
-        assert_delta(&a, &b, true, true);
-        b.annotate(y, "changed", "", "");
-        assert!(a.diff(&b).editorial);
+    let build = |first: bool| {
+        let mut b = Builder::default();
+        let t = b.tensor(F32, Some(F16), &[]);
+        let u = b.tensor(F32, Some(F32), &[]);
+        let x = first.then(|| b.constant(t, "00000000"));
+        let y = b.constant(u, "00000000");
+        b.annotate(y, "keep", "", "");
+        b.region(&[], &x.into_iter().chain([y]).collect::<Vec<_>>());
+        (b, t, u, y)
+    };
+    let a = build(true).0;
+    // The replaced constant is either still in the draft or removed from it.
+    for replaced in [true, false] {
+        let (made, t, u, y) = build(replaced);
+        let check = |b: &Builder, editorial| {
+            if replaced {
+                assert_draft_delta(&a, b, 0, editorial);
+            } else {
+                assert_delta(&a, b, true, editorial);
+            }
+        };
+        let reopened = regenerate(&made, Lang::Rust).unwrap().reopen().unwrap();
+        for mut b in [made, reopened] {
+            let z = b.constant(t, "00000000");
+            b.region(&[], &[z, y]);
+            check(&b, false);
+            // Now the survivor has also moved to a different output.
+            b.region(&[], &[y, z]);
+            check(&b, true);
+            b.floor(u, Bf16);
+            check(&b, true);
+            b.annotate(y, "changed", "", "");
+            assert!(a.diff(&b).editorial);
+        }
     }
 }
 
@@ -546,12 +612,12 @@ fn diff_rechecks_unsupported_saved_scopes() {
     let build = |reuse: bool| {
         let mut b = Builder::default();
         let t = b.tensor(F32, Some(F16), &[]);
-        let first = b.input(t, 0);
-        let unrelated = b.constant(t, "00000000");
-        b.region(&[], &[unrelated]);
-        let current = if reuse { first } else { b.input(t, 0) };
+        let first = reuse.then(|| b.input(t, 0));
+        let other = b.constant(t, "00000000");
+        b.region(&[], &[other]);
+        let current = first.unwrap_or_else(|| b.input(t, 0));
         b.annotate(current, "active", "", "");
-        b.region(&[], &[current]);
+        b.region(&[], &[current, other]);
         (b, t)
     };
     let (a, _) = build(true);
@@ -591,9 +657,16 @@ fn diff_rechecks_reordered_floor_bearing_saves() {
     let (a, _) = build(false, false, false);
     for (count, scratch) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut b, u) = build(count, scratch, true);
-        assert_delta(&a, &b, true, true);
-        b.floor(u, Bf16);
-        assert_delta(&a, &b, true, true);
+        for floor in [None, Some(Bf16)] {
+            if let Some(floor) = floor {
+                b.floor(u, floor);
+            }
+            if scratch {
+                assert_draft_delta(&a, &b, 0, true);
+            } else {
+                assert_delta(&a, &b, true, true);
+            }
+        }
     }
 }
 
@@ -1020,7 +1093,7 @@ fn diff_rechecks_outside_the_primal_digest() {
     let mut scratch = a.clone();
     let dead = scratch.constant(t, "00000000");
     scratch.bind(dead, [3; 32]);
-    assert_delta(&a, &scratch, false, false);
+    assert_draft_delta(&a, &scratch, 1, false);
     let mut floor = a.clone();
     floor.floor(t, ElementType::F16);
     assert!(validate(&mut floor).is_none());
@@ -1045,25 +1118,34 @@ fn diff_rechecks_colliding_saves_and_former_child_scopes() {
         a.annotate(y, "two", "", "");
         a.bind(x, [1; 32]);
         a.bind(y, [2; 32]);
+        let saved = a.clone();
         if child {
             let call = a.call(t, old, 0, &[]);
             a.region(&[], &[x, y, call]);
         } else {
             a.region(&[], &[x, y]);
         }
-        let mut b = regenerate(&a, Lang::Python).unwrap().reopen().unwrap();
-        b.floor(t, F32);
-        b.floor(u, F16);
-        b.annotate(x, "two", "", "");
-        b.annotate(y, "one", "", "");
-        b.bind(x, [2; 32]);
-        b.bind(y, [1; 32]);
+        let edit = |from: &Builder| {
+            let mut b = regenerate(from, Lang::Python).unwrap().reopen().unwrap();
+            b.floor(t, F32);
+            b.floor(u, F16);
+            b.annotate(x, "two", "", "");
+            b.annotate(y, "one", "", "");
+            b.bind(x, [2; 32]);
+            b.bind(y, [1; 32]);
+            if child {
+                let call = b.call(u, next, 0, &[]);
+                b.region(&[], &[y, x, call]);
+            } else {
+                b.region(&[], &[y, x]);
+            }
+            b
+        };
+        // The former child is still called by an unread node.
         if child {
-            let call = b.call(u, next, 0, &[]);
-            b.region(&[], &[y, x, call]);
-        } else {
-            b.region(&[], &[y, x]);
+            assert_draft_delta(&a, &edit(&a), 2, false);
         }
+        let b = edit(if child { &saved } else { &a });
         assert_eq!(
             proposal_harness::check(&a.clone().finish().unwrap()).unwrap(),
             proposal_harness::check(&b.clone().finish().unwrap()).unwrap()
@@ -1091,7 +1173,7 @@ fn diff_uses_only_the_checked_root_after_many_saves() {
             for _ in 0..384 {
                 a.region(&[], &[y]);
             }
-            a.region(&[], &[x]);
+            a.region(&[], &[x, y]);
         }
         let mut b = regenerate(&a, Lang::Rust).unwrap().reopen().unwrap();
         assert_eq!(validate(&mut a).unwrap(), validate(&mut b).unwrap());
@@ -1243,14 +1325,17 @@ fn sdk_and_air_prune_the_same_conversions() {
             let x = b.input(input, 0);
             b.op("convert", output, 0, &[x]);
             b.region(&[], &[x]);
+            b.annotate(x, "x", "", "");
+            assert_unread(&b, 1);
 
             let mut g = AirBuilder::new();
             let x = g.op(Op::builtin("input", ty(a), 0), &[]);
             let convert = registry::lookup("convert", 1).unwrap().clone();
             g.op(Op::new(convert, ty(z), [0; 2]), &[x]);
             let root = g.region(&[], &[x]);
+            // The label view leaves out an unread node only if it cannot fail.
             assert_eq!(
-                b.finish().is_ok(),
+                !b.annotations().is_empty(),
                 g.validate(root).is_ok(),
                 "{a:?} to {z:?}"
             );

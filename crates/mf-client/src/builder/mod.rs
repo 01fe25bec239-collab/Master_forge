@@ -13,13 +13,23 @@ mod occurrence;
 pub use occurrence::Position;
 mod pruning;
 mod reachable;
+use reachable::Unread;
 mod source;
 pub use args::{Block, Dim, Field, Param, Port, State, Ty, hex, unhex};
 pub use source::*;
 
 enum DraftError {
     Invalid(Reason),
-    Mandatory,
+    /// The draft number of a node that no root reaches.
+    Unread(u32),
+}
+impl std::fmt::Display for DraftError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => reason.fmt(f),
+            Self::Unread(n) => write!(f, "node {n} is never read; use it or remove it"),
+        }
+    }
 }
 impl From<Reason> for DraftError {
     fn from(reason: Reason) -> Self {
@@ -135,10 +145,11 @@ impl Builder {
     pub fn inspect(&self) -> &Proposal {
         &self.proposal
     }
+    /// Refuses a node that no root reaches. `submit` names it.
     pub fn finish(self) -> Result<Proposal, Reason> {
         self.finish_checked().map_err(|e| match e {
             DraftError::Invalid(reason) => reason,
-            DraftError::Mandatory => Reason::Malformed,
+            DraftError::Unread(_) => Reason::Malformed,
         })
     }
 
@@ -146,7 +157,7 @@ impl Builder {
         if self.error.is_some() {
             return Err(Reason::Malformed.into());
         }
-        let kept = reachable::compact(&mut self.proposal)?;
+        let kept = reachable::compact(&mut self.proposal, Unread::Refuse)?;
         self.proposal.origins = self.used_origins(&kept);
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])?.encode(Frame {
             request: RequestId::from_raw(1),
@@ -603,12 +614,9 @@ impl Builder {
             .map_err(|_| "request IDs exhausted")?;
         let session = SESSION.hash_one(std::process::id());
         let request = RequestId::from_raw((u128::from(session) << 64) | u128::from(id));
-        let proposal = self.clone().finish_checked().map_err(|e| match e {
-            DraftError::Invalid(reason) => reason.to_string(),
-            DraftError::Mandatory => pruning::MANDATORY.to_owned(),
-        })?;
+        let proposal = self.clone().finish_checked().map_err(|e| e.to_string())?;
         // The ordered primal does not bind the learning record or explicit
-        // derivatives. Check the compact proposal so scratch has no effect.
+        // derivatives.
         let covers_design = proposal.learning.is_none()
             && proposal.nodes.iter().all(|node| node.derivative.is_none());
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])
