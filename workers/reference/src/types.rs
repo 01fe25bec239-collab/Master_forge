@@ -142,6 +142,8 @@ struct Summary {
     loops: bool,
     /// It holds an occurrence that can fail or writes the state.
     faults: bool,
+    /// The levels of regions below it, also in operations that never run.
+    height: usize,
 }
 /// One node after its type rule.
 struct Info<'a> {
@@ -151,6 +153,7 @@ struct Info<'a> {
     results: Vec<usize>,
     loops: bool,
     faults: bool,
+    height: usize,
     /// A scan that starts from the stored value, not from the state itself.
     reads_state: bool,
 }
@@ -224,25 +227,36 @@ fn live(region: &Region) -> Vec<bool> {
     live
 }
 /// The only scan that starts from the stored value instead of carrying the state.
-/// The state has two uses, this one and its write. A frozen case has this form,
-/// and no rule names such a read yet.
+/// A frozen case has this form, and no rule names such a read yet. The state has
+/// two uses, this scan and its write. What is written is the carry of the scan,
+/// or of the last one in a chain where each scan starts from the carry before it.
+/// Like a state, such a carry has no other use.
 fn cell_linked(region: &Region, live: &[bool]) -> Option<usize> {
     let state = region.nodes.iter().find(|n| n.op == "state_in")?;
-    let [state] = state.results.as_slice() else {
-        return None;
-    };
-    let mut uses = vec![];
+    let mut uses = HashMap::<&str, Vec<(&str, usize, usize)>>::new();
     for (at, n) in region.nodes.iter().enumerate() {
-        let ports = n.args.iter().enumerate().filter(|(_, s)| *s == state);
-        uses.extend(ports.map(|(port, _)| (n.op.as_str(), port, at)));
-    }
-    match uses[..] {
-        [("scan", 0, at), ("state_out", 0, out)] | [("state_out", 0, out), ("scan", 0, at)]
-            if live[at] && live[out] && !region.returns.contains(state) =>
-        {
-            Some(at)
+        for (port, s) in n.args.iter().enumerate() {
+            uses.entry(s).or_default().push((&n.op, port, at))
         }
-        _ => None,
+    }
+    for s in &region.returns {
+        uses.entry(s).or_default().push(("return", 0, 0))
+    }
+    let of = |n: &Node| uses.get(n.results.first()?.as_str()).map(Vec::as_slice);
+    let (start, write) = match *of(state)? {
+        [("scan", 0, at), ("state_out", 0, out)] | [("state_out", 0, out), ("scan", 0, at)] => {
+            (at, out)
+        }
+        _ => return None,
+    };
+    let mut last = start;
+    loop {
+        match *of(&region.nodes[last])? {
+            // A later node, so the walk ends in a malformed region too.
+            [("scan", 0, next)] if next > last => last = next,
+            [("state_out", 1, out)] if out == write && live[out] => return Some(start),
+            _ => return None,
+        }
     }
 }
 /// Whether the operation can fail on some values of its operand types.
@@ -348,6 +362,7 @@ impl<'a> Check<'a> {
         let summary = self.region(name, place, &params, depth)?;
         inner.loops |= summary.loops;
         inner.faults |= summary.faults;
+        inner.height = inner.height.max(1 + summary.height);
         let results = summary.results.iter().map(|&at| {
             self.sources(at, &mut |source| match source {
                 Source::Formal(i, k) => actual[i][k],
@@ -366,11 +381,16 @@ impl<'a> Check<'a> {
         nested(depth)?;
         let key = (name, place, params.to_vec());
         if let Some(summary) = self.done.get(&key) {
+            // It may have been on a higher level before.
+            nested(depth + summary.height)?;
             return Ok(summary.clone());
         }
         let region = self.program.regions.get(name).ok_or(InvalidProgram)?;
         let live = live(region);
-        let linked = cell_linked(region, &live).filter(|_| place == Place::Main);
+        let linked = match place {
+            Place::Main => cell_linked(region, &live),
+            _ => None,
+        };
         let mut env = BTreeMap::<&str, (usize, usize)>::new();
         let mut infos: Vec<Info> = vec![];
         for (at, n) in region.nodes.iter().enumerate() {
@@ -416,6 +436,7 @@ impl<'a> Check<'a> {
             results: returns.iter().map(|&(i, k)| infos[i].results[k]).collect(),
             loops,
             faults: infos.iter().any(|i| i.faults),
+            height: infos.iter().map(|i| i.height).max().unwrap_or(0),
         });
         self.done.insert(key, summary.clone());
         Ok(summary)
@@ -529,6 +550,7 @@ impl<'a> Check<'a> {
             results: vec![],
             loops: false,
             faults: false,
+            height: 0,
             reads_state: false,
         };
         // The written state goes to the end of the program and nowhere else.
@@ -681,11 +703,13 @@ impl<'a> Check<'a> {
 struct Inner {
     loops: bool,
     faults: bool,
+    height: usize,
 }
 impl Inner {
     fn finish<'a>(&self, mut info: Info<'a>) -> Info<'a> {
         info.loops |= self.loops;
         info.faults |= self.faults;
+        info.height = self.height;
         info
     }
 }

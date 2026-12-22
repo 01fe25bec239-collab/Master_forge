@@ -1027,8 +1027,8 @@ return n"
 }
 
 /// The state flows from its read to one write or to the end of the program. A
-/// scan may carry it. The frozen case that starts a scan from the stored value
-/// and writes the state later stays as it is.
+/// scan may carry it. The frozen case starts a scan from the stored value and
+/// writes what this scan, or a chain of scans, makes of it. It stays as it is.
 #[test]
 fn the_state_has_one_way_through_the_program() {
     let fault = Err(Error::InvalidProgram);
@@ -1177,6 +1177,97 @@ return o",
         (
             "read behind a projection",
             "node p tuple 0 s -> tuple\nnode o proj 0 p -> f64[]\nreturn o",
+            fault.clone(),
+        ),
+        (
+            "start of a chain of scans",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @sum
+node p,zs scan 0 o xs -> f64[] f64[0] @sum
+node t state_out 0 s p -> f64[]
+return t ys zs",
+            Ok(()),
+        ),
+        (
+            "another write before the scan",
+            "node t state_out 0 s v -> f64[]
+node o,ys scan 0 s xs -> f64[] f64[0] @keep
+return t o ys",
+            fault.clone(),
+        ),
+        (
+            "another write after the scan",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node t state_out 0 s v -> f64[]
+return t o ys",
+            fault.clone(),
+        ),
+        (
+            "another write before the scan that computes",
+            "node t state_out 0 s v -> f64[]
+node o,ys scan 0 s xs -> f64[] f64[0] @sum
+return t o ys",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "another write after the scan that computes",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @sum
+node t state_out 0 s v -> f64[]
+return t o ys",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "another write and a dropped carry",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node t state_out 0 s v -> f64[]
+return t ys",
+            fault.clone(),
+        ),
+        (
+            "another write and a carry in use",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node p add 0 o v -> f64[]
+node t state_out 0 s v -> f64[]
+return t p ys",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "the write of a carry that is returned too",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node t state_out 0 s o -> f64[]
+return t o ys",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "the write of a carry that starts another scan too",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node p,zs scan 0 o xs -> f64[] f64[0] @keep
+node t state_out 0 s o -> f64[]
+return t p ys zs",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "the write of a scan that starts elsewhere",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node p,zs scan 0 v xs -> f64[] f64[0] @keep
+node t state_out 0 s p -> f64[]
+return t o ys zs",
+            fault.clone(),
+        ),
+        (
+            "the write of a carry behind a tuple",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node p tuple 0 o -> tuple
+node r proj 0 p -> f64[]
+node t state_out 0 s r -> f64[]
+return t ys",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "the write of a carry behind a call",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node r call 0 o -> f64[] @one
+node t state_out 0 s r -> f64[]
+return t ys",
             fault.clone(),
         ),
         (
@@ -1588,6 +1679,50 @@ fn regions_nest_at_most_64_levels() {
             ));
             if actual != expected {
                 wrong.push(format!("{op} {levels}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The levels count from the program, also for a region that was seen before on
+/// a higher level. The first operation has a branch that never runs.
+#[test]
+fn a_shared_region_nests_at_most_64_levels() {
+    let deep = Err(Error::Unsupported(
+        "regions run one another more than 64 levels deep, \
+         put the inner ones into the regions that run them"
+            .into(),
+    ));
+    let mut wrong = vec![];
+    for (first, expected) in [(24, Ok(())), (25, deep)] {
+        // The chain p runs q, and q runs r.
+        let mut regions = String::from("region plain\nnode c param 0 -> f64[]\nreturn c\n");
+        for (chain, levels, next) in [("p", first, "q1"), ("q", 20, "r1"), ("r", 20, "plain")] {
+            for level in 1..=levels {
+                let inner = format!("{chain}{}", level + 1);
+                let inner = if level < levels { &inner } else { next };
+                // The region without another one is a level too.
+                if chain == "r" && level == levels {
+                    regions += &format!("region r{level}\nnode c param 0 -> f64[]\nreturn c\n")
+                } else {
+                    regions += &format!(
+                        "region {chain}{level}\nnode c param 0 -> f64[]\nnode y call 0 c -> f64[] @{inner}\nreturn y\n"
+                    )
+                }
+            }
+        }
+        for order in ["pqr", "prq", "qpr", "qrp", "rpq", "rqp"] {
+            let mut main =
+                String::from("region main\nnode c input 0 -> f64[]\nnode b const 1 -> bool[]\n");
+            for chain in order.chars() {
+                main += &format!("node {chain} cond 0 b c -> f64[] @plain @{chain}1\n")
+            }
+            let actual = outcome(&format!(
+                "in f64[] 3ff0000000000000\n{regions}{main}return p q r"
+            ));
+            if actual != expected {
+                wrong.push(format!("{order} {first}: {actual:?}"))
             }
         }
     }
