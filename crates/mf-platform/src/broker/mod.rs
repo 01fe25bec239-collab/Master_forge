@@ -567,7 +567,7 @@ fn decision_needs_current_read() {
             project: ProjectId::from_raw(2),
             incarnation: 1,
         },
-        Config::new(Some(30.), Bytes::new(4096), Bytes::new(65536)).unwrap(),
+        Config::new(Some(30.), Bytes::new(4096), Bytes::new(1 << 18)).unwrap(),
         Local {
             control: dir("control"),
             project: dir("project"),

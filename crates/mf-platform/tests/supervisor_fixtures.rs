@@ -27,6 +27,7 @@ fn hosts_of_one_system_differ_in_what_is_observed() {
         NoNetwork,
         FileScope,
     ];
+    #[cfg(unix)]
     let check = |host, seen: &Observation, expected| {
         for row in table(host, Tier::Process, &[], seen) {
             assert!(!row.tested, "an observation is not a test");
