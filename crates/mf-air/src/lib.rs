@@ -76,7 +76,9 @@ mod validate;
 pub mod inspection {
     pub use crate::registry::{Entry, lock};
     use crate::{Arena, SemDigest};
-    pub use crate::{Definition, Error, Kind, Limits, MAX_REGION_DEPTH, Reader, View, inspect};
+    pub use crate::{
+        Definition, Error, Kind, Limits, MAX_REGION_DEPTH, MAX_TYPE_DEPTH, Reader, View, inspect,
+    };
     use mf_types::ObjectId;
 
     /// Open a design with the lock of its producer, as for reuse.

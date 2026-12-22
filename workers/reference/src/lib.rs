@@ -20,6 +20,8 @@ pub use mf_wire::record::ElementType as Element;
 pub use numbers::{arithmetic, exp};
 pub use random::{PathStep, block, blocks, derive};
 pub use run::reference;
+// The limits of the registry, not a copy of them.
+use mf_air::inspection::{self, MAX_TYPE_DEPTH};
 use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
@@ -90,11 +92,8 @@ impl Type {
 
 /// Choice for the small reference process. The wire has separate byte limits.
 const MAX_ELEMENTS: usize = 1 << 20;
-/// The levels of one type, as in the registry.
-const MAX_TYPE_DEPTH: usize = 64;
 /// Refuse a region below the levels that the registry allows, in its words.
 fn nested(depth: usize) -> Result<()> {
-    use mf_air::inspection;
     if depth > inspection::MAX_REGION_DEPTH {
         let why = inspection::Error::RegionDepth;
         return Err(Error::Unsupported(why.to_string()));

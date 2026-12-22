@@ -212,7 +212,18 @@ impl<W: Write> Sender<W> {
         unreachable!()
     }
 }
+/// The interpreter runs a region inside the call that names it. A debug build
+/// needs up to 1.25 MiB for the deepest nesting that the registry seals, which
+/// is more than some systems give the first thread. This is over six times that.
+const STACK: usize = 8 << 20;
+
 fn main() -> Result<(), StreamError> {
+    let worker = std::thread::Builder::new().stack_size(STACK).spawn(work)?;
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+fn work() -> Result<(), StreamError> {
     let codec = Codec::new(MAX_BYTES, MAX_DEPTH, &[JOBS]).map_err(StreamError::Refused)?;
     let mut input = io::stdin().lock();
     let Some(Frame {

@@ -8,11 +8,15 @@ use std::{
 const SUB: &[u8] = include_bytes!("sub.air");
 const TUPLE: &[u8] = include_bytes!("tuple.air");
 const SCAN: &[u8] = include_bytes!("scan.air");
+const NESTED: &[u8] = include_bytes!("nested-call-64.air");
+const DEEPER: &[u8] = include_bytes!("nested-call-65.air");
 
 fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
     let design = match broken {
         "tuple" => TUPLE,
         "scan" => SCAN,
+        "nested" => NESTED,
+        "deeper" => DEEPER,
         _ => SUB,
     };
     let id = ObjectType::AIR_SEGMENT.id_of(design);
@@ -45,7 +49,15 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
         }
     }
     let codec = Codec::new(MAX_BYTES, MAX_DEPTH, ALL).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mf-reference"))
+    // The first thread of a program has another stack on each system. Here it is
+    // smaller than on any of them.
+    let mut program = Command::new(env!("CARGO_BIN_EXE_mf-reference"));
+    if cfg!(unix) && broken == "nested" {
+        program = Command::new("/bin/sh");
+        program.args(["-c", "ulimit -s 512 && exec \"$0\""]);
+        program.arg(env!("CARGO_BIN_EXE_mf-reference"));
+    }
+    let mut child = program
         .current_dir(&root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -107,8 +119,11 @@ fn run(kinds: &[CallKind], broken: &str) -> Vec<Message> {
                     0.5,
                 ),
             ];
-            if broken == "tuple" {
-                call.inputs = vec![val("input.0", 0.75), val("input.1", 0.25)];
+            if matches!(broken, "tuple" | "nested") {
+                call.inputs = vec![val("input.0", 0.75)];
+                if broken == "tuple" {
+                    call.inputs.push(val("input.1", 0.25))
+                }
                 for v in &mut call.inputs {
                     v.shape = vec![1];
                     v.words.as_mut().unwrap().truncate(4);
@@ -232,6 +247,25 @@ fn sealed_aggregates_answer_or_name_the_operation() {
     let replies = run(&[Load], "scan");
     assert!(
         matches!(replies.as_slice(), [Message::Final(f)] if f.reason() == "Unsupported(scan)"),
+        "{replies:?}"
+    );
+}
+
+/// The deepest nesting that the registry seals fits in the stack of the worker,
+/// also in a debug build, whatever the system gives the first thread.
+#[test]
+fn the_worker_runs_64_nested_regions() {
+    use CallKind::*;
+    let replies = run(&[Load, Run], "nested");
+    assert!(
+        matches!(replies.as_slice(), [Message::Capture(a), Message::Capture(_), Message::Final(_)]
+            if a.refusal.is_none() && a.outputs[0].words() == 0.75f64.to_le_bytes()),
+        "{replies:?}"
+    );
+    let replies = run(&[Load], "deeper");
+    assert!(
+        matches!(replies.as_slice(), [Message::Final(f)]
+            if f.outcome() == Outcome::Refused && f.reason().contains("more than 64 levels deep")),
         "{replies:?}"
     );
 }
