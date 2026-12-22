@@ -423,3 +423,133 @@ fn an_unused_checked_integer_row_is_refused_by_its_real_entry() {
         }
     }
 }
+
+/// Only a well-formed row that cannot fail may be dropped (3401, 3409).
+#[test]
+fn an_unused_row_meets_the_same_rules_as_a_used_one() {
+    let f = |n| Type::f32([Dim::Lit(n)]);
+    let flags = Type::Tensor(
+        match Type::boolean() {
+            Type::Scalar(p) => p,
+            _ => unreachable!(),
+        },
+        vec![Dim::Lit(2)],
+    );
+    let new = |name: &str, ty: Type, word| Op::new(lookup(name, 1).unwrap().clone(), ty, word);
+    let key = Type::Key("threefry2x32".into(), 1);
+    // The design in use is always the same, so its root is too.
+    let start = || {
+        let mut g = AirBuilder::new();
+        let x = g.op(Op::builtin("input", f(2), 0), &[]);
+        let root = g.region(&[], &[x]);
+        (g, x, root)
+    };
+    let (g, _, root) = start();
+    let alone = g.ordered(root).unwrap();
+    type Add<'a> = &'a dyn Fn(&mut AirBuilder, usize);
+    let called = |g: &mut AirBuilder, x: usize, body: usize, ty: Type| {
+        g.apply(new("call", ty, [0, 0]), &[body], &[x]);
+    };
+    let cases: [(&str, bool, Add); 13] = [
+        ("a sum", true, &|g, x| {
+            g.op(new("add", f(2), [0, 0]), &[x, x]);
+        }),
+        ("a sum of another shape", false, &|g, x| {
+            g.op(new("add", f(3), [0, 0]), &[x, x]);
+        }),
+        ("a comparison", true, &|g, x| {
+            g.op(new("lt", flags.clone(), [0, 0]), &[x, x]);
+        }),
+        ("a comparison of another shape", false, &|g, x| {
+            g.op(new("lt", f(3), [0, 0]), &[x, x]);
+        }),
+        ("a missing operand", false, &|g, x| {
+            g.op(new("neg", f(2), [0, 0]), &[x + 100]);
+        }),
+        ("a stray setting word", false, &|g, x| {
+            g.op(new("neg", f(2), [0, 7]), &[x]);
+        }),
+        ("read by an unused row", false, &|g, x| {
+            let y = g.op(new("neg", f(3), [0, 0]), &[x]);
+            g.op(new("neg", f(3), [0, 0]), &[y]);
+        }),
+        ("a call", true, &|g, x| {
+            let p = g.op(Op::builtin("param", f(2), 0), &[]);
+            let y = g.op(new("neg", f(2), [0, 0]), &[p]);
+            let body = g.region(&[f(2)], &[y]);
+            called(g, x, body, f(2));
+        }),
+        ("a call with another result", false, &|g, x| {
+            let p = g.op(Op::builtin("param", f(2), 0), &[]);
+            let body = g.region(&[f(2)], &[p]);
+            called(g, x, body, f(3));
+        }),
+        ("a wrong type in a called region", false, &|g, x| {
+            let p = g.op(Op::builtin("param", f(2), 0), &[]);
+            let y = g.op(new("neg", f(3), [0, 0]), &[p]);
+            let body = g.region(&[f(2)], &[y]);
+            called(g, x, body, f(3));
+        }),
+        ("an open region", false, &|g, x| {
+            let free = g.op(Op::builtin("input", f(2), 1), &[]);
+            let body = g.region(&[f(2)], &[free]);
+            called(g, x, body, f(2));
+        }),
+        ("a key used twice in a called region", false, &|g, _| {
+            let k = g.op(Op::builtin("input", key.clone(), 1), &[]);
+            let p = g.op(Op::builtin("param", key.clone(), 0), &[]);
+            let i = Type::Scalar(Precision {
+                requested: DType::U32,
+                floor: None,
+                unit: None,
+            });
+            let i = g.op(Op::builtin("const", i, 0), &[]);
+            let a = g.op(new("fold_in", key.clone(), [0, 0]), &[p, i]);
+            let b = g.op(new("fold_in", key.clone(), [0, 0]), &[p, i]);
+            let body = g.region(std::slice::from_ref(&key), &[a, b]);
+            called(g, k, body, Type::Tuple(vec![key.clone(); 2]));
+        }),
+        ("another design in the same builder", true, &|g, x| {
+            let y = g.op(new("neg", f(2), [0, 0]), &[x]);
+            g.region(&[], &[y]);
+        }),
+    ];
+    let mut wrong = vec![];
+    for (name, accepted, add) in cases {
+        let (mut g, x, root) = start();
+        add(&mut g, x);
+        let (valid, ordered) = (g.validate(root), g.ordered(root));
+        let interned = Arena::default().intern(&g, root);
+        if [valid.is_ok(), ordered.is_ok(), interned.is_ok()] != [accepted; 3]
+            || accepted && ordered != Ok(alone)
+        {
+            wrong.push(format!("{name}: {valid:?} {ordered:?} {interned:?}"))
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The reference has the same limit. A tuple, a state and a shape each add one
+/// level to the value inside.
+#[test]
+fn a_tuple_has_at_most_64_levels() {
+    let key = Type::Key("threefry2x32".into(), 1);
+    let scalar = match Type::f32([]) {
+        Type::Tensor(p, _) => Type::Scalar(p),
+        _ => unreachable!(),
+    };
+    for (leaf, most) in [(scalar, 63), (key, 63), (Type::f32([Dim::Lit(2)]), 62)] {
+        for (levels, accepted) in [(most, true), (most + 1, false)] {
+            let mut g = AirBuilder::new();
+            let mut ty = leaf.clone();
+            let mut y = g.op(Op::builtin("input", ty.clone(), 0), &[]);
+            for _ in 0..levels {
+                ty = Type::Tuple(vec![ty]);
+                y = g.op(Op::builtin("tuple", ty.clone(), 0), &[y]);
+            }
+            let root = g.region(&[], &[y]);
+            let expected = if accepted { Ok(()) } else { Err(Error::Limit) };
+            assert_eq!(g.validate(root), expected, "{leaf:?} {levels}");
+        }
+    }
+}

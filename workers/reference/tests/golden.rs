@@ -1290,3 +1290,45 @@ fn a_program_may_have_many_keys() {
         Some(1000)
     );
 }
+
+/// The registry has the same limit. A tuple, a state and a shape each add one
+/// level to the value inside. A key has no shape.
+#[test]
+fn a_tuple_has_at_most_64_levels() {
+    let mut wrong = vec![];
+    for (leaf, key, most) in [
+        ("f64[]", false, 63),
+        ("f64[2]", false, 62),
+        ("u32[2]", false, 62),
+        ("u32[2]", true, 63),
+    ] {
+        for (levels, expected) in [(most, Ok(())), (most + 1, Err(Error::Budget))] {
+            let mut body = format!("region main\nnode t0 input 0 -> {leaf}\n");
+            for i in 0..levels {
+                body += &format!("node t{} tuple 0 t{i} -> tuple\n", i + 1);
+            }
+            let mut last = format!("t{levels}");
+            if key {
+                for i in (0..levels).rev() {
+                    let ty = if i == 0 { leaf } else { "tuple" };
+                    body += &format!("node p{i} proj 0 {last} -> {ty}\n");
+                    last = format!("p{i}");
+                }
+                body += &format!("node i const 0 -> u32[]\nnode y fold_in 0 {last} i -> u32[2]\n");
+                last = "y".into();
+            }
+            body += &format!("return {last}\n");
+            let input = match leaf {
+                "f64[]" => tensor(&[leaf, "0000000000000000"]),
+                "f64[2]" => tensor(&[leaf, "0000000000000000", "0000000000000000"]),
+                _ => tensor(&[leaf, "1", "2"]),
+            };
+            let program = read(&format!("levels tuple word 0\n{body}end")).0;
+            let actual = reference(&program, &[input]).map(drop);
+            if actual != expected {
+                wrong.push(format!("{leaf} key={key} {levels}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

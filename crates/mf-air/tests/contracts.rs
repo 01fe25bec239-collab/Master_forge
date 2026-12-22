@@ -72,8 +72,9 @@ fn selector_domains() {
     for (ty, selects) in [(integer, false), (f(), true), (v(1), true)] {
         let mut b = AirBuilder::new();
         let x = input(&mut b, ty.clone(), 0);
-        let n = b.op(Op::builtin("where", ty.clone(), 0), &[x, x, x]);
-        assert_eq!(b.validate(n).is_ok(), selects);
+        let mut direct = b.clone();
+        let n = direct.op(Op::builtin("where", ty.clone(), 0), &[x, x, x]);
+        assert_eq!(direct.validate(n).is_ok(), selects);
         let flag = input(&mut b, Type::boolean(), 1);
         let n = b.op(Op::builtin("where", ty, 0), &[flag, x, x]);
         b.validate(n).unwrap();

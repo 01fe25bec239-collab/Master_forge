@@ -13,7 +13,7 @@ impl Value {
         }
     }
     fn flatten(&self, into: &mut Vec<Tensor>, depth: usize) -> Result<()> {
-        if depth > mf_wire::MAX_DEPTH || into.len() >= mf_wire::MAX_LINKS {
+        if depth > MAX_TYPE_DEPTH || into.len() >= mf_wire::MAX_LINKS {
             return Err(Budget);
         }
         match self {

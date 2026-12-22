@@ -5,7 +5,7 @@
 //! The same pass follows the stored state and the keys. A program writes both as
 //! arrays, so their kind comes from their use: `state_in` gives the state, and an
 //! input is a key if a random operation takes it.
-use super::{Element, Error::*, Node, Number, Program, Region, Result, Type, ops};
+use super::{Element, Error::*, MAX_TYPE_DEPTH, Node, Number, Program, Region, Result, Type, ops};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
@@ -27,6 +27,7 @@ enum Full {
 }
 struct Row {
     full: Full,
+    /// The levels of the type. A tuple, a state and a shape each add one.
     depth: usize,
     state: bool,
     key: bool,
@@ -35,6 +36,8 @@ struct Row {
 struct Table {
     rows: Vec<Row>,
     index: HashMap<Full, usize>,
+    /// A type has one level too many, unless the array inside is a key.
+    deep: bool,
 }
 fn pair() -> &'static Type {
     static PAIR: std::sync::LazyLock<Type> =
@@ -46,8 +49,15 @@ impl Table {
         if let Some(&i) = self.index.get(&full) {
             return Ok(i);
         }
+        let shape = |ty: &Type| usize::from(!matches!(ty, Type::Array(_, d) if d.is_empty()));
         let mut row = Row {
-            depth: 0,
+            depth: match &full {
+                Full::Array(ty) => 1 + shape(ty),
+                Full::Open(_) => 2,
+                Full::Key(_) => 1,
+                Full::State(ty) | Full::Stored(ty) => 2 + shape(ty),
+                Full::Tuple(_) => 0,
+            },
             state: matches!(full, Full::State(_) | Full::Stored(_)),
             key: matches!(full, Full::Key(_)),
             full,
@@ -60,9 +70,10 @@ impl Table {
             }
             row.depth += 1;
         }
-        if row.depth > mf_wire::MAX_DEPTH {
+        if row.depth > MAX_TYPE_DEPTH + 1 {
             return Err(Budget);
         }
+        self.deep |= row.depth > MAX_TYPE_DEPTH;
         self.index.insert(row.full.clone(), self.rows.len());
         self.rows.push(row);
         Ok(self.rows.len() - 1)
@@ -140,9 +151,15 @@ pub(super) fn check(program: &Program) -> Result<()> {
     loop {
         let result = check.region("main", Place::Main, &[], 0);
         if !std::mem::take(&mut check.again) {
-            return result.map(drop);
+            result?;
+            return if check.table.deep {
+                Err(Budget)
+            } else {
+                Ok(())
+            };
         }
         check.done.clear();
+        check.table = Table::default();
     }
 }
 fn same(b: bool) -> Result<()> {

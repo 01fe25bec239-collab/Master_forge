@@ -226,8 +226,32 @@ impl AirBuilder {
         }) {
             return Err(Error::UnsupportedInteraction);
         }
+        let (out, visited) = self.reachable(vec![root])?;
+        let mut unused = vec![];
+        for (i, (row, visited)) in self.rows.iter().zip(visited).enumerate() {
+            if visited.is_some() || i < original_rows {
+                continue;
+            }
+            if let Kind::Op(op) = &row.kind {
+                let rule = crate::registry::entry(&op.def.name, op.def.version.into());
+                self.check_unused(row, op, rule)?;
+                unused.push(i);
+            }
+        }
+        // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
+        // rows meet the rules of a graph too, with the regions they name. A
+        // region that no operation names is another root and has its own check.
+        if !unused.is_empty() {
+            let (mut graph, _) = self.reachable(unused)?;
+            graph.region(&[], &[]);
+            graph.check_graph()?;
+        }
+        Ok(out)
+    }
+    /// Copy these rows and everything they read. Also say where each row went.
+    fn reachable(&self, starts: Vec<usize>) -> Result<(Self, Vec<Option<usize>>), Error> {
         let mut state = vec![None; self.rows.len()];
-        let mut stack = vec![(root, 0)];
+        let mut stack: Vec<_> = starts.into_iter().rev().map(|i| (i, 0)).collect();
         let mut out = Self::new();
         while let Some((i, next)) = stack.pop() {
             let row = self
@@ -259,16 +283,7 @@ impl AirBuilder {
                 state[i] = Some(out.push(copy));
             }
         }
-        for (i, (row, visited)) in self.rows.iter().zip(state).enumerate() {
-            if visited.is_some() || i < original_rows {
-                continue;
-            }
-            if let Kind::Op(op) = &row.kind {
-                let rule = crate::registry::entry(&op.def.name, op.def.version.into());
-                self.check_unused(row, op, rule)?;
-            }
-        }
-        Ok(out)
+        Ok((out, state))
     }
 
     // Lines 3409, 3504, 3510. Refuse an unbound fault at projection time

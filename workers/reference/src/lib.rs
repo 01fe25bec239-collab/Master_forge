@@ -90,6 +90,8 @@ impl Type {
 
 /// Choice for the small reference process. The wire has separate byte limits.
 const MAX_ELEMENTS: usize = 1 << 20;
+/// The levels of one type, as in the registry.
+const MAX_TYPE_DEPTH: usize = 64;
 fn count(d: &[usize]) -> Result<usize> {
     if d.len() > mf_wire::MAX_LINKS {
         return Err(Error::Budget);

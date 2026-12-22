@@ -268,9 +268,10 @@ fn rebuilt_malformed_categories() {
         Op::builtin("tuple", Type::Tuple(vec![Type::f32([])]), 0),
         &[root],
     );
-    let output = graph.op(Op::builtin("proj", Type::f32([]), 1), &[tuple]);
+    let mut wrong = graph.clone();
+    let output = wrong.op(Op::builtin("proj", Type::f32([]), 1), &[tuple]);
     assert!(matches!(
-        graph.validate(output),
+        wrong.validate(output),
         Err(Error::Invalid(
             "match operand types, arity and result ports"
         ))
