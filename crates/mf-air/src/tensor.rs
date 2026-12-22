@@ -1,6 +1,6 @@
 //! Shape rules for inventory operations. Packed settings are checked before
 //! operand arity or compatibility. Never infer a broadcast from equal volumes.
-use crate::{Dim, Error, Op, Precision, Type, registry::Entry};
+use crate::{DType, Dim, Error, Op, Precision, Type, registry::Entry};
 use Error::Invalid;
 
 const SETTING: Error = Invalid("SettingInvalid");
@@ -27,6 +27,43 @@ fn volume(dims: &[Dim]) -> Result<(u64, Vec<&Dim>), Error> {
         symbolic.clear()
     }
     Ok((n, symbolic))
+}
+fn equal(a: &[Dim], b: &[Dim]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(i, j)| i.equivalent(j))
+}
+fn boolean(p: &Precision) -> bool {
+    p.requested == DType::Bool && p.floor.is_none() && p.unit.is_none()
+}
+/// `lt` and `ge` give one answer for each pair of elements: a Boolean, or a
+/// float that is 1 or 0. An integer result has no meaning in the inventory.
+pub(crate) fn comparison(ty: &Type, args: &[&Type]) -> Result<(), Error> {
+    let [a, b] = args else { return Err(SHAPE) };
+    let ((p, x), (q, y)) = (tensor(a)?, tensor(ty)?);
+    if p.requested != DType::Bool
+        && a.compatible(b)
+        && equal(x, y)
+        && (boolean(q) || q.requested.floating() && p.unit == q.unit)
+    {
+        Ok(())
+    } else {
+        Err(SHAPE)
+    }
+}
+/// `where` takes a Boolean or a float condition, which is true if it is not
+/// zero. It has the shape of the values, or is one scalar for all of them.
+pub(crate) fn selection(ty: &Type, args: &[&Type]) -> Result<(), Error> {
+    let [c, a, b] = args else { return Err(SHAPE) };
+    let (p, x) = tensor(c)?;
+    let shaped = match tensor(ty) {
+        Ok((_, y)) => x.is_empty() || equal(x, y),
+        // A value that is not an array has no elements to choose one by one.
+        Err(_) => **c == Type::boolean(),
+    };
+    if shaped && (boolean(p) || p.requested.floating()) && a.compatible(ty) && b.compatible(ty) {
+        Ok(())
+    } else {
+        Err(SHAPE)
+    }
 }
 fn fits(word: u32, bits: usize) -> bool {
     bits >= 32 || word >> bits == 0
@@ -65,15 +102,12 @@ impl Entry {
         {
             return Err(SHAPE);
         }
-        let equal = |a: &[Dim], b: &[Dim]| {
-            a.len() == b.len() && a.iter().zip(b).all(|(i, j)| i.equivalent(j))
-        };
         let valid = match self.check {
             "float" => p.requested.floating() && equal(x, out),
             "copy" => equal(x, out),
             "cast" => {
-                p.requested != crate::DType::Bool
-                    && q.requested != crate::DType::Bool
+                p.requested != DType::Bool
+                    && q.requested != DType::Bool
                     && p.unit == q.unit
                     && equal(x, out)
             }

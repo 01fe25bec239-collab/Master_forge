@@ -192,8 +192,15 @@ fn compare_equivalent_extents() {
         &[],
     );
     let right = b.op(Op::builtin("input", t(), 1), &[]);
-    let n = b.op(Op::builtin("lt", Type::boolean(), 0), &[left, right]);
+    let Type::Scalar(boolean) = Type::boolean() else {
+        panic!()
+    };
+    let answer = Type::Tensor(boolean, vec![Dim::Lit(1)]);
+    let n = b.op(Op::builtin("lt", answer, 0), &[left, right]);
     b.validate(n).unwrap();
+    // One answer cannot stand for an array, whatever its length.
+    let n = b.op(Op::builtin("lt", Type::boolean(), 0), &[left, right]);
+    assert_eq!(b.validate(n), Err(Error::Invalid("ShapeMismatch")));
 }
 
 #[test]

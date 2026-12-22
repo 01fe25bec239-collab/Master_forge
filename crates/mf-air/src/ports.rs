@@ -270,17 +270,12 @@ impl AirBuilder {
                     && matches!(args,[x] if ty.compatible(x))
             }
             "lt" | "ge" => {
-                simple
-                    && pure
-                    && matches!(args,[x,y] if numeric(x) && x.compatible(y) && (*ty==Type::boolean() || ty.compatible(x)))
+                crate::tensor::comparison(ty, args)?;
+                simple && pure
             }
             "where" => {
-                simple
-                    && pure
-                    && value
-                    && matches!(args,[c,x,y] if x.compatible(ty) && y.compatible(ty)
-                        && (**c==Type::boolean() || (word(c) && word(ty)
-                        && matches!(&self.rows[inputs[0]].kind,Kind::Op(mask) if matches!(mask.def.name.as_str(),"lt"|"ge")))))
+                crate::tensor::selection(ty, args)?;
+                simple && pure && value
             }
             "tuple" => {
                 simple
