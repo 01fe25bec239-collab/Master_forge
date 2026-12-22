@@ -102,7 +102,8 @@ impl<'a> Body<'a> {
                 let links = args.iter().map(|j| order[j]).collect::<Vec<_>>();
                 body.append(format_args!(
                     "{:?} {:?} {links:?} {child_ids:?}",
-                    site.kind, site.derivative
+                    site.kind.meaning(),
+                    site.derivative
                 ))?;
             }
             let roots = row.links.iter().map(|j| order[j]).collect::<Vec<_>>();

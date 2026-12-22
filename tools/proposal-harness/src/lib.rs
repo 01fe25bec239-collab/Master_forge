@@ -11,7 +11,7 @@ mod build;
 mod learning;
 
 pub use build::{Design, Part};
-use mf_air::{InfoFlow, Kind, Role, Row};
+use mf_air::Row;
 use mf_types::{Area, ErrorCode, ObjectType};
 use mf_wire::Message;
 use mf_wire::record::{Proposal, ProposalAnswer};
@@ -72,17 +72,11 @@ fn origins(proposal: &Proposal) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The rows without the contract of each slot. The class and the writing axis
-/// bind the use of a slot, and no digest may depend on them.
+/// The rows without the contract of each slot.
 fn meaning(part: &Part) -> Vec<Row> {
     let mut rows = part.graph.rows().to_vec();
     for row in &mut rows {
-        if let Kind::Op(op) = &mut row.kind
-            && let Role::Mechanism(slot) = &mut op.role
-        {
-            slot.class = InfoFlow::DerivedFromRegions;
-            slot.writing = None;
-        }
+        row.kind = row.kind.meaning();
     }
     rows
 }

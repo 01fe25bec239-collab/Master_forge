@@ -79,6 +79,13 @@ fn content(p: &Proposal, bodies: &HashMap<u32, Body>, id: u32) -> Option<(Region
         for child in &mut node.regions {
             *child = bodies[child].class?;
         }
+        // The contract of a slot belongs to its use, not to the content (3737).
+        if let Some(role) = &mut node.role {
+            role.class = None;
+            role.writing_port = None;
+            role.writing_axis = None;
+            role.writing = None;
+        }
         nodes.push(node);
     }
     Some((region, nodes))

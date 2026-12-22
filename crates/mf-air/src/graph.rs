@@ -102,6 +102,20 @@ pub enum Kind {
     Op(Box<Op>),
     Region(Vec<Type>),
 }
+impl Kind {
+    /// This kind without the class and the writing axis of a slot. Those two
+    /// bind the use of the slot, and no digest may depend on them.
+    pub fn meaning(&self) -> Self {
+        let mut kind = self.clone();
+        if let Self::Op(op) = &mut kind
+            && let Role::Mechanism(slot) = &mut op.role
+        {
+            slot.class = crate::InfoFlow::DerivedFromRegions;
+            slot.writing = None;
+        }
+        kind
+    }
+}
 
 /// Links name positions in the builder, including separate occurrences of
 /// structurally equal expressions. Child regions precede ordinary operands.

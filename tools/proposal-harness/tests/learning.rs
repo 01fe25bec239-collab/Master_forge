@@ -959,11 +959,60 @@ fn unencodable_tap_only_site_refuses_learning_but_keeps_the_primal() {
 }
 
 #[test]
+fn the_contract_of_a_slot_enters_no_learning_digest() {
+    type Tag = fn(&mut Builder, Port);
+    // One slot in the model, one in a body that it calls and one in the rule.
+    let send = |tags: [Tag; 3]| {
+        let mut b = Builder::default();
+        let n = b.literal(3);
+        let t = b.tensor(F32, None, &[n]);
+        let square = |b: &mut Builder, x: Port, tag: Tag| {
+            let y = b.op("square", t, 0, &[x]);
+            tag(b, y);
+            y
+        };
+        let p = b.param(t, 0);
+        let y = square(&mut b, p, tags[0]);
+        let part = b.region(&[t], &[y]);
+        let (x, w) = (b.input(t, 0), b.weight(t, 7, 0));
+        let y = square(&mut b, x, tags[1]);
+        let z = b.call(t, part, 0, &[y]);
+        let model = b.region(&[], &[z, w]);
+        let p = b.param(t, 1);
+        let y = square(&mut b, p, tags[2]);
+        let rule = b.region(&[t, t], &[y]);
+        b.learning(model, None);
+        let signal = b.signal(SignalKind::Tap, x, 0, t);
+        let slot = b.part(7, 0, PartGroup::Local);
+        b.update(rule, &[signal], &[slot], &[], None);
+        check(&b.finish().unwrap()).unwrap().test_form
+    };
+    let forward: Tag = |b, y| {
+        b.slot(y, "memory", FlowClass::Tokenwise);
+        b.writes(y, 0, 0, Direction::Forward);
+    };
+    let backward: Tag = |b, y| {
+        b.slot(y, "memory", FlowClass::Tokenwise);
+        b.writes(y, 0, 0, Direction::Backward);
+    };
+    let wide: Tag = |b, y| b.slot(y, "memory", FlowClass::Global);
+    let other: Tag = |b, y| b.slot(y, "state", FlowClass::Tokenwise);
+    let first = send([forward; 3]);
+    for place in 0..3 {
+        for (tag, same) in [(backward, true), (wide, true), (other, false)] {
+            let mut tags = [forward; 3];
+            tags[place] = tag;
+            assert_eq!(send(tags) == first, same, "slot {place}");
+        }
+    }
+}
+
+#[test]
 fn sdk_and_air_agree_on_nested_model_positions() {
     use mf_air::learning::{Body, Learning, Mode, Signal};
     use std::collections::BTreeMap;
 
-    let positions = |reverse: bool, copy: bool, explicit: bool| {
+    let positions = |reverse: bool, copy: bool, explicit: bool, slots: bool| {
         let mut b = Builder::default();
         let t = b.tensor(F32, None, &[]);
         let mut labels = BTreeMap::new();
@@ -973,7 +1022,15 @@ fn sdk_and_air_agree_on_nested_model_positions() {
                 b.role(p, RoleKind::Value, "");
             }
             labels.insert(p.0, "formal");
-            b.region(&[t], &[p])
+            if !slots {
+                return b.region(&[t], &[p]);
+            }
+            // Two copies may differ in the contract of a slot alone.
+            let y = b.op("square", t, 0, &[p]);
+            let class = [FlowClass::Tokenwise, FlowClass::Global][value as usize];
+            b.slot(y, "memory", class);
+            labels.insert(y.0, "part");
+            b.region(&[t], &[y])
         };
         let first = identity(&mut b, false);
         let second = if copy {
@@ -995,7 +1052,12 @@ fn sdk_and_air_agree_on_nested_model_positions() {
         }
         let out = b.call(t, nested, 0, &[calls[0]]);
         let model = b.region(&[], &[out, calls[1]]);
-        let extra = b.op("sub", t, 0, &[calls[1], x]);
+        // A graph with a slot has no root digest, which a site outside needs.
+        let extra = if slots {
+            calls[1]
+        } else {
+            b.op("sub", t, 0, &[calls[1], x])
+        };
         b.learning(model, None);
         b.signal(SignalKind::Tap, extra, 0, t);
         for (port, label) in [
@@ -1003,9 +1065,9 @@ fn sdk_and_air_agree_on_nested_model_positions() {
             (inside, "inner call"),
             (x, "shared"),
             (calls[0], "first"),
+            (extra, "tap"),
             (calls[1], "second"),
             (out, "output"),
-            (extra, "tap"),
         ] {
             labels.insert(port.0, label);
         }
@@ -1054,11 +1116,13 @@ fn sdk_and_air_agree_on_nested_model_positions() {
         assert_eq!(sdk.len(), 8);
         sdk
     };
-    let baseline = positions(false, false, false);
-    for (reverse, copy) in [(true, false), (false, true), (true, true)] {
-        assert_eq!(positions(reverse, copy, false), baseline);
-        if copy {
-            assert_eq!(positions(reverse, copy, true), baseline);
+    for slots in [false, true] {
+        let baseline = positions(false, false, false, slots);
+        for (reverse, copy) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(positions(reverse, copy, false, slots), baseline);
+            if copy {
+                assert_eq!(positions(reverse, copy, true, slots), baseline);
+            }
         }
     }
 }
