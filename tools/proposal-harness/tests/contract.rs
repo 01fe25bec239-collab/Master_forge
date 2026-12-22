@@ -61,18 +61,129 @@ fn diagnoses_before_submission() {
 
 #[test]
 fn only_reachable_entries_are_submitted() {
+    let build = |scratch: bool| {
+        let mut b = Builder::default();
+        if scratch {
+            let unused = b.literal(999);
+            let scratch = b.tensor(ElementType::F64, None, &[unused]);
+            let dead = b.input(scratch, 7);
+            b.region(&[], &[dead]);
+            b.tensor(ElementType::F16, None, &[unused]);
+        }
+        let used = b.literal(2);
+        let ty = b.tensor(ElementType::F32, None, &[used]);
+        let x = b.input(ty, 0);
+        b.region(&[], &[x]);
+        b.finish().unwrap()
+    };
+    // The unread node goes along with its type, for the registry to judge. The
+    // old region and the type without a node stay behind.
+    let (p, alone) = (build(true), build(false));
+    assert_eq!((p.nodes.len(), p.types.len(), p.regions.len()), (2, 2, 1));
+    assert_eq!(alone.types.len(), 1);
+    assert_eq!(
+        proposal_harness::check(&p).unwrap(),
+        proposal_harness::check(&alone).unwrap()
+    );
+}
+
+/// The SDK sends a node that nobody reads. The registry drops it only if it is
+/// well formed and cannot fail, and the design keeps its answer.
+#[test]
+fn an_unread_node_is_judged_by_the_registry() {
+    type Add<'a> = &'a dyn Fn(&mut Builder, Port, Ty, Ty);
+    let start = || {
+        let mut b = Builder::default();
+        let n = b.literal(2);
+        let t = b.tensor(ElementType::F32, None, &[n]);
+        let scalar = b.tensor(ElementType::F32, None, &[]);
+        let x = b.input(t, 0);
+        b.region(&[], &[x]);
+        (b, x, t, scalar)
+    };
+    let alone = proposal_harness::check(&start().0.finish().unwrap()).unwrap();
+    assert!(alone.test_root.is_some());
+    let cases: [(&str, Option<&str>, Add); 7] = [
+        ("a sign change", None, &|b, x, t, _| {
+            b.op("neg", t, 0, &[x]);
+        }),
+        ("two in a row", None, &|b, x, t, _| {
+            let y = b.op("neg", t, 0, &[x]);
+            b.op("neg", t, 0, &[y]);
+        }),
+        ("a call", None, &|b, x, t, _| {
+            let p = b.param(t, 0);
+            let body = b.region(&[t], &[p]);
+            b.call(t, body, 0, &[x]);
+            b.region(&[], &[x]);
+        }),
+        (
+            "another shape",
+            Some("match operand types"),
+            &|b, x, _, s| {
+                b.op("neg", s, 0, &[x]);
+            },
+        ),
+        (
+            "read by an unread node",
+            Some("match operand types"),
+            &|b, x, _, s| {
+                let y = b.op("neg", s, 0, &[x]);
+                b.op("neg", s, 0, &[y]);
+            },
+        ),
+        (
+            "a call with another result",
+            Some("match operand types"),
+            &|b, x, t, s| {
+                let p = b.param(t, 0);
+                let body = b.region(&[t], &[p]);
+                b.call(s, body, 0, &[x]);
+                b.region(&[], &[x]);
+            },
+        ),
+        (
+            "an unknown operation",
+            Some("no operation no_such_operation"),
+            &|b, x, t, _| {
+                b.op("no_such_operation", t, 0, &[x]);
+            },
+        ),
+    ];
+    let mut wrong = vec![];
+    for (name, refusal, add) in cases {
+        let (mut b, x, t, s) = start();
+        add(&mut b, x, t, s);
+        let answer = proposal_harness::check(&b.finish().unwrap());
+        let right = match (&answer, refusal) {
+            (Ok(a), None) => *a == alone,
+            (Err(e), Some(why)) => e.detail.contains(why),
+            _ => false,
+        };
+        if !right {
+            wrong.push(format!("{name}: {answer:?}"))
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The SDK refuses this before it sends anything. A proposal from elsewhere gets
+/// the same answer from the registry.
+#[test]
+fn an_unread_node_that_can_fail_is_refused_on_both_ways() {
     let mut b = Builder::default();
-    let unused = b.literal(999);
-    let scratch = b.tensor(ElementType::F64, None, &[unused]);
-    let dead = b.input(scratch, 7);
-    b.region(&[], &[dead]);
-    let used = b.literal(2);
-    let ty = b.tensor(ElementType::F32, None, &[used]);
-    let x = b.input(ty, 0);
+    let n = b.variable("T");
+    let t = b.tensor(ElementType::F32, None, &[n]);
+    let x = b.input(t, 0);
     b.region(&[], &[x]);
-    let p = b.finish().unwrap();
-    assert_eq!(p.types.len(), 1);
-    proposal_harness::check(&p).unwrap();
+    let mut p = b.clone().finish().unwrap();
+    let roll = b.op("roll", t, 256, &[x]);
+    let reason = "return the terminal dependency of each mandatory effect";
+    assert_eq!(b.submit(&mut vec![]).unwrap_err(), reason);
+    p.nodes.push(b.inspect().nodes[roll.0 as usize].clone());
+    let refusal = proposal_harness::check(&p).unwrap_err();
+    assert_eq!(refusal.code, proposal_harness::GRAPH);
+    assert!(refusal.detail.ends_with(reason), "{}", refusal.detail);
 }
 
 #[test]

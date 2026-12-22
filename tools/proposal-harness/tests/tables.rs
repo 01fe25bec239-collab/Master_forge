@@ -100,11 +100,26 @@ fn a_design_outside_the_profile_gets_no_root() {
     assert!(a.note().contains("no root in this profile"));
 }
 
+/// A node without a reader is judged by the graph library, not by the tables.
+#[test]
+fn a_node_without_a_reader_changes_no_answer() {
+    let mut short = add();
+    short.regions[0].results[0] = 1;
+    let mut alone = short.clone();
+    alone.nodes = vec![node("input", 1, &[])];
+    alone.regions[0].results[0] = 0;
+    assert_eq!(check(&short).unwrap(), check(&alone).unwrap());
+}
+
 #[test]
 fn tables_are_read_strictly() {
     refused(|p| p.nodes[2].operands[0] = 9, TABLES, "node 9");
     refused(|p| p.nodes[2].operands[0] = 2, TABLES, "depends on itself");
-    refused(|p| p.regions[0].results[0] = 1, TABLES, "never used");
+    refused(
+        |p| p.regions.push(p.regions[0].clone()),
+        TABLES,
+        "region 1 is never used",
+    );
     refused(|p| p.root = Some(1), TABLES, "region 1");
     refused(
         |p| p.types.push(p.types[0].clone()),

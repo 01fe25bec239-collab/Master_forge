@@ -1,4 +1,6 @@
-//! Discard scratch expressions without changing any ordered port or sharing.
+//! Number the tables of a draft again without changing any ordered port or
+//! sharing. Unused types, dimensions and regions stay behind. A node that nobody
+//! reads goes along, since only the registry can tell whether it may be dropped.
 use super::*;
 
 #[derive(Default)]
@@ -46,8 +48,16 @@ impl Keep {
     }
 }
 
-/// Return the original draft handles in compact node order.
-pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, DraftError> {
+/// The draft handles of the submitted nodes.
+pub(super) struct Kept {
+    /// In compact node order.
+    pub nodes: Vec<u32>,
+    /// Only those that the design or its learning record reads, in no order.
+    pub read: Vec<u32>,
+    /// One of those has an explicit derivative.
+    pub derived: bool,
+}
+pub(super) fn compact(p: &mut Proposal) -> Result<Kept, DraftError> {
     let mut nodes = Keep::new(p.nodes.len());
     let mut regions = Keep::new(p.regions.len());
     let mut types = Keep::new(p.types.len());
@@ -71,36 +81,46 @@ pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, DraftError> {
             types.mark(t)?;
         }
     }
-    while let Some((region, i)) = stack.pop() {
-        if region {
-            if !regions.mark(i)? {
-                continue;
+    let (mut read, mut derived) = (vec![], false);
+    for unread in [false, true] {
+        if unread {
+            // Lines 3401, 3409, 3510. Check before remapping, with all declared
+            // learning roots already marked. Used rows retain their original encoding.
+            let lengths = std::cell::LazyCell::new(|| pruning::closed_lengths(&p.dimensions));
+            let open = |&i: &u32| !matches!(lengths.get(i as usize), Some(Some(1..)));
+            for (node, live) in p.nodes.iter().zip(&nodes.remap) {
+                if live.is_none() && pruning::can_fail(p, node, open) {
+                    return Err(DraftError::Mandatory);
+                }
             }
-            let r = &p.regions[i as usize];
-            for &t in &r.parameters {
-                types.mark(t)?;
-            }
-            stack.extend(r.results.iter().rev().map(|&j| (false, j)));
-        } else {
-            if !nodes.mark(i)? {
-                continue;
-            }
-            let n = &p.nodes[i as usize];
-            types.mark(n.r#type())?;
-            if let Some(d) = n.flow.as_ref().and_then(|f| f.steps) {
-                dims.mark(d)?;
-            }
-            stack.extend(n.regions.iter().rev().map(|&j| (true, j)));
-            stack.extend(n.operands.iter().rev().map(|&j| (false, j)));
+            read = nodes.visits.clone();
+            derived = read
+                .iter()
+                .any(|&i| p.nodes[i as usize].derivative.is_some());
+            stack.extend((0..p.nodes.len() as u32).map(|i| (false, i)));
         }
-    }
-    // Lines 3401, 3409, 3510. Check before remapping, with all declared
-    // learning roots already marked. Used rows retain their original encoding.
-    let lengths = std::cell::LazyCell::new(|| pruning::closed_lengths(&p.dimensions));
-    let open = |&i: &u32| !matches!(lengths.get(i as usize), Some(Some(1..)));
-    for (node, live) in p.nodes.iter().zip(&nodes.remap) {
-        if live.is_none() && pruning::can_fail(p, node, open) {
-            return Err(DraftError::Mandatory);
+        while let Some((region, i)) = stack.pop() {
+            if region {
+                if !regions.mark(i)? {
+                    continue;
+                }
+                let r = &p.regions[i as usize];
+                for &t in &r.parameters {
+                    types.mark(t)?;
+                }
+                stack.extend(r.results.iter().rev().map(|&j| (false, j)));
+            } else {
+                if !nodes.mark(i)? {
+                    continue;
+                }
+                let n = &p.nodes[i as usize];
+                types.mark(n.r#type())?;
+                if let Some(d) = n.flow.as_ref().and_then(|f| f.steps) {
+                    dims.mark(d)?;
+                }
+                stack.extend(n.regions.iter().rev().map(|&j| (true, j)));
+                stack.extend(n.operands.iter().rev().map(|&j| (false, j)));
+            }
         }
     }
     let mut next = 0;
@@ -183,5 +203,9 @@ pub(super) fn compact(p: &mut Proposal) -> Result<Vec<u32>, DraftError> {
             types.rewrite(c.r#type.as_mut().ok_or(Reason::Missing)?)?
         }
     }
-    Ok(nodes.visits)
+    Ok(Kept {
+        nodes: nodes.visits,
+        read,
+        derived,
+    })
 }

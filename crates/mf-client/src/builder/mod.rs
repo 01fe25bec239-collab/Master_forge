@@ -136,23 +136,28 @@ impl Builder {
         &self.proposal
     }
     pub fn finish(self) -> Result<Proposal, Reason> {
-        self.finish_checked().map_err(|e| match e {
+        let checked = self.finish_checked().map_err(|e| match e {
             DraftError::Invalid(reason) => reason,
             DraftError::Mandatory => Reason::Malformed,
-        })
+        });
+        Ok(checked?.0)
     }
 
-    fn finish_checked(mut self) -> Result<Proposal, DraftError> {
+    /// Also say whether the ordered primal covers the design. It does not bind
+    /// the learning record or explicit derivatives. A node that nobody reads is
+    /// no part of the design.
+    fn finish_checked(mut self) -> Result<(Proposal, bool), DraftError> {
         if self.error.is_some() {
             return Err(Reason::Malformed.into());
         }
         let kept = reachable::compact(&mut self.proposal)?;
-        self.proposal.origins = self.used_origins(&kept);
+        self.proposal.origins = self.used_origins(&kept.read);
+        let covers_design = self.proposal.learning.is_none() && !kept.derived;
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])?.encode(Frame {
             request: RequestId::from_raw(1),
             body: Message::Proposal(self.proposal.clone()),
         })?;
-        Ok(self.proposal)
+        Ok((self.proposal, covers_design))
     }
 }
 
@@ -603,14 +608,10 @@ impl Builder {
             .map_err(|_| "request IDs exhausted")?;
         let session = SESSION.hash_one(std::process::id());
         let request = RequestId::from_raw((u128::from(session) << 64) | u128::from(id));
-        let proposal = self.clone().finish_checked().map_err(|e| match e {
+        let (proposal, covers_design) = self.clone().finish_checked().map_err(|e| match e {
             DraftError::Invalid(reason) => reason.to_string(),
             DraftError::Mandatory => pruning::MANDATORY.to_owned(),
         })?;
-        // The ordered primal does not bind the learning record or explicit
-        // derivatives. Check the compact proposal so scratch has no effect.
-        let covers_design = proposal.learning.is_none()
-            && proposal.nodes.iter().all(|node| node.derivative.is_none());
         Codec::new(MAX_BYTES, MAX_DEPTH, &[DESIGNS])
             .map_err(|e| e.to_string())?
             .send(

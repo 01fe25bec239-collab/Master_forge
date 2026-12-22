@@ -110,6 +110,19 @@ class Cases(unittest.TestCase):
                     b.region([], [y])
                     b.validate()
 
+    def test_an_unread_node_is_judged_by_the_registry(self):
+        with Builder() as b:
+            t = b.tensor("f32", None, [b.literal(2)])
+            scalar = b.tensor("f32", None, [])
+            x = b.input(t, 0)
+            b.region([], [x])
+            before = b.validate()
+            b.op("neg", t, 0, [x])
+            self.assertEqual(b.validate(), before)
+            b.op("neg", scalar, 0, [x])
+            with self.assertRaisesRegex(Refused, "match operand types"):
+                b.validate()
+
     def test_a_slot_declares_kind_class_and_writing_direction(self):
         for direction, reverse, fits in [
             (None, True, True), ("forward", False, True), ("forward", True, False),

@@ -99,7 +99,7 @@ pub(super) fn annotations(b: &Builder) -> Option<BTreeMap<Position, &Annotation>
     }
     use Visit::*;
     let mut p = b.proposal.clone();
-    let sources = reachable::compact(&mut p).ok()?;
+    let sources = reachable::compact(&mut p).ok()?.nodes;
     normalize(&mut p);
     let mut stack = Vec::new();
     if let Some(l) = &p.learning {

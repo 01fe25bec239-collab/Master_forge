@@ -1,6 +1,7 @@
 //! From the flat tables of a proposal to one graph for each named region.
 //! Rows stand in dependency order from the result, so the order of the tables
-//! does not matter. Every entry must be used, and every index must fit.
+//! does not matter. Every index must fit and every entry must be used. Only a node
+//! may have no reader. The graph library judges it together with the root.
 use crate::{GRAPH, Refusal, TABLES, UNKNOWN_OPERATION, refuse};
 use mf_air::{
     AirBuilder, BoundedDim, Control, DType, Dim, InfoFlow, Kind, Op, Precision, Row, Type, registry,
@@ -617,11 +618,14 @@ impl Place {
 }
 
 impl Part {
-    fn build(p: &Proposal, region: u32, t: &mut Tables) -> Result<Self, Refusal> {
+    /// The unread nodes become rows too, but the region does not name them.
+    fn build(p: &Proposal, region: u32, unread: &[u32], t: &mut Tables) -> Result<Self, Refusal> {
         let mut graph = AirBuilder::new();
         // `None` while the place is open: meeting it again is a cycle.
         let mut done: BTreeMap<Place, Option<usize>> = BTreeMap::new();
-        let mut stack = vec![(Place::Region(region), 0)];
+        let places = unread.iter().rev().map(|&n| Place::Node(n));
+        let places = places.chain([Place::Region(region)]);
+        let mut stack: Vec<_> = places.map(|place| (place, 0)).collect();
         while let Some((place, next)) = stack.pop() {
             if next == 0 {
                 let (seen, what, n) = match place {
@@ -731,7 +735,7 @@ impl Design {
             if let Entry::Vacant(place) = parts.entry(r) {
                 // Visit signal-only producers after the primal yields. They
                 // belong to the same scope, but are not model outputs.
-                let mut part = Part::build(p, r, &mut t)?;
+                let mut part = Part::build(p, r, &[], &mut t)?;
                 if r == root
                     && let Some(l) = &p.learning
                 {
@@ -748,7 +752,7 @@ impl Design {
                         let results = &mut extended.regions[r as usize].results;
                         let count = results.len();
                         results.extend(extra);
-                        part = Part::build(&extended, r, &mut t).map_err(|mut e| {
+                        part = Part::build(&extended, r, &[], &mut t).map_err(|mut e| {
                             e.code = crate::LEARNING;
                             e
                         })?;
@@ -763,6 +767,11 @@ impl Design {
                 place.insert(part);
             }
         }
+        let nodes = (0..).zip(&t.nodes);
+        let unread: Vec<u32> = nodes.filter(|(_, used)| !**used).map(|(n, _)| n).collect();
+        if !unread.is_empty() {
+            Part::build(p, root, &unread, &mut t)?;
+        }
         for c in p.learning.iter().flat_map(|l| &l.contexts) {
             t.types.get(c.r#type())?;
         }
@@ -773,10 +782,8 @@ impl Design {
         t.types.all_used()?;
         t.definitions.all_used()?;
         t.closed.all_used()?;
-        for (name, used) in [("node", &t.nodes), ("region", &t.regions)] {
-            if let Some(at) = used.iter().position(|u| !u) {
-                return bad(format!("{name} {at} is never used"));
-            }
+        if let Some(at) = t.regions.iter().position(|used| !used) {
+            return bad(format!("region {at} is never used"));
         }
         Ok(Self {
             root,

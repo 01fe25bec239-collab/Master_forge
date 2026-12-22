@@ -148,7 +148,8 @@ fn unused_possible_axis_fault_refuses_before_submission() {
             let y = b.op(op, output, word, &[x]);
             b.region(&[], &[x]);
             if literal {
-                assert_eq!(b.clone().finish().unwrap().nodes.len(), 1);
+                // It cannot fail, so it goes along for the registry to drop.
+                assert_eq!(b.clone().finish().unwrap().nodes.len(), 2);
             } else {
                 assert!(b.clone().finish().is_err());
                 let mut bytes = Vec::new();
@@ -256,7 +257,8 @@ fn unused_checked_integer_arithmetic_refuses_before_submission() {
                 assert!(bytes.is_empty());
             } else {
                 sent.unwrap();
-                assert_eq!(b.clone().finish().unwrap().nodes.len(), 1);
+                // It cannot fail, so it goes along for the registry to drop.
+                assert_eq!(b.clone().finish().unwrap().nodes.len(), 2);
             }
             b.region(&[], &[y]);
             assert_eq!(b.finish().unwrap().nodes.len(), 2);
