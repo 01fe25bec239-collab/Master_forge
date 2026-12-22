@@ -15,6 +15,7 @@ mod numbers;
 mod ops;
 mod random;
 mod run;
+mod types;
 pub use mf_wire::record::ElementType as Element;
 pub use numbers::{arithmetic, exp};
 pub use random::{PathStep, block, blocks, derive};
@@ -72,7 +73,7 @@ pub enum Number {
     Float(f64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Array(Element, Vec<usize>),
     Tuple,
@@ -157,6 +158,8 @@ impl Node {
             return Err(Error::Unsupported(self.op.clone()));
         };
         if (entry.zero && self.word != 0)
+            // A split without a child is no valid record.
+            || (self.op == "rng_split" && self.word == 0)
             || (self.op != "scan" && self.reverse)
             || (self.op != "while" && self.bound.is_some())
             || (self.axes.is_some() && !matches!(self.op.as_str(), "reduce_sum" | "reduce_max"))

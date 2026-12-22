@@ -86,7 +86,7 @@ fn inventory_and_named_refusals() {
     }
 }
 
-fn run(case: &str) {
+fn read(case: &str) -> (Program, Vec<Tensor>, Vec<Tensor>, Option<String>) {
     let mut lines = case.lines();
     let header = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
     let (mut inputs, mut outputs, mut error) = (vec![], vec![], None);
@@ -97,7 +97,7 @@ fn run(case: &str) {
         match p[0] {
             "in" => inputs.push(tensor(&p[1..])),
             "out" => outputs.push(tensor(&p[1..])),
-            "err" => error = Some(p[1]),
+            "err" => error = Some(p[1].to_string()),
             "region" => region = p[1].into(),
             "return" => {
                 program.regions.get_mut(&region).unwrap().returns =
@@ -154,6 +154,11 @@ fn run(case: &str) {
         main.returns = node.results.clone();
         main.nodes.push(node)
     }
+    (program, inputs, outputs, error)
+}
+
+fn run(case: &str) {
+    let (program, inputs, outputs, error) = read(case);
     let result = reference(&program, &inputs);
     if let Some(err) = error {
         let actual = result.unwrap_err();
@@ -448,4 +453,229 @@ fn a_boolean_has_no_order() {
         }
     }
     assert!(admitted.is_empty(), "{admitted:?}");
+}
+
+/// The three programs run one region zero times. `{y}` is a line of it.
+fn unrun(place: &str, body: &str, results: &str) -> String {
+    match place {
+        "scan" => format!(
+            "in f64[] 3ff0000000000000
+in f64[0]
+region body
+node c param 0 -> f64[]
+node x param 1 -> f64[]
+{body}
+return {results}
+region main
+node c input 0 -> f64[]
+node xs input 1 -> f64[0]
+node d,ys scan 0 c xs -> f64[] f64[0] @body
+return d ys"
+        ),
+        "while" => format!(
+            "in f64[] 3ff0000000000000
+region test
+node no const 0 -> bool[]
+return no
+region body
+node c param 0 -> f64[]
+node x param 0 -> f64[]
+{body}
+return {results}
+region main
+node c input 0 -> f64[]
+node d while 0 c -> f64[] @test @body bound=0
+return d"
+        ),
+        _ => {
+            // The other branch is the chosen one.
+            let (word, order) = if place == "then" {
+                (0, "@body @plain")
+            } else {
+                (1, "@plain @body")
+            };
+            format!(
+                "in f64[] 3ff0000000000000
+region plain
+node c param 0 -> f64[]
+return c
+region body
+node c param 0 -> f64[]
+node x param 0 -> f64[]
+{body}
+return {results}
+region main
+node c input 0 -> f64[]
+node b const {word} -> bool[]
+node d cond 0 b c -> f64[] {order}
+return d"
+            )
+        }
+    }
+}
+const PLACES: [&str; 4] = ["scan", "while", "then", "else"];
+
+fn outcome(program: &str) -> Result<(), Error> {
+    let (p, inputs, ..) = read(&format!("unrun test word 0\n{program}\nend"));
+    reference(&p, &inputs).map(drop)
+}
+
+/// The registry refuses the same programs. Types do not depend on the values,
+/// so a region is checked even if it never runs.
+#[test]
+fn a_region_that_never_runs_has_the_declared_types() {
+    let mut wrong = vec![];
+    for place in PLACES {
+        let (result, twice) = if place == "scan" {
+            ("c y", "c y y")
+        } else {
+            ("y", "y y")
+        };
+        let mut check = |body: &str, results: &str, expected: Result<(), Error>| {
+            let actual = outcome(&unrun(place, body, results));
+            if actual != expected {
+                wrong.push(format!(
+                    "{place}: {body} | {results}: {actual:?}, not {expected:?}"
+                ))
+            }
+        };
+        check("node y add 0 c x -> f64[]", result, Ok(()));
+        // Only a run knows these values.
+        check(
+            "node y add 0 c x -> f64[]
+node i const 127 -> i8[]
+node j add 0 i i -> i8[]",
+            result,
+            Ok(()),
+        );
+        for (body, results, fault) in [
+            ("node y lt 0 c x -> bool[]", result, Error::ShapeMismatch),
+            (
+                "node y broadcast 1 c -> f64[1]",
+                result,
+                Error::ShapeMismatch,
+            ),
+            ("node y tuple 0 c x -> tuple", result, Error::ShapeMismatch),
+            ("node y add 0 c x -> f64[]", twice, Error::ShapeMismatch),
+            ("node y add 0 c x -> f32[]", result, Error::ShapeMismatch),
+            ("node y param 9 -> f64[]", result, Error::SettingInvalid),
+            ("node y add 1 c x -> f64[]", result, Error::SettingInvalid),
+            ("node y add 0 c z -> f64[]", result, Error::InvalidProgram),
+            (
+                "node y rng_bits 0 c -> f64[]",
+                result,
+                Error::Unsupported("rng_bits".into()),
+            ),
+            // A fault beside the result, and one level further down.
+            (
+                "node y add 0 c x -> f64[]
+node z neg 0 c -> f64[1]",
+                result,
+                Error::ShapeMismatch,
+            ),
+            (
+                "node b const 1 -> bool[]
+node y cond 0 b c -> f64[] @near @deep
+return y
+region near
+node c param 0 -> f64[]
+return c
+region deep
+node c param 0 -> f64[]
+node y sqrt 0 c -> f64[1]
+return y
+region body",
+                result,
+                Error::ShapeMismatch,
+            ),
+        ] {
+            check(body, results, Err(fault));
+        }
+    }
+    // The carry of the scan has its own port.
+    let scan = |body, results| outcome(&unrun("scan", body, results));
+    let narrow = "node y const 0 -> f32[]";
+    if scan(narrow, "y x") != Err(Error::ShapeMismatch) {
+        wrong.push("scan carry".into())
+    }
+    // A nested carry is compared part by part.
+    for (part, good) in [("p", true), ("n", false)] {
+        let actual = outcome(&format!(
+            "in f64[] 3ff0000000000000
+region test
+node no const 0 -> bool[]
+return no
+region body
+node p param 0 -> tuple
+node x proj 0 p -> f64[]
+node f const 0 -> f32[]
+node n tuple 0 f x -> tuple
+return {part}
+region main
+node c input 0 -> f64[]
+node p tuple 0 c c -> tuple
+node d while 0 p -> tuple @test @body bound=0
+return d"
+        ));
+        if actual.is_ok() != good {
+            wrong.push(format!("nested {part}: {actual:?}"))
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Only a selection reads a float as a truth value.
+#[test]
+fn a_branch_is_chosen_by_a_boolean_scalar() {
+    let mut wrong = vec![];
+    for (ty, expected) in [
+        ("bool[]", Ok(())),
+        ("bool[1]", Err(Error::ShapeMismatch)),
+        ("f16[]", Err(Error::ShapeMismatch)),
+        ("bf16[]", Err(Error::ShapeMismatch)),
+        ("f32[]", Err(Error::ShapeMismatch)),
+        ("f64[]", Err(Error::ShapeMismatch)),
+        ("i32[]", Err(Error::ShapeMismatch)),
+    ] {
+        for word in [0, 1] {
+            // No literal has 64 bits.
+            let (first, step) = match ty {
+                "f64[]" => ("f32[]", "node b convert 0 a -> f64[]"),
+                _ => (ty, "node b stop_gradient 0 a -> TY"),
+            };
+            let actual = outcome(&format!(
+                "in f64[] 3ff0000000000000
+region plain
+node c param 0 -> f64[]
+return c
+region main
+node c input 0 -> f64[]
+node a const {word} -> {first}
+{}
+node d cond 0 b c -> f64[] @plain @plain
+return d",
+                step.replace("TY", ty)
+            ));
+            if actual != expected {
+                wrong.push(format!("{ty} {word}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A split without a child would use up its key for nothing.
+#[test]
+fn a_split_has_a_child() {
+    let mut p = Program::default();
+    let main = p.regions.entry("main".into()).or_default();
+    let mut key = Node::new("input", 0);
+    key.results = names("k");
+    key.types.push(ty("u32[2]"));
+    let mut split = Node::new("rng_split", 0);
+    split.args = names("k");
+    main.nodes = vec![key, split];
+    main.returns = names("k");
+    let key = tensor(&["u32[2]", "1", "2"]);
+    assert_eq!(reference(&p, &[key]).err(), Some(Error::SettingInvalid));
 }
