@@ -3,9 +3,10 @@
 //! length in the whole design. The rule collects all sizes of a slot before it
 //! compares any, so the order of the reads has no effect. Plain lengths are
 //! compared first. Then the declared ranges of the reads have to meet, and last
-//! the sizes with symbols are solved. This refuses what no choice of lengths can
-//! meet as far as linear equations and ranges show it, and what needs more work
-//! than its limit.
+//! the sizes with symbols are solved: first by linear equations and ranges, which
+//! refuse most mistakes, and then exactly. Some lengths have to fit, and they are
+//! put in once more. What needs more work than the limit has no answer and is
+//! refused too.
 use crate::validate::Ranges;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -50,27 +51,34 @@ enum Term<'a> {
     Other(&'a Dim),
 }
 /// A sum of terms, each with its factor, and a constant.
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Form<'a> {
-    terms: BTreeMap<Term<'a>, i128>,
-    constant: i128,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Sum<T> {
+    pub terms: BTreeMap<T, i128>,
+    pub constant: i128,
+}
+type Form<'a> = Sum<Term<'a>>;
+impl<T> Default for Sum<T> {
+    fn default() -> Self {
+        let (terms, constant) = Default::default();
+        Self { terms, constant }
+    }
 }
 
 /// Every number here also has a negative.
-fn number(n: Option<i128>) -> Result<i128, Error> {
+pub(crate) fn number(n: Option<i128>) -> Result<i128, Error> {
     n.filter(|&n| n != i128::MIN).ok_or(Error::Limit)
 }
-fn times(a: i128, b: i128) -> Result<i128, Error> {
+pub(crate) fn times(a: i128, b: i128) -> Result<i128, Error> {
     number(a.checked_mul(b))
 }
-fn plus(a: i128, b: i128) -> Result<i128, Error> {
+pub(crate) fn plus(a: i128, b: i128) -> Result<i128, Error> {
     number(a.checked_add(b))
 }
-fn common(a: i128, b: i128) -> i128 {
+pub(crate) fn common(a: i128, b: i128) -> i128 {
     if b == 0 { a.abs() } else { common(b, a % b) }
 }
-impl<'a> Form<'a> {
-    fn term(&mut self, term: Term<'a>, factor: i128) -> Result<(), Error> {
+impl<T: Ord + Copy> Sum<T> {
+    pub fn term(&mut self, term: T, factor: i128) -> Result<(), Error> {
         let sum = plus(self.terms.get(&term).copied().unwrap_or(0), factor)?;
         if sum == 0 {
             self.terms.remove(&term);
@@ -80,7 +88,7 @@ impl<'a> Form<'a> {
         Ok(())
     }
     /// Add another form, so many times.
-    fn add(&mut self, other: &Self, factor: i128) -> Result<(), Error> {
+    pub fn add(&mut self, other: &Self, factor: i128) -> Result<(), Error> {
         self.constant = plus(self.constant, times(other.constant, factor)?)?;
         for (&term, &n) in &other.terms {
             self.term(term, times(n, factor)?)?
@@ -311,10 +319,16 @@ pub(crate) fn solve(sets: BTreeSet<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(
         known: BTreeMap::new(),
         fuel: 1 << 22,
     };
-    if solver.solve(&sets)? {
-        return Ok(());
+    let several = sets.iter().filter(|set| set.len() > 1).cloned().collect();
+    if !solver.solve(&several)? {
+        return Err(refused());
     }
-    Err(refused())
+    if !crate::lengths::fit(&sets, ranges)? {
+        return Err(Error::Invalid(
+            "no lengths give each input and weight slot one possible size, change a size or use another slot",
+        ));
+    }
+    Ok(())
 }
 fn refused() -> Error {
     Error::Invalid(
@@ -331,8 +345,9 @@ fn slot(row: &Row) -> Option<((&str, [u32; 2]), &Type)> {
 }
 
 impl AirBuilder {
-    /// The different sizes that belong together, each such set once. The types
-    /// agree in all else, and no two of these sizes are different numbers.
+    /// The different sizes that belong together, each such set once, also a set of
+    /// one size that is not a number. The types agree in all else, and no two of
+    /// these sizes are different numbers.
     pub(crate) fn slot_sizes(&self) -> Result<BTreeSet<BTreeSet<&Dim>>, Error> {
         let mut seen = std::collections::HashSet::new();
         // The first type of each slot and all that it has for each of its sizes.
@@ -360,7 +375,9 @@ impl AirBuilder {
             }
         }
         let sets = slots.into_values().flat_map(|(_, sets)| sets);
-        let sets: BTreeSet<_> = sets.filter(|set| set.len() > 1).collect();
+        let sets: BTreeSet<_> = sets
+            .filter(|set| !matches!(set.first(), Some(Dim::Var(_) | Dim::Lit(_)) if set.len() == 1))
+            .collect();
         for set in &sets {
             let mut length = None;
             for d in set {

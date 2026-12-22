@@ -21,17 +21,20 @@ fn tensor(t: &Type) -> Result<(&Precision, &[Dim]), Error> {
     }
 }
 fn volume(dims: &[Dim]) -> Result<(u64, Vec<&Dim>), Error> {
+    let empty = crate::validate::empty(dims);
     let mut n = 1u64;
     let mut symbolic = vec![];
     for d in dims {
         if let Some(k) = d.extent(&Default::default())? {
-            n = n.checked_mul(k).ok_or(Error::Limit)?;
+            if !empty {
+                n = n.checked_mul(k).ok_or(Error::Limit)?
+            }
         } else {
             symbolic.push(d)
         }
     }
-    if n == 0 {
-        symbolic.clear()
+    if empty {
+        return Ok((0, vec![]));
     }
     Ok((n, symbolic))
 }

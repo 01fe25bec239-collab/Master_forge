@@ -58,6 +58,7 @@ mod meaning;
 mod pruning;
 pub mod registry;
 pub use encoding::*;
+mod lengths;
 mod segment;
 mod slots;
 pub use segment::*;
@@ -115,6 +116,14 @@ pub mod inspection {
     /// memory addresses and one form is reserved. For consumers with their own
     /// programs, which meet the limits of the registry before they run.
     pub fn array(element: DType, dims: &[usize]) -> Result<(), Error> {
+        crate::ports::unreserved(&sized(element, dims)?)
+    }
+    /// Whether an array of this shape has a possible size, also one that is no
+    /// result of an operation.
+    pub fn size(element: DType, dims: &[usize]) -> Result<(), Error> {
+        sized(element, dims).map(|_| ())
+    }
+    fn sized(element: DType, dims: &[usize]) -> Result<crate::Type, Error> {
         let dims = dims
             .iter()
             .map(|&n| u32::try_from(n).map(crate::Dim::Lit))
@@ -127,7 +136,16 @@ pub mod inspection {
         };
         let ty = crate::Type::Tensor(precision, dims);
         ty.check(false, &mut Default::default())?;
-        crate::ports::unreserved(&ty)
+        Ok(ty)
+    }
+    /// The element that the registry counts for a result of this operation. It
+    /// keeps narrow floats in f32 where it adds up many of them.
+    pub fn accumulated(name: &str, element: DType) -> Result<DType, Error> {
+        let sums = crate::registry::entry(name, 1).is_some_and(|e| e.definition.numerics.sums());
+        if sums && element.floating() {
+            return element.with_floor(DType::F32);
+        }
+        Ok(element)
     }
     /// Whether an occurrence returns several values, in the typed or the
     /// legacy form. Only a projection reads them.

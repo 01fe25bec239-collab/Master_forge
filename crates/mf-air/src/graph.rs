@@ -13,6 +13,12 @@ pub enum Numerics {
     Softmax,
     Opaque,
 }
+impl Numerics {
+    /// Whether the result comes from an accumulator with a precision floor.
+    pub(crate) fn sums(&self) -> bool {
+        matches!(self, Self::Reduction(_) | Self::Softmax)
+    }
+}
 
 /// An immutable definition supplied by the caller's profile. The name includes
 /// any dialect qualification. No function pointers or executable code.
@@ -253,16 +259,33 @@ impl AirBuilder {
             return Err(Error::UnsupportedInteraction);
         }
         let (out, visited) = self.reachable(vec![root])?;
-        let mut unused = vec![];
-        for (i, (row, visited)) in self.rows.iter().zip(&visited).enumerate() {
-            if visited.is_some() {
-                continue;
-            }
-            if let Kind::Op(op) = &row.kind {
+        let ops = |&i: &usize| matches!(self.rows[i].kind, Kind::Op(_));
+        let unread = (0..self.rows.len()).filter(|&i| visited[i].is_none());
+        let mut unused: Vec<_> = unread.filter(ops).collect();
+        if unused.is_empty() {
+            return Ok((out, unused));
+        }
+        // Line 3409. A row that another root reads is not unused. That design has
+        // its own check. If it does not pass, its rows are checked here as before.
+        let (roots, others) = self.other_designs(root);
+        let passes = |&i: &usize| {
+            let alone = self.reachable(vec![i]);
+            alone.is_ok_and(|(graph, _)| graph.check_graph().is_ok())
+        };
+        let apart = !roots.is_empty() && roots.iter().all(passes);
+        let all = unused.clone();
+        if apart {
+            unused.retain(|i| !others.contains(i))
+        }
+        let droppable = |row: &Row| match &row.kind {
+            Kind::Op(op) => {
                 let rule = crate::registry::entry(&op.def.name, op.def.version.into());
-                self.check_unused(row, op, rule)?;
-                unused.push(i);
+                self.check_unused(row, op, rule)
             }
+            Kind::Region(_) => Ok(()),
+        };
+        for &i in &unused {
+            droppable(&self.rows[i])?
         }
         // Line 3409. What such a row runs is an occurrence of its own, also in a
         // region that an operation in use names too. A region is closed, so
@@ -274,48 +297,87 @@ impl AirBuilder {
             if let Some(row) = self.rows.get(i)
                 && seen.insert(i)
             {
-                if let Kind::Op(op) = &row.kind {
-                    let rule = crate::registry::entry(&op.def.name, op.def.version.into());
-                    self.check_unused(row, op, rule)?;
-                }
+                droppable(row)?;
                 run.extend(&row.links)
             }
         }
         // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
-        if !unused.is_empty() {
-            let (mut graph, places) = self.reachable(unused.clone())?;
-            // The rows that read one of the design. A row comes after its links.
-            let mut reads = vec![false; graph.rows.len()];
-            for (&used, place) in visited.iter().zip(&places) {
-                if let Some(place) = *place {
-                    reads[place] = used.is_some()
-                }
+        let (graph, places) = self.reachable(unused.clone())?;
+        // The rows that read one of the design. A row comes after its links.
+        let mut reads = vec![false; graph.rows.len()];
+        for (&used, place) in visited.iter().zip(&places) {
+            if let Some(place) = *place {
+                reads[place] = used.is_some()
             }
-            for (i, row) in graph.rows.iter().enumerate() {
-                reads[i] |= row.links.iter().any(|&j| reads[j])
-            }
-            graph.region(&[], &[]);
-            graph.check_rows()?;
-            let others = self.other_designs(root);
-            unused.retain(|&i| {
-                let reads = places[i].is_some_and(|place| reads[place]);
-                others.is_empty() || reads && !others.contains(&i)
-            });
         }
+        for (i, row) in graph.rows.iter().enumerate() {
+            reads[i] |= row.links.iter().any(|&j| reads[j])
+        }
+        let own = |i: &usize| {
+            let reads = places[*i].is_some_and(|place| reads[place]);
+            roots.is_empty() || reads && !others.contains(i)
+        };
+        if !apart {
+            self.check_unread_rows(&unused)?;
+            unused.retain(own);
+            return Ok((out, unused));
+        }
+        let checked = self.check_unread_rows(&unused);
+        let (unused, loose): (Vec<_>, Vec<_>) = unused.into_iter().partition(own);
+        // Nothing says whether the rows that do not read this design belong to it,
+        // to another one or together, so each way is good.
+        checked.or_else(|e| {
+            let good = |rows: &[usize]| self.check_unread_rows(rows).is_ok();
+            let apart = || self.connected(&loose).iter().all(|rows| good(rows));
+            if good(&unused) && (good(&loose) || good(&all) || apart()) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
         Ok((out, unused))
     }
-    /// The rows that other roots in this builder read. Each has its own slots.
-    fn other_designs(&self, root: usize) -> std::collections::HashSet<usize> {
-        let mut todo: Vec<_> = (0..self.rows.len())
+    fn check_unread_rows(&self, rows: &[usize]) -> Result<(), Error> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let (mut graph, _) = self.reachable(rows.to_vec())?;
+        graph.region(&[], &[]);
+        graph.check_rows()
+    }
+    /// These rows in groups that have no link between them, also through others.
+    fn connected(&self, rows: &[usize]) -> Vec<Vec<usize>> {
+        let mut group: Vec<_> = (0..self.rows.len()).collect();
+        let mut todo = rows.to_vec();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(i) = todo.pop() {
+            if seen.insert(i) {
+                for &j in &self.rows[i].links {
+                    join(&mut group, i, j);
+                    todo.push(j)
+                }
+            }
+        }
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for &i in rows {
+            groups.entry(first(&mut group, i)).or_default().push(i)
+        }
+        groups.into_values().collect()
+    }
+    /// The other roots in this builder and the rows that they read. Each has its
+    /// own slots.
+    fn other_designs(&self, root: usize) -> (Vec<usize>, std::collections::HashSet<usize>) {
+        let mut roots: Vec<_> = (0..self.rows.len())
             .filter(|&i| i != root && matches!(self.rows[i].kind, Kind::Region(_)))
             .collect();
         let named = |row: &Row| row.links.iter().take(row.regions).copied().collect();
         let named: std::collections::HashSet<_> =
             self.rows.iter().flat_map::<Vec<_>, _>(named).collect();
-        todo.retain(|i| !named.contains(i));
+        roots.retain(|i| !named.contains(i));
         let mut others = std::collections::HashSet::new();
+        let mut todo = roots.clone();
         while let Some(i) = todo.pop() {
             if let Some(row) = self.rows.get(i)
                 && others.insert(i)
@@ -323,7 +385,7 @@ impl AirBuilder {
                 todo.extend(&row.links)
             }
         }
-        others
+        (roots, others)
     }
     /// Copy these rows and everything they read. Also say where each row went.
     pub(crate) fn reachable(
@@ -398,6 +460,19 @@ impl AirBuilder {
         }
         Ok(())
     }
+}
+
+/// The number that stands for the group of this one.
+pub(crate) fn first(groups: &mut [usize], mut i: usize) -> usize {
+    while groups[i] != i {
+        groups[i] = groups[groups[i]];
+        i = groups[i]
+    }
+    i
+}
+pub(crate) fn join(groups: &mut [usize], a: usize, b: usize) {
+    let (a, b) = (first(groups, a), first(groups, b));
+    groups[a.max(b)] = a.min(b)
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

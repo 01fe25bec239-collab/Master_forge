@@ -5,6 +5,11 @@ use crate::*;
 use std::collections::HashMap;
 
 pub(crate) type Ranges = HashMap<String, (u32, u32)>;
+/// Whether the array has no elements, whatever its other sizes are.
+pub(crate) fn empty(dims: &[Dim]) -> bool {
+    let zero = |d: &Dim| d.extent(&Default::default()) == Ok(Some(0));
+    dims.iter().any(zero)
+}
 impl Type {
     pub(crate) fn check(&self, require_floor: bool, ranges: &mut Ranges) -> Result<(), Error> {
         match self {
@@ -23,8 +28,9 @@ impl Type {
                     return Err(Error::Invalid("supply a unit or omit the field"));
                 }
                 if let Type::Tensor(_, dims) = self {
+                    // 4344. One zero is enough, wherever it stands.
+                    let empty = empty(dims);
                     let mut volume = 1usize;
-
                     for d in dims {
                         let mut pending = vec![d];
                         while let Some(part) = pending.pop() {
@@ -61,7 +67,9 @@ impl Type {
                                 _ => (),
                             }
                         }
-                        if let Some(n) = d.extent(&Default::default())? {
+                        if let Some(n) = d.extent(&Default::default())?
+                            && !empty
+                        {
                             volume = volume
                                 .checked_mul(usize::try_from(n).map_err(|_| Error::Limit)?)
                                 .ok_or(Error::Limit)?
@@ -125,10 +133,7 @@ impl AirBuilder {
                 Kind::Op(op) => {
                     op.ty.check(
                         matches!(op.role, Role::State(_) | Role::Decay | Role::RuleState)
-                            || matches!(
-                                op.def.numerics,
-                                Numerics::Reduction(_) | Numerics::Softmax
-                            ),
+                            || op.def.numerics.sums(),
                         &mut ranges,
                     )?;
                     if let Some(Control::Scan { steps, .. }) = &op.control {

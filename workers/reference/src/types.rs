@@ -58,8 +58,9 @@ struct Row {
 struct Table {
     rows: Vec<Row>,
     index: HashMap<Full, usize>,
-    /// A type has one level too many, unless the array inside is a key.
-    deep: bool,
+    /// The registry has no such type: it has one level too many, unless the array
+    /// inside is a key, or no possible size. Any other mistake is named first.
+    beyond: bool,
 }
 fn pair() -> &'static Type {
     static PAIR: std::sync::LazyLock<Type> =
@@ -93,16 +94,29 @@ impl Table {
             row.depth += 1;
         }
         self.level(row.depth)?;
+        // Every type comes here, also the item of a scan, which no row declares.
+        if let Full::Array(ty) | Full::State { ty, .. } = &row.full {
+            self.size(ty, "")
+        }
         self.index.insert(row.full.clone(), self.rows.len());
         self.rows.push(row);
         Ok(self.rows.len() - 1)
     }
     fn level(&mut self, depth: usize) -> Result<()> {
-        self.deep |= depth > MAX_TYPE_DEPTH;
+        self.beyond |= depth > MAX_TYPE_DEPTH;
         if depth > MAX_TYPE_DEPTH + 1 {
             return Err(Budget);
         }
         Ok(())
+    }
+    /// The registry's own check of the size, for a result of this operation.
+    fn size(&mut self, ty: &Type, op: &str) {
+        if let Type::Array(e, d) = ty
+            && let Ok(e) = dtype(*e)
+        {
+            let kept = inspection::accumulated(op, e);
+            self.beyond |= kept.and_then(|e| inspection::size(e, d)).is_err()
+        }
     }
     fn array(&mut self, e: Element, d: &[usize]) -> Result<usize> {
         self.add(Full::Array(Type::Array(e, d.to_vec())))
@@ -196,7 +210,7 @@ pub(super) fn check(program: &Program) -> Result<()> {
         let result = check.region("main", Place::Main, &[], 0);
         if !std::mem::take(&mut check.again) {
             result?;
-            return if check.table.deep {
+            return if check.table.beyond {
                 Err(Budget)
             } else {
                 Ok(())
@@ -445,7 +459,8 @@ impl<'a> Check<'a> {
                 same(actual == ty)?;
                 if let Type::Array(e, d) = ty {
                     super::numbers::supported(*e, &n.op)?;
-                    inspection::array(dtype(*e)?, d).map_err(|_| Budget)?
+                    inspection::array(dtype(*e)?, d).map_err(|_| Budget)?;
+                    self.table.size(ty, &n.op)
                 }
                 // One given value has one type, wherever it is read.
                 if matches!(n.op.as_str(), "input" | "weight") {

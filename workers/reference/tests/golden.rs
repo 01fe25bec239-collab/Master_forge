@@ -1829,8 +1829,8 @@ fn a_type_that_never_runs_has_a_possible_size() {
         // The bytes or the elements have more than 64 bits.
         ("f32[4294967295,4294967295]", Err(Error::Budget)),
         ("bool[4294967295,4294967295,4294967295]", Err(Error::Budget)),
-        // Also before a later zero.
-        ("f32[4294967295,4294967295,2,0]", Err(Error::Budget)),
+        // One zero is enough, wherever it stands.
+        ("f32[4294967295,4294967295,2,0]", Ok(())),
         // The registry has no such size.
         ("bool[4294967296]", Err(Error::Budget)),
     ] {
@@ -1844,6 +1844,97 @@ fn a_type_that_never_runs_has_a_possible_size() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The item of a scan has a type that no row has to name. The registry has it as
+/// a parameter. A sum of narrow floats is kept in f32, so it needs more bytes.
+#[test]
+fn a_type_that_no_row_names_has_a_possible_size() {
+    let mut wrong = vec![];
+    for (item, expected) in [
+        ("8", Ok(())),
+        ("4294967295,1", Ok(())),
+        ("2147483647,2147483647", Ok(())),
+        ("4294967295,4294967295,0", Ok(())),
+        ("4294967295", Ok(())),
+        ("4294967295,4294967295", Err(Error::Budget)),
+    ] {
+        let step = "node d,ys scan 0 c xs -> f64[] f64[0] @item";
+        let region = "region item
+node c param 0 -> f64[]
+return c c";
+        let main = format!(
+            "in f64[] 3ff0000000000000
+in f32[0,{item}]
+{region}
+region main
+node c input 0 -> f64[]
+node xs input 1 -> f32[0,{item}]
+{step}
+return d ys"
+        );
+        let mut actual = vec![("main", outcome(&main))];
+        for place in PLACES {
+            let results = if place == "scan" { "c x" } else { "c" };
+            let body = format!("node xs const 0 -> f32[0,{item}]\n{step}");
+            let program = unrun(place, &body, results) + "\n" + region;
+            actual.push((place, outcome(&program)));
+        }
+        for (place, actual) in actual {
+            if actual != expected {
+                wrong.push(format!("{item} in {place}: {actual:?}, not {expected:?}"))
+            }
+        }
+    }
+    for (e, n, expected) in [
+        ("f16", "2147483648", Err(Error::Budget)),
+        ("bf16", "2147483648", Err(Error::Budget)),
+        ("f16", "2147483647", Ok(())),
+        ("f16", "0", Ok(())),
+        ("f32", "2147483647", Ok(())),
+    ] {
+        let sum = format!("{e}[{n},2147483648]");
+        let node = format!(
+            "node a const 0 -> {e}[1,{n},2147483648]
+node s const 0 -> {sum}
+node r reduce_sum 1 a s -> {sum}
+node m reduce_max 1 a -> {sum}"
+        );
+        for place in PLACES {
+            let results = if place == "scan" { "c x" } else { "c" };
+            let actual = outcome(&unrun(place, &node, results));
+            if actual != expected {
+                wrong.push(format!("{sum} in {place}: {actual:?}, not {expected:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An array with a zero in its shape has no elements, so it is never too large.
+#[test]
+fn an_empty_array_runs() {
+    for shape in [
+        "2097152,0",
+        "0,2097152",
+        "4294967295,4294967295,4294967295,0",
+        "4294967295,0,4294967295,4294967295",
+    ] {
+        let program = format!(
+            "in f32[{shape}]
+region main
+node x input 0 -> f32[{shape}]
+node y square 0 x -> f32[{shape}]
+node z reshape 0 y -> f32[0,3]
+return x y z"
+        );
+        assert_eq!(outcome(&program), Ok(()), "{shape}");
+    }
+    let large = "in f32[]
+region main
+node x const 0 -> f32[2097152,1]
+return x";
+    assert_eq!(outcome(large), Err(Error::Budget));
 }
 
 /// A slot of the program holds one given value, and an input is a key for all

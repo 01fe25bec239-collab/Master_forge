@@ -238,6 +238,14 @@ impl Learning<'_> {
                 .collect::<Vec<_>>()
         };
         self.model.graph.validate(self.model.root)?;
+        // Lines 3409, 3510. The root of the model does not bind a row that only a
+        // signal reads, so it has to be one that may be dropped, also if another
+        // root in the builder reads it.
+        let rows = self.model.graph.rows().len();
+        let sites = self.signals.iter().map(|s| s.site).filter(|&i| i < rows);
+        let rows = std::iter::once(self.model.root).chain(sites).collect();
+        let (alone, places) = self.model.graph.reachable(rows)?;
+        alone.validate(places[self.model.root].ok_or(WIRING)?)?;
         if !self.signals.iter().map(|s| s.mode).is_sorted() {
             return Err(WIRING);
         }

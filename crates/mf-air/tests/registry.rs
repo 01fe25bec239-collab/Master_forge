@@ -361,10 +361,7 @@ fn pruning_preserves_possible_axis_failures_and_used_roots() {
                 Op::new(lookup(name, 1).unwrap().clone(), result, [word, 0]),
                 &[x],
             );
-            let root = g.region(&[], &[y]);
-            if matches!(length, Dim::Var(_)) {
-                assert_eq!(g.ordered(root).unwrap().to_string(), expected);
-            }
+            // No root reads the new row yet.
             if length == Dim::Lit(3) {
                 assert_eq!(g.ordered(before).unwrap(), primal);
             } else {
@@ -375,6 +372,16 @@ fn pruning_preserves_possible_axis_failures_and_used_roots() {
                     ))
                 );
                 assert!(Arena::default().intern(&g, before).is_err());
+            }
+            // Another root does, and this design has the root that it has alone.
+            let root = g.region(&[], &[y]);
+            if matches!(length, Dim::Var(_)) {
+                assert_eq!(g.ordered(root).unwrap().to_string(), expected);
+            }
+            if g.validate(root).is_ok() {
+                assert_eq!(g.ordered(before).unwrap(), primal);
+            } else {
+                assert_eq!(length, Dim::Lit(0));
             }
         }
     }
@@ -766,10 +773,10 @@ fn regions_nest_at_most_64_levels() {
             let bytes = g.encode_segment(root).unwrap();
             assert_eq!(text(open(&bytes)), Ok(()), "{case}");
         }
-        // The same for operations that nobody reads.
+        // The same for operations that only another root reads.
         let x = g.op(Op::builtin("input", Type::f32([]), 1), &[]);
         let other = g.region(&[], &[x]);
-        let unread = text(g.validate(other));
+        assert_eq!(text(g.validate(other)), Ok(()), "{case}");
 
         let (mut g, root) = nested(name, sealed, 65);
         assert_eq!(text(g.validate(root)), deep, "{case}");
@@ -779,9 +786,16 @@ fn regions_nest_at_most_64_levels() {
         assert_eq!(text(interned), deep, "{case}");
         let x = g.op(Op::builtin("input", Type::f32([]), 1), &[]);
         let other = g.region(&[], &[x]);
-        if unread.is_ok() {
-            assert_eq!(text(g.validate(other)), deep, "{case}");
-        }
+        // That root is refused, so its operations count as unused. One of these
+        // loops may never end.
+        let endless = (name, sealed) == ("while", true);
+        let why = "invalid graph: return the terminal dependency of each mandatory effect";
+        let expected = if endless {
+            Err(why.into())
+        } else {
+            deep.clone()
+        };
+        assert_eq!(text(g.validate(other)), expected, "{case}");
     }
     for (name, bytes) in older {
         assert_eq!(text(open(bytes)), deep, "{name}");
@@ -1484,4 +1498,304 @@ fn an_edit_checks_the_unread_rows_before_the_depth() {
     new.op(Op::builtin("add", Type::f32([]), 9), &[x, x]);
     let setting = arena.replace(id, &path, (&new, at)).unwrap_err();
     assert_eq!(setting, Error::Invalid("SettingInvalid"));
+}
+
+/// A row is unused only if no root of the builder reads it. Each design gets the
+/// answer and the root that it has alone.
+#[test]
+fn a_design_beside_another_has_its_own_answer() {
+    let f = |dims: &[Dim]| Type::f32(dims.to_vec());
+    let t = || Dim::Var("T".into());
+    let state = || Type::State(Box::new(Type::f32([])));
+    let pinned = |min| {
+        let one = |name: &str, min| BoundedDim {
+            name: name.into(),
+            min,
+            max: min,
+        };
+        Type::f32([Dim::Product(one("T", min), one("B", 1))])
+    };
+    let plain = |g: &mut AirBuilder| {
+        let x = weight(g, f(&[Dim::Lit(2)]), 0);
+        g.region(&[], &[x])
+    };
+    let integers = |g: &mut AirBuilder| {
+        let x = g.op(Op::builtin("input", int(), 0), &[]);
+        let y = g.op(Op::builtin("add", int(), 0), &[x, x]);
+        g.region(&[], &[y])
+    };
+    let reshape = |g: &mut AirBuilder| {
+        let x = weight(g, f(&[t()]), 1);
+        let reshape = registry::lookup("reshape", 1).unwrap().clone();
+        let y = g.op(Op::new(reshape, f(&[Dim::Lit(1), t()]), [0, 0]), &[x]);
+        g.region(&[], &[y])
+    };
+    let stored = |g: &mut AirBuilder| {
+        let mut read = Op::builtin("state_in", state(), 0);
+        read.role = Role::State("s".into());
+        let old = g.op(read, &[]);
+        let x = g.op(Op::builtin("input", f(&[]), 0), &[]);
+        let mut write = Op::builtin("state_out", state(), 0);
+        write.role = Role::State("s".into());
+        write.control = Some(Control::State { delay: 1 });
+        let new = g.op(write, &[old, x]);
+        g.region(&[], &[new])
+    };
+    // Each of these says something else about T, also in an unread row.
+    let two = |g: &mut AirBuilder| {
+        let x = weight(g, pinned(2), 2);
+        weight(g, pinned(2), 3);
+        g.region(&[], &[x])
+    };
+    let three = |g: &mut AirBuilder| {
+        let x = weight(g, pinned(3), 2);
+        weight(g, pinned(3), 3);
+        g.region(&[], &[x])
+    };
+    type Design<'a> = &'a dyn Fn(&mut AirBuilder) -> usize;
+    let designs: [(&str, Design); 6] = [
+        ("plain", &plain),
+        ("integers", &integers),
+        ("reshape", &reshape),
+        ("state", &stored),
+        ("T is two", &two),
+        ("T is three", &three),
+    ];
+    let mut wrong = vec![];
+    for (a, first) in designs {
+        for (b, second) in designs {
+            let mut g = AirBuilder::new();
+            let roots = [first(&mut g), second(&mut g)];
+            for (root, (name, design)) in roots.into_iter().zip([(a, first), (b, second)]) {
+                let mut one = AirBuilder::new();
+                let alone = design(&mut one);
+                assert_eq!(one.validate(alone), Ok(()), "{name}");
+                if g.validate(root) != Ok(()) || g.ordered(root) != one.ordered(alone) {
+                    wrong.push(format!("{name} in {a} beside {b}: {:?}", g.validate(root)))
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // What no root reads stays unused, also when it reads a design or a part of it.
+    let refused = Err(Error::Invalid(
+        "return the terminal dependency of each mandatory effect",
+    ));
+    for shared in [false, true] {
+        let mut g = AirBuilder::new();
+        let x = g.op(Op::builtin("input", int(), 0), &[]);
+        let y = g.op(Op::builtin("add", int(), 0), &[x, x]);
+        let roots = [g.region(&[], &[x]), g.region(&[], &[x, y])];
+        assert_eq!(roots.map(|root| g.validate(root)), [Ok(()), Ok(())]);
+        let x = if shared { y } else { weight(&mut g, int(), 7) };
+        g.op(Op::builtin("add", int(), 0), &[x, x]);
+        let answers = roots.map(|root| g.validate(root));
+        assert_eq!(answers, [refused.clone(), refused.clone()], "{shared}");
+    }
+}
+fn int() -> Type {
+    let requested = DType::I32;
+    let (floor, unit) = (None, None);
+    let precision = Precision {
+        requested,
+        floor,
+        unit,
+    };
+    Type::Tensor(precision, vec![Dim::Lit(2)])
+}
+
+/// The sizes of the slots are decided, also with quotients, remainders and
+/// products. A design is accepted only if some lengths give every slot one size.
+#[test]
+fn some_lengths_fit_or_the_design_is_refused() {
+    let v = |name: &str| Dim::Var(name.into());
+    let plus = |a, b| Dim::Add(Box::new(a), Box::new(b));
+    let times = |n, d| Dim::Scale(n, Box::new(d));
+    let n = Dim::Lit;
+    let over = |d: Dim, k| d.floor_div(k).unwrap();
+    let rest = |d: Dim, k| d.modulo(k).unwrap();
+    let up_to = |name: &str, max| BoundedDim {
+        name: name.into(),
+        min: 2,
+        max,
+    };
+    let product = |a, b, max| Dim::Product(up_to(a, max), up_to(b, max));
+    let coins = || {
+        let two = plus(times(6, v("A")), times(10, v("B")));
+        plus(two, times(15, v("C")))
+    };
+    let t = || v("T");
+    // The slots of a design, each with all sizes it is read with.
+    let cases: Vec<(&str, bool, Vec<Vec<Dim>>)> = vec![
+        (
+            "a quotient that skips it",
+            false,
+            vec![vec![n(7), over(times(4, t()), 3)]],
+        ),
+        ("a quotient", true, vec![vec![n(8), over(times(4, t()), 3)]]),
+        (
+            "a remainder",
+            true,
+            vec![vec![n(5), rest(times(3, t()), 7)]],
+        ),
+        (
+            "an odd remainder",
+            false,
+            vec![vec![n(5), rest(times(4, t()), 6)]],
+        ),
+        (
+            "two remainders of one length",
+            true,
+            vec![vec![n(2), rest(t(), 3)], vec![n(3), rest(t(), 5)]],
+        ),
+        (
+            "two that no length has",
+            false,
+            vec![vec![n(1), rest(t(), 4)], vec![n(2), rest(t(), 6)]],
+        ),
+        (
+            "a quotient and its remainder",
+            false,
+            vec![
+                vec![n(9), over(t(), 5)],
+                vec![n(4), rest(t(), 5)],
+                vec![n(48), t()],
+            ],
+        ),
+        ("a sum that skips it", false, vec![vec![n(29), coins()]]),
+        ("a sum", true, vec![vec![n(31), coins()]]),
+        ("a product", true, vec![vec![n(35), product("A", "B", 9)]]),
+        (
+            "a product with a large factor",
+            false,
+            vec![vec![n(26), product("A", "B", 9)]],
+        ),
+        ("a square", true, vec![vec![n(49), product("A", "A", 9)]]),
+        ("no square", false, vec![vec![n(50), product("A", "A", 9)]]),
+        (
+            "a product and a sum",
+            false,
+            vec![
+                vec![n(35), product("A", "B", 9)],
+                vec![n(13), plus(v("A"), v("B"))],
+            ],
+        ),
+        (
+            "one size below zero",
+            false,
+            vec![vec![plus(times(-1, product("A", "B", 9)), n(3))]],
+        ),
+        (
+            "one size of a small length",
+            true,
+            vec![vec![plus(times(-1, product("A", "B", 9)), n(4))]],
+        ),
+        (
+            "a square and a remainder it never has",
+            false,
+            vec![vec![
+                n(2),
+                rest(product("B", "B", 14), 5),
+                plus(v("A"), over(plus(v("B"), v("C")), 4)),
+            ]],
+        ),
+        (
+            "a square and a remainder it has",
+            true,
+            vec![vec![
+                n(4),
+                rest(product("B", "B", 14), 5),
+                plus(v("A"), over(plus(v("B"), v("C")), 4)),
+            ]],
+        ),
+        (
+            "very large lengths",
+            true,
+            vec![vec![times(65_537, t()), times(65_536, v("U"))]],
+        ),
+    ];
+    for (name, good, slots) in cases {
+        for unread in [false, true] {
+            let mut g = AirBuilder::new();
+            let mut used = vec![];
+            for (slot, sizes) in (0..).zip(&slots) {
+                for (at, d) in sizes.iter().enumerate() {
+                    let x = weight(&mut g, Type::f32([d.clone()]), slot);
+                    if at == 0 || !unread {
+                        used.push(x)
+                    }
+                }
+            }
+            let root = g.region(&[], &used);
+            assert_eq!(g.validate(root).is_ok(), good, "{name}, unread {unread}");
+            let mut arena = Arena::default();
+            assert_eq!(arena.intern(&g, root).is_ok(), good, "{name}");
+        }
+    }
+    // Large factors take more work than the limit. That is no answer.
+    let mut g = AirBuilder::new();
+    let ids =
+        [n(4_292_870_399), product("A", "B", u32::MAX)].map(|d| weight(&mut g, Type::f32([d]), 0));
+    let root = g.region(&[], &ids);
+    assert_eq!(g.validate(root), Err(Error::Limit));
+}
+
+/// The range of a length in one design says nothing about another one.
+#[test]
+fn a_design_does_not_borrow_a_range_from_another() {
+    let two = |name: &str| BoundedDim {
+        name: name.into(),
+        min: 2,
+        max: 2,
+    };
+    let open = Type::f32([Dim::Var("T".into())]);
+    for (beside, reads) in [(false, true), (true, true), (true, false)] {
+        let mut g = AirBuilder::new();
+        let x = weight(&mut g, open.clone(), 0);
+        let y = weight(&mut g, Type::f32([Dim::Lit(2)]), 1);
+        let root = g.region(&[], &[x, y]);
+        if beside {
+            let square = Type::f32([Dim::Product(two("T"), two("T"))]);
+            let z = weight(&mut g, square, 2);
+            g.region(&[], &[z]);
+        }
+        // Without the range these two lengths are not the same.
+        let a = if reads {
+            x
+        } else {
+            weight(&mut g, open.clone(), 3)
+        };
+        let b = if reads {
+            y
+        } else {
+            weight(&mut g, Type::f32([Dim::Lit(2)]), 4)
+        };
+        g.op(Op::builtin("add", open.clone(), 0), &[a, b]);
+        assert_eq!(
+            g.validate(root).is_ok(),
+            !reads,
+            "beside {beside}, reads {reads}"
+        );
+    }
+}
+
+/// An array with a zero in its shape has no elements, so it is never too large.
+#[test]
+fn an_empty_array_has_a_possible_size() {
+    let huge = Dim::Lit(u32::MAX);
+    let empty = || {
+        let sizes = [&huge, &huge, &huge, &Dim::Lit(0)];
+        Type::f32(sizes.map(Dim::clone))
+    };
+    let mut g = AirBuilder::new();
+    let x = weight(&mut g, empty(), 0);
+    let y = g.op(Op::builtin("square", empty(), 0), &[x]);
+    let reshape = registry::lookup("reshape", 1).unwrap().clone();
+    let short = Type::f32([Dim::Lit(0), Dim::Lit(3)]);
+    let z = g.op(Op::new(reshape, short, [0, 0]), &[y]);
+    let root = g.region(&[], &[x, y, z]);
+    assert_eq!(g.validate(root), Ok(()));
+    let mut g = AirBuilder::new();
+    let x = weight(&mut g, Type::f32([huge.clone(), huge.clone(), huge]), 0);
+    assert_eq!(g.validate(x), Err(Error::Limit));
 }
