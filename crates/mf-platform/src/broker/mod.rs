@@ -490,6 +490,10 @@ impl Broker {
     /// A dispatch decision is not transferable. Every effect checks again.
     pub fn authorize(&self, c: Call, intent: Right) -> Result<()> {
         self.ready()?;
+        // No operation has this name, so the chain could not give it back.
+        if intent == Right::Unspecified {
+            return Err(Error::NotFound);
+        }
         self.logged(
             c,
             intent.as_str_name(),

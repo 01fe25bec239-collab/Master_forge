@@ -45,7 +45,8 @@ impl Dir {
         open(
             &self.0.join("catalog"),
             scope,
-            Config::new(Some(30.), Bytes::new(4096), Bytes::new(65536)).unwrap(),
+            // Room for every fixture where each folder takes a block as well.
+            Config::new(Some(30.), Bytes::new(4096), Bytes::new(1 << 18)).unwrap(),
             local,
         )
     }
@@ -2342,6 +2343,14 @@ fn a_failed_log_row_is_an_abort_and_not_allowed() {
     assert_eq!(b.recorded::<Cell>(at), aborted);
     // The position is settled, so the next access works.
     assert_eq!(b.cell(c, 1), Ok(Cell::default()));
+}
+#[test]
+fn an_unnamed_right_is_refused_before_the_chain() {
+    let (d, b) = setup();
+    let (before, rows) = (b.position(), log_rows(&d));
+    let refused = b.authorize(call(), Right::Unspecified);
+    assert_eq!(refused, Err(Error::NotFound));
+    assert_eq!((b.position(), log_rows(&d)), (before, rows));
 }
 #[test]
 fn a_store_refusal_keeps_its_code_and_words() {
