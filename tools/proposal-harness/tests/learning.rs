@@ -1,7 +1,7 @@
 use ElementType::*;
 use mf_sdk::air::sdk::*;
 use mf_wire::record::Proposal;
-use proposal_harness::{LEARNING, check};
+use proposal_harness::{GRAPH, LEARNING, check};
 
 fn local() -> Proposal {
     let mut b = Builder::default();
@@ -1156,4 +1156,152 @@ fn tap_only_roll_remains_in_the_proposal() {
             assert_ne!(reply.test_form, primal.test_form);
         }
     }
+}
+
+/// A model, an objective and an update that each use a node that can fail.
+struct Scopes {
+    b: Builder,
+    ty: Ty,
+    step: Ty,
+    /// A roll of the model, a roll of the objective and a sum of the update.
+    model: Port,
+    objective: Port,
+    update: Port,
+    /// Only a signal reads this node of the model.
+    tap: Port,
+}
+fn scopes() -> Scopes {
+    let mut b = Builder::default();
+    let n = b.variable("T");
+    let ty = b.tensor(F32, None, &[n]);
+    let step = b.scalar(U32, None);
+    let w = b.weight(ty, 3, 0);
+    let model = b.op("roll", ty, 256, &[w]);
+    let x = b.input(ty, 0);
+    let tap = b.op("neg", ty, 0, &[x]);
+    let main = b.region(&[], &[model]);
+    let y = b.param(ty, 0);
+    let objective = b.op("roll", ty, 256, &[y]);
+    let loss = b.region(&[ty], &[objective]);
+    let (old, g, k) = (b.param(ty, 0), b.param(ty, 1), b.param(step, 2));
+    b.role(k, RoleKind::RuleState, "");
+    let new = b.op("sub", ty, 0, &[old, g]);
+    let one = b.op("const", step, 1, &[]);
+    let update = b.op("add", step, 0, &[k, one]);
+    let rule = b.region(&[ty, ty, step], &[new, update]);
+    b.learning(main, Some(loss));
+    let signal = b.signal(SignalKind::Tap, tap, 0, ty);
+    let slot = b.part(3, 0, PartGroup::Local);
+    let count = b.context("step", Scope::Rule, step);
+    b.update(rule, &[signal], &[slot], &[count], None);
+    Scopes {
+        b,
+        ty,
+        step,
+        model,
+        objective,
+        update,
+        tap,
+    }
+}
+
+/// An unread node may read any node in use, also one that can fail, whichever
+/// root of the design uses it. The answer stays the same.
+#[test]
+fn an_unread_node_reads_every_root_of_a_design() {
+    let alone = check(&scopes().b.finish().unwrap()).unwrap();
+    let missing = "return the terminal dependency of each mandatory effect";
+    type Add<'a> = &'a dyn Fn(&mut Scopes);
+    let cases: [(&str, Option<&str>, Add); 15] = [
+        ("the model", None, &|s| {
+            s.b.op("neg", s.ty, 0, &[s.model]);
+        }),
+        ("the objective", None, &|s| {
+            s.b.op("neg", s.ty, 0, &[s.objective]);
+        }),
+        ("the update", None, &|s| {
+            let flag = s.b.scalar(Bool, None);
+            s.b.op("lt", flag, 0, &[s.update, s.update]);
+        }),
+        ("a signal", None, &|s| {
+            s.b.op("neg", s.ty, 0, &[s.tap]);
+        }),
+        ("the objective, twice in a row", None, &|s| {
+            let y = s.b.op("neg", s.ty, 0, &[s.objective]);
+            s.b.op("neg", s.ty, 0, &[y]);
+        }),
+        ("the update and an unread literal", None, &|s| {
+            let one = s.b.op("const", s.step, 7, &[]);
+            let flag = s.b.scalar(Bool, None);
+            s.b.op("lt", flag, 0, &[one, s.update]);
+        }),
+        ("the model and the objective", None, &|s| {
+            let y = s.b.op("add", s.ty, 0, &[s.model, s.objective]);
+            s.b.op("neg", s.ty, 0, &[y]);
+        }),
+        ("through a call", None, &|s| {
+            let p = s.b.param(s.ty, 0);
+            let y = s.b.op("neg", s.ty, 0, &[p]);
+            let body = s.b.region(&[s.ty], &[y]);
+            s.b.call(s.ty, body, 0, &[s.objective]);
+        }),
+        ("a fault on the objective", Some(missing), &|s| {
+            s.b.op("roll", s.ty, 256, &[s.objective]);
+        }),
+        ("a fault on the update", Some(missing), &|s| {
+            s.b.op("add", s.step, 0, &[s.update, s.update]);
+        }),
+        ("a fault behind two roots", Some(missing), &|s| {
+            let y = s.b.op("add", s.ty, 0, &[s.model, s.objective]);
+            s.b.op("roll", s.ty, 256, &[y]);
+        }),
+        ("a fault in a call", Some(missing), &|s| {
+            let p = s.b.param(s.ty, 0);
+            let y = s.b.op("roll", s.ty, 256, &[p]);
+            let body = s.b.region(&[s.ty], &[y]);
+            s.b.call(s.ty, body, 0, &[s.objective]);
+        }),
+        ("an open region on two roots", Some("region"), &|s| {
+            let p = s.b.param(s.ty, 0);
+            let y = s.b.op("add", s.ty, 0, &[p, s.model]);
+            let y = s.b.op("add", s.ty, 0, &[y, s.objective]);
+            let body = s.b.region(&[s.ty], &[y]);
+            s.b.call(s.ty, body, 0, &[s.update]);
+        }),
+        ("a wrong type", Some("match operand types"), &|s| {
+            let flat = s.b.tensor(F32, None, &[]);
+            s.b.op("neg", flat, 0, &[s.objective]);
+        }),
+        (
+            "a wrong type behind two roots",
+            Some("match operand types"),
+            &|s| {
+                let flat = s.b.tensor(F32, None, &[]);
+                s.b.op("add", flat, 0, &[s.model, s.objective]);
+            },
+        ),
+    ];
+    let mut wrong = vec![];
+    for (name, refusal, add) in cases {
+        let mut s = scopes();
+        // The SDK refuses some of these itself, so add the new entries by hand.
+        let mut p = s.b.clone().finish().unwrap();
+        let (nodes, regions, types) = (p.nodes.len(), p.regions.len(), p.types.len());
+        assert_eq!(s.b.inspect().nodes.len(), nodes);
+        add(&mut s);
+        p.nodes.extend_from_slice(&s.b.inspect().nodes[nodes..]);
+        p.types.extend_from_slice(&s.b.inspect().types[types..]);
+        p.regions
+            .extend_from_slice(&s.b.inspect().regions[regions..]);
+        let answer = check(&p);
+        let right = match (&answer, refusal) {
+            (Ok(a), None) => *a == alone,
+            (Err(e), Some(why)) => e.code == GRAPH && e.detail.contains(why),
+            _ => false,
+        };
+        if !right {
+            wrong.push(format!("{name}: {answer:?}"))
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

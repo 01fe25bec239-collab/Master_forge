@@ -1,8 +1,9 @@
 //! From the flat tables of a proposal to one graph for each named region.
 //! Rows stand in dependency order from the result, so the order of the tables
 //! does not matter. Every index must fit and every entry must be used. Only a node
-//! may have no reader. The graph library judges it together with the root.
-use crate::{GRAPH, Refusal, TABLES, UNKNOWN_OPERATION, refuse};
+//! may have no reader. The graph library judges it next to the graph that it
+//! reads from.
+use crate::{GRAPH, Refusal, TABLES, UNKNOWN_OPERATION, refuse, unread};
 use mf_air::{
     AirBuilder, BoundedDim, Control, DType, Dim, InfoFlow, Kind, Op, Precision, Row, Type, registry,
 };
@@ -22,6 +23,10 @@ pub struct Part {
     pub at: usize,
     /// From the node numbers of the proposal to the rows of the graph.
     pub nodes: BTreeMap<u32, usize>,
+    /// The same for the regions.
+    regions: BTreeMap<u32, usize>,
+    /// The region that also gives back the nodes that only a signal reads.
+    whole: usize,
 }
 #[derive(Debug)]
 pub struct Design {
@@ -515,12 +520,12 @@ fn flow(f: &Flow, dims: &mut Table<Size>, what: &str) -> Result<(Control, usize)
     Ok((control, size))
 }
 
-struct Tables {
+pub(crate) struct Tables {
     dims: Table<Size>,
     types: Table<Type>,
     definitions: Table<mf_air::Definition>,
     closed: Table<Closed>,
-    nodes: Vec<bool>,
+    pub(crate) nodes: Vec<bool>,
     regions: Vec<bool>,
     total: usize,
 }
@@ -537,6 +542,51 @@ impl Tables {
         let ty = ty.clone();
         self.count(size)?;
         Ok(ty)
+    }
+    /// Whether this place has a reader so far.
+    pub(crate) fn used(&mut self, place: Place) -> Result<bool, Refusal> {
+        self.flag(place).map(|used| *used)
+    }
+    fn mark(&mut self, place: Place) -> Result<(), Refusal> {
+        self.flag(place).map(|used| *used = true)
+    }
+    fn flag(&mut self, place: Place) -> Result<&mut bool, Refusal> {
+        let (flags, n) = match place {
+            Place::Region(n) => (&mut self.regions, n),
+            Place::Node(n) => (&mut self.nodes, n),
+        };
+        match flags.get_mut(n as usize) {
+            Some(used) => Ok(used),
+            None => bad(format!("{} {n} is not in its table", place.name())),
+        }
+    }
+    fn row(&mut self, p: &Proposal, place: Place, links: Vec<usize>) -> Result<Row, Refusal> {
+        Ok(match place {
+            Place::Region(r) => {
+                let mut types = vec![];
+                for &at in &p.regions[r as usize].parameters {
+                    types.push(self.ty(at)?);
+                }
+                Row {
+                    kind: Kind::Region(types),
+                    links,
+                    regions: 0,
+                    derivative: None,
+                }
+            }
+            Place::Node(i) => {
+                let (n, what) = (&p.nodes[i as usize], format!("node {i}"));
+                Row {
+                    kind: Kind::Op(Box::new(self.op(n, &what)?)),
+                    links,
+                    regions: n.regions.len(),
+                    derivative: match &n.derivative {
+                        Some(_) => Some(digest(&n.derivative, &what)?),
+                        None => None,
+                    },
+                }
+            }
+        })
     }
     fn op(&mut self, n: &Node, what: &str) -> Result<Op, Refusal> {
         let ty = self.ty(n.r#type())?;
@@ -591,13 +641,19 @@ impl Tables {
 
 /// One place of the walk: a region or a node of the proposal.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Place {
+pub(crate) enum Place {
     Region(u32),
     Node(u32),
 }
 impl Place {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Region(_) => "region",
+            Self::Node(_) => "node",
+        }
+    }
     /// Regions come before operands, as in a row of the graph.
-    fn link(self, p: &Proposal, next: usize) -> Option<Self> {
+    pub(crate) fn link(self, p: &Proposal, next: usize) -> Option<Self> {
         match self {
             Self::Region(r) => p.regions[r as usize]
                 .results
@@ -617,31 +673,23 @@ impl Place {
     }
 }
 
-impl Part {
-    /// The unread nodes become rows too, but the region does not name them.
-    fn build(p: &Proposal, region: u32, unread: &[u32], t: &mut Tables) -> Result<Self, Refusal> {
-        let mut graph = AirBuilder::new();
-        // `None` while the place is open: meeting it again is a cycle.
-        let mut done: BTreeMap<Place, Option<usize>> = BTreeMap::new();
-        let places = unread.iter().rev().map(|&n| Place::Node(n));
-        let places = places.chain([Place::Region(region)]);
-        let mut stack: Vec<_> = places.map(|place| (place, 0)).collect();
+/// The rows of one graph while it grows.
+struct Rows {
+    graph: AirBuilder,
+    /// `None` while the place is open: meeting it again is a cycle.
+    done: BTreeMap<Place, Option<usize>>,
+}
+impl Rows {
+    /// Make a row of this place and of everything it reads.
+    fn add(&mut self, p: &Proposal, place: Place, t: &mut Tables) -> Result<(), Refusal> {
+        let mut stack = vec![(place, 0)];
         while let Some((place, next)) = stack.pop() {
             if next == 0 {
-                let (seen, what, n) = match place {
-                    Place::Region(r) => (&mut t.regions, "region", r),
-                    Place::Node(n) => (&mut t.nodes, "node", n),
-                };
-                match seen.get_mut(n as usize) {
-                    Some(used) => *used = true,
-                    None => return bad(format!("{what} {n} is not in its table")),
-                }
-                match done.get(&place) {
+                t.mark(place)?;
+                match self.done.get(&place) {
                     Some(Some(_)) => continue,
-                    Some(None) => {
-                        return bad(format!("{what} {n} depends on itself, use a state instead"));
-                    }
-                    None => done.insert(place, None),
+                    Some(None) => return cycle(place),
+                    None => self.done.insert(place, None),
                 };
             }
             if let Some(child) = place.link(p, next) {
@@ -651,47 +699,94 @@ impl Part {
             }
             let links = (0..)
                 .map_while(|i| place.link(p, i))
-                .map(|l| done[&l].expect("visited before"))
+                .map(|l| self.done[&l].expect("visited before"))
                 .collect();
-            let row = match place {
-                Place::Region(r) => {
-                    let mut types = vec![];
-                    for &at in &p.regions[r as usize].parameters {
-                        types.push(t.ty(at)?);
-                    }
-                    Row {
-                        kind: Kind::Region(types),
-                        links,
-                        regions: 0,
-                        derivative: None,
-                    }
-                }
-                Place::Node(i) => {
-                    let (n, what) = (&p.nodes[i as usize], format!("node {i}"));
-                    Row {
-                        kind: Kind::Op(Box::new(t.op(n, &what)?)),
-                        links,
-                        regions: n.regions.len(),
-                        derivative: match &n.derivative {
-                            Some(_) => Some(digest(&n.derivative, &what)?),
-                            None => None,
-                        },
-                    }
-                }
-            };
-            done.insert(place, Some(graph.push(row)));
+            let row = t.row(p, place, links)?;
+            self.done.insert(place, Some(self.graph.push(row)));
         }
+        Ok(())
+    }
+}
+
+impl Part {
+    fn build(p: &Proposal, region: u32, t: &mut Tables) -> Result<Self, Refusal> {
+        let mut rows = Rows {
+            graph: AirBuilder::new(),
+            done: BTreeMap::new(),
+        };
+        rows.add(p, Place::Region(region), t)?;
+        let Rows { graph, done } = rows;
         let at = done[&Place::Region(region)].expect("the walk ended here");
         self::graph(graph.validate(at), &format!("region {region}"))?;
-        let nodes = done
-            .into_iter()
-            .filter_map(|(place, row)| match place {
-                Place::Node(n) => row.map(|row| (n, row)),
-                Place::Region(_) => None,
-            })
-            .collect();
-        Ok(Self { graph, at, nodes })
+        let (mut nodes, mut regions) = (BTreeMap::new(), BTreeMap::new());
+        for (place, row) in done {
+            let row = row.expect("the walk ended here");
+            match place {
+                Place::Node(n) => nodes.insert(n, row),
+                Place::Region(r) => regions.insert(r, row),
+            };
+        }
+        Ok(Self {
+            graph,
+            at,
+            nodes,
+            regions,
+            whole: at,
+        })
     }
+    /// The graph library judges these unread nodes too. An operand that this
+    /// graph does not have comes in as a value of its type. The part stays as it
+    /// is, and only the new rows count against the limit.
+    fn judge(
+        &self,
+        p: &Proposal,
+        region: u32,
+        unread: &[u32],
+        t: &mut Tables,
+    ) -> Result<(), Refusal> {
+        let nodes = self.nodes.iter().map(|(&n, &row)| (Place::Node(n), row));
+        let regions = self
+            .regions
+            .iter()
+            .map(|(&r, &row)| (Place::Region(r), row));
+        let mut rows = Rows {
+            graph: self.graph.clone(),
+            done: nodes.chain(regions).map(|(k, v)| (k, Some(v))).collect(),
+        };
+        let mut outside = BTreeMap::new();
+        for &n in unread {
+            let node = &p.nodes[n as usize];
+            let mut links = vec![];
+            for &r in &node.regions {
+                rows.add(p, Place::Region(r), t)?;
+                links.extend(rows.done[&Place::Region(r)]);
+            }
+            for &o in &node.operands {
+                let row = match (rows.done.get(&Place::Node(o)), outside.get(&o)) {
+                    (Some(&Some(row)), _) | (_, Some(&row)) => row,
+                    _ => {
+                        let ty = t.ty(p.nodes[o as usize].r#type())?;
+                        let row = rows.graph.op(Op::builtin("input", ty, 0), &[]);
+                        outside.insert(o, row);
+                        row
+                    }
+                };
+                links.push(row)
+            }
+            // A region that came first may hold this node already.
+            if let Entry::Vacant(place) = rows.done.entry(Place::Node(n)) {
+                let row = t.row(p, Place::Node(n), links)?;
+                place.insert(Some(rows.graph.push(row)));
+            }
+        }
+        self::graph(rows.graph.validate(self.whole), &format!("region {region}"))
+    }
+}
+
+pub(crate) fn cycle<T>(place: Place) -> Result<T, Refusal> {
+    let (Place::Region(n) | Place::Node(n)) = place;
+    let what = place.name();
+    bad(format!("{what} {n} depends on itself, use a state instead"))
 }
 
 impl Design {
@@ -735,7 +830,8 @@ impl Design {
             if let Entry::Vacant(place) = parts.entry(r) {
                 // Visit signal-only producers after the primal yields. They
                 // belong to the same scope, but are not model outputs.
-                let mut part = Part::build(p, r, &[], &mut t)?;
+                let before = t.total;
+                let mut part = Part::build(p, r, &mut t)?;
                 if r == root
                     && let Some(l) = &p.learning
                 {
@@ -752,7 +848,10 @@ impl Design {
                         let results = &mut extended.regions[r as usize].results;
                         let count = results.len();
                         results.extend(extra);
-                        part = Part::build(&extended, r, &[], &mut t).map_err(|mut e| {
+                        // This graph takes the place of the first one.
+                        drop(part);
+                        t.total = before;
+                        part = Part::build(&extended, r, &mut t).map_err(|mut e| {
                             e.code = crate::LEARNING;
                             e
                         })?;
@@ -767,10 +866,22 @@ impl Design {
                 place.insert(part);
             }
         }
-        let nodes = (0..).zip(&t.nodes);
-        let unread: Vec<u32> = nodes.filter(|(_, used)| !**used).map(|(n, _)| n).collect();
-        if !unread.is_empty() {
-            Part::build(p, root, &unread, &mut t)?;
+        // The model comes first, so it judges what reads no part.
+        let mut judges = vec![(root, &parts[&root])];
+        judges.extend(
+            parts
+                .iter()
+                .map(|(&r, part)| (r, part))
+                .filter(|j| j.0 != root),
+        );
+        if t.nodes.iter().any(|used| !used) {
+            let graphs: Vec<_> = judges.iter().map(|j| j.1).collect();
+            let lists = unread::places(p, &graphs, &mut t)?;
+            for ((r, part), list) in judges.into_iter().zip(lists) {
+                if !list.is_empty() {
+                    part.judge(p, r, &list, &mut t)?
+                }
+            }
         }
         for c in p.learning.iter().flat_map(|l| &l.contexts) {
             t.types.get(c.r#type())?;

@@ -206,6 +206,93 @@ fn small_tables_cannot_grow_into_large_designs() {
     );
 }
 
+/// The written out types of a design may have 2^22 entries together. Each row
+/// counts once, also with an unread node or with a node that only a signal reads.
+#[test]
+fn an_unread_node_counts_only_itself() {
+    const LIMIT: usize = 1 << 22;
+    // One entry, and one with 32 dimensions.
+    let mut p = Proposal {
+        dimensions: vec![Dimension {
+            number: Some(1),
+            ..dim(DimensionKind::Literal)
+        }],
+        types: vec![
+            tensor(ElementType::F32, &[]),
+            tensor(ElementType::F32, &[0; 32]),
+        ],
+        nodes: vec![
+            node("input", 0, &[]),
+            Node {
+                r#type: Some(1),
+                ..node("input", 1, &[])
+            },
+            node("const", 0, &[]),
+        ],
+        regions: vec![Region::default()],
+        root: Some(0),
+        ..Default::default()
+    };
+    let mut total = 1 + (1 + 33) + (1 + 33 + 1);
+    let mut call = |p: &mut Proposal, parameters: Vec<u32>| {
+        let size = |&t: &u32| if t == 0 { 1 } else { 33 };
+        total += parameters.iter().map(size).sum::<usize>() + 1;
+        let body = p.regions.len() as u32;
+        p.regions[0].results.push(p.nodes.len() as u32);
+        p.nodes.push(Node {
+            regions: vec![body],
+            ..node("call", 0, &parameters)
+        });
+        p.regions.push(Region {
+            parameters,
+            results: vec![2],
+        });
+        total
+    };
+    // The operand of a parameter of type 0 is node 0, and node 1 has type 1.
+    call(&mut p, vec![0]);
+    let mut total = 0;
+    for _ in 0..31 {
+        total = call(&mut p, vec![1; 4096]);
+    }
+    // One entry is left after the last call.
+    let left = LIMIT - total - 2;
+    let last = [vec![1; left / 33], vec![0; left % 33]].concat();
+    assert_eq!(call(&mut p, last), LIMIT - 1);
+
+    let with = |p: &Proposal, unread: Node| {
+        let mut p = p.clone();
+        p.nodes.push(unread);
+        check(&p)
+    };
+    let small = node("neg", 0, &[0]);
+    let root = with(&p, small.clone()).unwrap().test_root;
+    assert!(root.is_some());
+    let large = Node {
+        r#type: Some(1),
+        ..node("neg", 0, &[1])
+    };
+    let refusal = with(&p, large).unwrap_err();
+    assert_eq!(refusal.code, TABLES);
+    assert!(refusal.detail.contains("too large together"));
+
+    // A signal takes the last entry, so nothing is left for an unread node.
+    let mut tapped = p.clone();
+    tapped.nodes.push(small.clone());
+    tapped.learning = Some(Learning {
+        model: Some(0),
+        signals: vec![Signal {
+            kind: Some(SignalKind::Tap as i32),
+            node: Some(p.nodes.len() as u32),
+            port: Some(0),
+            r#type: Some(0),
+        }],
+        ..Default::default()
+    });
+    assert_eq!(check(&tapped).unwrap().test_root, root);
+    assert_eq!(with(&tapped, small).unwrap_err().code, TABLES);
+}
+
 #[test]
 fn the_registry_holds_the_frozen_inventory() {
     let mut golden: Vec<_> = include_str!("../../../schemas/inventory/golden-v1.txt")
