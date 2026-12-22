@@ -1132,12 +1132,12 @@ mod classes {
         let word = u32::from(name == "roll") * (1 << 8);
         let mut y = listed(&mut b, name, xs.clone(), word, &[x]);
         if let Some(role) = inner {
-            let r = b.region(&[xs.clone()], &[y]);
+            let r = b.region(std::slice::from_ref(&xs), &[y]);
             let mut call = Op::builtin("call", xs.clone(), 0);
             call.role = role;
             y = b.apply(call, &[r], &[x]);
         }
-        let r = b.region(&[xs.clone()], &[y]);
+        let r = b.region(std::slice::from_ref(&xs), &[y]);
         let mut call = Op::builtin("call", xs.clone(), 0);
         call.role = outer;
         let x = op(&mut b, "input", xs, 0, &[]);
