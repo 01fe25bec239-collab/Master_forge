@@ -120,16 +120,20 @@ pub(super) fn supported(e: Element, name: &str) -> Result<()> {
 pub(super) fn floating(e: Element) -> bool {
     matches!(e, F16 | Bf16 | F32 | F64)
 }
-fn fits(i: i128, e: Element) -> bool {
+/// The smallest and the largest integer of the type.
+pub(super) fn range(e: Element) -> Option<[i128; 2]> {
     match e {
-        Bool => (0..=1).contains(&i),
-        U8 | U16 | U32 | U64 => (0..1i128 << (8 * e.width())).contains(&i),
+        Bool => Some([0, 1]),
+        U8 | U16 | U32 | U64 => Some([0, (1i128 << (8 * e.width())) - 1]),
         I8 | I16 | I32 | I64 => {
             let top = 1i128 << (8 * e.width() - 1);
-            (-top..top).contains(&i)
+            Some([-top, top - 1])
         }
-        _ => false,
+        _ => None,
     }
+}
+fn fits(i: i128, e: Element) -> bool {
+    range(e).is_some_and(|[lo, hi]| (lo..=hi).contains(&i))
 }
 impl Number {
     pub(super) fn check(self, e: Element) -> Result<()> {

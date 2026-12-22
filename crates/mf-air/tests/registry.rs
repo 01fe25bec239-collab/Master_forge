@@ -243,6 +243,56 @@ fn a_flow_only_change_is_a_different_dependency() {
     assert_eq!(changed.iter().try_for_each(register), Err(Error::Binding));
 }
 
+/// Each path that opens the bytes names the operation which its lock lacks. An
+/// operation from outside the inventory has only its meaning in the bytes.
+#[test]
+fn a_lock_without_the_operation_names_it() {
+    let mut b = AirBuilder::new();
+    let t = Type::f32([]);
+    let x = b.op(Op::builtin("input", t.clone(), 0), &[]);
+    let mut leaf = Op::builtin("example.rule", t.clone(), 0);
+    leaf.external = true;
+    leaf.def.external_outputs = Some(1);
+    leaf.def.rule = "(f32[])->(f32[]) elementwise".into();
+    let meaning = leaf.def.meaning().to_string();
+    let y = b.op(leaf, &[x]);
+    let y = b.op(Op::builtin("neg", t, 0), &[y]);
+    let root = b.region(&[], &[y]);
+    let bytes = b.encode_segment(root).unwrap();
+    let id = mf_types::ObjectType::AIR_SEGMENT.id_of(&bytes);
+    let limits = Limits {
+        bytes: bytes.len(),
+        nodes: 8,
+        items: 64,
+        depth: 8,
+    };
+    let lock: Vec<Entry> = b.dependencies(root).unwrap().into_values().collect();
+    assert!(decode(&bytes, id, &lock, limits).is_ok());
+    for (name, text) in [
+        ("neg", "neg version 1"),
+        ("input", "input version 1"),
+        ("example.rule", &meaning),
+    ] {
+        let lock: Vec<_> = lock
+            .iter()
+            .filter(|e| e.definition.name != name)
+            .cloned()
+            .collect();
+        let definitions: Vec<_> = lock.iter().map(|e| e.definition.clone()).collect();
+        for error in [
+            decode(&bytes, id, &lock, limits).unwrap_err(),
+            Arena::default()
+                .load(&bytes, id, &lock, limits)
+                .unwrap_err(),
+            inspection::decode(&bytes, id, &lock, limits).unwrap_err(),
+            inspection::history(&bytes, id, &definitions, limits).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(text), "{name}: {message}");
+        }
+    }
+}
+
 #[test]
 fn numeric_conversion_preserves_unit() {
     use DType::*;
@@ -372,4 +422,383 @@ fn an_unused_checked_integer_row_is_refused_by_its_real_entry() {
             assert!(Arena::default().intern(&g, used).is_ok(), "{name}");
         }
     }
+}
+
+/// Only a well-formed row that cannot fail may be dropped (3401, 3409).
+#[test]
+fn an_unused_row_meets_the_same_rules_as_a_used_one() {
+    let f = |n| Type::f32([Dim::Lit(n)]);
+    let flags = Type::Tensor(
+        match Type::boolean() {
+            Type::Scalar(p) => p,
+            _ => unreachable!(),
+        },
+        vec![Dim::Lit(2)],
+    );
+    let new = |name: &str, ty: Type, word| Op::new(lookup(name, 1).unwrap().clone(), ty, word);
+    let key = Type::Key("threefry2x32".into(), 1);
+    // The design in use is always the same, so its root is too.
+    let start = || {
+        let mut g = AirBuilder::new();
+        let x = g.op(Op::builtin("input", f(2), 0), &[]);
+        let root = g.region(&[], &[x]);
+        (g, x, root)
+    };
+    let (g, _, root) = start();
+    let alone = g.ordered(root).unwrap();
+    type Add<'a> = &'a dyn Fn(&mut AirBuilder, usize);
+    let called = |g: &mut AirBuilder, x: usize, body: usize, ty: Type| {
+        g.apply(new("call", ty, [0, 0]), &[body], &[x]);
+    };
+    let cases: [(&str, bool, Add); 13] = [
+        ("a sum", true, &|g, x| {
+            g.op(new("add", f(2), [0, 0]), &[x, x]);
+        }),
+        ("a sum of another shape", false, &|g, x| {
+            g.op(new("add", f(3), [0, 0]), &[x, x]);
+        }),
+        ("a comparison", true, &|g, x| {
+            g.op(new("lt", flags.clone(), [0, 0]), &[x, x]);
+        }),
+        ("a comparison of another shape", false, &|g, x| {
+            g.op(new("lt", f(3), [0, 0]), &[x, x]);
+        }),
+        ("a missing operand", false, &|g, x| {
+            g.op(new("neg", f(2), [0, 0]), &[x + 100]);
+        }),
+        ("a stray setting word", false, &|g, x| {
+            g.op(new("neg", f(2), [0, 7]), &[x]);
+        }),
+        ("read by an unused row", false, &|g, x| {
+            let y = g.op(new("neg", f(3), [0, 0]), &[x]);
+            g.op(new("neg", f(3), [0, 0]), &[y]);
+        }),
+        ("a call", true, &|g, x| {
+            let p = g.op(Op::builtin("param", f(2), 0), &[]);
+            let y = g.op(new("neg", f(2), [0, 0]), &[p]);
+            let body = g.region(&[f(2)], &[y]);
+            called(g, x, body, f(2));
+        }),
+        ("a call with another result", false, &|g, x| {
+            let p = g.op(Op::builtin("param", f(2), 0), &[]);
+            let body = g.region(&[f(2)], &[p]);
+            called(g, x, body, f(3));
+        }),
+        ("a wrong type in a called region", false, &|g, x| {
+            let p = g.op(Op::builtin("param", f(2), 0), &[]);
+            let y = g.op(new("neg", f(3), [0, 0]), &[p]);
+            let body = g.region(&[f(2)], &[y]);
+            called(g, x, body, f(3));
+        }),
+        ("an open region", false, &|g, x| {
+            let free = g.op(Op::builtin("input", f(2), 1), &[]);
+            let body = g.region(&[f(2)], &[free]);
+            called(g, x, body, f(2));
+        }),
+        ("a key used twice in a called region", false, &|g, _| {
+            let k = g.op(Op::builtin("input", key.clone(), 1), &[]);
+            let p = g.op(Op::builtin("param", key.clone(), 0), &[]);
+            let i = Type::Scalar(Precision {
+                requested: DType::U32,
+                floor: None,
+                unit: None,
+            });
+            let i = g.op(Op::builtin("const", i, 0), &[]);
+            let a = g.op(new("fold_in", key.clone(), [0, 0]), &[p, i]);
+            let b = g.op(new("fold_in", key.clone(), [0, 0]), &[p, i]);
+            let body = g.region(std::slice::from_ref(&key), &[a, b]);
+            called(g, k, body, Type::Tuple(vec![key.clone(); 2]));
+        }),
+        ("another design in the same builder", true, &|g, x| {
+            let y = g.op(new("neg", f(2), [0, 0]), &[x]);
+            g.region(&[], &[y]);
+        }),
+    ];
+    let mut wrong = vec![];
+    for (name, accepted, add) in cases {
+        let (mut g, x, root) = start();
+        add(&mut g, x);
+        let (valid, ordered) = (g.validate(root), g.ordered(root));
+        let interned = Arena::default().intern(&g, root);
+        if [valid.is_ok(), ordered.is_ok(), interned.is_ok()] != [accepted; 3]
+            || accepted && ordered != Ok(alone)
+        {
+            wrong.push(format!("{name}: {valid:?} {ordered:?} {interned:?}"))
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A call that nobody reads is a possible fault of its own (3409), also when
+/// another operation in use names the same region. The answer does not depend on
+/// who shares the region.
+#[test]
+fn an_unused_call_may_not_hide_a_fault_in_a_shared_region() {
+    let int = |dims: &[u32]| {
+        let p = Precision {
+            requested: DType::I32,
+            floor: None,
+            unit: None,
+        };
+        Type::Tensor(p, dims.iter().copied().map(Dim::Lit).collect())
+    };
+    let new = |name: &str, ty: Type| Op::new(lookup(name, 1).unwrap().clone(), ty, [0, 0]);
+    for (body, nested, accepted) in [
+        ("neg", false, false),
+        ("neg", true, false),
+        ("stop_gradient", false, true),
+        ("stop_gradient", true, true),
+    ] {
+        for shared in [false, true] {
+            let mut g = AirBuilder::new();
+            let x = g.op(Op::builtin("input", int(&[2]), 0), &[]);
+            let region = |g: &mut AirBuilder| {
+                let p = g.op(Op::builtin("param", int(&[2]), 0), &[]);
+                let y = g.op(new(body, int(&[2])), &[p]);
+                let inner = g.region(&[int(&[2])], &[y]);
+                if !nested {
+                    return inner;
+                }
+                let y = g.apply(new("call", int(&[2])), &[inner], &[p]);
+                g.region(&[int(&[2])], &[y])
+            };
+            let used = region(&mut g);
+            let other = if shared { used } else { region(&mut g) };
+            let y = g.apply(new("call", int(&[2])), &[used], &[x]);
+            g.apply(new("call", int(&[2])), &[other], &[y]);
+            let root = g.region(&[], &[y]);
+            let expected = if accepted {
+                Ok(())
+            } else {
+                Err(Error::Invalid(
+                    "return the terminal dependency of each mandatory effect",
+                ))
+            };
+            let case = format!("{body}, nested {nested}, shared {shared}");
+            assert_eq!(g.validate(root), expected, "{case}");
+        }
+    }
+}
+
+/// The reference has the same limit. A tuple, a state and a shape each add one
+/// level to the value inside.
+#[test]
+fn a_tuple_has_at_most_64_levels() {
+    let key = Type::Key("threefry2x32".into(), 1);
+    let scalar = match Type::f32([]) {
+        Type::Tensor(p, _) => Type::Scalar(p),
+        _ => unreachable!(),
+    };
+    for (leaf, most) in [(scalar, 63), (key, 63), (Type::f32([Dim::Lit(2)]), 62)] {
+        for (levels, accepted) in [(most, true), (most + 1, false)] {
+            let mut g = AirBuilder::new();
+            let mut ty = leaf.clone();
+            let mut y = g.op(Op::builtin("input", ty.clone(), 0), &[]);
+            for _ in 0..levels {
+                ty = Type::Tuple(vec![ty]);
+                y = g.op(Op::builtin("tuple", ty.clone(), 0), &[y]);
+            }
+            let root = g.region(&[], &[y]);
+            let expected = if accepted { Ok(()) } else { Err(Error::Limit) };
+            assert_eq!(g.validate(root), expected, "{leaf:?} {levels}");
+        }
+    }
+}
+
+/// The results of an operation that runs a region are the parts of one more
+/// tuple, so the deepest value it can give back has one level less.
+#[test]
+fn the_result_of_a_region_adds_a_level() {
+    for name in ["call", "cond", "while", "scan"] {
+        for (levels, expected) in [(62, Ok(())), (63, Err(Error::Limit))] {
+            let mut g = AirBuilder::new();
+            let (scalar, items) = match Type::f32([]) {
+                Type::Tensor(p, _) => (Type::Scalar(p), Type::f32([Dim::Lit(0)])),
+                _ => unreachable!(),
+            };
+            let mut ty = scalar.clone();
+            let mut y = g.op(Op::builtin("input", ty.clone(), 0), &[]);
+            for _ in 0..levels {
+                ty = Type::Tuple(vec![ty]);
+                y = g.op(Op::builtin("tuple", ty.clone(), 0), &[y]);
+            }
+            let flag = g.op(Op::builtin("const", Type::boolean(), 0), &[]);
+            let no = g.region(std::slice::from_ref(&ty), &[flag]);
+            let carry = g.op(Op::builtin("param", ty.clone(), 0), &[]);
+            let body = g.region(std::slice::from_ref(&ty), &[carry]);
+            let mut results = vec![ty.clone()];
+            let (control, regions, args) = match name {
+                "call" => (None, vec![body], vec![y]),
+                "cond" => (Some(Control::Cond), vec![body, body], vec![flag, y]),
+                "while" => {
+                    let control = Control::While {
+                        maximum: 0,
+                        carry: 1,
+                    };
+                    (Some(control), vec![no, body], vec![y])
+                }
+                _ => {
+                    results.push(items.clone());
+                    let xs = g.op(Op::builtin("input", items.clone(), 1), &[]);
+                    let item = Type::f32([]);
+                    let x = g.op(Op::builtin("param", item.clone(), 1), &[]);
+                    let step = g.region(&[ty.clone(), item], &[carry, x]);
+                    let control = Control::Scan {
+                        steps: Dim::Lit(0),
+                        axis: 0,
+                        reverse: false,
+                        carry: 1,
+                    };
+                    (Some(control), vec![step], vec![y, xs])
+                }
+            };
+            let mut op = Op::builtin(name, Type::Tuple(results), 0);
+            op.control = control;
+            let all = g.apply(op, &regions, &args);
+            let z = g.op(Op::builtin("proj", ty.clone(), 0), &[all]);
+            let root = g.region(&[], &[z]);
+            assert_eq!(g.validate(root), expected, "{name} {levels}");
+        }
+    }
+}
+
+/// These regions run one another, the first one by the program itself. The
+/// sealed form of a loop is the original one, without control attributes.
+fn nested(name: &str, sealed: bool, levels: usize) -> (AirBuilder, usize) {
+    let mut g = AirBuilder::new();
+    let (ty, items) = (Type::f32([Dim::Lit(1)]), Type::f32([Dim::Lit(2)]));
+    let mut body = None;
+    for level in 0..=levels {
+        let main = level == levels;
+        let leaf = if main { "input" } else { "param" };
+        let mut y = g.op(Op::builtin(leaf, ty.clone(), 0), &[]);
+        if let Some(body) = body {
+            let xs = g.op(Op::builtin("const", items.clone(), 0), &[]);
+            let no = g.op(Op::builtin("const", Type::boolean(), 0), &[]);
+            let mut results = vec![ty.clone()];
+            let (control, regions, args) = match name {
+                "call" => (None, vec![body], vec![y]),
+                "cond" => (Some(Control::Cond), vec![body, body], vec![no, y]),
+                "while" => {
+                    let p = g.op(Op::builtin("param", ty.clone(), 0), &[]);
+                    let less = g.op(Op::builtin("lt", ty.clone(), 0), &[p, p]);
+                    let flag = if sealed { less } else { no };
+                    let test = g.region(std::slice::from_ref(&ty), &[flag]);
+                    let control = Control::While {
+                        maximum: 0,
+                        carry: 1,
+                    };
+                    (Some(control), vec![test, body], vec![y])
+                }
+                _ => {
+                    results.push(items.clone());
+                    let control = Control::Scan {
+                        steps: Dim::Lit(2),
+                        axis: 0,
+                        reverse: false,
+                        carry: 1,
+                    };
+                    (Some(control), vec![body], vec![y, xs])
+                }
+            };
+            let result = match (name, sealed) {
+                ("call", true) => ty.clone(),
+                (_, true) => Type::f32([Dim::Lit(u32::MAX)]),
+                _ => Type::Tuple(results),
+            };
+            let mut op = Op::builtin(name, result, 0);
+            op.control = control.filter(|_| !sealed);
+            y = g.apply(op, &regions, &args);
+            if name != "call" || !sealed {
+                y = g.op(Op::builtin("proj", ty.clone(), 0), &[y]);
+            }
+        }
+        body = Some(match (name, main) {
+            (_, true) => g.region(&[], &[y]),
+            ("scan", _) if sealed => g.region(&[ty.clone(), ty.clone()], &[y]),
+            ("scan", _) => {
+                let x = g.op(Op::builtin("param", Type::f32([]), 1), &[]);
+                g.region(&[ty.clone(), Type::f32([])], &[y, x])
+            }
+            _ => g.region(std::slice::from_ref(&ty), &[y]),
+        });
+    }
+    (g, body.unwrap())
+}
+const NESTED: &str = "regions run one another more than 64 levels deep, \
+                      put the inner ones into the regions that run them";
+
+#[test]
+fn regions_nest_at_most_64_levels() {
+    let limits = inspection::Limits {
+        bytes: 1 << 20,
+        nodes: 65_536,
+        items: 1 << 20,
+        depth: 65_536,
+    };
+    let lock = inspection::lock();
+    let open = |bytes: &[u8]| {
+        let id = mf_types::ObjectType::AIR_SEGMENT.id_of(bytes);
+        inspection::decode(bytes, id, &lock, limits).map(drop)
+    };
+    let text = |r: Result<(), Error>| r.map_err(|e| e.to_string());
+    let deep = Err(NESTED.to_string());
+    // A conditional has no sealed form. An older registry sealed the files.
+    let older = [
+        ("call", &include_bytes!("nested-call-65.air")[..]),
+        ("while", include_bytes!("nested-while-65.air")),
+        ("scan", include_bytes!("nested-scan-65.air")),
+    ];
+    for (name, sealed) in [
+        ("call", false),
+        ("cond", false),
+        ("while", false),
+        ("scan", false),
+        ("call", true),
+        ("while", true),
+        ("scan", true),
+    ] {
+        let case = format!("{name}, sealed {sealed}");
+        let (mut g, root) = nested(name, sealed, 64);
+        assert_eq!(text(g.validate(root)), Ok(()), "{case}");
+        assert!(Arena::default().intern(&g, root).is_ok(), "{case}");
+        if sealed {
+            let bytes = g.encode_segment(root).unwrap();
+            assert_eq!(text(open(&bytes)), Ok(()), "{case}");
+        }
+        // The same for operations that nobody reads.
+        let x = g.op(Op::builtin("input", Type::f32([]), 1), &[]);
+        let other = g.region(&[], &[x]);
+        let unread = text(g.validate(other));
+
+        let (mut g, root) = nested(name, sealed, 65);
+        assert_eq!(text(g.validate(root)), deep, "{case}");
+        assert_eq!(text(g.ordered(root).map(drop)), deep, "{case}");
+        assert_eq!(text(g.encode_segment(root).map(drop)), deep, "{case}");
+        let interned = Arena::default().intern(&g, root).map(drop);
+        assert_eq!(text(interned), deep, "{case}");
+        let x = g.op(Op::builtin("input", Type::f32([]), 1), &[]);
+        let other = g.region(&[], &[x]);
+        if unread.is_ok() {
+            assert_eq!(text(g.validate(other)), deep, "{case}");
+        }
+    }
+    for (name, bytes) in older {
+        assert_eq!(text(open(bytes)), deep, "{name}");
+    }
+}
+
+/// Only nesting counts. One region may run any number of others in a row.
+#[test]
+fn a_row_of_calls_is_not_nested() {
+    let ty = Type::f32([]);
+    let mut g = AirBuilder::new();
+    let p = g.op(Op::builtin("param", ty.clone(), 0), &[]);
+    let body = g.region(std::slice::from_ref(&ty), &[p]);
+    let mut y = g.op(Op::builtin("input", ty.clone(), 0), &[]);
+    for _ in 0..200 {
+        y = g.apply(Op::builtin("call", ty.clone(), 0), &[body], &[y]);
+    }
+    let root = g.region(&[], &[y]);
+    assert_eq!(g.validate(root), Ok(()));
 }

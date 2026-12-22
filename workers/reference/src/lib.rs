@@ -15,10 +15,13 @@ mod numbers;
 mod ops;
 mod random;
 mod run;
+mod types;
 pub use mf_wire::record::ElementType as Element;
 pub use numbers::{arithmetic, exp};
 pub use random::{PathStep, block, blocks, derive};
 pub use run::reference;
+// The limits of the registry, not a copy of them.
+use mf_air::inspection::{self, MAX_TYPE_DEPTH};
 use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
@@ -72,7 +75,7 @@ pub enum Number {
     Float(f64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Array(Element, Vec<usize>),
     Tuple,
@@ -89,6 +92,14 @@ impl Type {
 
 /// Choice for the small reference process. The wire has separate byte limits.
 const MAX_ELEMENTS: usize = 1 << 20;
+/// Refuse a region below the levels that the registry allows, in its words.
+fn nested(depth: usize) -> Result<()> {
+    if depth > inspection::MAX_REGION_DEPTH {
+        let why = inspection::Error::RegionDepth;
+        return Err(Error::Unsupported(why.to_string()));
+    }
+    Ok(())
+}
 fn count(d: &[usize]) -> Result<usize> {
     if d.len() > mf_wire::MAX_LINKS {
         return Err(Error::Budget);
@@ -157,6 +168,8 @@ impl Node {
             return Err(Error::Unsupported(self.op.clone()));
         };
         if (entry.zero && self.word != 0)
+            // A split without a child is no valid record.
+            || (self.op == "rng_split" && self.word == 0)
             || (self.op != "scan" && self.reverse)
             || (self.op != "while" && self.bound.is_some())
             || (self.axes.is_some() && !matches!(self.op.as_str(), "reduce_sum" | "reduce_max"))

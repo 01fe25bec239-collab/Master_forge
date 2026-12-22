@@ -79,19 +79,17 @@ fn fits(word: u32, bits: usize) -> bool {
 impl Entry {
     pub(crate) fn check_tensor(&self, op: &Op, args: &[&Type]) -> Result<(), Error> {
         self.definition.check_registration(&op.def)?;
-        let [w, hi] = op.words;
+        let w = op.words[0];
         let (_, out) = tensor(&op.ty)?;
         let rank = out.len();
         let new = w & 0xffff;
         let stretch = w >> 16;
-        if hi != 0
-            || match self.check {
-                "expand" => rank > 16 || !fits(new | stretch, rank) || new & stretch != 0,
-                "permute" => rank > 8 || !fits(w, 4 * rank),
-                "reduce" | "reduce-start" | "shift" => false,
-                _ => w != 0,
-            }
-        {
+        if match self.check {
+            "expand" => rank > 16 || !fits(new | stretch, rank) || new & stretch != 0,
+            "permute" => rank > 8 || !fits(w, 4 * rank),
+            "reduce" | "reduce-start" | "shift" => false,
+            _ => w != 0,
+        } {
             return Err(SETTING);
         }
         let arity = match self.check {

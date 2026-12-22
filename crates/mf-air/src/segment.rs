@@ -122,7 +122,7 @@ impl Cursor<'_> {
         let m = MeaningDigest::from_bytes(self.get()?);
         let (original, row) = *lock
             .get(&m)
-            .ok_or(Error::Unsupported("unknown meaning, inspect only"))?;
+            .ok_or_else(|| Error::UnknownOperation(registry::describe(m)))?;
         if external != original.external_outputs.is_some() {
             return Err(Error::Binding);
         }

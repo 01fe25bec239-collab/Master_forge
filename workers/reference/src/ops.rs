@@ -54,7 +54,19 @@ fn check_mask(w: u32, rank: usize) -> Result<()> {
     }
 }
 
-pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
+/// Without the size limit of a run: this counts for a region that never runs too.
+fn elements(d: &[usize]) -> Result<usize> {
+    if d.contains(&0) {
+        return Ok(0);
+    }
+    d.iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b))
+        .ok_or(Budget)
+}
+
+/// The type rule of one operation without regions. The answer has, for broadcast
+/// and transpose, the axis of the operand that each result axis reads.
+pub(super) fn check(n: &Node, args: &[&Type]) -> Result<Vec<Option<usize>>> {
     let name = n.op.as_str();
     let w = n.word;
     let [ty] = n.types.as_slice() else {
@@ -65,14 +77,11 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
     let mut src_axes = vec![];
     match (name, args) {
         ("const", []) => {
-            let value = numbers::literal(e, w)?;
-            return Ok(Tensor {
-                ty: ty.clone(),
-                data: vec![value; count(d)?].into(),
-            });
+            numbers::literal(e, w)?;
+            return Ok(src_axes);
         }
         ("reduce_sum" | "reduce_max", [a, ..]) => {
-            let (_, ad) = a.ty.array()?;
+            let (_, ad) = a.array()?;
             if ad.len() > 32 {
                 return Err(SettingInvalid);
             }
@@ -102,7 +111,7 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             }
         }
         ("transpose", [a]) => {
-            let (_, ad) = a.ty.array()?;
+            let (_, ad) = a.array()?;
             if ad.len() > 8 {
                 return Err(SettingInvalid);
             }
@@ -116,7 +125,7 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             }
         }
         ("roll", [a]) => {
-            a.ty.array()?.1.get((w & 255) as usize).ok_or(AxisMissing)?;
+            a.array()?.1.get((w & 255) as usize).ok_or(AxisMissing)?;
         }
         _ => {}
     }
@@ -126,18 +135,17 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
     let known = match (name, args) {
         ("matmul" | "reduce_sum" | "reduce_max", _) => floating(e),
         ("neg" | "square", _) => e != Element::Bool,
-        ("lt" | "ge", [a, _]) => a.ty.array()?.0 != Element::Bool,
-        ("convert", [a]) => e != Element::Bool && a.ty.array()?.0 != Element::Bool,
+        ("lt" | "ge", [a, _]) => a.array()?.0 != Element::Bool,
+        ("convert", [a]) => e != Element::Bool && a.array()?.0 != Element::Bool,
         _ => true,
     };
     same(known)?;
-    let len = count(d)?;
-    let data: Vec<Number> = match (name, args) {
+    match (name, args) {
         ("add" | "sub" | "mul" | "div" | "lt" | "ge", [a, b]) => {
-            let (src, shape) = a.ty.array()?;
+            let (src, shape) = a.array()?;
             let compare = matches!(name, "lt" | "ge");
             same(
-                a.ty == b.ty
+                a == b
                     && shape == d
                     && if compare {
                         e == Element::Bool || floating(e)
@@ -148,6 +156,97 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             if name == "div" && !floating(src) {
                 return Err(Unsupported(name.into()));
             }
+        }
+        ("neg" | "square" | "exp" | "sqrt" | "convert" | "stop_gradient", [a]) => {
+            same(a.array()?.1 == d && (name == "convert" || *a == ty))?;
+            if matches!(name, "exp" | "sqrt") && !floating(e) {
+                return Err(Unsupported(name.into()));
+            }
+        }
+        ("where", [c, a, b]) => {
+            let (kind, shape) = c.array()?;
+            same(
+                (kind == Element::Bool || floating(kind))
+                    && (shape.is_empty() || shape == d)
+                    && a == b
+                    && *a == ty,
+            )?;
+        }
+        ("matmul", [a, b, start]) => {
+            let (ae, ad) = a.array()?;
+            let (be, bd) = b.array()?;
+            let ([m, k], [k2, cols]) = (ad, bd) else {
+                return Err(ShapeMismatch);
+            };
+            same(ae == e && be == e && k == k2 && d == [*m, *cols] && *start == ty)?;
+        }
+        ("reduce_sum", [a, _]) | ("reduce_max", [a]) => {
+            let (ae, ad) = a.array()?;
+            let mut kept = vec![];
+            for (i, &k) in ad.iter().enumerate() {
+                if w >> i & 1 == 0 {
+                    kept.push(k)
+                } else if k == 0 && name == "reduce_max" {
+                    return Err(EmptyAxis);
+                }
+            }
+            same(kept == d && ae == e && args.get(1).is_none_or(|start| *start == ty))?;
+        }
+        ("reshape", [a]) => {
+            let (ae, ad) = a.array()?;
+            if elements(ad)? != elements(d)? {
+                return Err(ElementCount);
+            }
+            same(e == ae)?;
+        }
+        ("roll", [a]) => {
+            if a.array()?.1[(w & 255) as usize] == 0 {
+                return Err(EmptyAxis);
+            }
+            same(*a == ty)?;
+        }
+        ("broadcast", [a]) => {
+            let (ae, ad) = a.array()?;
+            let (new, stretch) = (w & 65535, w >> 16);
+            let mut j = 0;
+            for (i, &width) in d.iter().enumerate() {
+                if new >> i & 1 != 0 {
+                    src_axes.push(None);
+                    continue;
+                }
+                let stretched = stretch >> i & 1 != 0;
+                same(ad.get(j) == Some(if stretched { &1 } else { &width }))?;
+                src_axes.push((!stretched).then_some(j));
+                j += 1;
+            }
+            same(j == ad.len() && ae == e)?;
+        }
+        ("transpose", [a]) => {
+            let (ae, ad) = a.array()?;
+            same(
+                ae == e
+                    && d.len() == ad.len()
+                    && src_axes
+                        .iter()
+                        .zip(d)
+                        .all(|(j, width)| ad[j.unwrap()] == *width),
+            )?;
+        }
+        _ => return Err(ShapeMismatch),
+    }
+    Ok(src_axes)
+}
+
+pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
+    let src_axes = check(n, &args.iter().map(|a| &a.ty).collect::<Vec<_>>())?;
+    let name = n.op.as_str();
+    let w = n.word;
+    let ty = &n.types[0];
+    let (e, d) = ty.array()?;
+    let len = count(d)?;
+    let data: Vec<Number> = match (name, args) {
+        ("const", []) => vec![numbers::literal(e, w)?; len],
+        ("add" | "sub" | "mul" | "div" | "lt" | "ge", [a, b]) => {
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(binary(name, a.data[i], b.data[i], e)?)
@@ -155,10 +254,6 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             out
         }
         ("neg" | "square" | "exp" | "sqrt" | "convert" | "stop_gradient", [a]) => {
-            same(a.ty.array()?.1 == d && (name == "convert" || &a.ty == ty))?;
-            if matches!(name, "exp" | "sqrt") && !floating(e) {
-                return Err(Unsupported(name.into()));
-            }
             let mut out = Vec::with_capacity(len);
             for &x in a.data.iter() {
                 out.push(match (name, x) {
@@ -175,16 +270,10 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             out
         }
         ("where", [c, a, b]) => {
-            let (kind, shape) = c.ty.array()?;
-            same(
-                (kind == Element::Bool || floating(kind))
-                    && (shape.is_empty() || shape == d)
-                    && a.ty == b.ty
-                    && &a.ty == ty,
-            )?;
+            let scalar = c.ty.array()?.1.is_empty();
             (0..len)
                 .map(|i| {
-                    if c.data[if shape.is_empty() { 0 } else { i }].truth() {
+                    if c.data[if scalar { 0 } else { i }].truth() {
                         a.data[i]
                     } else {
                         b.data[i]
@@ -193,12 +282,9 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
                 .collect()
         }
         ("matmul", [a, b, start]) => {
-            let (ae, ad) = a.ty.array()?;
-            let (be, bd) = b.ty.array()?;
-            let ([m, k], [k2, cols]) = (ad, bd) else {
+            let ([_, k], [_, cols]) = (a.ty.array()?.1, b.ty.array()?.1) else {
                 return Err(ShapeMismatch);
             };
-            same(ae == e && be == e && k == k2 && d == [*m, *cols] && &start.ty == ty)?;
             let mut out = start.data.to_vec();
             for (index, r) in out.iter_mut().enumerate() {
                 let (i, j) = (index / cols, index % cols);
@@ -210,21 +296,11 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             out
         }
         ("reduce_sum", [a, _]) | ("reduce_max", [a]) => {
-            let (ae, ad) = a.ty.array()?;
-            let mut kept = vec![];
-            for (i, &k) in ad.iter().enumerate() {
-                if w >> i & 1 == 0 {
-                    kept.push(k)
-                } else if k == 0 && name == "reduce_max" {
-                    return Err(EmptyAxis);
-                }
-            }
-            same(kept == d && ae == e)?;
-            let mut out = if let Some(start) = args.get(1) {
-                same(&start.ty == ty)?;
-                start.data.to_vec()
-            } else {
-                vec![Int(0); len]
+            let (_, ad) = a.ty.array()?;
+            // A maximum begins with the first element of its group.
+            let mut out = match args.get(1) {
+                Some(start) => start.data.to_vec(),
+                None => vec![Int(0); len],
             };
             for (mut i, &x) in a.data.iter().enumerate() {
                 let (mut j, mut stride, mut first) = (0, 1, true);
@@ -248,20 +324,10 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
             }
             out
         }
-        ("reshape", [a]) => {
-            if len != a.data.len() {
-                return Err(ElementCount);
-            }
-            same(e == a.ty.array()?.0)?;
-            a.data.to_vec()
-        }
+        ("reshape", [a]) => a.data.to_vec(),
         ("roll", [a]) => {
             let axis = (w & 255) as usize;
             let width = a.ty.array()?.1[axis];
-            if width == 0 {
-                return Err(EmptyAxis);
-            }
-            same(&a.ty == ty)?;
             let stride = if len == 0 { 0 } else { count(&d[axis + 1..])? };
             let shift = (w as i32 >> 8) as i64;
             (0..len)
@@ -273,32 +339,7 @@ pub(super) fn eval(n: &Node, args: &[&Tensor]) -> Result<Tensor> {
                 .collect()
         }
         ("broadcast" | "transpose", [a]) => {
-            let (ae, ad) = a.ty.array()?;
-
-            if name == "broadcast" {
-                let (new, stretch) = (w & 65535, w >> 16);
-                let mut j = 0;
-                for (i, &width) in d.iter().enumerate() {
-                    if new >> i & 1 != 0 {
-                        src_axes.push(None);
-                        continue;
-                    }
-                    let stretched = stretch >> i & 1 != 0;
-                    same(ad.get(j) == Some(if stretched { &1 } else { &width }))?;
-                    src_axes.push((!stretched).then_some(j));
-                    j += 1;
-                }
-                same(j == ad.len())?;
-            } else {
-                same(
-                    d.len() == ad.len()
-                        && src_axes
-                            .iter()
-                            .zip(d)
-                            .all(|(j, width)| ad[j.unwrap()] == *width),
-                )?;
-            }
-            same(ae == e)?;
+            let (_, ad) = a.ty.array()?;
             let mut strides = vec![1; ad.len()];
             if len > 0 {
                 for i in (1..ad.len()).rev() {

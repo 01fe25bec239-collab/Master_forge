@@ -12,32 +12,8 @@ impl Value {
             _ => Err(ShapeMismatch),
         }
     }
-    fn condition(&self) -> Result<bool> {
-        let t = self.tensor()?;
-        let (e, d) = t.ty.array()?;
-        if !d.is_empty() || !(numbers::floating(e) || e == Element::Bool) {
-            return Err(ShapeMismatch);
-        }
-        Ok(t.data[0].truth())
-    }
-    fn check_carry(&self, next: &Value, fuel: &mut usize, depth: usize) -> Result<()> {
-        if depth > mf_wire::MAX_DEPTH {
-            return Err(Budget);
-        }
-        *fuel = fuel.checked_sub(1).ok_or(Budget)?;
-        match (self, next) {
-            (Self::Tensor(a), Self::Tensor(b)) if a.ty == b.ty => Ok(()),
-            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
-                for (initial, item) in a.iter().zip(b.iter()) {
-                    initial.check_carry(item, fuel, depth + 1)?;
-                }
-                Ok(())
-            }
-            _ => Err(ShapeMismatch),
-        }
-    }
     fn flatten(&self, into: &mut Vec<Tensor>, depth: usize) -> Result<()> {
-        if depth > mf_wire::MAX_DEPTH || into.len() >= mf_wire::MAX_LINKS {
+        if depth > MAX_TYPE_DEPTH || into.len() >= mf_wire::MAX_LINKS {
             return Err(Budget);
         }
         match self {
@@ -56,18 +32,17 @@ struct Run<'a> {
     program: &'a Program,
     inputs: &'a [Tensor],
     state: Vec<Tensor>,
-    read_only: bool,
     fuel: usize,
 }
 pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
     arithmetic()?;
+    types::check(program)?;
     // Choice of fuel for one interpreter invocation, in nodes and tensor elements.
     const FUEL: usize = 16 * MAX_ELEMENTS;
     let mut run = Run {
         program,
         inputs,
         state: vec![],
-        read_only: false,
         fuel: FUEL,
     };
     let mut outputs = vec![];
@@ -89,9 +64,7 @@ pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
 }
 impl Run<'_> {
     fn region(&mut self, name: &str, params: &[Value], depth: usize) -> Result<Vec<Value>> {
-        if depth > mf_wire::MAX_DEPTH {
-            return Err(Budget);
-        }
+        nested(depth)?;
         let region = self.program.regions.get(name).ok_or(InvalidProgram)?;
         let mut env = BTreeMap::<&str, Value>::new();
         for n in &region.nodes {
@@ -143,45 +116,28 @@ impl Run<'_> {
             ("tuple", _, []) => Tuple(args.into()),
             ("proj", [Tuple(parts)], []) => parts.get(i).ok_or(SettingInvalid)?.clone(),
             ("state_in", [], []) => T(self.inputs.first().ok_or(SettingInvalid)?.clone()),
-            ("state_out", [old, next], []) => {
-                if self.read_only {
-                    return Err(InvalidProgram);
-                }
+            ("state_out", [_, next], []) => {
                 let next = next.tensor()?;
-                if old.tensor()?.ty != next.ty {
-                    return Err(ShapeMismatch);
-                }
                 self.state.push(next.clone());
                 T(next.clone())
             }
             ("call", _, [body]) => return self.region(body, args, depth),
-            ("cond", [c, rest @ ..], [yes, no]) => {
-                return self.region(if c.condition()? { yes } else { no }, rest, depth);
+            ("cond", [T(c), rest @ ..], [yes, no]) => {
+                return self.region(if c.data[0].truth() { yes } else { no }, rest, depth);
             }
             ("while", [_, ..], [test, body]) => {
                 let mut frame = args.to_vec();
                 let mut left = n.bound.ok_or(SettingInvalid)?;
                 loop {
-                    let read_only = std::mem::replace(&mut self.read_only, true);
-                    let result = self.region(test, &frame, depth);
-                    self.read_only = read_only;
-                    let result = result?;
+                    let result = self.region(test, &frame, depth)?;
                     let [T(c)] = result.as_slice() else {
                         return Err(ShapeMismatch);
                     };
-                    if c.ty.array()? != (Element::Bool, &[]) {
-                        return Err(ShapeMismatch);
-                    }
                     if !c.data[0].truth() {
                         break;
                     }
                     left = left.checked_sub(1).ok_or(LoopBoundExceeded)?;
-                    let [carry] = self
-                        .region(body, &frame, depth)?
-                        .try_into()
-                        .map_err(|_| ShapeMismatch)?;
-                    args[0].check_carry(&carry, &mut self.fuel, 0)?;
-                    frame[0] = carry;
+                    frame.splice(..1, self.region(body, &frame, depth)?);
                 }
                 frame.remove(0)
             }
@@ -193,10 +149,7 @@ impl Run<'_> {
                 let [_, yt] = n.types.as_slice() else {
                     return Err(ShapeMismatch);
                 };
-                let (ye, yd) = yt.array()?;
-                if yd.first() != Some(steps) {
-                    return Err(ShapeMismatch);
-                }
+                let (_, yd) = yt.array()?;
                 let mut frame = args.to_vec();
                 let mut data = vec![Number::Int(0); count(yd)?];
                 for t in 0..*steps {
@@ -210,11 +163,7 @@ impl Run<'_> {
                         .region(body, &frame, depth)?
                         .try_into()
                         .map_err(|_| ShapeMismatch)?;
-                    args[0].check_carry(&carry, &mut self.fuel, 0)?;
                     let y = y.tensor()?;
-                    if y.ty.array()? != (ye, &yd[1..]) {
-                        return Err(ShapeMismatch);
-                    }
                     let start = j * y.data.len();
                     data[start..start + y.data.len()].copy_from_slice(&y.data);
                     frame[0] = carry;
@@ -228,9 +177,6 @@ impl Run<'_> {
                 ]);
             }
             ("rng_split" | "fold_in", [T(key), rest @ ..], []) => {
-                if key.ty.array()? != (Element::U32, &[2]) {
-                    return Err(ShapeMismatch);
-                }
                 let word = |v: Number| {
                     if let Number::Int(x) = v {
                         x as u32
@@ -247,14 +193,9 @@ impl Run<'_> {
                 };
                 match (n.op.as_str(), rest) {
                     ("rng_split", []) => {
-                        if i != n.types.len() {
-                            return Err(ShapeMismatch);
-                        }
                         return Ok((0..i).map(|j| child(j as u64)).collect());
                     }
-                    ("fold_in", [T(d)]) if d.ty.array()? == (Element::U32, &[]) => {
-                        child(word(d.data[0]).into())
-                    }
+                    ("fold_in", [T(d)]) => child(word(d.data[0]).into()),
                     _ => return Err(ShapeMismatch),
                 }
             }

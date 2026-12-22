@@ -1,6 +1,6 @@
 //! Operations by name and version, read from the frozen inventory.
 use crate::meaning::derive;
-use crate::{Definition, Error, InfoFlow, Numerics, Op, Type};
+use crate::{Definition, Error, InfoFlow, MeaningDigest, Numerics, Op, Type};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 const INVENTORY: &str = include_str!("../../../schemas/inventory/v1.toml");
@@ -44,6 +44,15 @@ static TABLE: LazyLock<BTreeMap<String, Entry>> =
 
 pub fn lookup(name: &str, version: u32) -> Option<&'static Definition> {
     entry(name, version).map(|e| &e.definition)
+}
+/// The bytes of a design keep only the meaning of an operation. This is its name
+/// where this build knows it, and else the meaning itself.
+pub(crate) fn describe(meaning: MeaningDigest) -> String {
+    let mut known = TABLE.values().map(|e| &e.definition);
+    match known.find(|d| d.meaning() == meaning) {
+        Some(d) => format!("{} version {}", d.name, d.version),
+        None => format!("with the meaning {meaning}"),
+    }
 }
 pub fn names() -> impl Iterator<Item = &'static str> {
     TABLE.keys().map(String::as_str)

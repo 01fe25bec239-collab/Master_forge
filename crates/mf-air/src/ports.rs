@@ -176,13 +176,18 @@ impl AirBuilder {
         if op.external != d.external_outputs.is_some() {
             return Err(Error::Binding);
         }
-        if let Some(e) = registry::entry(name, d.version.into())
-            && e.setting == "0"
-            && e.definition == *d
+        // Name and version decide, whatever the policy fields of the definition say.
+        if let Some(e) = registry::entry(name, d.version.into()) {
+            let [first, second] = op.words;
+            // The setting is the first word and the second is 0. A region
+            // instance has the opposite order.
+            let instance = e.setting == "instance number";
             // The original profile uses word two for named mechanism instances.
-            && (op.words[0] != 0 || (op.words[1]!=0 && !(e.check=="core" && matches!(op.role,Role::Mechanism(_)))))
-        {
-            return Err(Error::Invalid("SettingInvalid"));
+            let slot = e.check == "core" && matches!(op.role, Role::Mechanism(_));
+            if (first != 0 && (instance || e.setting == "0")) || (second != 0 && !instance && !slot)
+            {
+                return Err(Error::Invalid("SettingInvalid"));
+            }
         }
         if d.commutative_operands
             .iter()
@@ -203,6 +208,15 @@ impl AirBuilder {
         let value = ordinary(ty) && args.iter().all(|t| ordinary(t));
         let pure = d.effect == "pure";
         let keyed = d.effect == "explicit-key";
+        // The inventory has one block function. The other schemes have only the
+        // form of their key.
+        if matches!(name, "rng_split" | "fold_in")
+            && matches!(args.first(), Some(Type::Key(scheme, _)) if scheme != "threefry2x32")
+        {
+            return Err(Error::Invalid(
+                "only threefry2x32 keys have a registered block function, use a threefry2x32 key",
+            ));
+        }
         if let Some(e) = registry::entry(name, d.version.into())
             && e.check != "core"
         {

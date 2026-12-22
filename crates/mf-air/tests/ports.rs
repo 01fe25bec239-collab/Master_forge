@@ -118,7 +118,7 @@ fn commute_distinct() {
 fn fold_in_accepts_native_u32_only() {
     for dtype in [DType::F32, DType::I32, DType::U64, DType::Bool, DType::U32] {
         let mut b = AirBuilder::new();
-        let key = Type::Key("rbg".into(), 1);
+        let key = Type::Key("threefry2x32".into(), 1);
         let x = b.op(Op::builtin("input", key.clone(), 0), &[]);
         let ty = Type::Scalar(Precision {
             requested: dtype,

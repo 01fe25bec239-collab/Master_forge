@@ -117,6 +117,11 @@ impl Kind {
     }
 }
 
+/// How deep regions may run one another. A region that the root runs has level
+/// one. The frozen limit holds for the registry and for the reference, which
+/// runs a region inside the call that names it.
+pub const MAX_REGION_DEPTH: usize = 64;
+
 /// Links name positions in the builder, including separate occurrences of
 /// structurally equal expressions. Child regions precede ordinary operands.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -226,9 +231,52 @@ impl AirBuilder {
         }) {
             return Err(Error::UnsupportedInteraction);
         }
+        let (out, visited) = self.reachable(vec![root])?;
+        let mut unused = vec![];
+        for (i, (row, visited)) in self.rows.iter().zip(visited).enumerate() {
+            if visited.is_some() || i < original_rows {
+                continue;
+            }
+            if let Kind::Op(op) = &row.kind {
+                let rule = crate::registry::entry(&op.def.name, op.def.version.into());
+                self.check_unused(row, op, rule)?;
+                unused.push(i);
+            }
+        }
+        // Line 3409. What such a row runs is an occurrence of its own, also in a
+        // region that an operation in use names too. A region is closed, so
+        // this never comes to a row outside of it.
+        let regions = |i: usize| self.rows[i].links.iter().take(self.rows[i].regions);
+        let mut run: Vec<_> = unused.iter().copied().flat_map(regions).collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(&i) = run.pop() {
+            if let Some(row) = self.rows.get(i)
+                && seen.insert(i)
+            {
+                if let Kind::Op(op) = &row.kind {
+                    let rule = crate::registry::entry(&op.def.name, op.def.version.into());
+                    self.check_unused(row, op, rule)?;
+                }
+                run.extend(&row.links)
+            }
+        }
+        // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
+        // rows meet the rules of a graph too, with the regions they name. A
+        // region that no operation names is another root and has its own check.
+        if !unused.is_empty() {
+            let (mut graph, _) = self.reachable(unused)?;
+            graph.region(&[], &[]);
+            graph.check_graph()?;
+        }
+        Ok(out)
+    }
+    /// Copy these rows and everything they read. Also say where each row went.
+    fn reachable(&self, starts: Vec<usize>) -> Result<(Self, Vec<Option<usize>>), Error> {
         let mut state = vec![None; self.rows.len()];
-        let mut stack = vec![(root, 0)];
+        let mut stack: Vec<_> = starts.into_iter().rev().map(|i| (i, 0)).collect();
         let mut out = Self::new();
+        // The levels of regions that each row in `out` runs.
+        let mut levels: Vec<usize> = vec![];
         while let Some((i, next)) = stack.pop() {
             let row = self
                 .rows
@@ -256,19 +304,16 @@ impl AirBuilder {
                 for v in &mut copy.links {
                     *v = state[*v].expect("visited child")
                 }
+                let below = |(at, &v): (usize, &usize)| levels[v] + usize::from(at < row.regions);
+                let level = copy.links.iter().enumerate().map(below).max().unwrap_or(0);
+                if level > MAX_REGION_DEPTH {
+                    return Err(Error::RegionDepth);
+                }
+                levels.push(level);
                 state[i] = Some(out.push(copy));
             }
         }
-        for (i, (row, visited)) in self.rows.iter().zip(state).enumerate() {
-            if visited.is_some() || i < original_rows {
-                continue;
-            }
-            if let Kind::Op(op) = &row.kind {
-                let rule = crate::registry::entry(&op.def.name, op.def.version.into());
-                self.check_unused(row, op, rule)?;
-            }
-        }
-        Ok(out)
+        Ok((out, state))
     }
 
     // Lines 3409, 3504, 3510. Refuse an unbound fault at projection time
