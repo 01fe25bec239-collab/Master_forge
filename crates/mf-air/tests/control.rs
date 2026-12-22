@@ -66,6 +66,7 @@ fn random_stream_requires_named_key() {
         sample.control = Some(Control::Random {
             stream: stream.into(),
         });
+        let mut b = b.clone();
         let r = b.op(sample, &[key]);
         assert_eq!(Arena::default().intern(&b, r).is_ok(), !stream.is_empty());
     }
@@ -86,6 +87,7 @@ fn scan_shape_and_branch_ports() {
             reverse: false,
             carry: 1,
         });
+        let mut b = b.clone();
         let r = b.apply(op, &[body], &[x, xs]);
         assert_eq!(Arena::default().intern(&b, r).is_ok(), n == 3);
     }

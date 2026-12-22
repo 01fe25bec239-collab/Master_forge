@@ -86,7 +86,7 @@ fn inventory_and_named_refusals() {
     }
 }
 
-fn run(case: &str) {
+fn read(case: &str) -> (Program, Vec<Tensor>, Vec<Tensor>, Option<String>) {
     let mut lines = case.lines();
     let header = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
     let (mut inputs, mut outputs, mut error) = (vec![], vec![], None);
@@ -97,7 +97,7 @@ fn run(case: &str) {
         match p[0] {
             "in" => inputs.push(tensor(&p[1..])),
             "out" => outputs.push(tensor(&p[1..])),
-            "err" => error = Some(p[1]),
+            "err" => error = Some(p[1].to_string()),
             "region" => region = p[1].into(),
             "return" => {
                 program.regions.get_mut(&region).unwrap().returns =
@@ -154,6 +154,11 @@ fn run(case: &str) {
         main.returns = node.results.clone();
         main.nodes.push(node)
     }
+    (program, inputs, outputs, error)
+}
+
+fn run(case: &str) {
+    let (program, inputs, outputs, error) = read(case);
     let result = reference(&program, &inputs);
     if let Some(err) = error {
         let actual = result.unwrap_err();
@@ -251,8 +256,11 @@ region test
 node old param 0 -> i32[]
 node no call 0 old -> bool[] @write
 return no
+region body
+node old param 0 -> i32[]
+return old
 region main
-node old state_in 0 -> i32[]
+node old input 0 -> i32[]
 node result while 0 old -> i32[] @test @body bound=0
 return result
 err InvalidProgram");
@@ -448,4 +456,879 @@ fn a_boolean_has_no_order() {
         }
     }
     assert!(admitted.is_empty(), "{admitted:?}");
+}
+
+/// The three programs run one region zero times. `{y}` is a line of it.
+fn unrun(place: &str, body: &str, results: &str) -> String {
+    match place {
+        "scan" => format!(
+            "in f64[] 3ff0000000000000
+in f64[0]
+region body
+node c param 0 -> f64[]
+node x param 1 -> f64[]
+{body}
+return {results}
+region main
+node c input 0 -> f64[]
+node xs input 1 -> f64[0]
+node d,ys scan 0 c xs -> f64[] f64[0] @body
+return d ys"
+        ),
+        "while" => format!(
+            "in f64[] 3ff0000000000000
+region test
+node no const 0 -> bool[]
+return no
+region body
+node c param 0 -> f64[]
+node x param 0 -> f64[]
+{body}
+return {results}
+region main
+node c input 0 -> f64[]
+node d while 0 c -> f64[] @test @body bound=0
+return d"
+        ),
+        _ => {
+            // The other branch is the chosen one.
+            let (word, order) = if place == "then" {
+                (0, "@body @plain")
+            } else {
+                (1, "@plain @body")
+            };
+            format!(
+                "in f64[] 3ff0000000000000
+region plain
+node c param 0 -> f64[]
+return c
+region body
+node c param 0 -> f64[]
+node x param 0 -> f64[]
+{body}
+return {results}
+region main
+node c input 0 -> f64[]
+node b const {word} -> bool[]
+node d cond 0 b c -> f64[] {order}
+return d"
+            )
+        }
+    }
+}
+const PLACES: [&str; 4] = ["scan", "while", "then", "else"];
+
+fn outcome(program: &str) -> Result<(), Error> {
+    let (p, inputs, ..) = read(&format!("unrun test word 0\n{program}\nend"));
+    reference(&p, &inputs).map(drop)
+}
+
+/// The registry refuses the same programs. Types do not depend on the values,
+/// so a region is checked even if it never runs.
+#[test]
+fn a_region_that_never_runs_has_the_declared_types() {
+    let mut wrong = vec![];
+    for place in PLACES {
+        let (result, twice) = if place == "scan" {
+            ("c y", "c y y")
+        } else {
+            ("y", "y y")
+        };
+        let mut check = |body: &str, results: &str, expected: Result<(), Error>| {
+            let actual = outcome(&unrun(place, body, results));
+            if actual != expected {
+                wrong.push(format!(
+                    "{place}: {body} | {results}: {actual:?}, not {expected:?}"
+                ))
+            }
+        };
+        check("node y add 0 c x -> f64[]", result, Ok(()));
+        // Only a run knows these values.
+        check(
+            "node h add 0 c x -> f64[]
+node i const 127 -> i8[]
+node j add 0 i i -> i8[]
+node k convert 0 j -> f64[]
+node y add 0 h k -> f64[]",
+            result,
+            Ok(()),
+        );
+        for (body, results, fault) in [
+            ("node y lt 0 c x -> bool[]", result, Error::ShapeMismatch),
+            (
+                "node y broadcast 1 c -> f64[1]",
+                result,
+                Error::ShapeMismatch,
+            ),
+            ("node y tuple 0 c x -> tuple", result, Error::ShapeMismatch),
+            ("node y add 0 c x -> f64[]", twice, Error::ShapeMismatch),
+            ("node y add 0 c x -> f32[]", result, Error::ShapeMismatch),
+            ("node y param 9 -> f64[]", result, Error::SettingInvalid),
+            ("node y add 1 c x -> f64[]", result, Error::SettingInvalid),
+            ("node y add 0 c z -> f64[]", result, Error::InvalidProgram),
+            (
+                "node y rng_bits 0 c -> f64[]",
+                result,
+                Error::Unsupported("rng_bits".into()),
+            ),
+            // A fault beside the result, and one level further down.
+            (
+                "node y add 0 c x -> f64[]
+node z neg 0 c -> f64[1]",
+                result,
+                Error::ShapeMismatch,
+            ),
+            (
+                "node b const 1 -> bool[]
+node y cond 0 b c -> f64[] @near @deep
+return y
+region near
+node c param 0 -> f64[]
+return c
+region deep
+node c param 0 -> f64[]
+node y sqrt 0 c -> f64[1]
+return y
+region body",
+                result,
+                Error::ShapeMismatch,
+            ),
+        ] {
+            check(body, results, Err(fault));
+        }
+    }
+    // The carry of the scan has its own port.
+    let scan = |body, results| outcome(&unrun("scan", body, results));
+    let narrow = "node y const 0 -> f32[]";
+    if scan(narrow, "y x") != Err(Error::ShapeMismatch) {
+        wrong.push("scan carry".into())
+    }
+    // A nested carry is compared part by part.
+    for (part, good) in [("p", true), ("n", false)] {
+        let actual = outcome(&format!(
+            "in f64[] 3ff0000000000000
+region test
+node no const 0 -> bool[]
+return no
+region body
+node p param 0 -> tuple
+node x proj 0 p -> f64[]
+node f const 0 -> f32[]
+node n tuple 0 f x -> tuple
+return {part}
+region main
+node c input 0 -> f64[]
+node p tuple 0 c c -> tuple
+node d while 0 p -> tuple @test @body bound=0
+return d"
+        ));
+        if actual.is_ok() != good {
+            wrong.push(format!("nested {part}: {actual:?}"))
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Only a selection reads a float as a truth value.
+#[test]
+fn a_branch_is_chosen_by_a_boolean_scalar() {
+    let mut wrong = vec![];
+    for (ty, expected) in [
+        ("bool[]", Ok(())),
+        ("bool[1]", Err(Error::ShapeMismatch)),
+        ("f16[]", Err(Error::ShapeMismatch)),
+        ("bf16[]", Err(Error::ShapeMismatch)),
+        ("f32[]", Err(Error::ShapeMismatch)),
+        ("f64[]", Err(Error::ShapeMismatch)),
+        ("i32[]", Err(Error::ShapeMismatch)),
+    ] {
+        for word in [0, 1] {
+            // No literal has 64 bits.
+            let (first, step) = match ty {
+                "f64[]" => ("f32[]", "node b convert 0 a -> f64[]"),
+                _ => (ty, "node b stop_gradient 0 a -> TY"),
+            };
+            let actual = outcome(&format!(
+                "in f64[] 3ff0000000000000
+region plain
+node c param 0 -> f64[]
+return c
+region main
+node c input 0 -> f64[]
+node a const {word} -> {first}
+{}
+node d cond 0 b c -> f64[] @plain @plain
+return d",
+                step.replace("TY", ty)
+            ));
+            if actual != expected {
+                wrong.push(format!("{ty} {word}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A split without a child would use up its key for nothing.
+#[test]
+fn a_split_has_a_child() {
+    let mut p = Program::default();
+    let main = p.regions.entry("main".into()).or_default();
+    let mut key = Node::new("input", 0);
+    key.results = names("k");
+    key.types.push(ty("u32[2]"));
+    let mut split = Node::new("rng_split", 0);
+    split.args = names("k");
+    main.nodes = vec![key, split];
+    main.returns = names("k");
+    let key = tensor(&["u32[2]", "1", "2"]);
+    assert_eq!(reference(&p, &[key]).err(), Some(Error::SettingInvalid));
+}
+
+/// One region with a value, two keys and their successor. It is the branch that
+/// runs or the one that does not.
+fn branch(runs: bool, body: &str) -> Result<(), Error> {
+    let (body, more) = body.split_once("\nregion ").unwrap_or((body, ""));
+    outcome(&format!(
+        "in f64[] 3ff0000000000000
+in u32[2] 1 2
+in u32[2] 3 4
+region plain
+node c param 0 -> f64[]
+node k param 1 -> u32[2]
+node i const 0 -> u32[]
+node z fold_in 0 k i -> u32[2]
+return c z
+region loop
+node c param 0 -> f64[]
+return c
+region less
+node c param 0 -> f64[]
+node b lt 0 c c -> bool[]
+return b
+region false
+node b const 0 -> bool[]
+return b
+region body
+node c param 0 -> f64[]
+node k param 1 -> u32[2]
+node q param 2 -> u32[2]
+node i const 0 -> u32[]
+{body}
+return y z
+region {}
+region main
+node c input 0 -> f64[]
+node k input 1 -> u32[2]
+node q input 2 -> u32[2]
+node i const 0 -> u32[]
+node b const {} -> bool[]
+node y,z cond 0 b c k q -> f64[] u32[2] @body @plain
+return y z",
+        if more.is_empty() { "spare" } else { more },
+        u8::from(runs)
+    ))
+}
+
+/// The registry follows each value from its source to its last use. The same
+/// programs are refused here, whether or not the region runs.
+#[test]
+fn each_region_follows_its_values() {
+    let key = "node y neg 0 c -> f64[]
+node z fold_in 0 k i -> u32[2]";
+    let mut wrong = vec![];
+    for (rule, body, expected) in [
+        ("a key goes on", key.to_string(), Ok(())),
+        (
+            "both children of a split",
+            "node y neg 0 c -> f64[]
+node a,b rng_split 2 k -> u32[2] u32[2]
+node t tuple 0 a b -> tuple
+node z proj 1 t -> u32[2]"
+                .into(),
+            Ok(()),
+        ),
+        (
+            "a key is used once",
+            "node y neg 0 c -> f64[]
+node a fold_in 0 k i -> u32[2]
+node b fold_in 0 k i -> u32[2]
+node t tuple 0 a b -> tuple
+node z proj 1 t -> u32[2]"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a key has one parameter node",
+            "node y neg 0 c -> f64[]
+node again param 1 -> u32[2]
+node a fold_in 0 k i -> u32[2]
+node b fold_in 0 again i -> u32[2]
+node t tuple 0 a b -> tuple
+node z proj 1 t -> u32[2]"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a key is no number",
+            format!("{key}\nnode r convert 0 k -> f64[2]"),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a number is no key",
+            "node y neg 0 c -> f64[]
+node a const 1 -> u32[2]
+node z fold_in 0 a i -> u32[2]"
+                .into(),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a split has as many children as its setting says",
+            "node y neg 0 c -> f64[]\nnode z rng_split 2 k -> u32[2]".into(),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a large split is refused before it takes memory",
+            "node y neg 0 c -> f64[]\nnode z rng_split 4294967295 k -> u32[2]".into(),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a fold takes one u32",
+            "node y neg 0 c -> f64[]\nnode z fold_in 0 k c -> u32[2]".into(),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "an operation has as many results as it declares",
+            format!("{key}\nnode r tuple 0 c c -> tuple tuple"),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a parameter has its declared type",
+            format!("{key}\nnode r param 0 -> f64[3]"),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "two branches have one type",
+            "node b const 1 -> bool[]
+node d cond 0 b q c -> f64[] @first @second
+node y neg 0 c -> f64[]
+node z fold_in 0 k i -> u32[2]
+region first
+node q param 0 -> u32[2]
+return q
+region second
+node c param 1 -> f64[]
+return c"
+                .into(),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a scan has one answer for each step",
+            "node o const 0 -> f32[0]
+node xs convert 0 o -> f64[0]
+node y,ys scan 0 c xs -> f64[] f64[1] @both
+node z fold_in 0 k i -> u32[2]
+region both
+node c param 0 -> f64[]
+return c c"
+                .into(),
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a region is closed",
+            "node o input 0 -> f64[]
+node y add 0 c o -> f64[]
+node z fold_in 0 k i -> u32[2]"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a region does not read the state",
+            format!("{key}\nnode s state_in 0 -> f64[]"),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a region does not write the state",
+            "node y state_out 0 c c -> f64[]
+node z fold_in 0 k i -> u32[2]"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "an unread checked sum",
+            format!("{key}\nnode j const 1 -> i8[]\nnode r add 0 j j -> i8[]"),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "an unread inexact conversion",
+            format!("{key}\nnode r convert 0 c -> i8[]"),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "an unread narrow conversion",
+            format!("{key}\nnode j const 1 -> u16[]\nnode r convert 0 j -> f16[]"),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "an unread exact conversion",
+            format!("{key}\nnode j const 1 -> u8[]\nnode r convert 0 j -> f16[]"),
+            Ok(()),
+        ),
+        (
+            "an unread empty reshape",
+            format!("{key}\nnode j const 1 -> f32[0]\nnode r reshape 0 j -> f32[0,1]"),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "an unread loop",
+            format!("{key}\nnode r while 0 c -> f64[] @less @loop bound=0"),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "an unread loop without a step",
+            format!("{key}\nnode r while 0 c -> f64[] @false @loop bound=0"),
+            Ok(()),
+        ),
+        (
+            "an unread call of a region that can fail",
+            format!(
+                "{key}\nnode r call 0 c -> i8[] @sum
+region sum
+node j const 1 -> i8[]
+node r add 0 j j -> i8[]
+return r"
+            ),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "two loops in order",
+            "node a while 0 c -> f64[] @less @loop bound=0
+node y while 0 a -> f64[] @less @loop bound=0
+node z fold_in 0 k i -> u32[2]"
+                .into(),
+            Ok(()),
+        ),
+        (
+            "two loops without an order",
+            "node a while 0 c -> f64[] @less @loop bound=0
+node b while 0 c -> f64[] @less @loop bound=0
+node y add 0 a b -> f64[]
+node z fold_in 0 k i -> u32[2]"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a predicate without an end",
+            "node y while 0 c -> f64[] @test @loop bound=0
+node z fold_in 0 k i -> u32[2]
+region test
+node c param 0 -> f64[]
+node d while 0 c -> f64[] @less @loop bound=0
+node b lt 0 d d -> bool[]
+return b"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a predicate does not touch a key",
+            "node t tuple 0 c k -> tuple
+node r while 0 t -> tuple @test @same bound=0
+node y proj 0 r -> f64[]
+node a proj 1 r -> u32[2]
+node z fold_in 0 a i -> u32[2]
+region test
+node t param 0 -> tuple
+node c proj 0 t -> f64[]
+node b lt 0 c c -> bool[]
+return b
+region same
+node t param 0 -> tuple
+return t"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a loop does not repeat a key",
+            "node y while 0 c k -> f64[] @false @draw bound=0
+node z fold_in 0 q i -> u32[2]
+region draw
+node c param 0 -> f64[]
+node k param 1 -> u32[2]
+node i const 0 -> u32[]
+node a fold_in 0 k i -> u32[2]
+node t tuple 0 c a -> tuple
+node d proj 0 t -> f64[]
+return d"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "a scan does not repeat a key",
+            "node o const 0 -> f32[0]
+node xs convert 0 o -> f64[0]
+node y,ys scan 0 c xs k -> f64[] f64[0] @draw
+node z fold_in 0 q i -> u32[2]
+region draw
+node c param 0 -> f64[]
+node k param 2 -> u32[2]
+node i const 0 -> u32[]
+node a fold_in 0 k i -> u32[2]
+node t tuple 0 c a -> tuple
+node d proj 0 t -> f64[]
+return d d"
+                .into(),
+            Err(Error::InvalidProgram),
+        ),
+    ]
+    .into_iter()
+    .chain(
+        [
+            ("ports 0 1", Ok(())),
+            ("ports 1 0", Err(Error::InvalidProgram)),
+        ]
+        .map(|(order, expected)| {
+            // Two keys in one carry keep their places.
+            let (first, second) = if order.ends_with("0 1") {
+                (0, 1)
+            } else {
+                (1, 0)
+            };
+            (
+                order,
+                format!(
+                    "node t tuple 0 k q -> tuple
+node r while 0 t -> tuple @false @move bound=0
+node y neg 0 c -> f64[]
+node a proj 0 r -> u32[2]
+node b proj 1 r -> u32[2]
+node d fold_in 0 a i -> u32[2]
+node e fold_in 0 b i -> u32[2]
+node s tuple 0 d e -> tuple
+node z proj 0 s -> u32[2]
+region move
+node t param 0 -> tuple
+node a proj {first} t -> u32[2]
+node b proj {second} t -> u32[2]
+node n tuple 0 a b -> tuple
+return n"
+                ),
+                expected,
+            )
+        }),
+    ) {
+        for runs in [true, false] {
+            let actual = branch(runs, &body);
+            if actual != expected {
+                wrong.push(format!("{rule} runs={runs}: {actual:?}, not {expected:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The state flows from its read to one write or to the end of the program. A
+/// scan may carry it. The frozen case that starts a scan from the stored value
+/// and writes the state later stays as it is.
+#[test]
+fn the_state_has_one_way_through_the_program() {
+    let fault = Err(Error::InvalidProgram);
+    let mut wrong = vec![];
+    for (rule, main, expected) in [
+        ("write", "node t state_out 0 s v -> f64[]\nreturn t", Ok(())),
+        ("read only", "return s", Ok(())),
+        (
+            "through a tuple",
+            "node p tuple 0 v s -> tuple
+node o proj 1 p -> f64[]
+node t state_out 0 o v -> f64[]
+return t",
+            Ok(()),
+        ),
+        (
+            "through a scan",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @keep
+node t state_out 0 o v -> f64[]
+return t ys",
+            Ok(()),
+        ),
+        (
+            "start of a scan",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @sum
+node t state_out 0 s o -> f64[]
+return t ys",
+            Ok(()),
+        ),
+        (
+            "two writes",
+            "node t state_out 0 s v -> f64[]\nnode u state_out 0 s v -> f64[]\nreturn t u",
+            fault.clone(),
+        ),
+        (
+            "write after a write",
+            "node t state_out 0 s v -> f64[]\nnode u state_out 0 t v -> f64[]\nreturn u",
+            fault.clone(),
+        ),
+        (
+            "old and new state",
+            "node t state_out 0 s v -> f64[]\nreturn s t",
+            fault.clone(),
+        ),
+        (
+            "two reads",
+            "node r state_in 0 -> f64[]\nreturn s r",
+            fault.clone(),
+        ),
+        ("unread state", "return v", fault.clone()),
+        (
+            "unread write",
+            "node t state_out 0 s v -> f64[]\nreturn v",
+            fault.clone(),
+        ),
+        (
+            "write of a value that is no state",
+            "node t state_out 0 v v -> f64[]\nreturn s t",
+            fault.clone(),
+        ),
+        (
+            "the written state is no operand",
+            "node t state_out 0 s v -> f64[]\nnode p tuple 0 t v -> tuple\nreturn p",
+            fault.clone(),
+        ),
+        (
+            "the written state starts no scan",
+            "node t state_out 0 s v -> f64[]
+node o,ys scan 0 t xs -> f64[] f64[0] @keep
+return o ys",
+            fault.clone(),
+        ),
+        (
+            "a called region reads the state",
+            "node o call 0 -> f64[] @read\nreturn s o",
+            fault.clone(),
+        ),
+        (
+            "the state keeps its type",
+            "node t state_out 0 s xs -> f64[]\nreturn t",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "the state ends on its own",
+            "node p tuple 0 s v -> tuple\nreturn p",
+            fault.clone(),
+        ),
+        (
+            "part of a tuple is lost",
+            "node p tuple 0 v s -> tuple\nnode o proj 0 p -> f64[]\nreturn o",
+            fault.clone(),
+        ),
+        (
+            "the state is no number",
+            "node o add 0 s v -> f64[]\nnode t state_out 0 s o -> f64[]\nreturn t",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a scan that only reads",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @sum\nreturn o ys",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "a scan gets the state beside its carry",
+            "node o,ys scan 0 v xs s -> f64[] f64[0] @sum\nreturn o ys",
+            fault.clone(),
+        ),
+        (
+            "call",
+            "node o call 0 s -> f64[] @one\nreturn o",
+            fault.clone(),
+        ),
+        (
+            "cond",
+            "node b const 1 -> bool[]
+node o cond 0 b s -> f64[] @one @one
+return o",
+            fault.clone(),
+        ),
+        (
+            "while",
+            "node o while 0 s -> f64[] @false @one bound=0\nreturn o",
+            fault.clone(),
+        ),
+        (
+            "write in a scan without steps",
+            "node o,ys scan 0 s xs -> f64[] f64[0] @write\nreturn o ys",
+            fault.clone(),
+        ),
+        (
+            "write in a predicate that is not chosen",
+            "node o while 0 v -> f64[] @test @one bound=0\nreturn s o",
+            fault,
+        ),
+    ] {
+        let actual = outcome(&format!(
+            "in f64[] 3ff0000000000000
+in f64[] 4000000000000000
+in f64[0]
+region one
+node c param 0 -> f64[]
+return c
+region false
+node b const 0 -> bool[]
+return b
+region keep
+node c param 0 -> f64[]
+node x param 1 -> f64[]
+return c x
+region sum
+node c param 0 -> f64[]
+node x param 1 -> f64[]
+node y add 0 c x -> f64[]
+return y y
+region read
+node s state_in 0 -> f64[]
+return s
+region write
+node c param 0 -> f64[]
+node x param 1 -> f64[]
+node y state_out 0 c x -> f64[]
+return y x
+region no
+node c param 0 -> f64[]
+node b const 0 -> bool[]
+return b
+region store
+node c param 0 -> f64[]
+node y state_out 0 c c -> f64[]
+node b lt 0 y y -> bool[]
+return b
+region test
+node c param 0 -> f64[]
+node b const 1 -> bool[]
+node r cond 0 b c -> bool[] @no @store
+return r
+region main
+node s state_in 0 -> f64[]
+node v input 1 -> f64[]
+node xs input 2 -> f64[0]
+{main}"
+        ));
+        if actual != expected {
+            wrong.push(format!("{rule}: {actual:?}, not {expected:?}"))
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Which input is a key follows from its use, also behind a choice of two.
+#[test]
+fn an_input_is_a_key_by_its_use() {
+    for (after, expected) in [
+        ("return r", Ok(())),
+        ("node z fold_in 0 r i -> u32[2]\nreturn z", Ok(())),
+        ("node z add 0 r r -> u32[2]\nreturn z", Ok(())),
+        (
+            "node z fold_in 0 r i -> u32[2]\nreturn z q",
+            Err(Error::InvalidProgram),
+        ),
+        (
+            "node z fold_in 0 r i -> u32[2]\nnode n add 0 q q -> u32[2]\nreturn z n",
+            Err(Error::ShapeMismatch),
+        ),
+        (
+            "node m input 1 -> u32[2]
+node z fold_in 0 r i -> u32[2]
+node n fold_in 0 m i -> u32[2]
+return z n",
+            Err(Error::InvalidProgram),
+        ),
+    ] {
+        let actual = outcome(&format!(
+            "in u32[2] 1 2
+in u32[2] 3 4
+region left
+node k param 0 -> u32[2]
+return k
+region right
+node q param 1 -> u32[2]
+return q
+region main
+node k input 0 -> u32[2]
+node q input 1 -> u32[2]
+node i const 0 -> u32[]
+node b const 1 -> bool[]
+node r cond 0 b k q -> u32[2] @left @right
+{after}"
+        ));
+        assert_eq!(actual, expected, "{after}");
+    }
+}
+
+/// The work of the check does not grow with keys times nodes.
+#[test]
+fn a_program_may_have_many_keys() {
+    let (mut p, count) = (Program::default(), 1000);
+    let main = p.regions.entry("main".into()).or_default();
+    let mut node = |op: &str, word, args: Vec<String>, result: String, t: &str| {
+        let mut n = Node::new(op, word);
+        (n.args, n.results, n.types) = (args, vec![result], vec![ty(t)]);
+        main.nodes.push(n)
+    };
+    node("const", 0, vec![], "i".into(), "u32[]");
+    for j in 0..count {
+        node("input", j, vec![], format!("k{j}"), "u32[2]");
+        node(
+            "fold_in",
+            0,
+            vec![format!("k{j}"), "i".into()],
+            format!("z{j}"),
+            "u32[2]",
+        );
+    }
+    main.returns = (0..count).map(|j| format!("z{j}")).collect();
+    let keys = vec![tensor(&["u32[2]", "1", "2"]); count as usize];
+    assert_eq!(
+        reference(&p, &keys).map(|r| r.outputs.len()).ok(),
+        Some(1000)
+    );
+}
+
+/// The registry has the same limit. A tuple, a state and a shape each add one
+/// level to the value inside. A key has no shape.
+#[test]
+fn a_tuple_has_at_most_64_levels() {
+    let mut wrong = vec![];
+    for (leaf, key, most) in [
+        ("f64[]", false, 63),
+        ("f64[2]", false, 62),
+        ("u32[2]", false, 62),
+        ("u32[2]", true, 63),
+    ] {
+        for (levels, expected) in [(most, Ok(())), (most + 1, Err(Error::Budget))] {
+            let mut body = format!("region main\nnode t0 input 0 -> {leaf}\n");
+            for i in 0..levels {
+                body += &format!("node t{} tuple 0 t{i} -> tuple\n", i + 1);
+            }
+            let mut last = format!("t{levels}");
+            if key {
+                for i in (0..levels).rev() {
+                    let ty = if i == 0 { leaf } else { "tuple" };
+                    body += &format!("node p{i} proj 0 {last} -> {ty}\n");
+                    last = format!("p{i}");
+                }
+                body += &format!("node i const 0 -> u32[]\nnode y fold_in 0 {last} i -> u32[2]\n");
+                last = "y".into();
+            }
+            body += &format!("return {last}\n");
+            let input = match leaf {
+                "f64[]" => tensor(&[leaf, "0000000000000000"]),
+                "f64[2]" => tensor(&[leaf, "0000000000000000", "0000000000000000"]),
+                _ => tensor(&[leaf, "1", "2"]),
+            };
+            let program = read(&format!("levels tuple word 0\n{body}end")).0;
+            let actual = reference(&program, &[input]).map(drop);
+            if actual != expected {
+                wrong.push(format!("{leaf} key={key} {levels}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

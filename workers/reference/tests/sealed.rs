@@ -151,3 +151,27 @@ fn unbound_forms_are_refused_by_name() {
         );
     }
 }
+
+/// The registry seals a chain of any length. Only the number of nodes bounds it,
+/// the nesting of a message does not.
+#[test]
+fn a_sealed_chain_may_be_longer_than_a_message_is_deep() {
+    for (rows, bytes) in [
+        (33, &include_bytes!("chain-33.air")[..]),
+        (130, include_bytes!("chain-130.air")),
+    ] {
+        let design = Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes));
+        let x = Tensor {
+            ty: Type::Array(Element::F32, vec![1]),
+            data: [Number::Float(0.5)].into(),
+        };
+        let inputs = std::collections::BTreeMap::from([("input.0".into(), x)]);
+        let result = design
+            .and_then(|design| design.program(&inputs))
+            .and_then(|(program, slots)| reference(&program, &slots))
+            .map(|report| report.outputs[0].data[0]);
+        // One row is the input and one is the region, the others change the sign.
+        let sign = if rows % 2 == 0 { 1. } else { -1. };
+        assert_eq!(result, Ok(Number::Float(0.5 * sign)), "{rows}");
+    }
+}

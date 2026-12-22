@@ -249,7 +249,7 @@ fn rebuilt_malformed_categories() {
     assert_eq!(open(&v, &defs, cap), Err(Error::Limit));
     assert_eq!(
         open(&data, &[], cap),
-        Err(Error::Unsupported("unknown meaning, inspect only"))
+        Err(Error::UnknownOperation("const version 1".into()))
     );
     let mut duplicate = defs.clone();
     duplicate.push(defs[0].clone());
@@ -268,14 +268,15 @@ fn rebuilt_malformed_categories() {
         Op::builtin("tuple", Type::Tuple(vec![Type::f32([])]), 0),
         &[root],
     );
-    let output = graph.op(Op::builtin("proj", Type::f32([]), 1), &[tuple]);
+    let mut wrong = graph.clone();
+    let output = wrong.op(Op::builtin("proj", Type::f32([]), 1), &[tuple]);
     assert!(matches!(
-        graph.validate(output),
+        wrong.validate(output),
         Err(Error::Invalid(
             "match operand types, arity and result ports"
         ))
     ));
-    let mut fault = Op::builtin("fault", Type::Token("strict".into()), 1);
+    let mut fault = Op::builtin("fault", Type::Token("strict".into()), 0);
     fault.def.effect = "visible(strict)".into();
     let missing_predecessor = graph.op(fault, &[root]);
     assert_eq!(

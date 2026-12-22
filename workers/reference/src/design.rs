@@ -19,7 +19,9 @@ impl Design {
             bytes: mf_wire::MAX_BYTES,
             nodes: mf_wire::MAX_NODES,
             items: bytes.len(),
-            depth: mf_wire::MAX_DEPTH,
+            // The registry has no limit of its own on a chain of rows. It is never
+            // longer than the number of nodes. MAX_DEPTH counts nested messages.
+            depth: mf_wire::MAX_NODES,
         };
         let reader = inspection::decode(bytes, id, &inspection::lock(), limits)
             .map_err(|_| InvalidArtifact)?;
