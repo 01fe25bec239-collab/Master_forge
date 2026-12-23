@@ -786,16 +786,8 @@ fn regions_nest_at_most_64_levels() {
         assert_eq!(text(interned), deep, "{case}");
         let x = g.op(Op::builtin("input", Type::f32([]), 1), &[]);
         let other = g.region(&[], &[x]);
-        // That root is refused, so its operations count as unused. One of these
-        // loops may never end.
-        let endless = (name, sealed) == ("while", true);
-        let why = "invalid graph: return the terminal dependency of each mandatory effect";
-        let expected = if endless {
-            Err(why.into())
-        } else {
-            deep.clone()
-        };
-        assert_eq!(text(g.validate(other)), expected, "{case}");
+        // That root is refused. It says nothing about this one.
+        assert_eq!(text(g.validate(other)), Ok(()), "{case}");
     }
     for (name, bytes) in older {
         assert_eq!(text(open(bytes)), deep, "{name}");
@@ -1738,6 +1730,217 @@ fn some_lengths_fit_or_the_design_is_refused() {
         [n(4_292_870_399), product("A", "B", u32::MAX)].map(|d| weight(&mut g, Type::f32([d]), 0));
     let root = g.region(&[], &ids);
     assert_eq!(g.validate(root), Err(Error::Limit));
+}
+
+/// The mistakes of one design are no mistakes of another one in the builder.
+#[test]
+fn a_valid_design_beside_an_invalid_one_keeps_its_root() {
+    let f = || Type::f32([Dim::Lit(2)]);
+    let input = |g: &mut AirBuilder| g.op(Op::builtin("input", f(), 0), &[]);
+    let valid = |g: &mut AirBuilder| {
+        let x = input(g);
+        let y = g.op(Op::builtin("square", f(), 0), &[x]);
+        weight(g, f(), 1);
+        (y, g.region(&[], &[y]))
+    };
+    let badly_typed = |g: &mut AirBuilder| {
+        let x = weight(g, Type::f32([Dim::Lit(3)]), 0);
+        g.op(Op::builtin("square", f(), 0), &[x])
+    };
+    let live = |g: &mut AirBuilder| {
+        let mut op = Op::builtin("batch", f(), 0);
+        op.interaction = Interaction::Live;
+        g.op(op, &[])
+    };
+    let tall = |g: &mut AirBuilder| {
+        let x = input(g);
+        let ty = (0..64).fold(f(), |t, _| Type::Tuple(vec![t]));
+        g.op(Op::builtin("tuple", ty, 0), &[x])
+    };
+    let tall_twice = |g: &mut AirBuilder| {
+        // One such row reads the other, and an operation that can fail.
+        let x = g.op(Op::builtin("input", int(), 3), &[]);
+        let y = g.op(Op::builtin("add", int(), 0), &[x, x]);
+        let ty = (0..70).fold(f(), |t, _| Type::Tuple(vec![t]));
+        let z = g.op(Op::builtin("tuple", ty.clone(), 0), &[y]);
+        g.op(Op::builtin("tuple", ty, 0), &[z])
+    };
+    let unfinished = |g: &mut AirBuilder| {
+        let mut op = Op::builtin("state_in", Type::State(Box::new(f())), 0);
+        op.role = Role::State("s".into());
+        g.op(op, &[])
+    };
+    let nested = |g: &mut AirBuilder| {
+        let mut x = input(g);
+        for _ in 0..65 {
+            let body = g.region(&[], &[x]);
+            x = g.apply(Op::builtin("call", f(), 0), &[body], &[])
+        }
+        x
+    };
+    let dangling = |g: &mut AirBuilder| g.op(Op::builtin("square", f(), 0), &[usize::MAX / 2]);
+    let one_slot = |g: &mut AirBuilder| {
+        let ty = |n| Type::f32([Dim::Lit(n)]);
+        let rows = [2, 3].map(|n| weight(g, ty(n), 0));
+        let pair = Type::Tuple(vec![ty(2), ty(3)]);
+        g.op(Op::builtin("tuple", pair, 0), &rows)
+    };
+    type Part<'a> = &'a dyn Fn(&mut AirBuilder) -> usize;
+    let partners: [(&str, Part); 8] = [
+        ("a type mistake", &badly_typed),
+        ("an interaction", &live),
+        ("a tall type", &tall),
+        ("two tall types", &tall_twice),
+        ("a state that is never written", &unfinished),
+        ("65 levels", &nested),
+        ("a dangling link", &dangling),
+        ("one slot of two types", &one_slot),
+    ];
+    let mut one = AirBuilder::new();
+    let (_, alone) = valid(&mut one);
+    let expected = one.ordered(alone);
+    assert!(expected.is_ok());
+    let mut wrong = vec![];
+    for (name, partner) in partners {
+        for first in [false, true] {
+            for unread in [false, true] {
+                let mut g = AirBuilder::new();
+                let before = first.then(|| valid(&mut g));
+                let x = partner(&mut g);
+                let bad = g.region(&[], &[x]);
+                if unread {
+                    // It belongs to the design that it reads.
+                    g.op(Op::builtin("square", f(), 9), &[x]);
+                }
+                let (y, root) = before.unwrap_or_else(|| valid(&mut g));
+                if g.validate(root) != Ok(()) || g.ordered(root) != expected {
+                    wrong.push(format!("beside {name}: {:?}", g.validate(root)));
+                    continue;
+                }
+                let mut arena = Arena::default();
+                let id = arena.intern(&g, root).unwrap();
+                assert_eq!(arena.se_root(id), expected);
+                // The other one is still refused, for the mistake it has alone.
+                let mut other = AirBuilder::new();
+                let own = partner(&mut other);
+                let alone = other.region(&[], &[own]);
+                if unread {
+                    other.op(Op::builtin("square", f(), 9), &[own]);
+                }
+                let refused = other.validate(alone);
+                assert!(refused.is_err(), "{name}");
+                assert_eq!(g.validate(bad), refused, "{name}");
+                assert_eq!(arena.intern(&g, bad).map(drop), refused, "{name}");
+                // A design that reads a part of it is refused as well.
+                let both = g.region(&[], &[x, y]);
+                assert!(g.validate(both).is_err(), "{name}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Nothing says whose mistake this is, so no design may leave it out.
+    let mut g = AirBuilder::new();
+    let (_, root) = valid(&mut g);
+    let (_, other) = valid(&mut g);
+    badly_typed(&mut g);
+    for root in [root, other] {
+        assert!(g.validate(root).is_err());
+    }
+}
+
+/// A refused design names the same mistake alone and beside another one.
+#[test]
+fn a_refusal_names_the_mistake_that_the_design_has_alone() {
+    let n = |n| Type::f32([Dim::Lit(n)]);
+    let add = |ty, words| Op::builtin("add", ty, words);
+    // An unread row reads a mistake of the other design, a later one has its own.
+    for beside in [false, true] {
+        let mut g = AirBuilder::new();
+        let x = weight(&mut g, n(2), 0);
+        let root = g.region(&[], &[x]);
+        let y = g.op(add(n(2), 9), &[x, x]);
+        let z = weight(&mut g, n(3), 1);
+        g.op(add(n(2), 0), &[x, z]);
+        g.op(add(n(2), 0), &[y, x]);
+        if beside {
+            g.region(&[], &[y]);
+        }
+        let expected = Err(Error::Invalid("SettingInvalid"));
+        assert_eq!(g.validate(root), expected, "{beside}");
+    }
+    // These two rows may belong to different designs, but this one is refused
+    // either way.
+    let pinned = |min| {
+        let one = |name: &str, min| BoundedDim {
+            name: name.into(),
+            min,
+            max: min,
+        };
+        Type::f32([Dim::Product(one("T", min), one("B", 1))])
+    };
+    for beside in [false, true] {
+        let mut g = AirBuilder::new();
+        weight(&mut g, pinned(2), 1);
+        weight(&mut g, pinned(3), 2);
+        let x = weight(&mut g, n(2), 0);
+        let y = g.op(add(n(2), 9), &[x, x]);
+        let root = g.region(&[], &[y]);
+        if beside {
+            let z = weight(&mut g, n(2), 3);
+            g.region(&[], &[z]);
+        }
+        let expected = Err(Error::Invalid("dimension ranges have no common value"));
+        assert_eq!(g.validate(root), expected, "{beside}");
+    }
+}
+
+/// A learning record has one answer for all its designs, the first refusal.
+#[test]
+fn a_record_with_an_invalid_design_is_refused() {
+    use mf_air::learning::{Body, Learning};
+    let f = || Type::f32([]);
+    // The model, then its objective, in one builder.
+    let check = |model: bool, objective: bool| {
+        let mut g = AirBuilder::new();
+        let words = |good| if good { 0 } else { 9 };
+        let x = g.op(Op::builtin("input", f(), 0), &[]);
+        let x = g.op(Op::builtin("neg", f(), words(model)), &[x]);
+        let root = g.region(&[], &[x]);
+        let y = g.op(Op::builtin("param", f(), 0), &[]);
+        let wrong = if objective {
+            f()
+        } else {
+            Type::f32([Dim::Lit(3)])
+        };
+        let y = g.op(Op::builtin("square", wrong, 0), &[y]);
+        let loss = g.region(&[f()], &[y]);
+        let answers = [root, loss].map(|root| g.validate(root));
+        let record = Learning {
+            model: Body { graph: &g, root },
+            objective: Some(Body {
+                graph: &g,
+                root: loss,
+            }),
+            signals: vec![],
+            parts: vec![],
+            contexts: vec![],
+            updates: vec![],
+        };
+        (answers, record.check().map(drop))
+    };
+    let ([model, loss], both) = check(true, true);
+    assert_eq!([model, loss, both], [Ok(()), Ok(()), Ok(())]);
+    let ([model, loss], both) = check(true, false);
+    assert_eq!(model, Ok(()));
+    assert!(loss.is_err());
+    assert_eq!(both, loss);
+    let ([model, loss], both) = check(false, true);
+    assert_eq!(loss, Ok(()));
+    assert!(model.is_err());
+    assert_eq!(both, model);
+    let ([model, loss], both) = check(false, false);
+    assert!(model.is_err() && loss.is_err() && model != loss);
+    assert_eq!(both, model);
 }
 
 /// The range of a length in one design says nothing about another one.

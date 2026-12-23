@@ -112,10 +112,12 @@ fn state_cannot_escape_unfinished() {
     let mut b = AirBuilder::new();
     let s = slot(&mut b);
     assert!(b.validate(s).is_err());
-    let r = b.region(&[], &[s]);
-    assert!(b.validate(r).is_err());
     let x = input(&mut b, f(), 0);
     assert!(b.validate(x).is_err());
+    let r = b.region(&[], &[s]);
+    assert!(b.validate(r).is_err());
+    // Now another design reads the state, and that one is refused for it.
+    assert_eq!(b.validate(x), Ok(()));
 }
 #[test]
 fn projecting_data_cannot_drop_state() {

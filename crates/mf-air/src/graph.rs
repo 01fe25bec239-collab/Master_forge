@@ -155,7 +155,23 @@ impl Row {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AirBuilder {
     pub(crate) rows: Vec<Row>,
-    over_depth: bool,
+    /// The rows with a type of too many levels, without their types. The last
+    /// numbers stand for them, the first one for `usize::MAX`.
+    pub(crate) deep: Vec<Row>,
+}
+/// What a builder holds for one of its roots. A row has its place, a deep one
+/// comes after all others.
+struct Share {
+    /// The rows of this design, also the unread ones and all that these read.
+    counts: Vec<bool>,
+    /// The operations of these that the root does not read.
+    unread: Vec<usize>,
+    /// Those that no other root reads either.
+    unused: Vec<usize>,
+    /// The rows that read a row of the root, and these rows.
+    reads: Vec<bool>,
+    /// No other root is in the builder.
+    alone: bool,
 }
 impl AirBuilder {
     pub fn new() -> Self {
@@ -163,20 +179,24 @@ impl AirBuilder {
     }
     pub fn push(&mut self, row: Row) -> usize {
         if !row.within_depth() {
-            self.over_depth = true;
-            match row.kind {
-                Kind::Region(ts) => ts.into_iter().for_each(Type::discard),
-                Kind::Op(op) => {
-                    op.ty.discard();
-                    if let Some(o) = op.opaque {
+            let kind = match row.kind {
+                Kind::Region(ts) => {
+                    ts.into_iter().for_each(Type::discard);
+                    Kind::Region(vec![])
+                }
+                Kind::Op(mut op) => {
+                    std::mem::replace(&mut op.ty, Type::Tuple(vec![])).discard();
+                    if let Some(o) = op.opaque.take() {
                         o.inputs.into_iter().for_each(Type::discard)
                     }
-                    if let Some(crate::Control::Scan { steps, .. }) = op.control {
+                    if let Some(crate::Control::Scan { steps, .. }) = op.control.take() {
                         Type::f32([steps]).discard()
                     }
+                    Kind::Op(op)
                 }
-            }
-            return usize::MAX;
+            };
+            self.deep.push(Row { kind, ..row });
+            return usize::MAX - (self.deep.len() - 1);
         }
         let i = self.rows.len();
         self.rows.push(row);
@@ -194,16 +214,17 @@ impl AirBuilder {
         })
     }
     pub fn region(&mut self, params: &[Type], yields: &[usize]) -> usize {
-        if params.iter().any(|t| t.depth_check().is_err()) {
-            self.over_depth = true;
-            return usize::MAX;
-        }
-        self.push(Row {
-            kind: Kind::Region(params.to_vec()),
+        let row = |params| Row {
+            kind: Kind::Region(params),
             links: yields.to_vec(),
             regions: 0,
             derivative: None,
-        })
+        };
+        if params.iter().any(|t| t.depth_check().is_err()) {
+            self.deep.push(row(vec![]));
+            return usize::MAX - (self.deep.len() - 1);
+        }
+        self.push(row(params.to_vec()))
     }
     pub fn bind(&mut self, at: usize, rule: [u8; 32]) -> Result<(), Error> {
         let row = self
@@ -220,11 +241,74 @@ impl AirBuilder {
         &self.rows
     }
 
-    pub(crate) fn depth_check(&self) -> Result<(), Error> {
-        if self.over_depth {
+    pub(crate) fn depth_check(&self, root: usize) -> Result<(), Error> {
+        self.depth_of(&self.share(root))
+    }
+    fn depth_of(&self, share: &Share) -> Result<(), Error> {
+        if share.counts[self.rows.len()..].contains(&true) {
             return Err(Error::Limit);
         }
         Ok(())
+    }
+    fn place(&self, link: usize) -> Option<usize> {
+        let deep = usize::MAX - link;
+        if link < self.rows.len() {
+            Some(link)
+        } else {
+            (deep < self.deep.len()).then(|| self.rows.len() + deep)
+        }
+    }
+    /// Lines 3400, 3401, 3409. A row that another root reads is not unused, and
+    /// neither is what only that design leaves unread. It has its own answer.
+    /// An unread row that reads no design counts for each of them.
+    fn share(&self, root: usize) -> Share {
+        let rows: Vec<_> = self.rows.iter().chain(&self.deep).collect();
+        let places = |links: &[usize]| -> Vec<usize> {
+            links.iter().filter_map(|&l| self.place(l)).collect()
+        };
+        let links: Vec<_> = rows.iter().map(|row| places(&row.links)).collect();
+        let mut readers = vec![vec![]; rows.len()];
+        let mut other = vec![true; rows.len()];
+        for (i, row) in rows.iter().enumerate() {
+            links[i].iter().for_each(|&j| readers[j].push(i));
+            other[i] &= matches!(row.kind, Kind::Region(_));
+            for j in places(&row.links[..row.regions.min(row.links.len())]) {
+                other[j] = false
+            }
+        }
+        let all = |starts: &dyn Fn(usize) -> bool, next: &[Vec<usize>]| {
+            let mut found: Vec<_> = (0..rows.len()).map(starts).collect();
+            let mut todo: Vec<_> = (0..rows.len()).filter(|&i| found[i]).collect();
+            while let Some(i) = todo.pop() {
+                for &j in &next[i] {
+                    if !std::mem::replace(&mut found[j], true) {
+                        todo.push(j)
+                    }
+                }
+            }
+            found
+        };
+        let root = self.place(root);
+        root.into_iter().for_each(|i| other[i] = false);
+        let live = all(&|i| Some(i) == root, &links);
+        let others = all(&|i| other[i], &links);
+        let reads = all(&|i| live[i], &readers);
+        let theirs = all(&|i| others[i], &readers);
+        // An unread row of another design, and what it reads.
+        let theirs = all(&|i| theirs[i] && !reads[i], &links);
+        let counts = all(&|i| live[i] || !(theirs[i] || others[i]), &links);
+        let op = |&i: &usize| matches!(rows[i].kind, Kind::Op(_));
+        let unread = |&i: &usize| counts[i] && !live[i];
+        let unread: Vec<_> = (0..self.rows.len()).filter(unread).filter(op).collect();
+        let unused = unread.iter().copied().filter(|&i| !others[i]).collect();
+        let alone = !other.contains(&true);
+        Share {
+            counts,
+            unread,
+            unused,
+            reads,
+            alone,
+        }
     }
     // Iterative postorder. Never use allocation order as semantic order.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
@@ -243,39 +327,33 @@ impl AirBuilder {
         root: usize,
         rule: impl FnOnce(&Self) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        let (graph, unread) = self.split(root)?;
-        graph.check_rows()?;
+        let (graph, unread, doubt) = self.split(root)?;
+        let named = |e| doubt.clone().unwrap_or(e);
+        graph.check_rows().map_err(named)?;
         rule(&graph)?;
-        graph.check_slots()?;
-        self.check_unread(root, unread)?;
+        graph.check_slots().map_err(named)?;
+        self.check_unread(root, unread).map_err(named)?;
         Ok(graph)
     }
-    /// The projection, and the unread rows that belong to this design.
-    fn split(&self, root: usize) -> Result<(Self, Vec<usize>), Error> {
-        self.depth_check()?;
-        if self.rows.iter().any(|row| {
-            matches!(&row.kind, Kind::Op(op) if op.interaction != crate::Interaction::FirstOrder)
+    /// The projection, and the unread rows that belong to this design. The last
+    /// is a mistake that holds only if some other rows belong to it too. It is
+    /// the first one to name if the design is refused anyway.
+    fn split(&self, root: usize) -> Result<(Self, Vec<usize>, Option<Error>), Error> {
+        let share = self.share(root);
+        self.depth_of(&share)?;
+        let mut rows = self.rows.iter().zip(&share.counts);
+        if rows.any(|(row, &counts)| {
+            matches!(&row.kind, Kind::Op(op) if counts && op.interaction != crate::Interaction::FirstOrder)
         }) {
             return Err(Error::UnsupportedInteraction);
         }
         let (out, visited) = self.reachable(vec![root])?;
         let ops = |&i: &usize| matches!(self.rows[i].kind, Kind::Op(_));
         let unread = (0..self.rows.len()).filter(|&i| visited[i].is_none());
-        let mut unused: Vec<_> = unread.filter(ops).collect();
+        let all: Vec<_> = unread.filter(ops).collect();
+        let unused = share.unused;
         if unused.is_empty() {
-            return Ok((out, unused));
-        }
-        // Line 3409. A row that another root reads is not unused. That design has
-        // its own check. If it does not pass, its rows are checked here as before.
-        let (roots, others) = self.other_designs(root);
-        let passes = |&i: &usize| {
-            let alone = self.reachable(vec![i]);
-            alone.is_ok_and(|(graph, _)| graph.check_graph().is_ok())
-        };
-        let apart = !roots.is_empty() && roots.iter().all(passes);
-        let all = unused.clone();
-        if apart {
-            unused.retain(|i| !others.contains(i))
+            return Ok((out, unused, None));
         }
         let droppable = |row: &Row| match &row.kind {
             Kind::Op(op) => {
@@ -304,40 +382,20 @@ impl AirBuilder {
         // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
-        let (graph, places) = self.reachable(unused.clone())?;
-        // The rows that read one of the design. A row comes after its links.
-        let mut reads = vec![false; graph.rows.len()];
-        for (&used, place) in visited.iter().zip(&places) {
-            if let Some(place) = *place {
-                reads[place] = used.is_some()
-            }
-        }
-        for (i, row) in graph.rows.iter().enumerate() {
-            reads[i] |= row.links.iter().any(|&j| reads[j])
-        }
-        let own = |i: &usize| {
-            let reads = places[*i].is_some_and(|place| reads[place]);
-            roots.is_empty() || reads && !others.contains(i)
-        };
-        if !apart {
-            self.check_unread_rows(&unused)?;
-            unused.retain(own);
-            return Ok((out, unused));
-        }
-        let checked = self.check_unread_rows(&unused);
+        let checked = self.check_unread_rows(&share.unread);
+        let own = |&i: &usize| share.alone || share.reads[i];
         let (unused, loose): (Vec<_>, Vec<_>) = unused.into_iter().partition(own);
         // Nothing says whether the rows that do not read this design belong to it,
         // to another one or together, so each way is good.
-        checked.or_else(|e| {
+        if let Err(e) = checked {
             let good = |rows: &[usize]| self.check_unread_rows(rows).is_ok();
             let apart = || self.connected(&loose).iter().all(|rows| good(rows));
             if good(&unused) && (good(&loose) || good(&all) || apart()) {
-                Ok(())
-            } else {
-                Err(e)
+                return Ok((out, unused, Some(e)));
             }
-        })?;
-        Ok((out, unused))
+            return Err(e);
+        }
+        Ok((out, unused, None))
     }
     fn check_unread_rows(&self, rows: &[usize]) -> Result<(), Error> {
         if rows.is_empty() {
@@ -365,27 +423,6 @@ impl AirBuilder {
             groups.entry(first(&mut group, i)).or_default().push(i)
         }
         groups.into_values().collect()
-    }
-    /// The other roots in this builder and the rows that they read. Each has its
-    /// own slots.
-    fn other_designs(&self, root: usize) -> (Vec<usize>, std::collections::HashSet<usize>) {
-        let mut roots: Vec<_> = (0..self.rows.len())
-            .filter(|&i| i != root && matches!(self.rows[i].kind, Kind::Region(_)))
-            .collect();
-        let named = |row: &Row| row.links.iter().take(row.regions).copied().collect();
-        let named: std::collections::HashSet<_> =
-            self.rows.iter().flat_map::<Vec<_>, _>(named).collect();
-        roots.retain(|i| !named.contains(i));
-        let mut others = std::collections::HashSet::new();
-        let mut todo = roots.clone();
-        while let Some(i) = todo.pop() {
-            if let Some(row) = self.rows.get(i)
-                && others.insert(i)
-            {
-                todo.extend(&row.links)
-            }
-        }
-        (roots, others)
     }
     /// Copy these rows and everything they read. Also say where each row went.
     pub(crate) fn reachable(
@@ -521,7 +558,7 @@ impl Reader {
     }
     pub(crate) fn graph(&self) -> AirBuilder {
         AirBuilder {
-            over_depth: false,
+            deep: vec![],
             rows: self
                 .0
                 .iter()
@@ -566,7 +603,6 @@ impl Arena {
             .ok_or(Error::Invalid("select an existing root"))
     }
     pub fn intern(&mut self, b: &AirBuilder, root: usize) -> Result<RootId, Error> {
-        b.depth_check()?;
         let _work = self.reserve(scratch(b.footprint()))?;
         let projected = b.checked(root)?;
         // The same name and version can arrive in a different root. Check
@@ -664,7 +700,7 @@ impl Arena {
         path: &[usize],
         new: (&AirBuilder, usize),
     ) -> Result<RootId, EditError> {
-        new.0.depth_check()?;
+        new.0.depth_check(new.1)?;
         let source = self.read(root)?;
         // Reserve both boundary and validation workspaces before copying.
         let bytes = source.bytes().saturating_add(new.0.footprint());
@@ -687,9 +723,11 @@ impl Arena {
         let mut design = new.0.clone();
         let offset = design.rows.len();
         at = new.1;
-        let links = design.rows.iter_mut().flat_map(|r| &mut r.links);
-        for l in links.chain([&mut at]).filter(|l| **l >= offset) {
-            *l = usize::MAX // it has no row, so it may not find an old one
+        let nowhere = usize::MAX - design.deep.len();
+        let rows = design.rows.iter_mut().chain(&mut design.deep);
+        let links = rows.flat_map(|r| &mut r.links).chain([&mut at]);
+        for l in links.filter(|l| (offset..nowhere).contains(*l)) {
+            *l = nowhere // it has no row, so it may not find an old one
         }
         let beside = |&(p, e): &(usize, usize)| {
             let links = old.rows[p].links.iter().enumerate();

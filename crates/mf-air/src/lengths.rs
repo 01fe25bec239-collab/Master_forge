@@ -139,6 +139,13 @@ struct Pair {
     whole: i128,
 }
 
+/// The sum with these numbers. An unknown that no rule needs is zero.
+fn value(form: &Form, values: &mut Values) -> Result<i128, Error> {
+    form.terms.iter().try_fold(form.constant, |sum, (&t, &n)| {
+        plus(sum, times(n, *values.entry(t).or_insert(0))?)
+    })
+}
+
 struct Search {
     unknowns: usize,
     /// Choice of fuel, in terms.
@@ -365,11 +372,6 @@ impl Search {
     }
     /// Give each unknown its value, the last one first.
     fn settle(&mut self, steps: Vec<Step>, mut values: Values) -> Result<Values, Error> {
-        fn value(form: &Form, values: &mut Values) -> Result<i128, Error> {
-            form.terms.iter().try_fold(form.constant, |sum, (&t, &n)| {
-                plus(sum, times(n, *values.entry(t).or_insert(0))?)
-            })
-        }
         for step in steps.into_iter().rev() {
             let (unknown, n) = match step {
                 Step::Equal(unknown, form) => (unknown, value(&form, &mut values)?),
@@ -403,7 +405,8 @@ struct Product {
 struct Builder<'a> {
     search: &'a mut Search,
     system: System,
-    symbols: BTreeMap<&'a str, usize>,
+    /// Each length is an unknown, or a number if its range has only one.
+    symbols: BTreeMap<&'a str, Form>,
     limits: BTreeMap<usize, (i128, i128)>,
     products: BTreeMap<[usize; 2], Product>,
     quotients: BTreeMap<(Form, i128), usize>,
@@ -416,33 +419,46 @@ impl<'a> Builder<'a> {
         self.good &= self.system.add(form, Some(min), Some(max))?;
         Ok(())
     }
-    fn symbol(&mut self, name: &'a str) -> Result<usize, Error> {
-        if let Some(&at) = self.symbols.get(name) {
-            return Ok(at);
+    fn symbol(&mut self, name: &'a str) -> Result<Form, Error> {
+        if let Some(form) = self.symbols.get(name) {
+            return Ok(form.clone());
         }
-        let at = self.search.unknown();
         let (min, max) = self.ranges.get(name).copied().unwrap_or((0, u32::MAX));
         let (min, max) = (min.into(), max.into());
-        self.symbols.insert(name, at);
-        self.limits.insert(at, (min, max));
         let mut form = Form::default();
-        form.term(at, 1)?;
-        self.rule(&form, min, max)?;
-        Ok(at)
+        if min == max {
+            form.constant = min
+        } else {
+            let at = self.search.unknown();
+            self.limits.insert(at, (min, max));
+            form.term(at, 1)?;
+            self.rule(&form, min, max)?
+        }
+        self.symbols.insert(name, form.clone());
+        Ok(form)
     }
     fn size(&mut self, d: &'a Dim, factor: i128, out: &mut Form) -> Result<(), Error> {
         self.search.spend(0)?;
         match d {
             Dim::Lit(n) => out.constant = plus(out.constant, times((*n).into(), factor)?)?,
-            Dim::Var(name) => out.term(self.symbol(name)?, factor)?,
+            Dim::Var(name) => out.add(&self.symbol(name)?, factor)?,
             Dim::Add(a, b) => {
                 self.size(a, factor, out)?;
                 self.size(b, factor, out)?
             }
             Dim::Scale(n, a) => self.size(a, times(factor, (*n).into())?, out)?,
             Dim::Product(a, b) => {
-                let mut factors = [self.symbol(&a.name)?, self.symbol(&b.name)?];
-                factors.sort();
+                let [a, b] = [self.symbol(&a.name)?, self.symbol(&b.name)?];
+                let unknown = |form: &Form| form.terms.keys().next().copied();
+                let (Some(x), Some(y)) = (unknown(&a), unknown(&b)) else {
+                    let (n, form) = if a.terms.is_empty() {
+                        (a.constant, b)
+                    } else {
+                        (b.constant, a)
+                    };
+                    return out.add(&form, times(n, factor)?);
+                };
+                let factors = [x.min(y), x.max(y)];
                 let value = match self.products.get(&factors) {
                     Some(product) => product.value,
                     None => {
@@ -457,6 +473,14 @@ impl<'a> Builder<'a> {
                 let k = i128::from(k.get());
                 let mut inner = Form::default();
                 self.size(a, 1, &mut inner)?;
+                if inner.terms.is_empty() {
+                    let n = match d {
+                        Dim::Mod(..) => inner.constant.rem_euclid(k),
+                        _ => below(inner.constant, k),
+                    };
+                    out.constant = plus(out.constant, times(n, factor)?)?;
+                    return Ok(());
+                }
                 let key = (inner, k);
                 let quotient = match self.quotients.get(&key) {
                     Some(&at) => at,
@@ -639,12 +663,12 @@ pub(crate) fn fit(sets: &BTreeSet<Sizes>, ranges: &Ranges) -> Result<bool, Error
             }
         }
         let symbols = std::mem::take(&mut builder.symbols);
-        let Some(values) = builder.solve()? else {
+        let Some(mut values) = builder.solve()? else {
             return Ok(false);
         };
         let mut lengths = Lengths::new();
-        for (name, at) in symbols {
-            let n = values.get(&at).copied().unwrap_or(0);
+        for (name, form) in symbols {
+            let n = value(&form, &mut values)?;
             lengths.insert(name.to_string(), n.try_into().map_err(|_| Error::Limit)?);
         }
         // The answer does not rest on the search.
