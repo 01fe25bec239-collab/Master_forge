@@ -398,14 +398,21 @@ impl<'a> Declared<'a> {
     }
 }
 /// Lines 3351, 3382. Two designs, to compare a type in the first one with a type in the
-/// other one. Two sizes are the same if they have one name in one of the designs, or
-/// if the first one has a name in its design that the other one has too.
+/// other one. Two sizes are the same if there is a size that the first design says is
+/// the one and the other design says is the other. It may be one of the two.
 #[derive(Default)]
 pub(crate) struct Between<'a> {
     designs: Option<[(&'a AirBuilder, usize); 2]>,
     /// More sizes to compare.
     dims: Vec<&'a Dim>,
-    names: OnceCell<[HashMap<Dim, Dim>; 2]>,
+    names: OnceCell<Names>,
+}
+#[derive(Default)]
+struct Names {
+    /// The name of each size in each design, if it has another one than itself.
+    of: [HashMap<Dim, Dim>; 2],
+    /// The two names of one size.
+    pairs: HashSet<[Dim; 2]>,
 }
 impl<'a> Between<'a> {
     pub fn new(designs: [(&'a AirBuilder, usize); 2], dims: Vec<&'a Dim>) -> Self {
@@ -416,25 +423,26 @@ impl<'a> Between<'a> {
         }
     }
     /// The names of the sizes, only if two of them are not the same as written.
-    fn names(&self) -> &[HashMap<Dim, Dim>; 2] {
+    fn names(&self) -> &Names {
         self.names.get_or_init(|| {
             let Some(designs) = self.designs else {
-                return Default::default();
+                return Names::default();
             };
             // Another design of a builder says nothing here.
             let designs = designs.map(|(g, root)| g.project(root).unwrap_or_default());
             let mut dims: BTreeSet<_> = designs.iter().flat_map(|g| g.dims()).collect();
             dims.extend(&self.dims);
-            [0, 1].map(|i| Declared::new(&designs[i]).names(dims.clone()))
+            let of = [0, 1].map(|i| Declared::new(&designs[i]).names(dims.clone()));
+            let name = |i: usize, d: &Dim| of[i].get(d).unwrap_or(d).clone();
+            let pairs = dims.iter().map(|d| [name(0, d), name(1, d)]).collect();
+            Names { of, pairs }
         })
     }
     pub fn size(&self, a: &Dim, b: &Dim) -> bool {
         a.equivalent(b) || {
-            let [one, other] = self.names();
-            let same = |x: &HashMap<Dim, Dim>, y: &HashMap<Dim, Dim>| {
-                x.get(a).unwrap_or(a).equivalent(y.get(b).unwrap_or(b))
-            };
-            same(one, one) || same(other, other) || same(one, other)
+            let Names { of, pairs } = self.names();
+            let [a, b] = [(a, 0), (b, 1)].map(|(d, i)| of[i].get(d).unwrap_or(d));
+            a.equivalent(b) || pairs.contains(&[a.clone(), b.clone()])
         }
     }
     pub fn same(&self, a: &Type, b: &Type) -> bool {

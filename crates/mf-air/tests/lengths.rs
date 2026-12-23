@@ -572,6 +572,63 @@ fn an_edit_knows_the_same_sizes_as_the_design() {
     }
 }
 
+/// The old part and the new one both have the size of a row that stays, whatever each
+/// of the three is written as.
+#[test]
+fn an_edit_may_name_a_size_as_a_row_that_stays() {
+    let boundary = Error::Invalid("match the replacement port type and role");
+    let sizes = [
+        v("T"),
+        v("U"),
+        v("V"),
+        add(v("W"), lit(1)),
+        v("X").modulo(3).unwrap(),
+        Dim::Scale(2, Box::new(v("Y"))),
+        area(range("R", 1, 4), range("one", 1, 1)),
+        lit(2),
+    ];
+    for old in &sizes {
+        for new in &sizes {
+            for stays in &sizes {
+                if old == new || old == stays || new == stays {
+                    continue;
+                }
+                for tied in [true, false] {
+                    // Without the slot of the part, the row that stays says nothing.
+                    let design = |size: &Dim| {
+                        let mut g = AirBuilder::new();
+                        let row = weight(
+                            &mut g,
+                            Type::f32(vec![stays.clone()]),
+                            if tied { 1 } else { 2 },
+                        );
+                        let part = weight(&mut g, Type::f32(vec![size.clone()]), 1);
+                        let root = g.region(&[], &[row, part]);
+                        (g, root, part)
+                    };
+                    let (g, root, _) = design(old);
+                    let mut arena = Arena::default();
+                    let id = arena.intern(&g, root).unwrap();
+                    let (g, root, part) = design(new);
+                    assert_eq!(g.validate(root), Ok(()));
+                    let edited = arena.replace(id, &[1], (&g, part));
+                    let case = format!("{old:?} {new:?} {stays:?} {tied}");
+                    match edited {
+                        Ok(next) if tied => {
+                            assert_eq!(arena.se_root(next), g.ordered(root), "{case}")
+                        }
+                        other => assert_eq!(
+                            (other.map(drop), tied),
+                            (Err(boundary.clone()), false),
+                            "{case}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The parts of a learning record compare their types in the same way: a signal with
 /// its site, two reads of one slot, and the ports of the objective and of a rule.
 #[test]
