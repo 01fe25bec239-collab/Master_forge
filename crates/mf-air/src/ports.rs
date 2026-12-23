@@ -41,20 +41,24 @@ pub(crate) fn same<'a, 'b>(
     a: impl IntoIterator<Item = &'a Type>,
     b: impl IntoIterator<Item = &'b Type>,
 ) -> bool {
+    same_by(a, b, &Type::compatible)
+}
+pub(crate) fn same_by<'a, 'b>(
+    a: impl IntoIterator<Item = &'a Type>,
+    b: impl IntoIterator<Item = &'b Type>,
+    same: &impl Fn(&Type, &Type) -> bool,
+) -> bool {
     let mut b = b.into_iter();
-    a.into_iter()
-        .all(|x| b.next().is_some_and(|y| x.compatible(y)))
-        && b.next().is_none()
+    a.into_iter().all(|x| b.next().is_some_and(|y| same(x, y))) && b.next().is_none()
 }
 pub(crate) fn marker(ty: &Type) -> bool {
     matches!(ty, Type::Tensor(_,dims) if dims==&[Dim::Lit(u32::MAX)] && *ty==Type::f32([Dim::Lit(u32::MAX)]))
 }
+pub(crate) const MARKER: Error = Error::Invalid("use the legacy marker only at aggregate ports");
 /// A legacy aggregate has no scalar value or independently typed fields.
 pub(crate) fn unreserved(ty: &Type) -> Result<(), Error> {
     if marker(ty) {
-        return Err(Error::Invalid(
-            "use the legacy marker only at aggregate ports",
-        ));
+        return Err(MARKER);
     }
     Ok(())
 }

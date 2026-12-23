@@ -1,9 +1,11 @@
 //! Whether some lengths fit. Sizes are sums, multiples, quotients and remainders by
-//! a positive number, and products of two lengths with a finite range. Without
+//! a positive number, and products of lengths with a finite range. Without
 //! products this is a system of linear rules over whole numbers (3351). It is
 //! decided by taking out one unknown after the other. A product is enclosed by
 //! linear rules, and its ranges are split until it is exact (3352). If that does
 //! not end and only a few lengths are possible, they are tried one by one.
+//! The byte count of an array only has a greatest value, so it is a condition that
+//! some lengths may break, and then the sizes are split there.
 //!
 //! The answer yes comes with lengths, and these are put into the sizes again. No
 //! answer within the limit of work is `Error::Limit`.
@@ -401,19 +403,15 @@ impl Search {
 /// Choice. So much of the fuel is for one part of the ranges.
 const PART: usize = 1 << 16;
 
-/// The product of two unknowns is a third one.
-#[derive(Clone, Copy)]
-struct Product {
-    value: usize,
-    factors: [usize; 2],
-}
 struct Builder<'a> {
     search: &'a mut Search,
     system: System,
     /// Each length is an unknown, or a number if its range has only one.
     symbols: BTreeMap<&'a str, Form>,
     limits: BTreeMap<usize, (i128, i128)>,
-    products: BTreeMap<[usize; 2], Product>,
+    /// The product of these unknowns, in order, is one more unknown.
+    products: BTreeMap<Vec<usize>, usize>,
+    factors: BTreeMap<usize, Vec<usize>>,
     quotients: BTreeMap<(Form, i128), usize>,
     ranges: &'a Ranges,
     good: bool,
@@ -442,6 +440,54 @@ impl<'a> Builder<'a> {
         self.symbols.insert(name, form.clone());
         Ok(form)
     }
+    /// The product of these unknowns. The one without the last of them comes first.
+    fn unknown(&mut self, factors: Vec<usize>) -> usize {
+        if let [one] = factors[..] {
+            return one;
+        }
+        if let Some(&at) = self.products.get(&factors) {
+            return at;
+        }
+        self.unknown(factors[..factors.len() - 1].to_vec());
+        let at = self.search.unknown();
+        self.factors.insert(at, factors.clone());
+        self.products.insert(factors, at);
+        at
+    }
+    /// Multiplied out, so equal products have equal forms.
+    fn product(&mut self, a: &Form, b: &Form) -> Result<Form, Error> {
+        let mut out = Form::default();
+        out.add(a, b.constant)?;
+        out.constant = 0;
+        out.add(b, a.constant)?;
+        for (x, n) in &a.terms {
+            for (y, m) in &b.terms {
+                let parts = [x, y].map(|at| self.factors.get(at).cloned().unwrap_or(vec![*at]));
+                let mut factors = parts.concat();
+                factors.sort_unstable();
+                self.search.spend(factors.len())?;
+                let at = self.unknown(factors);
+                out.term(at, times(*n, *m)?)?
+            }
+        }
+        Ok(out)
+    }
+    fn number(&mut self, number: &'a Number<'a>) -> Result<Form, Error> {
+        let mut out = Form::default();
+        for (n, sizes) in &number.0 {
+            let mut all = Form {
+                constant: *n,
+                ..Form::default()
+            };
+            for d in sizes {
+                let mut form = Form::default();
+                self.size(d, 1, &mut form)?;
+                all = self.product(&all, &form)?
+            }
+            out.add(&all, 1)?
+        }
+        Ok(out)
+    }
     fn size(&mut self, d: &'a Dim, factor: i128, out: &mut Form) -> Result<(), Error> {
         self.search.spend(0)?;
         match d {
@@ -454,25 +500,7 @@ impl<'a> Builder<'a> {
             Dim::Scale(n, a) => self.size(a, times(factor, (*n).into())?, out)?,
             Dim::Product(a, b) => {
                 let [a, b] = [self.symbol(&a.name)?, self.symbol(&b.name)?];
-                let unknown = |form: &Form| form.terms.keys().next().copied();
-                let (Some(x), Some(y)) = (unknown(&a), unknown(&b)) else {
-                    let (n, form) = if a.terms.is_empty() {
-                        (a.constant, b)
-                    } else {
-                        (b.constant, a)
-                    };
-                    return out.add(&form, times(n, factor)?);
-                };
-                let factors = [x.min(y), x.max(y)];
-                let value = match self.products.get(&factors) {
-                    Some(product) => product.value,
-                    None => {
-                        let value = self.search.unknown();
-                        self.products.insert(factors, Product { value, factors });
-                        value
-                    }
-                };
-                out.term(value, factor)?
+                out.add(&self.product(&a, &b)?, factor)?
             }
             Dim::FloorDiv(a, k) | Dim::Mod(a, k) => {
                 let k = i128::from(k.get());
@@ -506,6 +534,9 @@ impl<'a> Builder<'a> {
                         let mut rest = key.0.clone();
                         rest.term(at, -k)?;
                         self.rule(&rest, Some(0), Some(k - 1))?;
+                        if let Ok((min, max)) = span(a, self.ranges) {
+                            self.limits.insert(at, (below(min, k), below(max, k)));
+                        }
                         self.quotients.insert(key.clone(), at);
                         at
                     }
@@ -525,42 +556,61 @@ impl<'a> Builder<'a> {
         if !self.good {
             return Ok(None);
         }
-        let products: Vec<_> = self.products.into_values().collect();
-        let mut boxes = vec![self.limits];
+        let mut products: Vec<_> = self.products.iter().collect();
+        products.sort_by_key(|(factors, _)| factors.len());
+        let used: BTreeSet<_> = products.iter().flat_map(|p| p.0).collect();
+        let limits = used.into_iter().map(|at| {
+            let limits = self.limits.get(at).copied();
+            limits.map(|limits| (*at, limits)).ok_or(Error::Limit)
+        });
+        let mut boxes = vec![limits.collect::<Result<BTreeMap<_, _>, _>>()?];
         while let Some(limits) = boxes.pop() {
-            self.search.spend(self.system.rules.len())?;
+            self.search
+                .spend(self.system.rules.len() + products.len())?;
             let mut system = self.system.clone();
             let mut good = true;
-            for (&at, &(min, max)) in limits.iter().filter(|_| !products.is_empty()) {
+            for (&at, &(min, max)) in &limits {
                 let mut form = Form::default();
                 form.term(at, 1)?;
                 good &= system.add(&form, Some(min), Some(max))?
             }
-            for p in &products {
-                let [a, b] = p.factors.map(|at| (at, limits[&at]));
+            // A product is the last factor and the product of the ones before it.
+            let mut all = limits.clone();
+            for &(factors, &at) in &products {
+                let (last, before) = factors.split_last().ok_or(Error::Limit)?;
+                let before = match before {
+                    [one] => one,
+                    more => &self.products[more],
+                };
+                let [a, b] = [before, last].map(|at| (*at, all[at]));
                 // Both factors keep a distance of at least zero from their ends.
+                let mut ends = vec![];
                 for (x, y, sign) in [
                     (a.1.0, b.1.0, 1),
                     (a.1.1, b.1.1, 1),
                     (a.1.0, b.1.1, -1),
                     (a.1.1, b.1.0, -1),
                 ] {
+                    let corner = times(x, y)?;
+                    ends.push(corner);
                     let mut form = Form {
-                        constant: times(times(x, y)?, sign)?,
+                        constant: times(corner, sign)?,
                         ..Form::default()
                     };
-                    form.term(p.value, sign)?;
+                    form.term(at, sign)?;
                     form.term(a.0, times(y, -sign)?)?;
                     form.term(b.0, times(x, -sign)?)?;
                     good &= system.add(&form, Some(0), None)?
                 }
+                ends.sort_unstable();
+                all.insert(at, (ends[0], ends[3]));
             }
             if !good {
                 continue;
             }
             let width = |at: &usize| limits[at].1 - limits[at].0;
-            let factors = products.iter().flat_map(|p| p.factors);
-            let widest = factors.max_by_key(width).filter(|at| width(at) > 0);
+            let widest = limits.keys().copied().max_by_key(width);
+            let widest = widest.filter(|at| width(at) > 0);
             // A range that takes too much work is split like one that is not exact.
             let part = match widest {
                 Some(_) => PART.min(self.search.fuel),
@@ -573,14 +623,14 @@ impl<'a> Builder<'a> {
                 (Ok(None), _) => continue,
                 (Ok(Some(values)), _) => {
                     let value = |at: usize| values.get(&at).copied().unwrap_or(0);
-                    let wrong = |p: &&Product| {
-                        let [a, b] = p.factors.map(value);
-                        a.checked_mul(b) != Some(value(p.value))
+                    let wrong = |p: &&(&Vec<usize>, &usize)| {
+                        let mut factors = p.0.iter().map(|&at| value(at));
+                        factors.try_fold(1i128, |a, b| a.checked_mul(b)) != Some(value(*p.1))
                     };
                     let Some(p) = products.iter().find(wrong) else {
                         return Ok(Some(values));
                     };
-                    let factors = p.factors.into_iter();
+                    let factors = p.0.iter().copied();
                     let at = factors.max_by_key(width).ok_or(Error::Limit)?;
                     (at, value(at))
                 }
@@ -612,9 +662,46 @@ pub(crate) fn symbols<'a>(d: &'a Dim, out: &mut Vec<&'a str>) {
         Dim::Product(a, b) => out.extend([a.name.as_str(), &b.name]),
     }
 }
-/// Sizes that have one value, and the least one it may have. The greatest one is
-/// the greatest `u64` (4345).
-pub(crate) type Sizes<'a> = (u64, BTreeSet<&'a Dim>);
+/// Sizes that have one value, and the least and the greatest one it may have. None is
+/// above the greatest `u64` (4345).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Sizes<'a> {
+    pub least: u64,
+    pub most: u64,
+    pub dims: BTreeSet<&'a Dim>,
+}
+impl<'a> Sizes<'a> {
+    pub fn from(least: u64, dims: BTreeSet<&'a Dim>) -> Self {
+        let most = u64::MAX;
+        Self { least, most, dims }
+    }
+}
+/// A sum of products of sizes, each with its factor.
+pub(crate) struct Number<'a>(pub Vec<(i128, Vec<&'a Dim>)>);
+impl<'a> Number<'a> {
+    pub fn symbols(&self) -> Vec<&'a str> {
+        let mut out = vec![];
+        let sizes = self.0.iter().flat_map(|(_, sizes)| sizes);
+        sizes.for_each(|d| symbols(d, &mut out));
+        out
+    }
+    /// Its value, if all of these sizes have a possible one.
+    pub fn value(&self, lengths: &Lengths) -> Result<Option<i128>, Error> {
+        let mut sum = 0;
+        for (n, sizes) in &self.0 {
+            let mut product = *n;
+            for d in sizes {
+                match d.extent(lengths) {
+                    Ok(Some(n)) => product = times(product, n.into())?,
+                    Err(Error::Limit) => return Err(Error::Limit),
+                    _ => return Ok(None),
+                }
+            }
+            sum = plus(sum, product)?
+        }
+        Ok(Some(sum))
+    }
+}
 pub(crate) type Lengths = BTreeMap<String, u32>;
 /// The least and the greatest value of a size, if each part of it had its own
 /// lengths. The real ones are not further apart.
@@ -654,44 +741,55 @@ pub(crate) fn span(d: &Dim, ranges: &Ranges) -> Result<(i128, i128), Error> {
         }
     })
 }
-/// The sets in groups that have no symbol in common. Each is a question alone.
-fn groups<'a>(sets: &'a BTreeSet<Sizes<'a>>) -> Vec<Vec<&'a Sizes<'a>>> {
-    let mut joined: Vec<_> = (0..sets.len()).collect();
+/// The places of these symbols in groups that have none in common. Each group is a
+/// question alone.
+fn groups(names: impl Iterator<Item = Vec<impl std::hash::Hash + Eq>>) -> Vec<Vec<usize>> {
+    let names: Vec<_> = names.collect();
+    let mut joined: Vec<_> = (0..names.len()).collect();
     let mut readers = HashMap::new();
-    for (at, set) in sets.iter().enumerate() {
-        let mut names = vec![];
-        set.1.iter().for_each(|d| symbols(d, &mut names));
+    for (at, names) in names.into_iter().enumerate() {
         for name in names {
             join(&mut joined, *readers.entry(name).or_insert(at), at)
         }
     }
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for (at, set) in sets.iter().enumerate() {
-        groups.entry(first(&mut joined, at)).or_default().push(set)
+    for at in 0..joined.len() {
+        groups.entry(first(&mut joined, at)).or_default().push(at)
     }
     groups.into_values().collect()
 }
+impl<'a> Sizes<'a> {
+    fn symbols(&self) -> Vec<&'a str> {
+        let mut names = vec![];
+        self.dims.iter().for_each(|d| symbols(d, &mut names));
+        names
+    }
+}
 
+/// Some sets of sizes, and a number that has to be positive.
+type Question<'q, 'a> = (&'q [&'q Sizes<'a>], Option<&'q Number<'a>>);
 /// Whether these lengths give all sizes of each set one possible value.
-fn one_size(sets: &[&Sizes], lengths: &Lengths) -> Result<bool, Error> {
-    for (least, set) in sets {
+fn one_size((sets, number): Question, lengths: &Lengths) -> Result<bool, Error> {
+    for set in sets {
         let mut size = None;
-        for d in set {
+        for d in &set.dims {
             let n = match d.extent(lengths) {
                 Err(Error::Invalid(_)) => None, // below zero
                 n => n?,
             };
-            if n.is_none_or(|n| n < *least) || *size.get_or_insert(n) != n {
+            if n.is_none_or(|n| n < set.least || n > set.most) || *size.get_or_insert(n) != n {
                 return Ok(false);
             }
         }
     }
-    Ok(true)
+    let positive = |n: &Number| Ok(n.value(lengths)?.is_some_and(|n| n > 0));
+    number.map_or(Ok(true), positive)
 }
 /// Some lengths within their ranges that give all sizes of each set one possible
-/// value, or none if there are none.
+/// value and make the number positive, or none if there are none.
 pub(crate) fn fit(
     sets: &BTreeSet<Sizes>,
+    number: Option<&Number>,
     ranges: &Ranges,
     fuel: &mut usize,
 ) -> Result<Option<Lengths>, Error> {
@@ -699,24 +797,43 @@ pub(crate) fn fit(
         unknowns: 0,
         fuel: std::mem::take(fuel),
     };
-    let found = fit_groups(sets, ranges, &mut search);
+    let found = fit_groups(sets, number, ranges, &mut search);
     *fuel = search.fuel;
     found
 }
 fn fit_groups(
     sets: &BTreeSet<Sizes>,
+    number: Option<&Number>,
     ranges: &Ranges,
     search: &mut Search,
 ) -> Result<Option<Lengths>, Error> {
     let mut all = Lengths::new();
-    for group in groups(sets) {
+    let sets: Vec<_> = sets.iter().collect();
+    let names = sets.iter().map(|set| set.symbols());
+    for group in groups(names.chain(number.map(Number::symbols))) {
+        let number = number.filter(|_| group.contains(&sets.len()));
+        let group: Vec<_> = group
+            .iter()
+            .filter_map(|&at| sets.get(at).copied())
+            .collect();
+        let narrow;
+        let ranges = match number {
+            Some(n) if n.0.iter().any(|(_, sizes)| sizes.len() > 1) => {
+                let Some(found) = narrower(&group, n, ranges, search)? else {
+                    return Ok(None);
+                };
+                narrow = found;
+                &narrow
+            }
+            _ => ranges,
+        };
         // A part of the fuel is left for the second way.
         let part = PART.min(search.fuel);
         search.fuel -= part;
-        let found = fit_group(&group, ranges, search);
+        let found = fit_group((&group, number), ranges, search);
         search.fuel += part;
         let found = match found {
-            Err(Error::Limit) => try_all(&group, ranges, search),
+            Err(Error::Limit) => try_all((&group, number), ranges, search),
             found => found,
         };
         let Some(lengths) = found? else {
@@ -726,16 +843,57 @@ fn fit_groups(
     }
     Ok(Some(all))
 }
+/// The ranges that the sets leave to the lengths in them, or none if there is none.
+/// A length has a finite range as well if a slot makes it such a size.
+fn narrower(
+    sets: &[&Sizes],
+    number: &Number,
+    ranges: &Ranges,
+    search: &mut Search,
+) -> Result<Option<Ranges>, Error> {
+    let names = sets.iter().flat_map(|set| set.symbols());
+    let known = names.chain(number.symbols()).filter_map(|name| {
+        let range = ranges.get(name)?;
+        Some((name.to_string(), *range))
+    });
+    let mut out: Ranges = known.collect();
+    // One time is enough for each length on the way to another one. A sum could go
+    // on for ever.
+    for _ in 0..=sets.len() {
+        let before = out.clone();
+        for set in sets {
+            search.spend(set.dims.len())?;
+            let mut all = (i128::from(set.least), i128::from(set.most));
+            for d in &set.dims {
+                let (min, max) = span(d, &out).unwrap_or((i128::MIN, i128::MAX));
+                all = (all.0.max(min), all.1.min(max))
+            }
+            if all.0 > all.1 {
+                return Ok(None);
+            }
+            for d in &set.dims {
+                if let Dim::Var(name) = d {
+                    let end = |n: i128| u32::try_from(n).map_err(|_| Error::Limit);
+                    out.insert(name.clone(), (end(all.0)?, end(all.1)?));
+                }
+            }
+        }
+        if out == before {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
 /// Line 3352. A few lengths are a finite question, also with numbers that are too
 /// large for the rules.
 fn try_all(
-    group: &[&Sizes],
+    question: Question,
     ranges: &Ranges,
     search: &mut Search,
 ) -> Result<Option<Lengths>, Error> {
-    let mut names = vec![];
-    let sizes = group.iter().flat_map(|(_, set)| set);
-    sizes.for_each(|d| symbols(d, &mut names));
+    let (sets, number) = question;
+    let mut names: Vec<_> = sets.iter().flat_map(|set| set.symbols()).collect();
+    names.extend(number.into_iter().flat_map(Number::symbols));
     let range = |name: &str| ranges.get(name).copied().unwrap_or((0, u32::MAX));
     let ends: BTreeMap<_, _> = names.into_iter().map(|name| (name, range(name))).collect();
     let mut count = 1u64;
@@ -747,21 +905,21 @@ fn try_all(
         return Err(Error::Limit);
     }
     for mut at in 0..count {
-        search.spend(group.iter().map(|(_, set)| set.len()).sum())?;
+        search.spend(sets.iter().map(|set| set.dims.len()).sum())?;
         let mut lengths = Lengths::new();
         for (name, (min, max)) in &ends {
             let width = u64::from(max - min) + 1;
             lengths.insert(name.to_string(), min + (at % width) as u32);
             at /= width
         }
-        if one_size(group, &lengths)? {
+        if one_size(question, &lengths)? {
             return Ok(Some(lengths));
         }
     }
     Ok(None)
 }
 fn fit_group(
-    group: &[&Sizes],
+    question: Question,
     ranges: &Ranges,
     search: &mut Search,
 ) -> Result<Option<Lengths>, Error> {
@@ -771,13 +929,15 @@ fn fit_group(
         symbols: BTreeMap::new(),
         limits: BTreeMap::new(),
         products: BTreeMap::new(),
+        factors: BTreeMap::new(),
         quotients: BTreeMap::new(),
         ranges,
         good: true,
     };
-    for (least, set) in group {
+    let (sets, number) = question;
+    for set in sets {
         let mut first: Option<Form> = None;
-        for d in set {
+        for d in &set.dims {
             let mut form = Form::default();
             builder.size(d, 1, &mut form)?;
             if let Some(first) = &first {
@@ -786,14 +946,18 @@ fn fit_group(
             } else {
                 // Only what the ranges do not say already.
                 let (min, max) = span(d, ranges).unwrap_or((i128::MIN, i128::MAX));
-                let least = Some((*least).into()).filter(|&n| min < n);
-                let most = Some(u64::MAX.into()).filter(|&n| max > n);
+                let least = Some(set.least.into()).filter(|&n| min < n);
+                let most = Some(set.most.into()).filter(|&n| max > n);
                 if least.or(most).is_some() {
                     builder.rule(&form, least, most)?
                 }
                 first = Some(form)
             }
         }
+    }
+    if let Some(number) = number {
+        let form = builder.number(number)?;
+        builder.rule(&form, Some(1), None)?
     }
     let symbols = std::mem::take(&mut builder.symbols);
     let Some(mut values) = builder.solve()? else {
@@ -805,8 +969,157 @@ fn fit_group(
         lengths.insert(name.to_string(), n.try_into().map_err(|_| Error::Limit)?);
     }
     // The answer does not rest on the search.
-    if !one_size(group, &lengths)? {
+    if !one_size(question, &lengths)? {
         return Err(Error::Limit);
     }
     Ok(Some(lengths))
+}
+
+/// What an operation or an array needs besides sizes from zero to the greatest `u64`.
+/// Some lengths may break it, and then the design is refused when it runs.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Need<'a> {
+    /// The axis is not empty.
+    Some(&'a Dim),
+    /// The size is not this number.
+    Not(&'a Dim, u64),
+    /// The product is at most this number, also if a size is zero (4344).
+    Most(u64, Vec<&'a Dim>),
+}
+impl<'a> Need<'a> {
+    fn symbols(&self) -> Vec<&'a str> {
+        let mut names = vec![];
+        match self {
+            Self::Some(d) | Self::Not(d, _) => symbols(d, &mut names),
+            Self::Most(_, dims) => dims.iter().for_each(|d| symbols(d, &mut names)),
+        }
+        names
+    }
+    fn work(&self) -> usize {
+        match self {
+            Self::Most(_, dims) => dims.len(),
+            _ => 1,
+        }
+    }
+    pub fn kind(&self) -> usize {
+        match self {
+            Self::Some(_) => 1,
+            Self::Not(..) => 2,
+            Self::Most(..) => 3,
+        }
+    }
+    /// Whether all lengths within the ranges meet it.
+    pub fn always(&self, ranges: &Ranges) -> bool {
+        let span = |d: &Dim| span(d, ranges).ok();
+        match self {
+            Self::Some(d) => span(d).is_some_and(|(min, _)| min > 0),
+            Self::Not(d, n) => {
+                let n = i128::from(*n);
+                span(d).is_some_and(|(min, max)| min > n || max < n)
+            }
+            Self::Most(most, dims) => {
+                let mut ends = dims.iter().map(|d| span(d).map(|(_, max)| max.max(0)));
+                let product = ends.try_fold(1i128, |a, b| a.checked_mul(b?));
+                product.is_some_and(|n| n <= (*most).into())
+            }
+        }
+    }
+    /// If these lengths break it, the ways to meet it. Each has some more limits and
+    /// needs, none allows the same lengths, and together they allow all others.
+    fn ways(&self, lengths: &Lengths) -> Result<Option<Vec<Way<'a>>>, Error> {
+        let size = |d: &Dim| d.extent(lengths)?.ok_or(Error::Limit);
+        let between = |least, most, d: &'a Dim| Sizes {
+            least,
+            most,
+            dims: [d].into(),
+        };
+        Ok(match self {
+            Self::Some(d) if size(d)? == 0 => Some(vec![(vec![between(1, u64::MAX, d)], vec![])]),
+            &Self::Not(d, n) if size(d)? == n => {
+                let low = n.checked_sub(1).map(|most| between(0, most, d));
+                let high = n.checked_add(1).map(|least| between(least, u64::MAX, d));
+                Some(
+                    [low, high]
+                        .into_iter()
+                        .flatten()
+                        .map(|s| (vec![s], vec![]))
+                        .collect(),
+                )
+            }
+            Self::Most(most, dims) => {
+                let sizes = dims
+                    .iter()
+                    .map(|d| size(d))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let product = |sizes: &[u64]| sizes.iter().try_fold(1u64, |a, &b| a.checked_mul(b));
+                if sizes.contains(&0) || product(&sizes).is_some_and(|n| n <= *most) {
+                    return Ok(None);
+                }
+                let (&d, rest) = dims.split_last().ok_or(Error::Limit)?;
+                if rest.is_empty() {
+                    return Ok(Some(vec![(vec![between(0, *most, d)], vec![])]));
+                }
+                // Either the last size is below a number in the middle, or the product
+                // of the others has to be so much smaller. Both exclude these lengths.
+                let size = sizes[rest.len()];
+                let least = product(&sizes[..rest.len()]).map_or(1, |n| most / n + 1);
+                let middle = (u128::from(least) * u128::from(size)).isqrt();
+                let middle = u64::try_from(middle).map_err(|_| Error::Limit)?;
+                let others = Self::Most(most / middle, rest.to_vec());
+                Some(vec![
+                    (vec![between(0, middle - 1, d)], vec![]),
+                    (vec![between(middle, u64::MAX, d)], vec![others]),
+                ])
+            }
+            _ => None,
+        })
+    }
+}
+type Way<'a> = (Vec<Sizes<'a>>, Vec<Need<'a>>);
+/// Line 3471. Whether some lengths within their ranges give all sizes of each set one
+/// possible value and meet all needs together.
+pub(crate) fn meet(
+    sets: &BTreeSet<Sizes>,
+    needs: &BTreeSet<Need>,
+    ranges: &Ranges,
+    fuel: &mut usize,
+) -> Result<bool, Error> {
+    let sets: Vec<_> = sets.iter().collect();
+    let needs: Vec<_> = needs.iter().collect();
+    let names = sets.iter().map(|set| set.symbols());
+    'group: for group in groups(names.chain(needs.iter().map(|need| need.symbols()))) {
+        let (a, b): (Vec<_>, Vec<_>) = group.into_iter().partition(|&at| at < sets.len());
+        let limits: BTreeSet<_> = a.into_iter().map(|at| sets[at].clone()).collect();
+        let needs: Vec<_> = b
+            .into_iter()
+            .map(|at| needs[at - sets.len()].clone())
+            .collect();
+        let mut ways = vec![(limits, needs)];
+        while let Some((limits, needs)) = ways.pop() {
+            let work = limits.len() + needs.iter().map(Need::work).sum::<usize>();
+            *fuel = fuel.checked_sub(work).ok_or(Error::Limit)?;
+            let Some(mut lengths) = fit(&limits, None, ranges, fuel)? else {
+                continue;
+            };
+            // No limit has to do with the other lengths. A small one is enough.
+            for name in needs.iter().flat_map(Need::symbols) {
+                let (min, max) = ranges.get(name).copied().unwrap_or((0, u32::MAX));
+                lengths.entry(name.into()).or_insert(min.max(1).min(max));
+            }
+            // The needs that come later are the narrower ones.
+            let mut broken = needs.iter().rev().map(|need| need.ways(&lengths));
+            let Some(more) = broken.find_map(Result::transpose).transpose()? else {
+                continue 'group;
+            };
+            for (sizes, others) in more.into_iter().rev() {
+                let mut limits = limits.clone();
+                limits.extend(sizes);
+                let mut needs = needs.clone();
+                needs.extend(others);
+                ways.push((limits, needs))
+            }
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }

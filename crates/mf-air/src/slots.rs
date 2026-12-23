@@ -7,6 +7,7 @@
 //! refuse most mistakes, and then exactly. Some lengths have to fit, and they are
 //! put in once more. What needs more work than the limit has no answer and is
 //! refused too.
+use crate::lengths::{Need, Sizes, fit, meet};
 use crate::validate::Ranges;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -323,8 +324,8 @@ pub(crate) fn solve(sets: BTreeSet<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(
     if !solver.solve(&several)? {
         return Err(refused());
     }
-    let sets = sets.into_iter().map(|set| (0, set)).collect();
-    if crate::lengths::fit(&sets, ranges, &mut (1 << 22))?.is_none() {
+    let sets = sets.into_iter().map(|set| Sizes::from(0, set)).collect();
+    if fit(&sets, None, ranges, &mut (1 << 22))?.is_none() {
         return Err(Error::Invalid(
             "no lengths give each input and weight slot one possible size, change a size or use another slot",
         ));
@@ -392,21 +393,97 @@ impl AirBuilder {
         Ok(sets)
     }
     /// Lines 3351, 3471. Whether some lengths within the declared ranges give each
-    /// slot one size and every array possible ones. All rules on the slots hold.
+    /// slot one size and every array a possible one, and leave no axis empty that an
+    /// operation needs. All of it together, as one run has one set of lengths. All
+    /// rules on the slots hold.
     pub(crate) fn check_lengths(&self) -> Result<(), Error> {
         let declared = crate::validate::Declared::new(self);
         let domain = declared.domain();
+        let needs = self.needs(&domain.ranges);
         // The equal sizes have passed alone.
-        if domain.limits.iter().all(|set| set.len() > 1) {
+        if needs.is_empty() && domain.limits.iter().all(|set| set.len() > 1) {
             return Ok(());
         }
-        let sets = domain.limits.iter().map(|set| (0, set.clone())).collect();
-        if crate::lengths::fit(&sets, &domain.ranges, &mut (1 << 22))?.is_some() {
+        let sets = domain.limits.iter();
+        let sets = sets.map(|set| Sizes::from(0, set.clone())).collect();
+        let possible = |kinds: usize| {
+            let needs = needs.iter().filter(|need| need.kind() <= kinds);
+            meet(
+                &sets,
+                &needs.cloned().collect(),
+                &domain.ranges,
+                &mut (1 << 22),
+            )
+        };
+        if possible(3)? {
             return Ok(());
         }
-        Err(Error::Invalid(
+        // The first kind that is not possible with the ones before it. Each has the
+        // refusal of a design with numbers only.
+        let size = Error::Invalid(
             "no lengths within the declared ranges give every array possible sizes, change a size or a range",
-        ))
+        );
+        let kinds = [
+            (0, size),
+            (1, Error::Invalid("EmptyAxis")),
+            (2, crate::ports::MARKER),
+        ];
+        for (kind, refusal) in kinds {
+            if !possible(kind)? {
+                return Err(refusal);
+            }
+        }
+        Err(Error::Limit)
+    }
+    /// The conditions of the operations and arrays that some lengths may break.
+    fn needs(&self, ranges: &Ranges) -> BTreeSet<Need<'_>> {
+        let mut needs = BTreeSet::new();
+        let mut types = vec![];
+        for row in &self.rows {
+            types.extend(row.types());
+            let steps = row
+                .steps()
+                .map(|steps| Need::Most(u64::MAX / 4, vec![steps]));
+            needs.extend(steps);
+            let Kind::Op(op) = &row.kind else { continue };
+            if let Type::Tensor(_, dims) = &op.ty
+                && let [d] = &dims[..]
+                && op.ty == Type::f32([d.clone()])
+                && !crate::ports::marker(&op.ty)
+            {
+                needs.insert(Need::Not(d, u32::MAX.into()));
+            }
+            if let Some(&x) = row.links.get(row.regions)
+                && let Kind::Op(from) = &self.rows[x].kind
+            {
+                let axes = crate::tensor::occupied(op, &from.ty);
+                needs.extend(axes.into_iter().map(Need::Some))
+            }
+        }
+        while let Some(ty) = types.pop() {
+            match ty {
+                Type::Tuple(parts) => types.extend(parts),
+                Type::State(ty) | Type::Set(ty) | Type::Dist(ty) => types.push(ty),
+                Type::Tensor(p, dims) => {
+                    let Ok(element) = p.selected() else { continue };
+                    let mut number = u128::from(element.bits()).div_ceil(8);
+                    let mut open = vec![];
+                    for d in dims {
+                        match d.extent(&Default::default()) {
+                            Ok(Some(n)) => number = number.saturating_mul(n.into()),
+                            _ => open.push(d),
+                        }
+                    }
+                    if let Some(most) = u128::from(u64::MAX).checked_div(number) {
+                        open.sort_unstable();
+                        needs.insert(Need::Most(most as u64, open));
+                    }
+                }
+                _ => (),
+            }
+        }
+        needs.retain(|need| !need.always(ranges));
+        needs
     }
     /// Whether the unread rows contradict the slots of a design with these rows. All
     /// other rules hold for them already. This accepts nothing: what an unread row

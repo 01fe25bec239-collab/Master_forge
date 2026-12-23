@@ -805,10 +805,7 @@ impl Arena {
             at = design.push(r);
         }
         // It is a design like any other. An edit also keeps its boundary.
-        let edited = design.checked_with(at, |edited| {
-            old.resolved_types()?
-                .check_edit(path, edited.resolved_types()?.as_ref())
-        });
+        let edited = design.checked_with(at, |edited| old.check_edit(path, edited));
         // A finished design that only breaks its boundary does not have this mistake.
         let edited = edited.map_err(|e| match first {
             Some(first) if design.checked(at).is_err() => first,

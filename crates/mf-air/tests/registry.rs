@@ -1476,7 +1476,7 @@ fn an_edit_names_the_other_mistake_first() {
 }
 
 /// The replacement alone does not know that T is two, but the finished design does.
-/// So the edit is refused for its boundary only, and says so.
+/// An edit that is refused for its boundary only says so.
 #[test]
 fn an_edit_names_only_a_mistake_of_the_finished_design() {
     let open = || Type::f32([Dim::Var("T".into())]);
@@ -1491,10 +1491,13 @@ fn an_edit_names_only_a_mistake_of_the_finished_design() {
         let mut arena = Arena::default();
         let id = arena.intern(&g, root).unwrap();
         let mut new = AirBuilder::new();
-        let x = weight(&mut new, open(), 2);
-        let y = weight(&mut new, two(), 3);
-        new.op(Op::builtin("add", two(), 0), &[x, y]);
-        let edited = arena.replace(id, &[2], (&new, x)).unwrap_err();
+        let port = weight(&mut new, Type::f32([Dim::Lit(3)]), 2);
+        let x = weight(&mut new, open(), 3);
+        let y = weight(&mut new, two(), 4);
+        let sum = new.op(Op::builtin("add", two(), 0), &[x, y]);
+        let pair = Type::Tuple(vec![Type::f32([Dim::Lit(3)]), two()]);
+        new.op(Op::builtin("tuple", pair, 0), &[port, sum]);
+        let edited = arena.replace(id, &[2], (&new, port)).unwrap_err();
         assert_eq!(edited, mistake);
     }
 }
@@ -2132,7 +2135,8 @@ fn an_empty_array_has_a_possible_size() {
     assert_eq!(g.validate(x), Err(Error::Limit));
 }
 
-/// A size that the declared ranges leave at zero counts as zero.
+/// A size that the declared ranges leave at zero counts as zero. If it may also be
+/// another number, the array only needs a length that makes it empty.
 #[test]
 fn a_range_can_make_an_array_empty() {
     let range = |name: &str, min, max| BoundedDim {
@@ -2145,34 +2149,38 @@ fn a_range_can_make_an_array_empty() {
     let length = || Dim::Var("A".into());
     let less = |a: Dim, b: Dim| Dim::Add(Box::new(a), Box::new(Dim::Scale(-1, Box::new(b))));
     let limit = Err(Error::Limit);
-    // The size, a range that a later row gives, and the answer.
+    let some = Err(Error::Invalid("ElementCount"));
+    // The size, a range that a later row gives, and whether it is as empty as another
+    // array.
     for (size, later, expected) in [
         (product((0, 0), (1, 1)), None, Ok(())),
         (product((0, 0), (0, 5)), None, Ok(())),
-        (product((0, 1), (1, 1)), None, limit.clone()),
+        (product((0, 1), (1, 1)), None, some.clone()),
         (product((0, 5), (1, 1)), Some((0, 0)), Ok(())),
-        (product((0, 5), (1, 1)), Some((0, 1)), limit.clone()),
+        (product((0, 5), (1, 1)), Some((0, 1)), some.clone()),
         (length(), Some((0, 0)), Ok(())),
-        (length(), Some((0, 1)), limit.clone()),
+        (length(), Some((0, 1)), some.clone()),
         (Dim::Scale(7, Box::new(length())), Some((0, 0)), Ok(())),
         (length().floor_div(4).unwrap(), Some((0, 3)), Ok(())),
-        (length().floor_div(4).unwrap(), Some((0, 4)), limit.clone()),
+        (length().floor_div(4).unwrap(), Some((0, 4)), some.clone()),
         (
             Dim::Scale(4, Box::new(length())).modulo(2).unwrap(),
             None,
             Ok(()),
         ),
         (less(Dim::Lit(1), length()), Some((1, 1)), Ok(())),
-        (less(Dim::Lit(1), length()), Some((0, 1)), limit.clone()),
+        (less(Dim::Lit(1), length()), Some((0, 1)), some.clone()),
+        (product((1, 5), (1, 1)), None, limit.clone()),
+        (length(), Some((1, 5)), limit.clone()),
+        (less(Dim::Lit(3), length()), Some((0, 2)), limit),
     ] {
-        for front in [false, true] {
+        for (front, read) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut sizes = vec![Dim::Lit(u32::MAX), Dim::Lit(u32::MAX), Dim::Lit(2)];
             sizes.insert(if front { 0 } else { 3 }, size.clone());
             let mut g = AirBuilder::new();
             let x = weight(&mut g, Type::f32(sizes.clone()), 0);
             let mut yields = vec![x];
-            if expected.is_ok() {
-                // It has as many elements as any other empty array.
+            if read {
                 let reshape = registry::lookup("reshape", 1).unwrap().clone();
                 let short = Type::f32([Dim::Lit(0), Dim::Lit(3)]);
                 yields.push(g.op(Op::new(reshape, short, [0, 0]), &[x]));
@@ -2183,7 +2191,11 @@ fn a_range_can_make_an_array_empty() {
                 yields.push(weight(&mut g, ty, 1));
             }
             let root = g.region(&[], &yields);
-            assert_eq!(g.validate(root), expected, "{sizes:?} {later:?}");
+            let expected = match &expected {
+                Err(Error::Invalid(_)) if !read => &Ok(()),
+                expected => expected,
+            };
+            assert_eq!(&g.validate(root), expected, "{sizes:?} {later:?}");
         }
     }
     // The other sizes still follow their own rules.
@@ -2467,6 +2479,10 @@ fn a_range_decides_a_size_in_every_rule() {
         Zero,
         Open,
         Never,
+        /// The array is empty, or it has too many bytes.
+        OrZero,
+        /// It always has.
+        Large,
     }
     use Answer::*;
     let length = || Dim::Var("T".into());
@@ -2480,6 +2496,7 @@ fn a_range_decides_a_size_in_every_rule() {
     ));
     let axis = Err(Error::Invalid("EmptyAxis"));
     let count = Err(Error::Invalid("ElementCount"));
+    let large = Err(Error::Limit);
     let word = |name: &str| registry::lookup(name, 1).unwrap().clone();
     for (size, range, kind) in [
         (length(), None, Open),
@@ -2502,10 +2519,11 @@ fn a_range_decides_a_size_in_every_rule() {
             Some((0, 3)),
             Zero,
         ),
-        (power(63, length()), Some((0, 2)), Open),
+        // Not even one element of so many bytes has a place, only none of them.
+        (power(63, length()), Some((0, 2)), OrZero),
         (power(64, length()), Some((0, 1)), Zero),
         (power(64, length()), Some((1, 2)), Never),
-        (plus(power(64, length()), less(1)), Some((0, 1)), Open),
+        (plus(power(64, length()), less(1)), Some((0, 1)), Large),
         (plus(power(64, length()), less(1)), Some((2, 3)), Never),
         (
             plus(power(64, length()), power(64, less(1))),
@@ -2519,20 +2537,31 @@ fn a_range_decides_a_size_in_every_rule() {
         ),
     ] {
         for (rule, expected) in [
-            ("alone", if kind == Never { &never } else { &Ok(()) }),
-            ("unread", if kind == Never { &never } else { &Ok(()) }),
+            (
+                "alone",
+                [&Ok(()), &Ok(()), &never, &Ok(()), &large][kind as usize],
+            ),
+            (
+                "unread",
+                [&Ok(()), &Ok(()), &never, &Ok(()), &large][kind as usize],
+            ),
             (
                 "huge",
-                if kind == Zero {
-                    &Ok(())
-                } else {
-                    &Err(Error::Limit)
-                },
+                [&Ok(()), &Ok(()), &large, &Ok(()), &large][kind as usize],
             ),
             ("reshape", if kind == Zero { &Ok(()) } else { &count }),
-            ("roll", [&axis, &Ok(()), &never][kind as usize]),
-            ("reduce_max", [&axis, &Ok(()), &never][kind as usize]),
-            ("reduce_sum", if kind == Never { &never } else { &Ok(()) }),
+            (
+                "roll",
+                [&axis, &Ok(()), &never, &large, &large][kind as usize],
+            ),
+            (
+                "reduce_max",
+                [&axis, &Ok(()), &never, &large, &large][kind as usize],
+            ),
+            (
+                "reduce_sum",
+                [&Ok(()), &Ok(()), &never, &Ok(()), &large][kind as usize],
+            ),
         ] {
             let mut g = AirBuilder::new();
             let mut constant = |ty: Type| g.op(Op::builtin("const", ty, 0), &[]);
@@ -2736,7 +2765,7 @@ fn a_slot_decides_a_size_in_every_rule() {
     ] {
         for (rule, zero_answer, open_answer) in [
             ("alone", &Ok(()), &Ok(())),
-            ("huge", &Ok(()), &limit),
+            ("huge", &Ok(()), &Ok(())),
             ("reshape", &Ok(()), &count),
             ("roll", &axis, &Ok(())),
             ("reduce_max", &axis, &Ok(())),
@@ -2788,7 +2817,8 @@ fn a_slot_decides_a_size_in_every_rule() {
                     Some(true) => zero_answer,
                     Some(false) => open_answer,
                     // The mistake of the slot is the first one, or the plain size is.
-                    None if matches!(rule, "huge" | "reshape") => open_answer,
+                    None if rule == "huge" => &limit,
+                    None if rule == "reshape" => open_answer,
                     None => &slot,
                 };
                 assert_eq!(&g.validate(root), expected, "{rule} {slots:?} {beside}");
@@ -2849,8 +2879,9 @@ fn sizes_match_by_what_the_slots_and_the_ranges_say() {
             Dim::Lit(0),
             false,
         ),
-        // The greatest number, which an old format uses for something else.
-        (vec![vec![t(), most()]], t(), most(), true),
+        // The greatest number, which an old format uses for something else. No other
+        // length is left for the array f32[T].
+        (vec![vec![t(), most()]], t(), most(), false),
     ];
     let word = |name: &str| registry::lookup(name, 1).unwrap().clone();
     let n = || Dim::Lit(5);

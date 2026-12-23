@@ -1,5 +1,6 @@
 //! Structural learning checks. The normal form is diagnostic text, never a
 //! persisted training identity or evidence of derivative correctness.
+use crate::validate::Between;
 use crate::{AirBuilder, Error, Kind, Role, Type, control::outputs, registry};
 mod gradient;
 mod occurrence;
@@ -153,6 +154,7 @@ impl<'a> Body<'a> {
         map: &Occurrences,
         scope: Scope,
         context_count: usize,
+        between: &Between,
     ) -> Result<BTreeMap<Slot, &'a Type>, Error> {
         self.graph.validate(self.root)?;
         let (params, _) = self.signature()?;
@@ -181,7 +183,7 @@ impl<'a> Body<'a> {
                         || name == "weight" && op.words[0] != slot
                         || slots
                             .insert((slot, instance), &op.ty)
-                            .is_some_and(|t| t != &op.ty)
+                            .is_some_and(|t| !between.same(t, &op.ty))
                     {
                         return Err(WRITER);
                     }
@@ -192,7 +194,12 @@ impl<'a> Body<'a> {
         }
         Ok(slots)
     }
-    fn contexts(self, map: &Occurrences, contexts: &[&Context<'_>]) -> Result<(), Error> {
+    fn contexts(
+        self,
+        map: &Occurrences,
+        contexts: &[&Context<'_>],
+        between: &Between,
+    ) -> Result<(), Error> {
         if contexts.is_empty() {
             return Ok(());
         }
@@ -201,7 +208,7 @@ impl<'a> Body<'a> {
         let end = results.len().checked_sub(contexts.len()).ok_or(WIRING)?;
         let order = &map.regions[&self.root];
         for (k, c) in contexts.iter().enumerate() {
-            if !inputs[offset + k].compatible(c.ty) || !results[end + k].compatible(c.ty) {
+            if !between.same(c.ty, &inputs[offset + k]) || !between.same(c.ty, results[end + k]) {
                 return Err(WIRING);
             }
             let port = self.graph.rows()[self.root].links[end + k];
@@ -262,8 +269,17 @@ impl Learning<'_> {
         if !self.signals.iter().map(|s| s.mode).is_sorted() {
             return Err(WIRING);
         }
+        // The parts of a record name their lengths together. What the ranges and the
+        // slots of the model say counts in each of them, and what a part says, in it.
+        let mut dims = vec![];
+        let named = self.contexts.iter().map(|c| c.ty);
+        let named = named.chain(self.signals.iter().map(|s| s.ty));
+        named.for_each(|t| t.dims(&mut dims));
+        let model_design = (self.model.graph, self.model.root);
+        let inside = Between::new([model_design; 2], dims.clone());
         let primal = self.model.occurrences()?;
-        self.model.contexts(&primal, &contexts(Scope::Model))?;
+        self.model
+            .contexts(&primal, &contexts(Scope::Model), &inside)?;
         let primary = &primal.regions[&self.model.root];
         let yields = self.model.graph.rows()[self.model.root].links.len();
         let mut extended;
@@ -304,7 +320,7 @@ impl Learning<'_> {
         } else {
             (self.model, primal)
         };
-        let slots = model.reads(&map, Scope::Model, contexts(Scope::Model).len())?;
+        let slots = model.reads(&map, Scope::Model, contexts(Scope::Model).len(), &inside)?;
         let sites = &map.regions[&model.root];
         let mut gradients = false;
         let mut declared = BTreeSet::new();
@@ -339,7 +355,10 @@ impl Learning<'_> {
         for s in &self.signals {
             let local = sites.get(&s.site).ok_or(WIRING)?;
             let ty = self.model.graph.value_type(s.site)?;
-            if !outputs(ty).get(s.port).is_some_and(|p| p.compatible(s.ty)) {
+            if !outputs(ty)
+                .get(s.port)
+                .is_some_and(|p| inside.same(p, s.ty))
+            {
                 return Err(WIRING);
             }
             if s.mode == Mode::Gradient {
@@ -356,13 +375,20 @@ impl Learning<'_> {
         let objective_contexts = contexts(Scope::Objective);
         if let Some(o) = self.objective {
             let objective = o.occurrences()?;
-            o.reads(&objective, Scope::Objective, objective_contexts.len())?;
-            o.contexts(&objective, &objective_contexts)?;
+            let between = Between::new([model_design, (o.graph, o.root)], dims.clone());
+            let same = |a: &Type, b: &Type| between.same(a, b);
+            o.reads(
+                &objective,
+                Scope::Objective,
+                objective_contexts.len(),
+                &between,
+            )?;
+            o.contexts(&objective, &objective_contexts, &between)?;
             let (params, _) = o.signature()?;
             let (_, ys) = self.model.signature()?;
             let n = ys.len() - contexts(Scope::Model).len();
             if params.len() - objective_contexts.len() < n
-                || !crate::ports::same(&params[..n], ys[..n].iter().copied())
+                || !crate::ports::same_by(ys[..n].iter().copied(), &params[..n], &same)
             {
                 return Err(WIRING);
             }
@@ -442,11 +468,15 @@ impl Learning<'_> {
                 u.body.root,
                 selected.len(),
             );
+            let designs = [model_design, (u.body.graph, u.body.root)];
+            let between = Between::new(designs, dims.clone());
+            let same = |a: &Type, b: &Type| between.same(a, b);
             let (rule, assignments) = match rules.entry(key) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     let assignments = u.body.occurrences()?;
-                    u.body.reads(&assignments, Scope::Rule, selected.len())?;
+                    u.body
+                        .reads(&assignments, Scope::Rule, selected.len(), &between)?;
                     let (text, _) = u.body.normal(&assignments)?;
                     let id = by_content.len();
                     let id = match by_content.entry(text) {
@@ -459,13 +489,14 @@ impl Learning<'_> {
                     slot.insert((id, assignments))
                 }
             };
-            u.body.contexts(assignments, &selected)?;
+            u.body.contexts(assignments, &selected, &between)?;
             let (p, y) = u.body.signature()?;
-            if !crate::ports::same(p, args.iter().copied())
+            if !crate::ports::same_by(args.iter().copied(), p, &same)
                 || y.len() != u.writes.len() + selected.len()
-                || !crate::ports::same(
-                    y[..u.writes.len()].iter().copied(),
+                || !crate::ports::same_by(
                     args[..u.writes.len()].iter().copied(),
+                    y[..u.writes.len()].iter().copied(),
+                    &same,
                 )
             {
                 return Err(WIRING);

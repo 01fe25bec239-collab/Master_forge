@@ -1,7 +1,7 @@
 //! Shape rules for inventory operations. Packed settings are checked before
 //! operand arity or compatibility. Never infer a broadcast from equal volumes.
 use crate::validate::Declared;
-use crate::{BoundedDim, DType, Dim, Error, Op, Precision, Type, registry::Entry};
+use crate::{DType, Dim, Error, Op, Precision, Type, registry::Entry};
 use Error::Invalid;
 
 const SETTING: Error = Invalid("SettingInvalid");
@@ -23,14 +23,14 @@ fn tensor(t: &Type) -> Result<(&Precision, &[Dim]), Error> {
 }
 /// A number of elements: a number, and the sizes that depend on a length, without the
 /// numbers that divide them.
-fn volume(dims: &[Dim], declared: &Declared) -> Result<(u64, Vec<Dim>), Error> {
+fn volume(dims: &[Dim], declared: &Declared) -> Result<(i128, Vec<Dim>), Error> {
     let empty = declared.empty(dims);
-    let mut n = 1u64;
+    let mut n = 1i128;
     let mut symbolic = vec![];
     for d in dims {
         if let Some(k) = d.extent(&Default::default())? {
             if !empty {
-                n = n.checked_mul(k).ok_or(Error::Limit)?
+                n = n.checked_mul(k.into()).ok_or(Error::Limit)?
             }
         } else {
             symbolic.push(d)
@@ -41,45 +41,11 @@ fn volume(dims: &[Dim], declared: &Declared) -> Result<(u64, Vec<Dim>), Error> {
     }
     let (numbers, parts): (Vec<_>, Vec<_>) = symbolic.iter().map(|d| d.apart()).unzip();
     // All or none of them, so that the order of the sizes does not matter.
-    let all = numbers.iter().try_fold(n, |n, &k| n.checked_mul(k));
-    Ok(match all.filter(|&n| i64::try_from(n).is_ok()) {
+    let all = numbers.iter().try_fold(n, |n, &k| n.checked_mul(k.into()));
+    Ok(match all {
         Some(n) => (n, parts),
         None => (n, symbolic.into_iter().cloned().collect()),
     })
-}
-/// The product of two sizes: sums and multiples of lengths, and only lengths with a
-/// finite range are multiplied with each other (3352).
-fn times(a: &Dim, b: &Dim, declared: &Declared) -> Option<Dim> {
-    declared.spend(1)?;
-    let range = |name: &String| {
-        let &(min, max) = declared.domain().ranges.get(name)?;
-        let name = name.clone();
-        Some(BoundedDim { name, min, max })
-    };
-    Some(match (a, b) {
-        (Dim::Add(x, y), d) | (d, Dim::Add(x, y)) => {
-            let (x, y) = (times(x, d, declared)?, times(y, d, declared)?);
-            Dim::Add(Box::new(x), Box::new(y))
-        }
-        (Dim::Scale(k, x), d) | (d, Dim::Scale(k, x)) => {
-            Dim::Scale(*k, Box::new(times(x, d, declared)?))
-        }
-        (Dim::Lit(k), d @ (Dim::Lit(_) | Dim::Var(_))) | (d @ Dim::Var(_), Dim::Lit(k)) => {
-            Dim::Scale((*k).into(), Box::new(d.clone()))
-        }
-        (Dim::Var(x), Dim::Var(y)) => Dim::Product(range(x)?, range(y)?),
-        _ => return None,
-    })
-}
-/// A number of elements as one size, for at most two symbolic factors.
-fn count(n: u64, symbolic: &[Dim], declared: &Declared) -> Option<Dim> {
-    let factor = match symbolic {
-        [] => Dim::Lit(1),
-        [d] => d.clone(),
-        [a, b] => times(a, b, declared)?,
-        _ => return None,
-    };
-    Some(Dim::Scale(n.try_into().ok()?, Box::new(factor)))
 }
 fn equal(a: &[Dim], b: &[Dim]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(i, j)| i.equivalent(j))
@@ -117,6 +83,29 @@ pub(crate) fn selection(ty: &Type, args: &[&Type]) -> Result<(), Error> {
     } else {
         Err(SHAPE)
     }
+}
+fn filled(op: &Op, from: &Type, declared: &Declared) -> Result<(), Error> {
+    for axis in occupied(op, from) {
+        if declared.zero([axis])? {
+            return Err(Invalid("EmptyAxis"));
+        }
+    }
+    Ok(())
+}
+/// The axes of the first operand that this operation needs to have an element.
+pub(crate) fn occupied<'a>(op: &Op, from: &'a Type) -> Vec<&'a Dim> {
+    let entry = crate::registry::entry(&op.def.name, op.def.version.into());
+    let (Some(entry), Ok((_, dims))) = (entry, tensor(from)) else {
+        return vec![];
+    };
+    let word = op.words[0] as usize;
+    let needed = |axis: &usize| match entry.check {
+        "shift" => *axis == word & 255,
+        "reduce" => *axis < 32 && word >> axis & 1 == 1,
+        _ => false,
+    };
+    let axes = dims.iter().enumerate().filter(|(axis, _)| needed(axis));
+    axes.map(|(_, d)| d).collect()
 }
 fn fits(word: u32, bits: usize) -> bool {
     bits >= 32 || word >> bits == 0
@@ -168,10 +157,8 @@ impl Entry {
                     && equal(x, out)
             }
             "shift" => {
-                let axis = x.get((w & 255) as usize).ok_or(Invalid("AxisMissing"))?;
-                if declared.zero([axis])? {
-                    return Err(Invalid("EmptyAxis"));
-                }
+                x.get((w & 255) as usize).ok_or(Invalid("AxisMissing"))?;
+                filled(op, args[0], declared)?;
                 equal(x, out)
             }
             "contract" => {
@@ -188,14 +175,9 @@ impl Entry {
                 if !fits(w, x.len()) {
                     return Err(Invalid("AxisMissing"));
                 }
-                let mut kept = vec![];
-                for (i, d) in x.iter().enumerate() {
-                    if w & (1 << i) == 0 {
-                        kept.push(d.clone())
-                    } else if arity == 1 && declared.zero([d])? {
-                        return Err(Invalid("EmptyAxis"));
-                    }
-                }
+                let kept = x.iter().enumerate().filter(|(i, _)| w & (1 << i) == 0);
+                let kept: Vec<_> = kept.map(|(_, d)| d.clone()).collect();
+                filled(op, args[0], declared)?;
                 if !p.requested.floating() {
                     return Err(FLOATS);
                 }
@@ -217,10 +199,7 @@ impl Entry {
             "reshape" => {
                 let (n, mut a) = volume(x, declared)?;
                 let (m, mut b) = volume(out, declared)?;
-                let same = |a: &[Dim], b: &[Dim]| {
-                    let (a, b) = (count(n, a, declared), count(m, b, declared));
-                    a.zip(b).is_some_and(|(a, b)| declared.same(&a, &b))
-                };
+                let same = |a: &[Dim], b: &[Dim]| declared.same((n, a), (m, b));
                 let (whole, other) = (a.clone(), b.clone());
                 // A size on both sides is left out, whatever its value is.
                 let mut left_out = |a: &mut Vec<Dim>, same: &dyn Fn(&Dim, &Dim) -> bool| {
@@ -231,7 +210,8 @@ impl Entry {
                     b.is_empty() && a.is_empty() && n == m
                 };
                 if !left_out(&mut a, &Dim::equivalent) && !same(&whole, &other) {
-                    left_out(&mut a, &|x, y| declared.same(x, y));
+                    let one = std::slice::from_ref::<Dim>;
+                    left_out(&mut a, &|x, y| declared.same((1, one(x)), (1, one(y))));
                     if !same(&a, &b) {
                         return Err(Invalid("ElementCount"));
                     }

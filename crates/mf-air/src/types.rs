@@ -240,16 +240,20 @@ impl Type {
         Ok(())
     }
     pub(crate) fn compatible(&self, other: &Self) -> bool {
+        self.compatible_by(other, &|a, b| a.equivalent(b))
+    }
+    /// The same with another rule for the sizes.
+    pub(crate) fn compatible_by(&self, other: &Self, size: &impl Fn(&Dim, &Dim) -> bool) -> bool {
         match (self, other) {
             (Self::Tensor(a, x), Self::Tensor(b, y)) => {
-                a == b && x.len() == y.len() && x.iter().zip(y).all(|(l, r)| l.equivalent(r))
+                a == b && x.len() == y.len() && x.iter().zip(y).all(|(l, r)| size(l, r))
             }
             (Self::Tuple(x), Self::Tuple(y)) => {
-                x.len() == y.len() && x.iter().zip(y).all(|(l, r)| l.compatible(r))
+                x.len() == y.len() && x.iter().zip(y).all(|(l, r)| l.compatible_by(r, size))
             }
             (Self::State(x), Self::State(y))
             | (Self::Set(x), Self::Set(y))
-            | (Self::Dist(x), Self::Dist(y)) => x.compatible(y),
+            | (Self::Dist(x), Self::Dist(y)) => x.compatible_by(y, size),
             _ => self == other,
         }
     }
