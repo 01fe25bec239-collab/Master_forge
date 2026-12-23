@@ -173,6 +173,17 @@ struct Share {
     /// No other root is in the builder.
     alone: bool,
 }
+/// A design without its unread rows, and what these say.
+struct Split {
+    graph: AirBuilder,
+    /// The unread rows that belong to this design.
+    unread: Vec<usize>,
+    /// A mistake that holds only if some other rows belong to it too. It is the
+    /// first one to name if the design is refused anyway.
+    doubt: Option<Error>,
+    /// The mistake of an unread part alone, named after all others.
+    apart: Result<(), Error>,
+}
 impl AirBuilder {
     pub fn new() -> Self {
         Self::default()
@@ -310,9 +321,10 @@ impl AirBuilder {
             alone,
         }
     }
-    // Iterative postorder. Never use allocation order as semantic order.
+    // Iterative postorder. Never use allocation order as semantic order. The
+    // rules on a design come with `checked`.
     pub(crate) fn project(&self, root: usize) -> Result<Self, Error> {
-        Ok(self.split(root)?.0)
+        Ok(self.split(root)?.graph)
     }
     /// The projection after every check, the rule on the slots last. The
     /// projection is all that a sealed design has, so it has to pass alone, with
@@ -327,18 +339,20 @@ impl AirBuilder {
         root: usize,
         rule: impl FnOnce(&Self) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        let (graph, unread, doubt) = self.split(root)?;
+        let Split {
+            graph,
+            unread,
+            doubt,
+            apart,
+        } = self.split(root)?;
         let named = |e| doubt.clone().unwrap_or(e);
         graph.check_rows().map_err(named)?;
         rule(&graph)?;
         graph.check_slots().map_err(named)?;
         self.check_unread(root, unread).map_err(named)?;
-        Ok(graph)
+        apart.map(|()| graph)
     }
-    /// The projection, and the unread rows that belong to this design. The last
-    /// is a mistake that holds only if some other rows belong to it too. It is
-    /// the first one to name if the design is refused anyway.
-    fn split(&self, root: usize) -> Result<(Self, Vec<usize>, Option<Error>), Error> {
+    fn split(&self, root: usize) -> Result<Split, Error> {
         let share = self.share(root);
         self.depth_of(&share)?;
         let mut rows = self.rows.iter().zip(&share.counts);
@@ -347,10 +361,15 @@ impl AirBuilder {
         }) {
             return Err(Error::UnsupportedInteraction);
         }
-        let (out, _) = self.reachable(vec![root])?;
+        let (graph, _) = self.reachable(vec![root])?;
         let unused = share.unused;
         if unused.is_empty() {
-            return Ok((out, unused, None));
+            return Ok(Split {
+                graph,
+                unread: unused,
+                doubt: None,
+                apart: Ok(()),
+            });
         }
         let droppable = |row: &Row| match &row.kind {
             Kind::Op(op) => {
@@ -390,20 +409,22 @@ impl AirBuilder {
         // that a design or another part says about a symbol helps it.
         let mut parts = loose.iter().filter(|_| again);
         let apart = parts.try_for_each(|part| self.check_unread_rows(part));
-        let doubt = match (checked, apart) {
-            (Ok(()), apart) => {
-                apart?;
-                None
-            }
+        let mut doubt = None;
+        if let Err(e) = checked {
             // Nothing says whether such a part belongs to this design or to another
             // one, so the design may also be good without it.
-            (Err(e), Ok(())) if !share.alone && self.check_unread_rows(&own.concat()).is_ok() => {
-                Some(e)
+            if share.alone || apart.is_err() || self.check_unread_rows(&own.concat()).is_err() {
+                return Err(e);
             }
-            (Err(e), _) => return Err(e),
-        };
+            doubt = Some(e)
+        }
         let own = |&i: &usize| share.alone || share.reads[i];
-        Ok((out, unused.into_iter().filter(own).collect(), doubt))
+        Ok(Split {
+            graph,
+            unread: unused.into_iter().filter(own).collect(),
+            doubt,
+            apart,
+        })
     }
     fn check_unread_rows(&self, rows: &[usize]) -> Result<(), Error> {
         if rows.is_empty() {

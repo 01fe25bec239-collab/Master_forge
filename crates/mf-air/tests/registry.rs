@@ -2004,6 +2004,36 @@ fn a_design_does_not_borrow_a_range_from_another() {
     }
 }
 
+/// Every other rule names its mistake before an unread part alone names its own.
+#[test]
+fn an_unread_part_alone_is_the_last_to_name_its_mistake() {
+    let open = |name: &str| Type::f32([Dim::Var(name.into())]);
+    let range = |name: &str, n| {
+        let one = |name: &str, n| BoundedDim {
+            name: name.into(),
+            min: n,
+            max: n,
+        };
+        Type::f32([Dim::Product(one(name, n), one("one", 1))])
+    };
+    let ports = "match operand types, arity and result ports";
+    let common = "dimension ranges have no common value";
+    for (own, text) in [(2, ports), (3, common)] {
+        let mut g = AirBuilder::new();
+        let x = weight(&mut g, range("T", own), 0);
+        let root = g.region(&[], &[x]);
+        // These ranges make the lengths of the addition equal, but they are
+        // another part, and the first one may contradict the design.
+        weight(&mut g, range("T", 2), 1);
+        weight(&mut g, range("U", 2), 2);
+        let a = weight(&mut g, open("T"), 3);
+        let b = weight(&mut g, open("U"), 4);
+        g.op(Op::builtin("add", open("T"), 0), &[a, b]);
+        assert_eq!(g.validate(root), Err(Error::Invalid(text)));
+        assert_eq!(g.encode_segment(root).map(drop), Err(Error::Invalid(text)));
+    }
+}
+
 /// A wrong link has no place in any design, so no rule looks behind it.
 #[test]
 fn a_wrong_link_beside_several_designs_is_refused() {
