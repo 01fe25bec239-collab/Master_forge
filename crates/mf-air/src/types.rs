@@ -335,6 +335,45 @@ impl<'a> Affine<'a> {
     }
 }
 impl Dim {
+    /// This size as a positive number and the size to multiply it with.
+    pub(crate) fn apart(&self) -> (u64, Self) {
+        let mut form = Affine::default();
+        if form.add(self, 1, &Default::default()) != Ok(true) {
+            let part = |k: i64, x: &Self| {
+                let (n, rest) = x.apart();
+                Some((n.checked_mul(k.try_into().ok()?)?, rest)).filter(|x| x.0 > 0)
+            };
+            let parts = match self {
+                Self::Scale(k, x) => part(*k, x),
+                _ => None,
+            };
+            return parts.unwrap_or_else(|| (1, self.clone()));
+        }
+        let terms = form.coefficients.iter();
+        let mut terms: Vec<_> = terms.map(|(&v, &n)| (n, Self::Var(v.into()))).collect();
+        terms.push((form.constant, Self::Lit(1)));
+        let divisor = terms.iter().fold(0, |mut a, (n, _)| {
+            let mut b = n.unsigned_abs();
+            while b != 0 {
+                (a, b) = (b, a % b)
+            }
+            a
+        });
+        if divisor < 2 {
+            return (1, self.clone());
+        }
+        let term = |(n, d): (i128, Self)| {
+            let n = n / i128::try_from(divisor).ok()?;
+            Some(match i64::try_from(n).ok()? {
+                1 => d,
+                n => Self::Scale(n, Box::new(d)),
+            })
+        };
+        let terms = terms.into_iter().filter(|(n, _)| *n != 0).map(term);
+        let rest = terms.reduce(|a, b| Some(Self::Add(Box::new(a?), Box::new(b?))));
+        let parts = u64::try_from(divisor).ok().zip(rest.flatten());
+        parts.unwrap_or_else(|| (1, self.clone()))
+    }
     pub(crate) fn equivalent(&self, other: &Self) -> bool {
         if self == other {
             return true;

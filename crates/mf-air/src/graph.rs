@@ -809,7 +809,11 @@ impl Arena {
             old.resolved_types()?
                 .check_edit(path, edited.resolved_types()?.as_ref())
         });
-        let edited = edited.map_err(|e| first.unwrap_or(e))?;
+        // A finished design that only breaks its boundary does not have this mistake.
+        let edited = edited.map_err(|e| match first {
+            Some(first) if design.checked(at).is_err() => first,
+            _ => e,
+        })?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }

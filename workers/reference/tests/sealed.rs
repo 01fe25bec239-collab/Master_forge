@@ -198,3 +198,28 @@ fn a_sealed_design_nests_at_most_64_regions() {
         ))
     );
 }
+
+/// A slot that is read as `f32[T]` and as `f32[2]` makes T two. The registry seals an
+/// addition of both forms, and it runs at this length only.
+#[test]
+fn a_sealed_design_may_need_the_length_that_a_slot_gives() {
+    let bytes = include_bytes!("tied.air");
+    let design = Design::decode(bytes, ObjectType::AIR_SEGMENT.id_of(bytes)).unwrap();
+    for (size, fits) in [(2, true), (3, false)] {
+        let value = |size: usize| Tensor {
+            ty: Type::Array(Element::F32, vec![size]),
+            data: vec![Number::Float(0.5); size].into(),
+        };
+        let inputs = [("weight.0", 2), ("weight.1", size), ("weight.2", 2)];
+        let inputs = inputs.map(|(name, size)| (name.into(), value(size)));
+        let program = design.program(&inputs.into_iter().collect());
+        let report = program.and_then(|(program, slots)| reference(&program, &slots));
+        let sum = report.map(|report| report.outputs[2].data.to_vec());
+        let expected = if fits {
+            Ok(vec![Number::Float(1.); 2])
+        } else {
+            Err(Error::ShapeMismatch)
+        };
+        assert_eq!(sum, expected, "{size}");
+    }
+}

@@ -1475,6 +1475,30 @@ fn an_edit_names_the_other_mistake_first() {
     }
 }
 
+/// The replacement alone does not know that T is two, but the finished design does.
+/// So the edit is refused for its boundary only, and says so.
+#[test]
+fn an_edit_names_only_a_mistake_of_the_finished_design() {
+    let open = || Type::f32([Dim::Var("T".into())]);
+    let two = || Type::f32([Dim::Lit(2)]);
+    let boundary = Error::Invalid("match the replacement port type and role");
+    let types = Error::Invalid("match operand types, arity and result ports");
+    for (tied, mistake) in [(two(), boundary), (open(), types)] {
+        let mut g = AirBuilder::new();
+        let kept = [(open(), 0), (tied, 0), (two(), 1)];
+        let kept = kept.map(|(ty, slot)| weight(&mut g, ty, slot));
+        let root = g.region(&[], &kept);
+        let mut arena = Arena::default();
+        let id = arena.intern(&g, root).unwrap();
+        let mut new = AirBuilder::new();
+        let x = weight(&mut new, open(), 2);
+        let y = weight(&mut new, two(), 3);
+        new.op(Op::builtin("add", two(), 0), &[x, y]);
+        let edited = arena.replace(id, &[2], (&new, x)).unwrap_err();
+        assert_eq!(edited, mistake);
+    }
+}
+
 /// The replacement answers for its own unread rows before the design does.
 #[test]
 fn an_edit_checks_the_unread_rows_before_the_depth() {
@@ -2281,8 +2305,9 @@ fn an_unread_row_has_the_lengths_of_the_design_it_reads() {
         // T is 2 by its range.
         (vec![(fixed(2), 2)], lit(2), Ok(())),
         (vec![(fixed(3), 2)], lit(2), shape.clone()),
-        // Two reads of a slot have one size, but not one type.
-        (vec![(open(), 2), (lit(2), 2)], lit(2), shape.clone()),
+        // T is 2 because both reads of a slot have one size.
+        (vec![(open(), 2), (lit(2), 2)], lit(2), Ok(())),
+        (vec![(open(), 2), (lit(3), 2)], lit(2), shape.clone()),
         (vec![], lit(2), shape.clone()),
         // The new row says itself what T is.
         (vec![], fixed(2), Ok(())),
@@ -2770,4 +2795,372 @@ fn a_slot_decides_a_size_in_every_rule() {
             }
         }
     }
+}
+
+/// Two sizes match if they are the same number for all lengths that the ranges and the
+/// slots of the design allow, wherever a rule compares them.
+#[test]
+fn sizes_match_by_what_the_slots_and_the_ranges_say() {
+    let v = |name: &str| Dim::Var(name.into());
+    let (t, u) = (|| v("T"), || v("U"));
+    let twice = |d: Dim| Dim::Scale(2, Box::new(d));
+    let next = |d: Dim| Dim::Add(Box::new(d), Box::new(Dim::Lit(1)));
+    let most = || Dim::Scale(1, Box::new(Dim::Lit(u32::MAX)));
+    let range = |name: &str, min, max| BoundedDim {
+        name: name.into(),
+        min,
+        max,
+    };
+    let within = |min, max| Dim::Product(range("T", min, max), range("one", 1, 1));
+    // The sizes in each slot, the two sizes to compare, and whether they are the same.
+    let cases = [
+        (vec![], t(), Dim::Lit(2), false),
+        (vec![vec![t(), Dim::Lit(2)]], t(), Dim::Lit(2), true),
+        (vec![vec![t(), Dim::Lit(3)]], t(), Dim::Lit(2), false),
+        (vec![vec![t(), u()]], t(), u(), true),
+        (vec![vec![t(), u()]], next(t()), next(u()), true),
+        (vec![vec![t(), u()]], t(), next(u()), false),
+        // Through two slots.
+        (
+            vec![vec![t(), u()], vec![u(), Dim::Lit(2)]],
+            t(),
+            Dim::Lit(2),
+            true,
+        ),
+        (
+            vec![vec![t(), twice(u())]],
+            next(t()),
+            next(twice(u())),
+            true,
+        ),
+        (vec![vec![t(), twice(u())]], t(), u(), false),
+        // T is zero.
+        (vec![vec![t(), twice(t())]], next(t()), Dim::Lit(1), true),
+        // Without a slot.
+        (
+            vec![vec![within(1, 3)]],
+            t().floor_div(4).unwrap(),
+            Dim::Lit(0),
+            true,
+        ),
+        (
+            vec![vec![within(1, 4)]],
+            t().floor_div(4).unwrap(),
+            Dim::Lit(0),
+            false,
+        ),
+        // The greatest number, which an old format uses for something else.
+        (vec![vec![t(), most()]], t(), most(), true),
+    ];
+    let word = |name: &str| registry::lookup(name, 1).unwrap().clone();
+    let n = || Dim::Lit(5);
+    for (slots, a, b, same) in &cases {
+        for rule in [
+            "add",
+            "lt",
+            "where",
+            "neg",
+            "matmul",
+            "reduce_sum",
+            "roll",
+            "broadcast",
+            "transpose",
+            "reshape",
+            "proj",
+            "call",
+            "cond",
+            "while",
+            "scan",
+            "param",
+        ] {
+            for (beside, front) in [(false, false), (false, true), (true, false)] {
+                let mut g = AirBuilder::new();
+                let reads = |g: &mut AirBuilder| -> Vec<usize> {
+                    let sizes = slots.iter().zip(0..);
+                    let sizes = sizes.flat_map(|(s, at)| s.iter().map(move |d| (d, at)));
+                    sizes
+                        .map(|(d, at)| weight(g, Type::f32([d.clone()]), at))
+                        .collect()
+                };
+                let mut yields = vec![];
+                if front && !beside {
+                    yields = reads(&mut g)
+                }
+                let ty = |sizes: &[&Dim]| {
+                    Type::f32(sizes.iter().map(|&d| d.clone()).collect::<Vec<_>>())
+                };
+                let (one, other) = (ty(&[a]), ty(&[b]));
+                let x = weight(&mut g, one.clone(), 100);
+                let y = weight(&mut g, other.clone(), 101);
+                let body = |g: &mut AirBuilder, param: &Type, back: &Type| {
+                    let p = g.op(Op::builtin("param", param.clone(), 0), &[]);
+                    let p = g.op(Op::builtin("neg", back.clone(), 0), &[p]);
+                    g.region(std::slice::from_ref(&one), &[p])
+                };
+                let ok = |g: &mut AirBuilder| g.op(Op::builtin("const", Type::boolean(), 1), &[]);
+                let new = |name: &str, ty: Type, w: u32| Op::new(word(name), ty, [w, 0]);
+                let z = match rule {
+                    "add" | "lt" => g.op(new(rule, one.clone(), 0), &[x, y]),
+                    "where" => g.op(new(rule, one.clone(), 0), &[y, x, y]),
+                    "neg" => g.op(new(rule, other.clone(), 0), &[x]),
+                    "matmul" => {
+                        let l = weight(&mut g, ty(&[&n(), a]), 102);
+                        let r = weight(&mut g, ty(&[b, &n()]), 103);
+                        let start = weight(&mut g, ty(&[&n(), &n()]), 104);
+                        g.op(new(rule, ty(&[&n(), &n()]), 0), &[l, r, start])
+                    }
+                    "reduce_sum" => {
+                        let l = weight(&mut g, ty(&[&n(), a]), 102);
+                        g.op(new(rule, one.clone(), 1), &[l, y])
+                    }
+                    "roll" => {
+                        let l = weight(&mut g, ty(&[&n(), a]), 102);
+                        g.op(new(rule, ty(&[&n(), b]), 0), &[l])
+                    }
+                    "broadcast" => g.op(new(rule, ty(&[&n(), b]), 1), &[x]),
+                    "transpose" => {
+                        let l = weight(&mut g, ty(&[&n(), a]), 102);
+                        g.op(new(rule, ty(&[b, &n()]), 1), &[l])
+                    }
+                    "reshape" => {
+                        let l = weight(&mut g, ty(&[&n(), a]), 102);
+                        g.op(new(rule, ty(&[b, &n()]), 0), &[l])
+                    }
+                    "proj" => {
+                        let pair = Type::Tuple(vec![one.clone(), other.clone()]);
+                        let pair = g.op(Op::builtin("tuple", pair, 0), &[x, y]);
+                        g.op(new(rule, other.clone(), 0), &[pair])
+                    }
+                    "call" => {
+                        let r = body(&mut g, &one, &one);
+                        g.apply(Op::builtin("call", one.clone(), 0), &[r], &[y])
+                    }
+                    "param" => {
+                        let r = body(&mut g, &other, &other);
+                        g.apply(Op::builtin("call", other.clone(), 0), &[r], &[x])
+                    }
+                    "cond" => {
+                        let l = body(&mut g, &one, &one);
+                        let r = body(&mut g, &one, &one);
+                        let c = ok(&mut g);
+                        let mut op = Op::builtin("cond", other.clone(), 0);
+                        op.control = Some(Control::Cond);
+                        g.apply(op, &[l, r], &[c, x])
+                    }
+                    "while" => {
+                        let c = ok(&mut g);
+                        let test = g.region(std::slice::from_ref(&one), &[c]);
+                        let r = body(&mut g, &one, &one);
+                        let mut op = Op::builtin("while", other.clone(), 0);
+                        op.control = Some(Control::While {
+                            maximum: 2,
+                            carry: 1,
+                        });
+                        g.apply(op, &[test, r], &[x])
+                    }
+                    _ => {
+                        let l = weight(&mut g, ty(&[a, &n()]), 102);
+                        let item = ty(&[&n()]);
+                        let p = g.op(Op::builtin("param", item.clone(), 0), &[]);
+                        let q = g.op(Op::builtin("param", item.clone(), 1), &[]);
+                        let r = g.region(&[item.clone(), item.clone()], &[p, q]);
+                        let start = weight(&mut g, item.clone(), 103);
+                        let out = Type::Tuple(vec![item, ty(&[b, &n()])]);
+                        let mut op = Op::builtin("scan", out, 0);
+                        op.control = Some(Control::Scan {
+                            steps: b.clone(),
+                            axis: 0,
+                            reverse: false,
+                            carry: 1,
+                        });
+                        g.apply(op, &[r], &[start, l])
+                    }
+                };
+                if !front && !beside {
+                    yields = reads(&mut g)
+                }
+                yields.extend([x, y, z]);
+                let root = g.region(&[], &yields);
+                if beside {
+                    // What another design says does not count.
+                    let other = reads(&mut g);
+                    g.region(&[], &other);
+                }
+                let known = *same && !(beside && !slots.is_empty());
+                let case = format!("{slots:?} {a:?} {b:?} {rule} {beside} {front}");
+                assert_eq!(g.validate(root).is_ok(), known, "{case}");
+            }
+        }
+    }
+}
+
+/// A reshape keeps the number of elements. It may split a size, and join two lengths
+/// that have a finite range.
+#[test]
+fn a_reshape_compares_the_numbers_of_elements() {
+    let (t, u) = (Dim::Var("T".into()), Dim::Var("U".into()));
+    let range = |name: &str| BoundedDim {
+        name: name.into(),
+        min: 0,
+        max: 3,
+    };
+    let times = |n: i64, d: &Dim| Dim::Scale(n, Box::new(d.clone()));
+    let area = Dim::Product(range("T"), range("U"));
+    let v = Dim::Var("V".into());
+    let twice_more = Dim::Add(Box::new(times(2, &t)), Box::new(Dim::Lit(2)));
+    let more = |d: &Dim| Dim::Add(Box::new(d.clone()), Box::new(Dim::Lit(1)));
+    let wide = || Dim::Lit(1 << 31);
+    let large = times(1 << 31, &times(1 << 32, &t));
+    let one = Dim::Product(range("T"), range("T"));
+    let far = times(1 << 32, &times(1 << 31, &more(&t)));
+    let count = Err(Error::Invalid("ElementCount"));
+    for (from, to, slot, expected) in [
+        (
+            vec![times(2, &t)],
+            vec![Dim::Lit(2), t.clone()],
+            None,
+            Ok(()),
+        ),
+        (
+            vec![times(6, &t)],
+            vec![Dim::Lit(3), times(2, &t)],
+            None,
+            Ok(()),
+        ),
+        (
+            vec![times(2, &t)],
+            vec![Dim::Lit(3), t.clone()],
+            None,
+            count.clone(),
+        ),
+        (
+            vec![u.clone()],
+            vec![Dim::Lit(2), t.clone()],
+            None,
+            count.clone(),
+        ),
+        (
+            vec![u.clone()],
+            vec![Dim::Lit(2), t.clone()],
+            Some([u.clone(), times(2, &t)]),
+            Ok(()),
+        ),
+        (vec![area.clone()], vec![t.clone(), u.clone()], None, Ok(())),
+        (
+            vec![times(2, &area)],
+            vec![u.clone(), Dim::Lit(2), t.clone()],
+            None,
+            Ok(()),
+        ),
+        (
+            vec![area.clone()],
+            vec![t.clone(), t.clone()],
+            None,
+            count.clone(),
+        ),
+        // Factors that are sums: (T + 1) U = T U + U.
+        (
+            vec![more(&t), u.clone()],
+            vec![Dim::Add(Box::new(area.clone()), Box::new(u.clone()))],
+            None,
+            Ok(()),
+        ),
+        (
+            vec![more(&t), u.clone()],
+            vec![Dim::Add(Box::new(area.clone()), Box::new(t.clone()))],
+            None,
+            count.clone(),
+        ),
+        // The same product of lengths without a range, also for three of them.
+        (
+            vec![times(2, &t), u.clone()],
+            vec![
+                t.clone(),
+                Dim::Add(Box::new(u.clone()), Box::new(u.clone())),
+            ],
+            None,
+            Ok(()),
+        ),
+        (
+            vec![times(2, &more(&t)), u.clone(), times(3, &v)],
+            vec![v.clone(), Dim::Lit(3), u.clone(), twice_more],
+            None,
+            Ok(()),
+        ),
+        (
+            vec![more(&t), u.clone()],
+            vec![more(&t), t.clone()],
+            None,
+            count.clone(),
+        ),
+        (
+            vec![times(1 << 40, &t), times(1 << 40, &u)],
+            vec![times(1 << 40, &u), times(1 << 40, &t)],
+            None,
+            Ok(()),
+        ),
+        // Three factors.
+        (
+            vec![area, more(&t)],
+            vec![more(&t), t.clone(), t.clone()],
+            None,
+            count.clone(),
+        ),
+        // The numbers are far above the greatest size.
+        (
+            vec![Dim::Lit(3), large],
+            vec![Dim::Lit(0)],
+            None,
+            count.clone(),
+        ),
+        (
+            vec![far.clone(), far.clone()],
+            vec![Dim::Lit(0)],
+            None,
+            count.clone(),
+        ),
+        (
+            vec![far.clone(), far],
+            vec![Dim::Lit(7), Dim::Lit(0)],
+            Some([one.clone(), one]),
+            count,
+        ),
+        (
+            vec![wide(), t.clone()],
+            vec![t.clone(), wide()],
+            None,
+            Ok(()),
+        ),
+    ] {
+        for back in [false, true] {
+            let (from, to) = if back { (&to, &from) } else { (&from, &to) };
+            let mut g = AirBuilder::new();
+            let x = weight(&mut g, Type::f32(from.clone()), 0);
+            let reshape = registry::lookup("reshape", 1).unwrap().clone();
+            let mut yields = vec![
+                x,
+                g.op(Op::new(reshape, Type::f32(to.clone()), [0, 0]), &[x]),
+            ];
+            for size in slot.iter().flatten() {
+                yields.push(weight(&mut g, Type::f32([size.clone()]), 1))
+            }
+            let root = g.region(&[], &yields);
+            assert_eq!(g.validate(root), expected, "{from:?} {to:?}");
+        }
+    }
+    // T, U and 2 V are the same. The addition needs that, and the reshape still holds.
+    let mut g = AirBuilder::new();
+    let twice = |d: &Dim| Type::f32([times(2, d)]);
+    let tied = [Type::f32([t.clone()]), Type::f32([u.clone()]), twice(&v)];
+    let mut yields = tied.clone().map(|ty| weight(&mut g, ty, 0)).to_vec();
+    yields.push(g.op(
+        Op::builtin("add", tied[0].clone(), 0),
+        &[yields[0], yields[1]],
+    ));
+    let x = weight(&mut g, Type::f32([u.clone(), times(2, &v)]), 1);
+    let reshape = registry::lookup("reshape", 1).unwrap().clone();
+    let to = Type::f32([times(2, &u), v.clone()]);
+    yields.push(g.op(Op::new(reshape, to, [0, 0]), &[x]));
+    let root = g.region(&[], &yields);
+    assert_eq!(g.validate(root), Ok(()));
 }

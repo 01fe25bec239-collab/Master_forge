@@ -1,7 +1,7 @@
 //! Shape rules for inventory operations. Packed settings are checked before
 //! operand arity or compatibility. Never infer a broadcast from equal volumes.
 use crate::validate::Declared;
-use crate::{DType, Dim, Error, Op, Precision, Type, registry::Entry};
+use crate::{BoundedDim, DType, Dim, Error, Op, Precision, Type, registry::Entry};
 use Error::Invalid;
 
 const SETTING: Error = Invalid("SettingInvalid");
@@ -21,7 +21,9 @@ fn tensor(t: &Type) -> Result<(&Precision, &[Dim]), Error> {
         _ => Err(SHAPE),
     }
 }
-fn volume<'a>(dims: &'a [Dim], declared: &Declared) -> Result<(u64, Vec<&'a Dim>), Error> {
+/// A number of elements: a number, and the sizes that depend on a length, without the
+/// numbers that divide them.
+fn volume(dims: &[Dim], declared: &Declared) -> Result<(u64, Vec<Dim>), Error> {
     let empty = declared.empty(dims);
     let mut n = 1u64;
     let mut symbolic = vec![];
@@ -37,7 +39,47 @@ fn volume<'a>(dims: &'a [Dim], declared: &Declared) -> Result<(u64, Vec<&'a Dim>
     if empty {
         return Ok((0, vec![]));
     }
-    Ok((n, symbolic))
+    let (numbers, parts): (Vec<_>, Vec<_>) = symbolic.iter().map(|d| d.apart()).unzip();
+    // All or none of them, so that the order of the sizes does not matter.
+    let all = numbers.iter().try_fold(n, |n, &k| n.checked_mul(k));
+    Ok(match all.filter(|&n| i64::try_from(n).is_ok()) {
+        Some(n) => (n, parts),
+        None => (n, symbolic.into_iter().cloned().collect()),
+    })
+}
+/// The product of two sizes: sums and multiples of lengths, and only lengths with a
+/// finite range are multiplied with each other (3352).
+fn times(a: &Dim, b: &Dim, declared: &Declared) -> Option<Dim> {
+    declared.spend(1)?;
+    let range = |name: &String| {
+        let &(min, max) = declared.domain().ranges.get(name)?;
+        let name = name.clone();
+        Some(BoundedDim { name, min, max })
+    };
+    Some(match (a, b) {
+        (Dim::Add(x, y), d) | (d, Dim::Add(x, y)) => {
+            let (x, y) = (times(x, d, declared)?, times(y, d, declared)?);
+            Dim::Add(Box::new(x), Box::new(y))
+        }
+        (Dim::Scale(k, x), d) | (d, Dim::Scale(k, x)) => {
+            Dim::Scale(*k, Box::new(times(x, d, declared)?))
+        }
+        (Dim::Lit(k), d @ (Dim::Lit(_) | Dim::Var(_))) | (d @ Dim::Var(_), Dim::Lit(k)) => {
+            Dim::Scale((*k).into(), Box::new(d.clone()))
+        }
+        (Dim::Var(x), Dim::Var(y)) => Dim::Product(range(x)?, range(y)?),
+        _ => return None,
+    })
+}
+/// A number of elements as one size, for at most two symbolic factors.
+fn count(n: u64, symbolic: &[Dim], declared: &Declared) -> Option<Dim> {
+    let factor = match symbolic {
+        [] => Dim::Lit(1),
+        [d] => d.clone(),
+        [a, b] => times(a, b, declared)?,
+        _ => return None,
+    };
+    Some(Dim::Scale(n.try_into().ok()?, Box::new(factor)))
 }
 fn equal(a: &[Dim], b: &[Dim]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(i, j)| i.equivalent(j))
@@ -174,16 +216,25 @@ impl Entry {
             }
             "reshape" => {
                 let (n, mut a) = volume(x, declared)?;
-                let (m, b) = volume(out, declared)?;
-                if n != m || a.len() != b.len() {
-                    return Err(Invalid("ElementCount"));
-                }
-                for dim in b {
-                    let i = a
-                        .iter()
-                        .position(|d| d.equivalent(dim))
-                        .ok_or(Invalid("ElementCount"))?;
-                    a.swap_remove(i);
+                let (m, mut b) = volume(out, declared)?;
+                let same = |a: &[Dim], b: &[Dim]| {
+                    let (a, b) = (count(n, a, declared), count(m, b, declared));
+                    a.zip(b).is_some_and(|(a, b)| declared.same(&a, &b))
+                };
+                let (whole, other) = (a.clone(), b.clone());
+                // A size on both sides is left out, whatever its value is.
+                let mut left_out = |a: &mut Vec<Dim>, same: &dyn Fn(&Dim, &Dim) -> bool| {
+                    b.retain(|dim| {
+                        let i = a.iter().position(|d| same(d, dim));
+                        i.map(|i| a.swap_remove(i)).is_none()
+                    });
+                    b.is_empty() && a.is_empty() && n == m
+                };
+                if !left_out(&mut a, &Dim::equivalent) && !same(&whole, &other) {
+                    left_out(&mut a, &|x, y| declared.same(x, y));
+                    if !same(&a, &b) {
+                        return Err(Invalid("ElementCount"));
+                    }
                 }
                 true
             }
