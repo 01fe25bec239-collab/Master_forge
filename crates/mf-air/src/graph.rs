@@ -181,8 +181,7 @@ struct Split {
     /// A mistake that holds only if some other rows belong to it too. It is the
     /// first one to name if the design is refused anyway.
     doubt: Option<Error>,
-    /// The mistake of unread rows without the facts of any other graph, named after
-    /// all others.
+    /// The mistake of the unread rows, named after all others.
     apart: Result<(), Error>,
 }
 impl AirBuilder {
@@ -350,9 +349,11 @@ impl AirBuilder {
         graph.check_rows().map_err(named)?;
         rule(&graph)?;
         graph.check_slots().map_err(named)?;
-        self.check_unread(root, unread).map_err(named)?;
-        graph.check_lengths().map_err(named)?;
-        apart.map(|()| graph)
+        // The slots of the unread rows, and the design with them. If it is refused,
+        // the slots have the first word.
+        let slots = self.check_unread(vec![root], unread).err();
+        let rest = graph.check_lengths().and(apart);
+        rest.map_err(|e| named(slots.unwrap_or(e))).map(|()| graph)
     }
     fn split(&self, root: usize) -> Result<Split, Error> {
         let share = self.share(root);
@@ -406,20 +407,30 @@ impl AirBuilder {
         let parts = self.connected(&unused);
         let reads = |part: &Vec<usize>| part.iter().any(|&i| share.reads[i]);
         let (own, loose): (Vec<_>, Vec<_>) = parts.into_iter().partition(reads);
-        // Lines 3382, 3401. The unread rows of this design are one graph, and a part
-        // that reads no design is one alone. No graph helps another one, so
-        // nothing that one says about a symbol counts for the others.
-        let apart = std::iter::once(&own.concat())
-            .chain(&loose)
-            .try_for_each(|rows| self.unread_rows(rows)?.check_graph());
-        let mut doubt = None;
-        if let Err(e) = checked {
-            // Nothing says whether such a part belongs to this design or to another
-            // one, so the design may also be good without it.
-            if share.alone || apart.is_err() {
-                return Err(e);
-            }
-            doubt = Some(e)
+        // Lines 3351, 3401. The unread rows that read a design have its lengths, so
+        // their sizes are checked as those of an output. A part that reads no design
+        // is a graph alone. It gives nothing to a design or to another part.
+        let own = own.concat();
+        let mut apart = loose
+            .iter()
+            .try_for_each(|part| self.unread_rows(part)?.check_graph());
+        if !own.is_empty() {
+            apart = self.with_unread(root, &own)?.check_graph().and(apart)
+        }
+        if share.alone && !loose.is_empty() {
+            // Such a part reads the slots of the only design there is, and two of
+            // them do not contradict each other.
+            let loose = loose.concat();
+            let base = [&[root], &own[..]].concat();
+            apart = apart
+                .and_then(|()| self.unread_rows(&loose)?.check_rows())
+                .and_then(|()| self.check_unread(base, loose))
+        }
+        // This says less about the rows, as it does not know the design. It is the
+        // first mistake to name if there is one.
+        let doubt = checked.err();
+        if let (Some(e), Err(_)) = (&doubt, &apart) {
+            return Err(e.clone());
         }
         let own = |&i: &usize| share.alone || share.reads[i];
         Ok(Split {
@@ -433,6 +444,18 @@ impl AirBuilder {
     fn unread_rows(&self, rows: &[usize]) -> Result<Self, Error> {
         let (mut graph, _) = self.reachable(rows.to_vec())?;
         graph.region(&[], &[]);
+        Ok(graph)
+    }
+    /// The design with these rows and what they read. They stay unread: such a row may
+    /// also stand in a region that the design runs, where the root cannot return it.
+    fn with_unread(&self, root: usize, rows: &[usize]) -> Result<Self, Error> {
+        let (params, yields) = match &self.rows[root].kind {
+            Kind::Op(_) => (&[][..], vec![root]),
+            Kind::Region(params) => (&params[..], self.rows[root].links.clone()),
+        };
+        let (mut graph, places) = self.reachable([rows, &yields].concat())?;
+        let yields: Vec<_> = yields.iter().filter_map(|&i| places[i]).collect();
+        graph.region(params, &yields);
         Ok(graph)
     }
     /// These rows in groups that have no link between them, also through others.
@@ -747,8 +770,9 @@ impl Arena {
                 .ok_or(Error::Invalid("edit path runs past a port"))?;
         }
         // Only for the order of the messages. The finished design has the same
-        // rows and meets the same rules again.
-        new.0.split(new.1)?;
+        // rows and meets the same rules again, but it may give an unread row a
+        // length that the replacement alone does not have.
+        let first = new.0.split(new.1).err();
         // The finished design: every row of the replacement, also the unread
         // ones, then the rows that stay. What the edit takes away is not there.
         let mut design = new.0.clone();
@@ -784,7 +808,8 @@ impl Arena {
         let edited = design.checked_with(at, |edited| {
             old.resolved_types()?
                 .check_edit(path, edited.resolved_types()?.as_ref())
-        })?;
+        });
+        let edited = edited.map_err(|e| first.unwrap_or(e))?;
         self.intern(&edited, edited.rows.len() - 1)
     }
 }

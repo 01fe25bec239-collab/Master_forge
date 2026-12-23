@@ -408,16 +408,16 @@ impl AirBuilder {
             "no lengths within the declared ranges give every array possible sizes, change a size or a range",
         ))
     }
-    /// Whether the unread rows of a design contradict its root. All other rules
-    /// hold for these rows already. This accepts nothing: what an unread row
+    /// Whether the unread rows contradict the slots of a design with these rows. All
+    /// other rules hold for them already. This accepts nothing: what an unread row
     /// says about a symbol may also make the question easier.
-    pub(crate) fn check_unread(&self, root: usize, unread: Vec<usize>) -> Result<(), Error> {
+    pub(crate) fn check_unread(&self, design: Vec<usize>, unread: Vec<usize>) -> Result<(), Error> {
         if unread.is_empty() {
             return Ok(());
         }
-        let (live, _) = self.reachable(vec![root])?;
+        let (live, _) = self.reachable(design.clone())?;
         let (unread_rows, _) = self.reachable(unread.clone())?;
-        let (all, _) = self.reachable([root].into_iter().chain(unread).collect())?;
+        let (all, _) = self.reachable([design, unread].concat())?;
         let sizes = all.slot_sizes()?;
         let mut ranges = live.ranges()?;
         let declared = crate::validate::Declared::new(&unread_rows);

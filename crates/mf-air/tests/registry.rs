@@ -1995,8 +1995,10 @@ fn a_design_does_not_borrow_a_range_from_another() {
                 (a, weight(&mut g, open("U"), 4))
             };
             g.op(Op::builtin("add", open("T"), 0), &[a, b]);
-            let actual = g.validate(root);
-            assert!(actual.is_err(), "{own:?} {beside:?} {unread:?} {reads}");
+            // Only a sum that reads the design has its lengths.
+            let actual = g.validate(root).is_ok();
+            let expected = reads && own == "TU";
+            assert_eq!(actual, expected, "{own:?} {beside:?} {unread:?} {reads}");
         }
     }
 }
@@ -2169,8 +2171,8 @@ fn a_range_can_make_an_array_empty() {
     assert_eq!(g.validate(x), Err(Error::Invalid(text)));
 }
 
-/// The unread rows that read a design and those that read none are two graphs.
-/// Neither has a fact of the other one, with one design or with two.
+/// The unread rows that read a design have its lengths. Those that read none give
+/// nothing to the others and take nothing, with one design or with two.
 #[test]
 fn unread_rows_do_not_borrow_from_each_other() {
     let range = |name: &str, min, max| BoundedDim {
@@ -2190,7 +2192,7 @@ fn unread_rows_do_not_borrow_from_each_other() {
     // Whether the sum reads the design, where the length is fixed, and the answer.
     for (attached, pin, expected) in [
         (true, "nowhere", &shape),
-        (true, "in the design", &shape),
+        (true, "in the design", &Ok(())),
         (true, "loose", &shape),
         (true, "with the sum", &Ok(())),
         (false, "nowhere", &shape),
@@ -2212,6 +2214,8 @@ fn unread_rows_do_not_borrow_from_each_other() {
                 yields.push(weight(&mut g, fixed(), 10))
             }
             let root = g.region(&[], &yields);
+            // The design keeps the answer that it has without the unread rows.
+            let bare = expected.clone().and_then(|()| g.ordered(root));
             if designs == 2 {
                 let z = weight(&mut g, Type::f32([]), 20);
                 g.region(&[], &[z]);
@@ -2251,7 +2255,180 @@ fn unread_rows_do_not_borrow_from_each_other() {
             }
             let case = format!("attached {attached}, {pin}, {designs} designs");
             assert_eq!(&g.validate(root), expected, "{case}");
-            assert_eq!(&g.ordered(root).map(drop), expected, "{case}");
+            assert_eq!(g.ordered(root), bare, "{case}");
+        }
+    }
+}
+
+/// The unread rows that read a design are checked like outputs of it: they have its
+/// ranges, which have to agree with their own, and what its slots say.
+#[test]
+fn an_unread_row_has_the_lengths_of_the_design_it_reads() {
+    let one = |name: &str, n| BoundedDim {
+        name: name.into(),
+        min: n,
+        max: n,
+    };
+    let open = || Type::f32([Dim::Var("T".into())]);
+    let lit = |n| Type::f32([Dim::Lit(n)]);
+    let fixed = |n| Type::f32([Dim::Product(one("T", n), one("one", 1))]);
+    let shape = Err(Error::Invalid(
+        "match operand types, arity and result ports",
+    ));
+    let range = Err(Error::Invalid("dimension ranges have no common value"));
+    // What the design reads as well, and what the unread row reads beside it.
+    for (live, beside, expected) in [
+        // T is 2 by its range.
+        (vec![(fixed(2), 2)], lit(2), Ok(())),
+        (vec![(fixed(3), 2)], lit(2), shape.clone()),
+        // Two reads of a slot have one size, but not one type.
+        (vec![(open(), 2), (lit(2), 2)], lit(2), shape.clone()),
+        (vec![], lit(2), shape.clone()),
+        // The new row says itself what T is.
+        (vec![], fixed(2), Ok(())),
+        (vec![(fixed(2), 2)], fixed(2), Ok(())),
+        (vec![(fixed(2), 2)], fixed(3), range),
+    ] {
+        for (designs, front) in [(1, false), (1, true), (2, false), (2, true)] {
+            for output in [false, true] {
+                let mut g = AirBuilder::new();
+                let beside_it = |g: &mut AirBuilder| {
+                    let z = weight(g, Type::f32([]), 20);
+                    g.region(&[], &[z]);
+                };
+                if designs == 2 && front {
+                    beside_it(&mut g)
+                }
+                let x = weight(&mut g, open(), 0);
+                let mut yields = vec![x];
+                yields.extend(
+                    live.iter()
+                        .map(|(ty, slot)| weight(&mut g, ty.clone(), *slot)),
+                );
+                // The design keeps the answer that it has without the unread row.
+                let mut bare = g.clone();
+                let at = bare.region(&[], &yields);
+                let bare = expected.clone().and_then(|()| bare.ordered(at));
+                let mut root = (!output && !front).then(|| g.region(&[], &yields));
+                let y = weight(&mut g, beside.clone(), 1);
+                let sum = g.op(Op::builtin("add", open(), 0), &[x, y]);
+                if output {
+                    yields.push(sum)
+                }
+                let root = *root.get_or_insert_with(|| g.region(&[], &yields));
+                if designs == 2 && !front {
+                    beside_it(&mut g)
+                }
+                let case = format!("{live:?} {beside:?} {designs} {front} {output}");
+                assert_eq!(g.validate(root), expected, "{case}");
+                if !output {
+                    assert_eq!(g.ordered(root), bare, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A slot of the design makes a length zero for the unread rows too. Their array has
+/// too many elements unless it is empty.
+#[test]
+fn an_unread_row_knows_what_the_slots_of_the_design_say() {
+    let length = || Dim::Var("T".into());
+    let open = || Type::f32([length()]);
+    let most = || Dim::Lit(u32::MAX);
+    let large = || Type::f32([Dim::Lit(2), most(), most(), length()]);
+    for (size, expected) in [(0, Ok(())), (3, Err(Error::Limit))] {
+        for output in [false, true] {
+            let mut g = AirBuilder::new();
+            let x = weight(&mut g, open(), 0);
+            let y = weight(&mut g, Type::f32([Dim::Lit(size)]), 0);
+            let z = weight(&mut g, large(), 1);
+            let pair = Type::Tuple(vec![open(), large()]);
+            let pair = g.op(Op::builtin("tuple", pair, 0), &[x, z]);
+            let mut yields = vec![x, y];
+            if output {
+                yields.push(pair)
+            }
+            let root = g.region(&[], &yields);
+            assert_eq!(g.validate(root), expected, "{size} {output}");
+        }
+    }
+}
+
+/// An unread row in a region that the design runs reads what only this region has. It
+/// has the lengths of the design too, but the root cannot return it.
+#[test]
+fn an_unread_row_in_a_region_has_the_lengths_of_the_design() {
+    let one = |name: &str, n| BoundedDim {
+        name: name.into(),
+        min: n,
+        max: n,
+    };
+    let open = || Type::f32([Dim::Var("T".into())]);
+    let two = || Type::f32([Dim::Lit(2)]);
+    let shape = Err(Error::Invalid(
+        "match operand types, arity and result ports",
+    ));
+    for (n, expected) in [(2, Ok(())), (3, shape)] {
+        for beside in [false, true] {
+            let mut g = AirBuilder::new();
+            let x = weight(&mut g, open(), 0);
+            let y = weight(&mut g, two(), 1);
+            let fixed = Type::f32([Dim::Product(one("T", n), one("one", 1))]);
+            let z = weight(&mut g, fixed, 2);
+            let a = g.op(Op::builtin("param", open(), 0), &[]);
+            let b = g.op(Op::builtin("param", two(), 1), &[]);
+            g.op(Op::builtin("square", open(), 0), &[a]);
+            g.op(Op::builtin("add", open(), 0), &[a, b]);
+            let body = g.region(&[open(), two()], &[a]);
+            let call = g.apply(Op::builtin("call", open(), 0), &[body], &[x, y]);
+            let root = g.region(&[], &[call, z]);
+            if beside {
+                let other = weight(&mut g, Type::f32([]), 20);
+                g.region(&[], &[other]);
+            }
+            assert_eq!(g.validate(root), expected, "{n} {beside}");
+        }
+    }
+}
+
+/// The part that an edit brings may have an unread row that is right only with a
+/// length of the rows that stay.
+#[test]
+fn an_unread_row_of_an_edit_has_the_lengths_of_the_rows_that_stay() {
+    let one = |name: &str, n| BoundedDim {
+        name: name.into(),
+        min: n,
+        max: n,
+    };
+    let open = || Type::f32([Dim::Var("T".into())]);
+    let fixed = |n| Type::f32([Dim::Product(one("T", n), one("one", 1))]);
+    let shape = Err(Error::Invalid(
+        "match operand types, arity and result ports",
+    ));
+    for (n, expected) in [(2, Ok(())), (3, shape)] {
+        let kept = |g: &mut AirBuilder| weight(g, fixed(n), 9);
+        let new = |g: &mut AirBuilder| {
+            let x = weight(g, open(), 0);
+            let y = weight(g, Type::f32([Dim::Lit(2)]), 1);
+            g.op(Op::builtin("add", open(), 0), &[x, y]);
+            x
+        };
+        let mut g = AirBuilder::new();
+        let ids = [kept(&mut g), weight(&mut g, open(), 5)];
+        let root = g.region(&[], &ids);
+        let mut arena = Arena::default();
+        let id = arena.intern(&g, root).unwrap();
+        let mut finished = AirBuilder::new();
+        let ids = [kept(&mut finished), new(&mut finished)];
+        let root = finished.region(&[], &ids);
+        assert_eq!(finished.validate(root), expected);
+        let mut g = AirBuilder::new();
+        let at = new(&mut g);
+        let edited = arena.replace(id, &[1], (&g, at));
+        assert_eq!(edited.clone().map(drop), expected);
+        if let Ok(next) = edited {
+            assert_eq!(arena.se_root(next), finished.ordered(root));
         }
     }
 }
