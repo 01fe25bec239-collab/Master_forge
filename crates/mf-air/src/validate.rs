@@ -1,8 +1,8 @@
 //! Validate before allocating a single arena class. All traversal of links is
 //! iterative. Dimensions and structured types on the original wire are flat.
 use crate::graph::{first, join};
-use crate::lengths::{Lengths, Number, Sizes, fit, symbols};
-use crate::slots::solve;
+use crate::lengths::{Lengths, Need, Number, Sizes, active, alike, fit, symbols};
+use crate::slots::{Conditions, solve};
 use crate::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -18,12 +18,16 @@ fn meet(ranges: &mut Ranges, v: &BoundedDim) -> bool {
 }
 /// The one set of facts about lengths: those within the declared ranges that give each
 /// array sizes from zero to the greatest `u64` and each slot one size (3351, 3471,
-/// 4345). It is the set of one design, or of several that are compared.
+/// 4345), and the needs that at least one of these lengths has to meet. It is the set
+/// of one design, or of several that are compared.
 pub(crate) struct Domain<'a> {
     pub ranges: Ranges,
     /// The sizes that are equal, and each size that some lengths within the ranges
     /// put outside.
     pub limits: Vec<BTreeSet<&'a Dim>>,
+    /// The conditions of the operations and arrays that some lengths may break. They
+    /// say nothing about whether two sizes are equal.
+    pub needs: BTreeSet<Need<'a>>,
     /// Whether the slots or the ranges alone allow no lengths. They have their own
     /// refusal.
     broken: bool,
@@ -35,10 +39,21 @@ pub(crate) struct Domain<'a> {
 }
 impl<'a> Domain<'a> {
     pub fn new(graph: &'a AirBuilder) -> Self {
-        Self::of(graph.dims(), graph.slot_sizes())
+        Self::of([graph.conditions()], &[])
     }
-    /// From all sizes and the sets of those that a slot makes equal.
-    fn of(dims: Vec<&'a Dim>, slots: Result<BTreeSet<BTreeSet<&'a Dim>>, Error>) -> Self {
+    /// From all conditions of each design and the sizes of two of them that are equal.
+    fn of(designs: impl IntoIterator<Item = Conditions<'a>>, links: &'a [[Dim; 2]]) -> Self {
+        let (mut dims, mut needs) = (vec![], BTreeSet::new());
+        let links: BTreeSet<BTreeSet<_>> = links.iter().map(|pair| pair.iter().collect()).collect();
+        let mut slots = Ok::<_, Error>(links);
+        for design in designs {
+            dims.extend(design.dims);
+            needs.extend(design.needs);
+            slots = slots.and_then(|mut all| {
+                all.extend(design.slots?);
+                Ok(all)
+            })
+        }
         let mut ranges = Ranges::new();
         dims.iter().for_each(|d| d.declare(&mut ranges));
         let possible = |d: &Dim| {
@@ -68,9 +83,11 @@ impl<'a> Domain<'a> {
                 named.entry(name).or_default().push(at)
             }
         }
+        needs.retain(|need| !need.always(&ranges));
         Self {
             ranges,
             limits,
+            needs,
             broken,
             named,
             finite: OnceCell::new(),
@@ -78,10 +95,20 @@ impl<'a> Domain<'a> {
     }
     /// Whether it says nothing, so all lengths are allowed.
     pub fn free(&self) -> bool {
-        self.ranges.is_empty() && self.limits.is_empty() && !self.broken
+        self.ranges.is_empty() && self.limits.is_empty() && self.needs.is_empty() && !self.broken
+    }
+    /// Whether some lengths that it allows meet all needs up to this kind.
+    pub fn possible(&self, kinds: usize, fuel: &mut usize) -> Result<bool, Error> {
+        if self.broken {
+            return Ok(false);
+        }
+        let limits = self.limits.iter();
+        let limits = limits.map(|set| Sizes::from(0, set.clone())).collect();
+        let needs = self.needs.iter().filter(|need| need.kind() <= kinds);
+        crate::lengths::meet(&limits, &needs.cloned().collect(), &self.ranges, fuel)
     }
     /// Some lengths that it allows, if there are any.
-    pub fn allowed(&self, fuel: &mut usize) -> Result<Option<Lengths>, Error> {
+    fn allowed(&self, fuel: &mut usize) -> Result<Option<Lengths>, Error> {
         if self.broken {
             return Ok(None);
         }
@@ -215,7 +242,7 @@ impl<'a> Declared<'a> {
     }
     pub fn domain(&self) -> &Domain<'a> {
         self.domain.get_or_init(|| {
-            let none = || Domain::of(vec![], Ok(BTreeSet::new()));
+            let none = || Domain::of([], &[]);
             self.graph.map_or_else(none, Domain::new)
         })
     }
@@ -473,26 +500,73 @@ impl<'a> Declared<'a> {
         !domain.broken && dims.iter().any(zero)
     }
 }
-/// The names that two types write in the same place for the same size.
-pub(crate) fn shared<'a>(a: &'a Type, b: &Type, out: &mut HashSet<&'a str>) {
-    let mut dims = vec![];
-    a.dims(&mut dims);
-    let mut others = vec![];
-    b.dims(&mut others);
-    if a.compatible_by(b, &|_, _| true) {
-        for (a, b) in dims.into_iter().zip(others) {
-            if a.equivalent(b) {
-                let mut names = vec![];
-                symbols(a, &mut names);
-                out.extend(names)
+/// What a design has in common with the first one of a comparison (3351, 3382). Only a
+/// row or a port that both have proves it.
+#[derive(Clone, Default)]
+pub(crate) struct Links {
+    /// The names that are the ones of the first design.
+    names: HashSet<String>,
+    /// Equal sizes, each as the first design and as this one writes it.
+    sizes: BTreeSet<[Dim; 2]>,
+    /// The lengths that the ranges of each of the two designs fix.
+    fixed: [Lengths; 2],
+    /// Choice of fuel, for all proofs.
+    fuel: usize,
+}
+impl Links {
+    pub fn new(first: &AirBuilder, own: &AirBuilder) -> Self {
+        let fixed = [first, own].map(|graph| {
+            let mut ranges = Ranges::new();
+            graph.dims().iter().for_each(|d| d.declare(&mut ranges));
+            let one = ranges.into_iter().filter(|(_, (min, max))| min == max);
+            one.map(|(name, (n, _))| (name, n)).collect()
+        });
+        Self {
+            fixed,
+            fuel: 1 << 22,
+            ..Self::default()
+        }
+    }
+    /// A size in a row that both designs have. Its names are the same in both. One that
+    /// cancels out says nothing.
+    pub fn row(&mut self, d: &Dim) {
+        let names = active(d, &mut self.fuel).into_iter();
+        self.names.extend(names.map(String::from))
+    }
+    /// One port of both designs. Where both write the same size, this size is equal, and
+    /// no more than that: a sum does not say that its parts are the same.
+    pub fn port(&mut self, first: &Type, own: &Type) {
+        if !first.compatible_by(own, &|_, _| true) {
+            return;
+        }
+        let [mut a, mut b] = [vec![], vec![]];
+        first.dims(&mut a);
+        own.dims(&mut b);
+        for (a, b) in a.into_iter().zip(b) {
+            match (a, b) {
+                (Dim::Lit(_), Dim::Lit(_)) => continue,
+                (Dim::Var(a), Dim::Var(b)) if a == b => {
+                    self.names.insert(a.clone());
+                    continue;
+                }
+                _ => (),
+            }
+            // A design may also write the length that its range fixes.
+            let [x, y] = [(a, 0), (b, 1)].map(|(d, i)| {
+                let mut d = d.clone();
+                d.specialize(&self.fixed[i]);
+                d
+            });
+            if alike(a, b, &mut self.fuel) || alike(&x, &y, &mut self.fuel) {
+                self.sizes.insert([a.clone(), b.clone()]);
             }
         }
     }
 }
 /// Lines 3351, 3382, 3471. Several designs, to compare the types in one with those in
-/// another one. Each has its own lengths: a name is the same in two of them only if a
-/// row or a port that both have says so. All of their facts hold together, and two
-/// sizes are the same if they are for all lengths that these facts allow.
+/// another one. Each has its own lengths, but for its links to the first one. All of
+/// their facts hold together, and two sizes are the same if they are for all lengths
+/// that these facts allow.
 pub(crate) struct Between<'a> {
     parts: Vec<Part<'a>>,
     names: OnceCell<HashMap<Dim, Dim>>,
@@ -501,20 +575,16 @@ pub(crate) struct Part<'a> {
     pub graph: &'a AirBuilder,
     /// More sizes to compare. They say nothing about the lengths.
     pub dims: Vec<&'a Dim>,
-    /// The names that are the ones of the first part.
-    pub shared: HashSet<&'a str>,
+    pub links: Links,
 }
-/// The sizes of all parts, each with the names of its part, and those that are equal.
+/// The designs, each with its own names, and the sizes that are equal in two of them.
 struct Joined {
-    dims: BTreeSet<Dim>,
-    more: BTreeSet<Dim>,
-    slots: Result<BTreeSet<BTreeSet<Dim>>, Error>,
+    graphs: Vec<AirBuilder>,
+    links: Vec<[Dim; 2]>,
 }
 impl Joined {
     fn domain(&self) -> Domain<'_> {
-        let slots = self.slots.as_ref().map_err(Clone::clone);
-        let slots = slots.map(|sets| sets.iter().map(|set| set.iter().collect()).collect());
-        Domain::of(self.dims.iter().collect(), slots)
+        Domain::of(self.graphs.iter().map(AirBuilder::conditions), &self.links)
     }
 }
 impl<'a> Between<'a> {
@@ -525,38 +595,54 @@ impl<'a> Between<'a> {
         }
     }
     /// This size with the names of its part. No two parts have such a name together,
-    /// but for the shared ones.
+    /// but for those that a link has.
     fn name(&self, part: usize, d: &Dim) -> Dim {
-        let shared = &self.parts[part].shared;
+        let names = &self.parts[part].links.names;
         d.renamed(&|name| {
-            let part = if shared.contains(name) { 0 } else { part };
+            let part = if names.contains(name) { 0 } else { part };
             format!("{part}:{name}")
         })
     }
-    fn joined(&self) -> Joined {
-        let mut out = Joined {
-            dims: BTreeSet::new(),
-            more: BTreeSet::new(),
-            slots: Ok(BTreeSet::new()),
-        };
+    fn joined(&self) -> Result<Joined, Error> {
+        let (mut graphs, mut links) = (vec![], vec![]);
         for (i, part) in self.parts.iter().enumerate() {
-            let name = |d: &&Dim| self.name(i, d);
-            out.dims.extend(part.graph.dims().iter().map(name));
-            out.more.extend(part.dims.iter().map(name));
-            let sets = part.graph.slot_sizes();
-            out.slots = out.slots.and_then(|mut all| {
-                all.extend(sets?.iter().map(|set| set.iter().map(name).collect()));
-                Ok(all)
-            });
+            let own = |d: &mut Dim| *d = self.name(i, d);
+            graphs.push(part.graph.with_sizes(&own, None)?);
+            let sizes = part.links.sizes.iter();
+            links.extend(sizes.map(|[a, b]| [self.name(0, a), self.name(i, b)]))
         }
-        out
+        Ok(Joined { graphs, links })
     }
-    /// Whether some lengths fit all of these designs, so that one run may have them.
+    /// Whether some lengths meet all conditions of all these designs, so that one run
+    /// may have them.
     pub fn possible(&self) -> Result<bool, Error> {
-        let joined = self.joined();
         // Each design has passed with this much alone.
         let mut fuel = self.parts.len() << 22;
-        Ok(joined.domain().allowed(&mut fuel)?.is_some())
+        let mut ask = |parts: &Self, part: usize| {
+            let mut part = fuel / part;
+            fuel -= part;
+            let found = parts.joined()?.domain().possible(Need::ALL, &mut part);
+            fuel += part;
+            found
+        };
+        // Lengths with the same names in an equal size are the easier question, and
+        // they make it equal. Only their absence says nothing.
+        if self.parts.iter().any(|part| !part.links.sizes.is_empty()) {
+            let parts = self.parts.iter().map(|part| {
+                let mut links = part.links.clone();
+                let sizes = std::mem::take(&mut links.sizes);
+                sizes.iter().flatten().for_each(|d| links.row(d));
+                Part {
+                    graph: part.graph,
+                    dims: vec![],
+                    links,
+                }
+            });
+            if ask(&Between::new(parts.collect()), 2) == Ok(true) {
+                return Ok(true);
+            }
+        }
+        ask(self, 1)
     }
     /// Whether a type of one part is the same as a type of another one.
     pub fn same(&self, [i, j]: [usize; 2], a: &Type, b: &Type) -> bool {
@@ -564,8 +650,15 @@ impl<'a> Between<'a> {
             let (a, b) = (self.name(i, a), self.name(j, b));
             a.equivalent(&b) || {
                 let names = self.names.get_or_init(|| {
-                    let joined = self.joined();
-                    let dims = joined.dims.iter().chain(&joined.more).collect();
+                    let Ok(joined) = self.joined() else {
+                        return HashMap::new();
+                    };
+                    let mut dims: BTreeSet<_> =
+                        joined.graphs.iter().flat_map(AirBuilder::dims).collect();
+                    let parts = self.parts.iter().enumerate();
+                    let more = parts.flat_map(|(i, p)| p.dims.iter().map(move |d| (i, d)));
+                    let more: Vec<_> = more.map(|(i, d)| self.name(i, d)).collect();
+                    dims.extend(joined.links.iter().flatten().chain(&more));
                     Declared::known(joined.domain()).names(dims)
                 });
                 let name = |d| names.get(d).unwrap_or(d);
@@ -734,7 +827,7 @@ impl AirBuilder {
                     *d = name.clone()
                 }
             };
-            let named = resolved.with_sizes(&size, &declared).map_err(|_| e)?;
+            let named = resolved.with_sizes(&size, Some(&declared)).map_err(|_| e)?;
             named.check_resolved_ports(&declared)?
         }
         self.check_opaque()
@@ -797,11 +890,16 @@ impl AirBuilder {
         if pins.is_empty() {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
-        let resolved = self.with_sizes(&|d: &mut Dim| d.specialize(&pins), declared)?;
+        let resolved = self.with_sizes(&|d: &mut Dim| d.specialize(&pins), Some(declared))?;
         Ok(std::borrow::Cow::Owned(resolved))
     }
-    /// The same rows with other words for their sizes.
-    fn with_sizes(&self, size: &impl Fn(&mut Dim), declared: &Declared) -> Result<Self, Error> {
+    /// The same rows with other words for their sizes. The new types are checked if
+    /// there is something to check them with.
+    fn with_sizes(
+        &self,
+        size: &impl Fn(&mut Dim),
+        declared: Option<&Declared>,
+    ) -> Result<Self, Error> {
         let mut graph = self.clone();
         for row in &mut graph.rows {
             match &mut row.kind {
@@ -883,7 +981,11 @@ impl Type {
 }
 
 impl Type {
-    fn with_sizes(&mut self, size: &impl Fn(&mut Dim), declared: &Declared) -> Result<(), Error> {
+    fn with_sizes(
+        &mut self,
+        size: &impl Fn(&mut Dim),
+        declared: Option<&Declared>,
+    ) -> Result<(), Error> {
         match self {
             Self::Tuple(ts) => {
                 for t in ts {
@@ -894,11 +996,13 @@ impl Type {
             Self::Set(t) | Self::Dist(t) | Self::State(t) => t.with_sizes(size, declared)?,
             _ => (),
         }
-        self.check(false, &mut Ranges::new(), declared)
+        declared.map_or(Ok(()), |declared| {
+            self.check(false, &mut Ranges::new(), declared)
+        })
     }
 }
 impl Dim {
-    fn renamed(&self, name: &impl Fn(&str) -> String) -> Self {
+    pub(crate) fn renamed(&self, name: &impl Fn(&str) -> String) -> Self {
         let part = |d: &Self| Box::new(d.renamed(name));
         let range = |v: &BoundedDim| BoundedDim {
             name: name(&v.name),

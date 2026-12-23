@@ -1,7 +1,8 @@
 //! Substitution contracts for validated, projected graphs. Only explicit
 //! identities bind across an edit. Each holds a set of compatible schemas,
 //! independent of operand order, sharing and invocation counts.
-use crate::validate::{Between, Domain, Part, shared};
+use crate::lengths::Need;
+use crate::validate::{Between, Domain, Links, Part};
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -323,11 +324,11 @@ impl AirBuilder {
         Ok(ports::same_by(inputs, args, &same) && ports::same_by(outputs, results, &same))
     }
 
-    /// The names that an edit keeps: those of the rows that stay, and those that a port
-    /// of both designs writes in the same place.
-    fn kept<'a>(&'a self, path: &[usize], other: &Self) -> Result<HashSet<&'a str>, Error> {
+    /// What the design before an edit and the one after it have in common: the rows that
+    /// stay, and the ports that both have.
+    fn kept(&self, path: &[usize], other: &Self) -> Result<Links, Error> {
         let (mut site, mut target) = (self.rows.len() - 1, other.rows.len() - 1);
-        let mut names = HashSet::new();
+        let mut links = Links::new(self, other);
         let (mut todo, mut seen) = (vec![], HashSet::new());
         let mut rows = vec![];
         for &edge in path {
@@ -344,24 +345,22 @@ impl AirBuilder {
                 todo.extend(&self.rows[i].links)
             }
         }
+        let mut dims = vec![];
         for row in rows {
-            let mut dims = vec![];
             row.types().for_each(|t| t.dims(&mut dims));
-            dims.extend(row.steps());
-            let mut all = vec![];
-            dims.iter()
-                .for_each(|d| crate::lengths::symbols(d, &mut all));
-            names.extend(all)
+            dims.extend(row.steps())
         }
+        let dims: HashSet<_> = dims.into_iter().collect();
+        dims.into_iter().for_each(|d| links.row(d));
         // The port of the edit, then the ones that have a name of their own.
         match (&self.rows[site].kind, &other.rows[target].kind) {
-            (Kind::Op(a), Kind::Op(b)) => shared(&a.ty, &b.ty, &mut names),
+            (Kind::Op(a), Kind::Op(b)) => links.port(&a.ty, &b.ty),
             (Kind::Region(_), Kind::Region(_)) => {
                 let (inputs, outputs) = self.signature(site)?;
                 let (args, results) = other.signature(target)?;
                 let old = inputs.iter().zip(args);
                 let new = outputs.into_iter().zip(results);
-                old.chain(new).for_each(|(a, b)| shared(a, b, &mut names));
+                old.chain(new).for_each(|(a, b)| links.port(a, b));
             }
             _ => (),
         }
@@ -377,11 +376,11 @@ impl AirBuilder {
             let right = right.collect::<Result<HashSet<_>, Error>>()?;
             for a in &left {
                 for b in right.iter().filter(|b| b.len() == a.len()) {
-                    a.iter().zip(b).for_each(|(a, b)| shared(a, b, &mut names))
+                    a.iter().zip(b).for_each(|(a, b)| links.port(a, b))
                 }
             }
         }
-        Ok(names)
+        Ok(links)
     }
 
     /// The boundary of an edit. The types may only agree by what the ranges and the
@@ -396,20 +395,20 @@ impl AirBuilder {
             Part {
                 graph: self,
                 dims: old.dims(),
-                shared: HashSet::new(),
+                links: Links::default(),
             },
             Part {
                 graph: other,
                 dims: new.dims(),
-                shared: self.kept(path, other)?,
+                links: self.kept(path, other)?,
             },
         ]);
         if written.is_err() {
             old.check_boundary(path, &new, &|a, b| between.same([0, 1], a, b))?
         }
         // A finished design without any lengths has its own refusal.
-        let alone = || Domain::new(other).allowed(&mut (1 << 22));
-        if alone().is_ok_and(|found| found.is_some()) && !between.possible()? {
+        let alone = Domain::new(other).possible(Need::ALL, &mut (1 << 22));
+        if alone == Ok(true) && !between.possible()? {
             return Err(BOUNDARY);
         }
         Ok(())

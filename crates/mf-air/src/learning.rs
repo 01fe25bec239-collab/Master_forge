@@ -1,6 +1,6 @@
 //! Structural learning checks. The normal form is diagnostic text, never a
 //! persisted training identity or evidence of derivative correctness.
-use crate::validate::{Between, Domain, Part, shared};
+use crate::validate::{Between, Domain, Links, Part};
 use crate::{AirBuilder, Error, Kind, Role, Type, control::outputs, registry};
 mod gradient;
 mod occurrence;
@@ -290,12 +290,12 @@ impl Learning<'_> {
         let model_part = || Part {
             graph: &model_graph,
             dims: named(Scope::Model),
-            shared: HashSet::new(),
+            links: Links::default(),
         };
         let one = Between::new(vec![model_part()]);
         let inside = |a: &Type, b: &Type| one.same([0, 0], a, b);
-        // All parts, with the names that each has from the model.
-        let mut all = vec![(alone, HashSet::new())];
+        // All parts, with what each has in common with the model.
+        let mut all = vec![(alone, Links::default())];
         let primal = self.model.occurrences()?;
         self.model
             .contexts(&primal, &contexts(Scope::Model), &inside)?;
@@ -401,13 +401,13 @@ impl Learning<'_> {
             let (params, _) = o.signature()?;
             let (_, ys) = self.model.signature()?;
             let n = ys.len() - contexts(Scope::Model).len();
-            let mut names = HashSet::new();
+            let mut links = Links::new(&model_graph, &graph);
             let ports = params.iter().zip(&ys[..n]);
-            ports.for_each(|(a, b)| shared(a, b, &mut names));
+            ports.for_each(|(own, model)| links.port(model, own));
             let part = Part {
                 graph: &graph,
                 dims: named(Scope::Objective),
-                shared: names.clone(),
+                links: links.clone(),
             };
             let between = Between::new(vec![model_part(), part]);
             let own = |a: &Type, b: &Type| between.same([1, 1], a, b);
@@ -419,7 +419,7 @@ impl Learning<'_> {
             {
                 return Err(WIRING);
             }
-            all.push((graph, names));
+            all.push((graph, links));
             if gradients {
                 let losses=o.graph.rows()[o.root].links.iter().copied().filter(|&i|matches!(&o.graph.rows()[i].kind,Kind::Op(op) if op.role==Role::Objective && floating(&op.ty))).collect::<Vec<_>>();
                 if losses.len() != 1 {
@@ -519,20 +519,20 @@ impl Learning<'_> {
             let (p, y) = u.body.signature()?;
             // The model gives the weights and the signals. The contexts are of the rule.
             // The types of one port are the same in the model, so the first one is enough
-            // to compare, but each may have a name that the rule shares.
+            // to compare, but the rule may write any of them.
             let given = u.writes.len() + u.signals.len();
             let ways = args;
             let args: Vec<_> = ways.iter().map(|types| types[0]).collect();
-            let mut names = HashSet::new();
+            let mut links = Links::new(&model_graph, &graph);
             let ports = p.iter().zip(&ways[..given]);
             let ports = ports.chain(y.iter().copied().zip(&ways[..u.writes.len()]));
-            for (a, types) in ports {
-                types.iter().for_each(|b| shared(a, b, &mut names))
+            for (own, types) in ports {
+                types.iter().for_each(|model| links.port(model, own))
             }
             let part = Part {
                 graph: &graph,
                 dims: named(Scope::Rule),
-                shared: names.clone(),
+                links: links.clone(),
             };
             let between = Between::new(vec![model_part(), part]);
             let same = |a: &Type, b: &Type| between.same([0, 1], a, b);
@@ -550,7 +550,7 @@ impl Learning<'_> {
             {
                 return Err(WIRING);
             }
-            all.push((graph, names));
+            all.push((graph, links));
             form.append(format_args!(
                 " update={} {:?} {:?} {:?} {:?}",
                 rule, u.signals, u.writes, u.contexts, u.after
@@ -569,13 +569,13 @@ impl Learning<'_> {
         }
         // Lines 3471, 3674. One run of the record has to fit all of its parts. Each fits
         // alone, so this takes two that say something. The model stays the first one,
-        // as the others take their shared names from it.
+        // as the others are linked to it.
         let says = |(graph, _): &(AirBuilder, _)| !Domain::new(graph).free();
         if all.iter().filter(|part| says(part)).count() > 1 {
-            let parts = all.iter().map(|(graph, shared)| Part {
+            let parts = all.iter().map(|(graph, links)| Part {
                 graph,
                 dims: vec![],
-                shared: shared.clone(),
+                links: links.clone(),
             });
             if !Between::new(parts.collect()).possible()? {
                 return Err(WIRING);

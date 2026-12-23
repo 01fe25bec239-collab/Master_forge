@@ -749,6 +749,49 @@ pub(crate) fn span(d: &Dim, ranges: &Ranges) -> Result<(i128, i128), Error> {
         }
     })
 }
+/// Whether two sizes are the same function of their lengths, whatever a design says
+/// about these. What needs too much work is not.
+pub(crate) fn alike(a: &Dim, b: &Dim, fuel: &mut usize) -> bool {
+    if a.equivalent(b) {
+        return true;
+    }
+    let mut names = vec![];
+    [a, b].into_iter().for_each(|d| symbols(d, &mut names));
+    let names: BTreeSet<_> = names.into_iter().collect();
+    // Some lengths answer most questions.
+    for (first, step) in [(1, 0), (2, 1), (7, 5), (100, 37), (1021, 64)] {
+        let lengths = names.iter().zip(0..);
+        let lengths = lengths.map(|(&name, i)| (name.to_string(), first + step * i));
+        let lengths = lengths.collect();
+        let sizes = [a, b].map(|d| d.extent(&lengths));
+        if let [Ok(Some(a)), Ok(Some(b))] = sizes
+            && a != b
+        {
+            return false;
+        }
+    }
+    let mut above = |a, b| {
+        let gap = Number(vec![(1, vec![a]), (-1, vec![b])]);
+        let mut part = (2 * PART).min(*fuel);
+        *fuel -= part;
+        let found = fit(&BTreeSet::new(), Some(&gap), &Ranges::new(), &mut part);
+        *fuel += part;
+        found
+    };
+    above(a, b) == Ok(None) && above(b, a) == Ok(None)
+}
+/// The names that the size depends on. One that cancels out is not among them.
+pub(crate) fn active<'a>(d: &'a Dim, fuel: &mut usize) -> BTreeSet<&'a str> {
+    let mut names = vec![];
+    symbols(d, &mut names);
+    let mut names: BTreeSet<_> = names.into_iter().collect();
+    if !matches!(d, Dim::Var(_)) {
+        // No symbol of a design has an empty name.
+        let other = |name: &str| d.renamed(&|n| if n == name { "" } else { n }.to_string());
+        names.retain(|name| !alike(d, &other(name), fuel))
+    }
+    names
+}
 /// The places of these symbols in groups that have none in common. Each group is a
 /// question alone.
 fn groups(names: impl Iterator<Item = Vec<impl std::hash::Hash + Eq>>) -> Vec<Vec<usize>> {
@@ -1056,6 +1099,8 @@ pub(crate) enum Need<'a> {
     Most(u64, Vec<&'a Dim>),
 }
 impl<'a> Need<'a> {
+    /// The last kind.
+    pub const ALL: usize = 3;
     fn symbols(&self) -> Vec<&'a str> {
         let mut names = vec![];
         match self {

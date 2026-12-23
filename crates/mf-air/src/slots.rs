@@ -7,7 +7,7 @@
 //! refuse most mistakes, and then exactly. Some lengths have to fit, and they are
 //! put in once more. What needs more work than the limit has no answer and is
 //! refused too.
-use crate::lengths::{Need, Sizes, fit, meet};
+use crate::lengths::{Need, Sizes, fit};
 use crate::validate::Ranges;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -346,7 +346,25 @@ fn slot(row: &Row) -> Option<((&str, [u32; 2]), &Type)> {
     given.then_some(((name, op.words), &op.ty))
 }
 
+/// All that one design asks of its lengths, so that one run may have them (3351, 3471,
+/// 4344, 4345). Every check of lengths starts here, for one design and for several.
+pub(crate) struct Conditions<'a> {
+    /// Its sizes. Each is from zero to the greatest `u64`, and they name the ranges.
+    pub dims: Vec<&'a Dim>,
+    /// The sizes that a slot makes equal.
+    pub slots: Result<BTreeSet<BTreeSet<&'a Dim>>, Error>,
+    /// What its operations and arrays need besides.
+    pub needs: BTreeSet<Need<'a>>,
+}
+
 impl AirBuilder {
+    pub(crate) fn conditions(&self) -> Conditions<'_> {
+        Conditions {
+            dims: self.dims(),
+            slots: self.slot_sizes(),
+            needs: self.needs(),
+        }
+    }
     /// The different sizes that belong together, each such set once, also a set of
     /// one size that is not a number. The types agree in all else, and no two of
     /// these sizes are different numbers.
@@ -399,23 +417,12 @@ impl AirBuilder {
     pub(crate) fn check_lengths(&self) -> Result<(), Error> {
         let declared = crate::validate::Declared::new(self);
         let domain = declared.domain();
-        let needs = self.needs(&domain.ranges);
         // The equal sizes have passed alone.
-        if needs.is_empty() && domain.limits.iter().all(|set| set.len() > 1) {
+        if domain.needs.is_empty() && domain.limits.iter().all(|set| set.len() > 1) {
             return Ok(());
         }
-        let sets = domain.limits.iter();
-        let sets = sets.map(|set| Sizes::from(0, set.clone())).collect();
-        let possible = |kinds: usize| {
-            let needs = needs.iter().filter(|need| need.kind() <= kinds);
-            meet(
-                &sets,
-                &needs.cloned().collect(),
-                &domain.ranges,
-                &mut (1 << 22),
-            )
-        };
-        if possible(3)? {
+        let possible = |kinds: usize| domain.possible(kinds, &mut (1 << 22));
+        if possible(Need::ALL)? {
             return Ok(());
         }
         // The first kind that is not possible with the ones before it. Each has the
@@ -435,8 +442,7 @@ impl AirBuilder {
         }
         Err(Error::Limit)
     }
-    /// The conditions of the operations and arrays that some lengths may break.
-    fn needs(&self, ranges: &Ranges) -> BTreeSet<Need<'_>> {
+    fn needs(&self) -> BTreeSet<Need<'_>> {
         let mut needs = BTreeSet::new();
         let mut types = vec![];
         for row in &self.rows {
@@ -482,7 +488,6 @@ impl AirBuilder {
                 _ => (),
             }
         }
-        needs.retain(|need| !need.always(ranges));
         needs
     }
     /// Whether the unread rows contradict the slots of a design with these rows. All

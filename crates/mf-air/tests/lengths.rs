@@ -1030,3 +1030,276 @@ fn a_rule_may_name_a_weight_as_any_row_of_the_model() {
         }
     }
 }
+
+/// What a design says about the length T.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Says {
+    Nothing,
+    /// A slot gives it this value.
+    Is(u32),
+    /// It is an axis that needs an element.
+    Roll,
+    /// It is the size of a plain array, so it is not the reserved marker.
+    Plain,
+    /// The bytes of an array fit only if it is zero.
+    Bytes,
+}
+impl Says {
+    fn rows(self, g: &mut AirBuilder, slots: bool) -> Vec<usize> {
+        let name = if slots { "weight" } else { "const" };
+        let mut array = |dims: &[Dim]| g.op(Op::builtin(name, f(dims), 77), &[]);
+        match self {
+            Says::Nothing => vec![],
+            Says::Is(n) if slots => known(g, &[vec![v("T"), lit(n)]], &[]),
+            // A rule has no slots, but its ranges say the same.
+            Says::Is(n) => vec![array(&[lit(0), area(range("T", n, n), range("one", 1, 1))])],
+            Says::Plain => vec![array(&[v("T")])],
+            Says::Bytes => vec![array(&[v("T"), lit(MOST), lit(MOST)])],
+            Says::Roll => {
+                let x = array(&[lit(1), v("T")]);
+                vec![new(g, "roll", f(&[lit(1), v("T")]), 1, &[x])]
+            }
+        }
+    }
+    /// The value of this port type beside these rows.
+    fn part(self, g: &mut AirBuilder, ty: &Type, slots: bool) -> usize {
+        let name = if slots { "weight" } else { "const" };
+        let mut ids = vec![g.op(Op::builtin(name, ty.clone(), 1), &[])];
+        ids.extend(self.rows(g, slots));
+        let types = ids.iter().map(|&i| match &g.rows()[i].kind {
+            Kind::Op(op) => op.ty.clone(),
+            _ => unreachable!(),
+        });
+        let all = Type::Tuple(types.collect());
+        let all = g.op(Op::builtin("tuple", all, 0), &ids);
+        g.op(Op::builtin("proj", ty.clone(), 0), &[all])
+    }
+}
+/// An edit of one part, beside a row of this type that stays.
+fn edited(stays: &Type, old: (&Type, Says), new: (&Type, Says)) -> Result<(), Error> {
+    let design = |(ty, says): (&Type, Says)| {
+        let mut g = AirBuilder::new();
+        let row = weight(&mut g, stays.clone(), 2);
+        let at = says.part(&mut g, ty, true);
+        (g.region(&[], &[row, at]), at, g)
+    };
+    let (root, _, g) = design(old);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    let (root, at, g) = design(new);
+    assert_eq!(g.validate(root), Ok(()));
+    let next = arena.replace(id, &[1], (&g, at))?;
+    assert_eq!(arena.se_root(next), g.ordered(root));
+    Ok(())
+}
+/// A record of a model with one weight, an objective and a rule.
+fn recorded(parts: [(&Type, Says); 3]) -> Result<(), Error> {
+    let [(ty, model), (param, objective), (to, rule)] = parts;
+    let mut g = AirBuilder::new();
+    let mut op = Op::builtin("weight", ty.clone(), 1);
+    op.role = Role::Parameter {
+        slot: 1,
+        instance: 0,
+    };
+    let x = g.op(op, &[]);
+    // The rows of the model are no parameters, so they are constants.
+    let rows = model.rows(&mut g, false);
+    let types = |g: &AirBuilder, ids: &[usize]| -> Vec<Type> {
+        let types = ids.iter().map(|&i| match &g.rows()[i].kind {
+            Kind::Op(op) => op.ty.clone(),
+            _ => unreachable!(),
+        });
+        types.collect()
+    };
+    let ids = [vec![x], rows].concat();
+    let all = Type::Tuple(types(&g, &ids));
+    let all = g.op(Op::builtin("tuple", all, 0), &ids);
+    let y = g.op(Op::builtin("proj", ty.clone(), 0), &[all]);
+    let root = g.region(&[], &[y]);
+    let mut o = AirBuilder::new();
+    let mut loss = Op::builtin("const", f(&[]), 0);
+    loss.role = Role::Objective;
+    let loss = o.op(loss, &[]);
+    let ids = [vec![loss], objective.rows(&mut o, false)].concat();
+    let end = o.region(std::slice::from_ref(param), &ids);
+    let mut r = AirBuilder::new();
+    let next = rule.part(&mut r, to, false);
+    let step = r.region(&[to.clone(), to.clone()], &[next]);
+    for (graph, root) in [(&g, root), (&o, end), (&r, step)] {
+        assert_eq!(graph.validate(root), Ok(()));
+    }
+    let record = Learning {
+        model: Body { graph: &g, root },
+        objective: Some(Body {
+            graph: &o,
+            root: end,
+        }),
+        signals: vec![Signal {
+            mode: Mode::Local,
+            site: x,
+            port: 0,
+            ty,
+        }],
+        parts: vec![((1, 0), Group::Local)],
+        contexts: vec![],
+        updates: vec![Update {
+            body: Body {
+                graph: &r,
+                root: step,
+            },
+            signals: vec![0],
+            writes: vec![0],
+            contexts: vec![],
+            after: None,
+        }],
+    };
+    record.check().map(drop)
+}
+
+/// One run has to meet all conditions of two designs that are joined: the axes that
+/// need an element, the reserved marker and the bytes of each array as well.
+#[test]
+fn designs_that_are_joined_meet_all_conditions_together() {
+    let boundary = Error::Invalid("match the replacement port type and role");
+    let ports = Error::Invalid("match the ordered learning ports");
+    let row = f(&[lit(0), v("T")]);
+    let other = f(&[lit(2)]);
+    use Says::*;
+    for (a, b, fits) in [
+        (Roll, Is(0), false),
+        (Roll, Is(1), true),
+        (Roll, Plain, true),
+        (Plain, Is(u32::MAX), false),
+        (Plain, Is(MOST), true),
+        (Bytes, Is(1), false),
+        (Bytes, Is(0), true),
+        // Neither of them fixes the length.
+        (Bytes, Roll, false),
+        (Bytes, Plain, true),
+        (Bytes, Nothing, true),
+        (Is(0), Nothing, true),
+        (Is(0), Is(1), false),
+    ] {
+        for (a, b) in [(a, b), (b, a)] {
+            let case = format!("{a:?} {b:?}");
+            let result = |refusal: &Error| if fits { Ok(()) } else { Err(refusal.clone()) };
+            // T is in the row that stays, or in the port itself.
+            let edit = edited(&row, (&other, a), (&other, b));
+            assert_eq!(edit, result(&boundary), "{case}");
+            let edit = edited(&other, (&row, a), (&row, b));
+            assert_eq!(edit, result(&boundary), "{case}");
+            // Nothing joins the two lengths, so each design has its own.
+            let edit = edited(&other, (&other, a), (&other, b));
+            assert_eq!(edit, Ok(()), "{case}");
+            for parts in [[a, b, Nothing], [a, Nothing, b], [Nothing, a, b]] {
+                let record = recorded(parts.map(|says| (&row, says)));
+                assert_eq!(record, result(&ports), "{parts:?}");
+                let record = recorded(parts.map(|says| (&other, says)));
+                assert_eq!(record, Ok(()), "{parts:?}");
+            }
+        }
+    }
+}
+
+/// A port that both designs write the same proves that this size is equal, and nothing
+/// about a length that cancels out or that the size does not tell.
+#[test]
+fn a_port_links_only_what_its_size_proves() {
+    let boundary = Error::Invalid("match the replacement port type and role");
+    let ports = Error::Invalid("match the ordered learning ports");
+    let (t, u) = (|| v("T"), || v("U"));
+    let times = |n: i64, d: Dim| Dim::Scale(n, Box::new(d));
+    let one = |d: Dim| add(lit(1), d);
+    let same = |d: Dim| (d.clone(), d);
+    for ((a, b), linked) in [
+        (same(t()), true),
+        (same(one(t())), true),
+        (same(times(2, t())), true),
+        ((times(2, t()), add(t(), t())), true),
+        ((t(), add(add(t(), u()), times(-1, u()))), true),
+        // One is written with T, and T cancels out.
+        ((one(times(0, t())), lit(1)), false),
+        (same(one(times(0, t()))), false),
+        ((one(add(t(), times(-1, t()))), lit(1)), false),
+        ((one(times(4, t()).modulo(2).unwrap()), lit(1)), false),
+        (same(one(times(4, t()).modulo(2).unwrap())), false),
+        ((one(t().modulo(1).unwrap()), one(times(0, t()))), false),
+        // Other lengths of T give the same size.
+        (same(add(t(), u())), false),
+        (same(t().modulo(2).unwrap()), false),
+        (same(t().floor_div(2).unwrap()), false),
+    ] {
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            // T is two in one design and free in the other one.
+            let two = &f(&[a.clone(), lit(2)]);
+            let free = &f(&[b.clone(), t()]);
+            let stays = &f(&[lit(3)]);
+            let case = format!("{a:?} {b:?}");
+            let result = |refusal: &Error| if linked { Ok(()) } else { Err(refusal.clone()) };
+            let (is, any) = (Says::Is(2), Says::Nothing);
+            let edit = edited(stays, (two, is), (free, any));
+            assert_eq!(edit, result(&boundary), "{case}");
+            let edit = edited(stays, (free, any), (two, is));
+            assert_eq!(edit, result(&boundary), "{case}");
+            let record = recorded([(two, is), (free, any), (two, is)]);
+            assert_eq!(record, result(&ports), "{case}");
+            let record = recorded([(two, is), (two, is), (free, any)]);
+            assert_eq!(record, result(&ports), "{case}");
+            let record = recorded([(free, any), (two, is), (two, is)]);
+            assert_eq!(record, result(&ports), "{case}");
+            // The same port on both sides is always right.
+            let port = &f(&[a.clone(), a.clone()]);
+            assert_eq!(edited(stays, (port, is), (port, any)), Ok(()), "{case}");
+            assert_eq!(recorded([(port, is), (port, any), (port, any)]), Ok(()));
+        }
+    }
+    // A length that the range of a design fixes may be written as its number.
+    for (a, b) in [(one(t()), add(t(), u())), (add(u(), t()), one(t()))] {
+        for (says, expected) in [
+            (Says::Roll, Ok(())),
+            (Says::Is(1), Ok(())),
+            (Says::Is(0), Err(boundary.clone())),
+        ] {
+            let design = |d: &Dim, says: Says| {
+                let mut g = AirBuilder::new();
+                let mut ids = vec![weight(&mut g, f(&[lit(0), d.clone()]), 1)];
+                ids.extend(known(&mut g, &[], &[range("U", 1, 1)]));
+                ids.extend(says.rows(&mut g, true));
+                let types = ids.iter().map(|&i| match &g.rows()[i].kind {
+                    Kind::Op(op) => op.ty.clone(),
+                    _ => unreachable!(),
+                });
+                let types: Vec<_> = types.collect();
+                let ty = types[0].clone();
+                let all = g.op(Op::builtin("tuple", Type::Tuple(types), 0), &ids);
+                let at = g.op(Op::builtin("proj", ty, 0), &[all]);
+                (g.region(&[], &[at]), at, g)
+            };
+            let (root, _, g) = design(&a, Says::Roll);
+            let mut arena = Arena::default();
+            let id = arena.intern(&g, root).unwrap();
+            let (root, at, g) = design(&b, says);
+            assert_eq!(g.validate(root), Ok(()));
+            let edit = arena.replace(id, &[0], (&g, at)).map(drop);
+            assert_eq!(edit, expected, "{a:?} {b:?} {says:?}");
+        }
+    }
+    // A row that stays has the same T in both designs, but not if it cancels out.
+    for (row, linked) in [
+        (t(), true),
+        (add(t(), u()), true),
+        (one(times(0, t())), false),
+        (one(times(4, t()).modulo(2).unwrap()), false),
+    ] {
+        let row = &f(&[row]);
+        let (two, free) = (&f(&[lit(2)]), &f(&[t()]));
+        let expected = if linked {
+            Ok(())
+        } else {
+            Err(boundary.clone())
+        };
+        let (is, any) = (Says::Is(2), Says::Nothing);
+        assert_eq!(edited(row, (two, is), (free, any)), expected, "{row:?}");
+        assert_eq!(edited(row, (free, any), (two, is)), expected, "{row:?}");
+    }
+}
