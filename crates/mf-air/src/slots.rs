@@ -324,7 +324,7 @@ pub(crate) fn solve(sets: BTreeSet<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(
         return Err(refused());
     }
     let sets = sets.into_iter().map(|set| (0, set)).collect();
-    if !crate::lengths::fit(&sets, ranges, &mut (1 << 22))? {
+    if crate::lengths::fit(&sets, ranges, &mut (1 << 22))?.is_none() {
         return Err(Error::Invalid(
             "no lengths give each input and weight slot one possible size, change a size or use another slot",
         ));
@@ -396,13 +396,12 @@ impl AirBuilder {
     pub(crate) fn check_lengths(&self) -> Result<(), Error> {
         let declared = crate::validate::Declared::new(self);
         let domain = declared.domain();
-        if domain.limits.is_empty() {
+        // The equal sizes have passed alone.
+        if domain.limits.iter().all(|set| set.len() > 1) {
             return Ok(());
         }
-        let limits = domain.limits.iter().map(|&d| [d].into());
-        let sets = self.slot_sizes()?.into_iter().chain(limits);
-        let sets = sets.map(|set| (0, set)).collect();
-        if crate::lengths::fit(&sets, &domain.ranges, &mut (1 << 22))? {
+        let sets = domain.limits.iter().map(|set| (0, set.clone())).collect();
+        if crate::lengths::fit(&sets, &domain.ranges, &mut (1 << 22))?.is_some() {
             return Ok(());
         }
         Err(Error::Invalid(

@@ -1,9 +1,9 @@
 //! Validate before allocating a single arena class. All traversal of links is
 //! iterative. Dimensions and structured types on the original wire are flat.
-use crate::lengths::symbols;
+use crate::lengths::{Lengths, fit, symbols};
 use crate::slots::solve;
 use crate::*;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(crate) type Ranges = HashMap<String, (u32, u32)>;
@@ -14,11 +14,15 @@ fn meet(ranges: &mut Ranges, v: &BoundedDim) -> bool {
     range.0 <= range.1
 }
 /// The lengths that a graph allows: those within the declared ranges that give each
-/// of its arrays sizes from zero to the greatest `u64` (3351, 3471, 4345).
+/// of its arrays sizes from zero to the greatest `u64` and each slot one size
+/// (3351, 3471, 4345).
 pub(crate) struct Domain<'a> {
     pub ranges: Ranges,
-    /// The sizes that some lengths within the ranges put outside.
-    pub limits: Vec<&'a Dim>,
+    /// The sizes that are equal, and each size that some lengths within the ranges
+    /// put outside.
+    pub limits: Vec<BTreeSet<&'a Dim>>,
+    /// Whether the slots alone allow no lengths. They have their own refusal.
+    broken: bool,
     /// The limits that name each symbol.
     named: HashMap<&'a str, Vec<usize>>,
 }
@@ -31,12 +35,24 @@ impl<'a> Domain<'a> {
             crate::lengths::span(d, &ranges)
                 .is_ok_and(|(min, max)| min >= 0 && max <= u64::MAX.into())
         };
-        let limits: BTreeSet<_> = dims.into_iter().filter(|d| !possible(d)).collect();
+        let limits = dims.into_iter().filter(|d| !possible(d));
+        let mut limits: BTreeSet<BTreeSet<_>> = limits.map(|d| [d].into()).collect();
+        let slots = graph.slot_sizes();
+        let broken = match &slots {
+            Ok(slots) => matches!(solve(slots.clone(), &ranges), Err(Error::Invalid(_))),
+            Err(_) => true,
+        };
+        limits.extend(
+            slots
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|set| set.len() > 1),
+        );
         let limits: Vec<_> = limits.into_iter().collect();
         let mut named = HashMap::<_, Vec<_>>::new();
-        for (at, d) in limits.iter().enumerate() {
+        for (at, set) in limits.iter().enumerate() {
             let mut names = vec![];
-            symbols(d, &mut names);
+            set.iter().for_each(|d| symbols(d, &mut names));
             for name in names {
                 named.entry(name).or_default().push(at)
             }
@@ -44,25 +60,26 @@ impl<'a> Domain<'a> {
         Self {
             ranges,
             limits,
+            broken,
             named,
         }
     }
-    /// The least of these sizes if every symbol has its greatest length.
-    fn greatest(&self, dims: &[&Dim]) -> Result<Option<u64>, Error> {
+    /// The greatest lengths, if they make all of these sizes positive.
+    fn greatest(&self, dims: &[&Dim]) -> Result<Option<Lengths>, Error> {
         let mut names = vec![];
         dims.iter().for_each(|d| symbols(d, &mut names));
         let length = |name: &str| self.ranges.get(name).map_or(u32::MAX, |range| range.1);
         let lengths = names.into_iter().map(|name| (name.into(), length(name)));
         let lengths = lengths.collect();
-        let sizes = dims.iter().map(|d| d.extent(&lengths));
-        Ok(sizes
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .min())
+        for d in dims {
+            if !matches!(d.extent(&lengths)?, Some(1..)) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(lengths))
     }
     /// The limits that have to do with these sizes, also through other limits.
-    fn around(&self, dims: &[&Dim], fuel: &mut usize) -> Result<Vec<&'a Dim>, Error> {
+    fn around(&self, dims: &[&Dim], fuel: &mut usize) -> Result<Vec<&BTreeSet<&'a Dim>>, Error> {
         let mut todo = vec![];
         dims.iter().for_each(|d| symbols(d, &mut todo));
         let (mut names, mut found) = (HashSet::new(), BTreeSet::new());
@@ -73,11 +90,12 @@ impl<'a> Domain<'a> {
             for &at in self.named.get(name).into_iter().flatten() {
                 *fuel = fuel.checked_sub(1).ok_or(Error::Limit)?;
                 if found.insert(at) {
-                    symbols(self.limits[at], &mut todo)
+                    let set = self.limits[at].iter();
+                    set.for_each(|d| symbols(d, &mut todo))
                 }
             }
         }
-        Ok(found.into_iter().map(|at| self.limits[at]).collect())
+        Ok(found.into_iter().map(|at| &self.limits[at]).collect())
     }
 }
 /// The lengths that a graph allows, read when a shape needs them. A check of the
@@ -85,6 +103,9 @@ impl<'a> Domain<'a> {
 pub(crate) struct Declared<'a> {
     graph: &'a AirBuilder,
     domain: OnceCell<Domain<'a>>,
+    /// Lengths that the graph allows, from the answers so far. They answer most
+    /// questions that come later.
+    found: RefCell<Lengths>,
     /// Choice of fuel, for all shapes of the graph.
     fuel: Cell<usize>,
 }
@@ -93,6 +114,7 @@ impl<'a> Declared<'a> {
         Self {
             graph,
             domain: OnceCell::new(),
+            found: RefCell::default(),
             fuel: Cell::new(1 << 22),
         }
     }
@@ -114,21 +136,59 @@ impl<'a> Declared<'a> {
         if open.is_empty() {
             return Ok(false);
         }
+        let positive = |d: &&Dim| matches!(d.extent(&self.found.borrow()), Ok(Some(1..)));
         let domain = self.domain();
+        if domain.broken || open.iter().all(positive) {
+            return Ok(false);
+        }
         let mut fuel = self.fuel.get();
-        let zero = domain.around(&open, &mut fuel).and_then(|limits| {
-            // Without a limit any lengths do. The greatest ones answer most questions.
-            if limits.is_empty() && domain.greatest(&open)?.is_some_and(|least| least > 0) {
-                return Ok(false);
-            }
-            let mut sets: BTreeSet<_> = limits.into_iter().map(|d| (0, [d].into())).collect();
-            let allowed = sets.clone();
-            sets.extend(open.into_iter().map(|d| (1, [d].into())));
-            Ok(!crate::lengths::fit(&sets, &domain.ranges, &mut fuel)?
-                && crate::lengths::fit(&allowed, &domain.ranges, &mut fuel)?)
-        });
+        let found = domain
+            .around(&open, &mut fuel)
+            .and_then(|limits| self.positive(&open, &limits, &mut fuel));
         self.fuel.set(fuel);
-        zero
+        Ok(match found? {
+            Ok(lengths) => {
+                self.found.borrow_mut().extend(lengths);
+                false
+            }
+            Err(allowed) => allowed,
+        })
+    }
+    /// Some lengths that make these sizes positive, or whether the limits allow any.
+    fn positive(
+        &self,
+        dims: &[&Dim],
+        limits: &[&BTreeSet<&Dim>],
+        fuel: &mut usize,
+    ) -> Result<Result<Lengths, bool>, Error> {
+        let domain = self.domain();
+        // Without a limit any lengths do. The greatest ones answer most questions.
+        if limits.is_empty()
+            && let Some(lengths) = domain.greatest(dims)?
+        {
+            return Ok(Ok(lengths));
+        }
+        let sets = |least| -> BTreeSet<_> {
+            let limits = limits.iter().map(|&set| (least, set.clone()));
+            limits.collect()
+        };
+        let ask = |least, fuel: &mut usize| {
+            let mut sets = sets(least);
+            sets.extend(dims.iter().map(|&d| (1, [d].into())));
+            fit(&sets, &domain.ranges, fuel)
+        };
+        // If all sizes can be positive, one answer is enough for all questions.
+        let mut part = *fuel / 2;
+        *fuel -= part;
+        let all = ask(1, &mut part);
+        *fuel += part;
+        if let Ok(Some(lengths)) = all {
+            return Ok(Ok(lengths));
+        }
+        if let Some(lengths) = ask(0, fuel)? {
+            return Ok(Ok(lengths));
+        }
+        Ok(Err(fit(&sets(0), &domain.ranges, fuel)?.is_some()))
     }
     /// Whether an array has no elements. A question that needs too much work leaves
     /// this open.

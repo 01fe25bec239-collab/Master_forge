@@ -615,7 +615,7 @@ pub(crate) fn symbols<'a>(d: &'a Dim, out: &mut Vec<&'a str>) {
 /// Sizes that have one value, and the least one it may have. The greatest one is
 /// the greatest `u64` (4345).
 pub(crate) type Sizes<'a> = (u64, BTreeSet<&'a Dim>);
-type Lengths = BTreeMap<String, u32>;
+pub(crate) type Lengths = BTreeMap<String, u32>;
 /// The least and the greatest value of a size, if each part of it had its own
 /// lengths. The real ones are not further apart.
 pub(crate) fn span(d: &Dim, ranges: &Ranges) -> Result<(i128, i128), Error> {
@@ -688,13 +688,13 @@ fn one_size(sets: &[&Sizes], lengths: &Lengths) -> Result<bool, Error> {
     }
     Ok(true)
 }
-/// Whether some lengths within their ranges give all sizes of each set one
-/// possible value.
+/// Some lengths within their ranges that give all sizes of each set one possible
+/// value, or none if there are none.
 pub(crate) fn fit(
     sets: &BTreeSet<Sizes>,
     ranges: &Ranges,
     fuel: &mut usize,
-) -> Result<bool, Error> {
+) -> Result<Option<Lengths>, Error> {
     let mut search = Search {
         unknowns: 0,
         fuel: std::mem::take(fuel),
@@ -703,7 +703,12 @@ pub(crate) fn fit(
     *fuel = search.fuel;
     found
 }
-fn fit_groups(sets: &BTreeSet<Sizes>, ranges: &Ranges, search: &mut Search) -> Result<bool, Error> {
+fn fit_groups(
+    sets: &BTreeSet<Sizes>,
+    ranges: &Ranges,
+    search: &mut Search,
+) -> Result<Option<Lengths>, Error> {
+    let mut all = Lengths::new();
     for group in groups(sets) {
         // A part of the fuel is left for the second way.
         let part = PART.min(search.fuel);
@@ -714,15 +719,20 @@ fn fit_groups(sets: &BTreeSet<Sizes>, ranges: &Ranges, search: &mut Search) -> R
             Err(Error::Limit) => try_all(&group, ranges, search),
             found => found,
         };
-        if !found? {
-            return Ok(false);
-        }
+        let Some(lengths) = found? else {
+            return Ok(None);
+        };
+        all.extend(lengths)
     }
-    Ok(true)
+    Ok(Some(all))
 }
 /// Line 3352. A few lengths are a finite question, also with numbers that are too
 /// large for the rules.
-fn try_all(group: &[&Sizes], ranges: &Ranges, search: &mut Search) -> Result<bool, Error> {
+fn try_all(
+    group: &[&Sizes],
+    ranges: &Ranges,
+    search: &mut Search,
+) -> Result<Option<Lengths>, Error> {
     let mut names = vec![];
     let sizes = group.iter().flat_map(|(_, set)| set);
     sizes.for_each(|d| symbols(d, &mut names));
@@ -745,12 +755,16 @@ fn try_all(group: &[&Sizes], ranges: &Ranges, search: &mut Search) -> Result<boo
             at /= width
         }
         if one_size(group, &lengths)? {
-            return Ok(true);
+            return Ok(Some(lengths));
         }
     }
-    Ok(false)
+    Ok(None)
 }
-fn fit_group(group: &[&Sizes], ranges: &Ranges, search: &mut Search) -> Result<bool, Error> {
+fn fit_group(
+    group: &[&Sizes],
+    ranges: &Ranges,
+    search: &mut Search,
+) -> Result<Option<Lengths>, Error> {
     let mut builder = Builder {
         search,
         system: System::default(),
@@ -783,7 +797,7 @@ fn fit_group(group: &[&Sizes], ranges: &Ranges, search: &mut Search) -> Result<b
     }
     let symbols = std::mem::take(&mut builder.symbols);
     let Some(mut values) = builder.solve()? else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut lengths = Lengths::new();
     for (name, form) in symbols {
@@ -794,5 +808,5 @@ fn fit_group(group: &[&Sizes], ranges: &Ranges, search: &mut Search) -> Result<b
     if !one_size(group, &lengths)? {
         return Err(Error::Limit);
     }
-    Ok(true)
+    Ok(Some(lengths))
 }

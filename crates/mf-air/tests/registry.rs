@@ -2495,3 +2495,102 @@ fn all_sizes_are_possible_together() {
         }
     }
 }
+
+/// Two reads of one slot have one size. What this says about a length counts for
+/// every rule that asks for a zero, as a declared range does.
+#[test]
+fn a_slot_decides_a_size_in_every_rule() {
+    let length = |name: &str| Dim::Var(name.into());
+    let times = |n: i64, name: &str| Dim::Scale(n, Box::new(length(name)));
+    let next = |name: &str| Dim::Add(Box::new(length(name)), Box::new(Dim::Lit(1)));
+    let axis = Err(Error::Invalid("EmptyAxis"));
+    let count = Err(Error::Invalid("ElementCount"));
+    let limit = Err(Error::Limit);
+    let slot = Err(Error::Invalid(
+        "an input or weight slot holds one value, read it with one type or use another slot",
+    ));
+    let word = |name: &str| registry::lookup(name, 1).unwrap().clone();
+    let (t, u) = (|| length("T"), || length("U"));
+    // The sizes in each slot, whether another design has them, and whether they make
+    // `T` zero.
+    for (slots, beside, zero) in [
+        (vec![[t(), times(2, "T")]], false, Some(true)),
+        (vec![[t(), times(2, "T")]], true, Some(false)),
+        (vec![[t(), u()], [u(), times(3, "T")]], false, Some(true)),
+        (vec![[t(), u()], [next("U"), next("T")]], false, Some(false)),
+        (
+            vec![[t(), times(2, "U")], [t(), times(3, "U")]],
+            false,
+            Some(true),
+        ),
+        (vec![[t(), Dim::Lit(0)]], false, Some(true)),
+        (
+            vec![[t(), u().modulo(2).unwrap()], [u(), times(4, "V")]],
+            false,
+            Some(true),
+        ),
+        (vec![[next("T"), u()]], false, Some(false)),
+        (vec![[t(), next("T")]], false, None),
+    ] {
+        for (rule, zero_answer, open_answer) in [
+            ("alone", &Ok(()), &Ok(())),
+            ("huge", &Ok(()), &limit),
+            ("reshape", &Ok(()), &count),
+            ("roll", &axis, &Ok(())),
+            ("reduce_max", &axis, &Ok(())),
+            ("reduce_sum", &Ok(()), &Ok(())),
+        ] {
+            for front in [false, true] {
+                let mut g = AirBuilder::new();
+                let mut reads = vec![];
+                let read = |g: &mut AirBuilder| -> Vec<usize> {
+                    let slots = slots.iter().zip(0..);
+                    let reads = slots.flat_map(|(sizes, at)| sizes.iter().map(move |d| (d, at)));
+                    reads
+                        .map(|(d, at)| weight(g, Type::f32([d.clone()]), at))
+                        .collect()
+                };
+                if front {
+                    reads = read(&mut g)
+                }
+                let constant = |g: &mut AirBuilder, sizes: Vec<Dim>| {
+                    g.op(Op::builtin("const", Type::f32(sizes), 0), &[])
+                };
+                let sizes = match rule {
+                    "huge" => vec![Dim::Lit(2), Dim::Lit(u32::MAX), Dim::Lit(u32::MAX), t()],
+                    _ => vec![Dim::Lit(3), t()],
+                };
+                let x = constant(&mut g, sizes.clone());
+                let short = Type::f32(sizes[..1].to_vec());
+                let y = match rule {
+                    "reshape" => g.op(Op::new(word(rule), Type::f32([Dim::Lit(0)]), [0, 0]), &[x]),
+                    "roll" => g.op(Op::new(word(rule), Type::f32(sizes), [1, 0]), &[x]),
+                    "reduce_max" => g.op(Op::new(word(rule), short, [2, 0]), &[x]),
+                    "reduce_sum" => {
+                        let start = constant(&mut g, sizes[..1].to_vec());
+                        g.op(Op::new(word(rule), short, [2, 0]), &[x, start])
+                    }
+                    _ => x,
+                };
+                if !front {
+                    reads = read(&mut g)
+                }
+                let mut yields = vec![y];
+                if beside {
+                    g.region(&[], &reads);
+                } else {
+                    yields.extend(reads)
+                }
+                let root = g.region(&[], &yields);
+                let expected = match zero {
+                    Some(true) => zero_answer,
+                    Some(false) => open_answer,
+                    // The mistake of the slot is the first one, or the plain size is.
+                    None if matches!(rule, "huge" | "reshape") => open_answer,
+                    None => &slot,
+                };
+                assert_eq!(&g.validate(root), expected, "{rule} {slots:?} {beside}");
+            }
+        }
+    }
+}
