@@ -733,3 +733,300 @@ fn a_learning_record_knows_the_same_sizes_as_its_model() {
         }
     }
 }
+
+/// A length that a slot makes finite is so every time it is asked for, whatever
+/// the size and the slots before it look like.
+#[test]
+fn a_finite_length_stays_finite() {
+    let bit = |d: Dim| d.floor_div(2).unwrap().modulo(2).unwrap();
+    let w = || range("W", 1, 3);
+    let twice = |d: Dim| Dim::Scale(2, Box::new(d));
+    let both = |d: Dim| add(d.clone(), d);
+    for (slots, size) in [
+        (vec![vec![v("T"), twice(v("U"))]], v("T")),
+        (vec![vec![v("T"), both(v("U"))]], v("T")),
+        (vec![vec![v("T"), add(v("U"), twice(v("U")))]], v("T")),
+        // The same through one more slot, and with the length read twice.
+        (
+            vec![
+                vec![v("A"), both(v("T"))],
+                vec![v("T"), add(v("U"), both(v("U")))],
+            ],
+            v("A"),
+        ),
+        // Two lengths that name each other as well.
+        (
+            vec![vec![v("T"), v("A"), both(v("U"))], vec![v("A"), v("T")]],
+            v("A"),
+        ),
+    ] {
+        for tied in [true, false] {
+            let mut slots = slots.clone();
+            if tied {
+                slots.push(vec![v("U"), area(w(), range("one", 1, 1))])
+            }
+            let mut g = AirBuilder::new();
+            let d = bit(size.clone());
+            let mut ids = known(&mut g, &slots, &[w()]);
+            let x = weight(&mut g, f(&[d.clone(), d.clone()]), 1);
+            ids.push(new(&mut g, "reshape", Type::f32(vec![d]), 0, &[x]));
+            let root = g.region(&[], &ids);
+            // Without the slot of U nothing gives the lengths a range.
+            let expected = if tied { Ok(()) } else { Err(COUNT) };
+            assert_eq!(g.validate(root), expected, "{slots:?}");
+        }
+    }
+}
+
+/// What one design says about a length counts in the other one only if a row or a
+/// port that both have names it.
+#[test]
+fn a_length_of_one_design_decides_nothing_in_another() {
+    let boundary = Err(Error::Invalid("match the replacement port type and role"));
+    let (t, two, three) = (|| v("T"), || lit(2), || lit(3));
+    // The size of the part and a size that its own slot makes the same as T.
+    for (old, new, stays, expected) in [
+        ((two(), Some(two())), (three(), Some(three())), false, false),
+        ((two(), Some(two())), (three(), Some(three())), true, false),
+        ((two(), Some(two())), (two(), Some(two())), true, true),
+        ((two(), Some(two())), (two(), Some(three())), false, true),
+        // The row that stays would have two sizes.
+        ((two(), Some(two())), (two(), Some(three())), true, false),
+        ((t(), Some(two())), (t(), Some(three())), false, false),
+        ((t(), Some(two())), (t(), Some(two())), false, true),
+        ((t(), None), (t(), Some(three())), false, true),
+        ((t(), None), (t(), None), false, true),
+        // The number in one of them, the name in the other one.
+        ((t(), Some(two())), (two(), None), false, true),
+        ((two(), None), (t(), Some(two())), false, true),
+        ((two(), Some(two())), (t(), None), false, false),
+        ((two(), Some(two())), (t(), None), true, true),
+    ] {
+        for ranged in [false, true] {
+            let part = |g: &mut AirBuilder, (size, pin): &(Dim, Option<Dim>)| {
+                let ty = f(std::slice::from_ref(size));
+                let mut ids = vec![weight(g, ty.clone(), 1)];
+                match pin {
+                    Some(Dim::Lit(n)) if ranged => {
+                        ids.extend(known(g, &[], &[range("T", *n, *n)]));
+                    }
+                    Some(n) => ids.extend(known(g, &[vec![t(), n.clone()]], &[])),
+                    None => (),
+                }
+                let types = ids.iter().map(|&i| match &g.rows()[i].kind {
+                    Kind::Op(op) => op.ty.clone(),
+                    _ => unreachable!(),
+                });
+                let all = Type::Tuple(types.collect());
+                let all = g.op(Op::builtin("tuple", all, 0), &ids);
+                g.op(Op::builtin("proj", ty, 0), &[all])
+            };
+            let design = |side: &(Dim, Option<Dim>)| {
+                let mut g = AirBuilder::new();
+                let mut ids = vec![];
+                if stays {
+                    ids.push(weight(&mut g, f(&[t()]), 2))
+                }
+                let at = part(&mut g, side);
+                ids.push(at);
+                (g.region(&[], &ids), at, g)
+            };
+            let (root, _, g) = design(&old);
+            let mut arena = Arena::default();
+            let id = arena.intern(&g, root).unwrap();
+            let (root, at, g) = design(&new);
+            assert_eq!(g.validate(root), Ok(()));
+            let edited = arena.replace(id, &[usize::from(stays)], (&g, at));
+            let case = format!("{old:?} {new:?} {stays} {ranged}");
+            if let Ok(next) = edited {
+                assert_eq!(arena.se_root(next), g.ordered(root), "{case}");
+            }
+            let expected = if expected { Ok(()) } else { boundary.clone() };
+            assert_eq!(edited.map(drop), expected, "{case}");
+        }
+    }
+}
+
+/// The same for the model, the objective and the rule of a learning record. A port
+/// joins them, and one run has to fit all of them.
+#[test]
+fn a_length_of_one_part_of_a_record_decides_nothing_in_another() {
+    let (t, two, three) = (|| v("T"), || lit(2), || lit(3));
+    let ports = Err(Error::Invalid("match the ordered learning ports"));
+    for (model, objective, rule, expected) in [
+        ((two(), 2), (three(), 3), (two(), 0), false),
+        ((two(), 2), (two(), 3), (two(), 3), true),
+        ((t(), 2), (t(), 3), (t(), 0), false),
+        ((t(), 2), (t(), 0), (t(), 3), false),
+        ((t(), 2), (t(), 2), (t(), 2), true),
+        ((t(), 2), (two(), 3), (two(), 0), true),
+        ((t(), 0), (t(), 0), (t(), 3), true),
+        // Each of them fits the model, but no length fits both.
+        ((t(), 0), (t(), 2), (t(), 3), false),
+        ((two(), 2), (two(), 0), (three(), 3), false),
+        ((two(), 2), (t(), 0), (two(), 0), false),
+        ((two(), 0), (t(), 2), (t(), 2), true),
+    ] {
+        // A number of the slot or of the range of T, if it is not zero.
+        let pin = |g: &mut AirBuilder, n: u32| {
+            let size = area(range("T", n, n), range("one", 1, 1));
+            let ty = f(&[lit(0), size]);
+            (n > 0).then(|| g.op(Op::builtin("const", ty, 0), &[]))
+        };
+        let mut g = AirBuilder::new();
+        let ty = f(std::slice::from_ref(&model.0));
+        let mut op = Op::builtin("weight", ty.clone(), 1);
+        op.role = Role::Parameter {
+            slot: 1,
+            instance: 0,
+        };
+        let x = g.op(op, &[]);
+        let ids: Vec<_> = [x].into_iter().chain(pin(&mut g, model.1)).collect();
+        let root = g.region(&[], &ids);
+        let given: Vec<_> = ids[1..]
+            .iter()
+            .map(|_| f(&[lit(0), lit(model.1)]))
+            .collect();
+        let mut o = AirBuilder::new();
+        let mut loss = Op::builtin("const", f(&[]), 0);
+        loss.role = Role::Objective;
+        let loss = o.op(loss, &[]);
+        let ids: Vec<_> = [loss].into_iter().chain(pin(&mut o, objective.1)).collect();
+        let mut params = vec![f(std::slice::from_ref(&objective.0))];
+        params.extend(given);
+        let end = o.region(&params, &ids);
+        let mut r = AirBuilder::new();
+        let to = f(std::slice::from_ref(&rule.0));
+        // The size of the result is the one of a tuple that names the range as well.
+        let mut next = r.op(Op::builtin("const", to.clone(), 0), &[]);
+        if let Some(more) = pin(&mut r, rule.1) {
+            let Kind::Op(op) = &r.rows()[more].kind else {
+                unreachable!()
+            };
+            let both = Type::Tuple(vec![to.clone(), op.ty.clone()]);
+            let both = r.op(Op::builtin("tuple", both, 0), &[next, more]);
+            next = r.op(Op::builtin("proj", to.clone(), 0), &[both]);
+        }
+        let step = r.region(&[to.clone(), to], &[next]);
+        let record = Learning {
+            model: Body { graph: &g, root },
+            objective: Some(Body {
+                graph: &o,
+                root: end,
+            }),
+            signals: vec![Signal {
+                mode: Mode::Local,
+                site: x,
+                port: 0,
+                ty: &ty,
+            }],
+            parts: vec![((1, 0), Group::Local)],
+            contexts: vec![],
+            updates: vec![Update {
+                body: Body {
+                    graph: &r,
+                    root: step,
+                },
+                signals: vec![0],
+                writes: vec![0],
+                contexts: vec![],
+                after: None,
+            }],
+        };
+        let expected = if expected { Ok(()) } else { ports.clone() };
+        let case = format!("{model:?} {objective:?} {rule:?}");
+        assert_eq!(record.check().map(drop), expected, "{case}");
+    }
+}
+
+/// A chain of slots has as many lengths as its first name, and that is a finite
+/// question, also if the products of its last sizes are too large for the rules.
+#[test]
+fn a_long_chain_of_slots_has_few_lengths() {
+    let half = |d: Dim| d.floor_div(2).unwrap();
+    let bit = |d: Dim| half(d).modulo(2).unwrap();
+    let more = |d: Dim| add(d.clone(), half(d));
+    let thrice = |d: Dim| add(d.clone(), add(d.clone(), d));
+    let steps = |all: &[(&str, Dim)]| -> Vec<Vec<Dim>> {
+        let sets = all.iter().map(|(name, d)| vec![v(name), d.clone()]);
+        sets.collect()
+    };
+    let long = steps(&[
+        ("U", more(v("W"))),
+        ("T", more(v("U"))),
+        ("A", more(v("T"))),
+        ("B", Dim::Scale(2, Box::new(v("A")))),
+    ]);
+    let wide = steps(&[("U", add(v("W"), v("W"))), ("B", thrice(v("W")))]);
+    let (b, u, w) = (|| bit(v("B")), || bit(v("U")), || bit(v("W")));
+    let t = || bit(v("T"));
+    for (slots, first, from, to, expected) in [
+        (&wide, 1, vec![u(), b(), u()], vec![u(), b()], Ok(())),
+        (&wide, 1, vec![u(), b(), u()], vec![b(), b()], Err(COUNT)),
+        (&long, 0, vec![w(), b()], vec![b(), t(), lit(1)], Ok(())),
+        (&long, 0, vec![w(), b()], vec![b(), u(), lit(1)], Err(COUNT)),
+    ] {
+        // The order of the slots does not count.
+        for turned in [false, true] {
+            let mut slots = slots.clone();
+            if turned {
+                slots.reverse()
+            }
+            let mut g = AirBuilder::new();
+            let mut ids = known(&mut g, &slots, &[range("W", first, first + 3)]);
+            let x = weight(&mut g, f(&from), 1);
+            ids.push(new(&mut g, "reshape", f(&to), 0, &[x]));
+            let root = g.region(&[], &ids);
+            assert_eq!(g.validate(root), expected, "{from:?} {to:?} {turned}");
+        }
+    }
+}
+
+/// A model may write the type of one weight in several ways. A rule may use the
+/// names of each of them, whatever the order of the rows is.
+#[test]
+fn a_rule_may_name_a_weight_as_any_row_of_the_model() {
+    let ports = Err(Error::Invalid("match the ordered learning ports"));
+    for names in [["T", "U"], ["U", "T"]] {
+        for (rule, expected) in [("T", Ok(())), ("U", Ok(())), ("V", ports.clone())] {
+            let mut g = AirBuilder::new();
+            let rows = names.map(|name| {
+                let mut op = Op::builtin("weight", f(&[v(name)]), 1);
+                op.role = Role::Parameter {
+                    slot: 1,
+                    instance: 0,
+                };
+                g.op(op, &[])
+            });
+            let root = g.region(&[], &rows);
+            let mut r = AirBuilder::new();
+            let to = f(&[v(rule)]);
+            let next = r.op(Op::builtin("param", to.clone(), 0), &[]);
+            let step = r.region(&[to.clone(), to], &[next]);
+            let ty = f(&[v(names[0])]);
+            let record = Learning {
+                model: Body { graph: &g, root },
+                objective: None,
+                signals: vec![Signal {
+                    mode: Mode::Local,
+                    site: rows[0],
+                    port: 0,
+                    ty: &ty,
+                }],
+                parts: vec![((1, 0), Group::Local)],
+                contexts: vec![],
+                updates: vec![Update {
+                    body: Body {
+                        graph: &r,
+                        root: step,
+                    },
+                    signals: vec![0],
+                    writes: vec![0],
+                    contexts: vec![],
+                    after: None,
+                }],
+            };
+            assert_eq!(record.check().map(drop), expected, "{names:?} {rule}");
+        }
+    }
+}

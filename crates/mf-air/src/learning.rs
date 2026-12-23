@@ -1,11 +1,11 @@
 //! Structural learning checks. The normal form is diagnostic text, never a
 //! persisted training identity or evidence of derivative correctness.
-use crate::validate::Between;
+use crate::validate::{Between, Domain, Part, shared};
 use crate::{AirBuilder, Error, Kind, Role, Type, control::outputs, registry};
 mod gradient;
 mod occurrence;
 use occurrence::Occurrences;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,12 +154,14 @@ impl<'a> Body<'a> {
         map: &Occurrences,
         scope: Scope,
         context_count: usize,
-        between: &Between,
-    ) -> Result<BTreeMap<Slot, &'a Type>, Error> {
+        same: &impl Fn(&Type, &Type) -> bool,
+    ) -> Result<BTreeMap<Slot, Vec<&'a Type>>, Error> {
         self.graph.validate(self.root)?;
         let (params, _) = self.signature()?;
         let offset = params.len().checked_sub(context_count).ok_or(WIRING)?;
-        let mut slots = BTreeMap::new();
+        // The type of each slot, in all the ways that the rows write it.
+        let mut slots = BTreeMap::<_, Vec<&Type>>::new();
+        let mut written = HashSet::new();
         for (&owner, sites) in &map.regions {
             for &i in sites.keys() {
                 let Kind::Op(op) = &self.graph.rows()[i].kind else {
@@ -181,11 +183,15 @@ impl<'a> Body<'a> {
                     if scope != Scope::Model
                         || !matches!(name, "weight" | "input" | "param")
                         || name == "weight" && op.words[0] != slot
-                        || slots
-                            .insert((slot, instance), &op.ty)
-                            .is_some_and(|t| !between.same(t, &op.ty))
                     {
                         return Err(WRITER);
+                    }
+                    let types = slots.entry((slot, instance)).or_default();
+                    if types.first().is_some_and(|t| !same(t, &op.ty)) {
+                        return Err(WRITER);
+                    }
+                    if written.insert((slot, instance, &op.ty)) {
+                        types.push(&op.ty)
                     }
                 } else if name == "weight" {
                     return Err(WRITER);
@@ -198,7 +204,7 @@ impl<'a> Body<'a> {
         self,
         map: &Occurrences,
         contexts: &[&Context<'_>],
-        between: &Between,
+        same: &impl Fn(&Type, &Type) -> bool,
     ) -> Result<(), Error> {
         if contexts.is_empty() {
             return Ok(());
@@ -208,7 +214,7 @@ impl<'a> Body<'a> {
         let end = results.len().checked_sub(contexts.len()).ok_or(WIRING)?;
         let order = &map.regions[&self.root];
         for (k, c) in contexts.iter().enumerate() {
-            if !between.same(c.ty, &inputs[offset + k]) || !between.same(c.ty, results[end + k]) {
+            if !same(c.ty, &inputs[offset + k]) || !same(c.ty, results[end + k]) {
                 return Err(WIRING);
             }
             let port = self.graph.rows()[self.root].links[end + k];
@@ -269,14 +275,27 @@ impl Learning<'_> {
         if !self.signals.iter().map(|s| s.mode).is_sorted() {
             return Err(WIRING);
         }
-        // The parts of a record name their lengths together. What the ranges and the
-        // slots of the model say counts in each of them, and what a part says, in it.
-        let mut dims = vec![];
-        let named = self.contexts.iter().map(|c| c.ty);
-        let named = named.chain(self.signals.iter().map(|s| s.ty));
-        named.for_each(|t| t.dims(&mut dims));
-        let model_design = (self.model.graph, self.model.root);
-        let inside = Between::new([model_design; 2], dims.clone());
+        // Each part of a record has its own lengths. The ports that join the parts say
+        // which of them are the same.
+        let named = |scope: Scope| {
+            let mut dims = vec![];
+            let contexts = self.contexts.iter().filter(|c| c.scope == scope);
+            contexts.for_each(|c| c.ty.dims(&mut dims));
+            if scope == Scope::Model {
+                self.signals.iter().for_each(|s| s.ty.dims(&mut dims))
+            }
+            dims
+        };
+        let model_graph = self.model.graph.project(self.model.root)?;
+        let model_part = || Part {
+            graph: &model_graph,
+            dims: named(Scope::Model),
+            shared: HashSet::new(),
+        };
+        let one = Between::new(vec![model_part()]);
+        let inside = |a: &Type, b: &Type| one.same([0, 0], a, b);
+        // All parts, with the names that each has from the model.
+        let mut all = vec![(alone, HashSet::new())];
         let primal = self.model.occurrences()?;
         self.model
             .contexts(&primal, &contexts(Scope::Model), &inside)?;
@@ -355,10 +374,7 @@ impl Learning<'_> {
         for s in &self.signals {
             let local = sites.get(&s.site).ok_or(WIRING)?;
             let ty = self.model.graph.value_type(s.site)?;
-            if !outputs(ty)
-                .get(s.port)
-                .is_some_and(|p| inside.same(p, s.ty))
-            {
+            if !outputs(ty).get(s.port).is_some_and(|p| inside(p, s.ty)) {
                 return Err(WIRING);
             }
             if s.mode == Mode::Gradient {
@@ -375,23 +391,35 @@ impl Learning<'_> {
         let objective_contexts = contexts(Scope::Objective);
         if let Some(o) = self.objective {
             let objective = o.occurrences()?;
-            let between = Between::new([model_design, (o.graph, o.root)], dims.clone());
-            let same = |a: &Type, b: &Type| between.same(a, b);
             o.reads(
                 &objective,
                 Scope::Objective,
                 objective_contexts.len(),
-                &between,
+                &Type::compatible,
             )?;
-            o.contexts(&objective, &objective_contexts, &between)?;
+            let graph = o.graph.project(o.root)?;
             let (params, _) = o.signature()?;
             let (_, ys) = self.model.signature()?;
             let n = ys.len() - contexts(Scope::Model).len();
+            let mut names = HashSet::new();
+            let ports = params.iter().zip(&ys[..n]);
+            ports.for_each(|(a, b)| shared(a, b, &mut names));
+            let part = Part {
+                graph: &graph,
+                dims: named(Scope::Objective),
+                shared: names.clone(),
+            };
+            let between = Between::new(vec![model_part(), part]);
+            let own = |a: &Type, b: &Type| between.same([1, 1], a, b);
+            o.contexts(&objective, &objective_contexts, &own)?;
             if params.len() - objective_contexts.len() < n
-                || !crate::ports::same_by(ys[..n].iter().copied(), &params[..n], &same)
+                || !crate::ports::same_by(ys[..n].iter().copied(), &params[..n], &|a, b| {
+                    between.same([0, 1], a, b)
+                })
             {
                 return Err(WIRING);
             }
+            all.push((graph, names));
             if gradients {
                 let losses=o.graph.rows()[o.root].links.iter().copied().filter(|&i|matches!(&o.graph.rows()[i].kind,Kind::Op(op) if op.role==Role::Objective && floating(&op.ty))).collect::<Vec<_>>();
                 if losses.len() != 1 {
@@ -439,7 +467,7 @@ impl Learning<'_> {
                 {
                     return Err(DERIVATIVE);
                 }
-                args.push(slots[slot]);
+                args.push(slots[slot].clone());
             }
             let mut previous = None;
             for &j in &u.signals {
@@ -448,7 +476,8 @@ impl Learning<'_> {
                     return Err(WIRING);
                 }
                 previous = Some(s.mode);
-                args.push(s.ty)
+                let site = outputs(self.model.graph.value_type(s.site)?);
+                args.push(vec![s.ty, site.get(s.port).ok_or(WIRING)?])
             }
             let mut selected = vec![];
             for &j in &u.contexts {
@@ -461,22 +490,19 @@ impl Learning<'_> {
                     return Err(WIRING);
                 }
                 selected.push(c);
-                args.push(c.ty)
+                args.push(vec![c.ty])
             }
             let key = (
                 std::ptr::from_ref(u.body.graph),
                 u.body.root,
                 selected.len(),
             );
-            let designs = [model_design, (u.body.graph, u.body.root)];
-            let between = Between::new(designs, dims.clone());
-            let same = |a: &Type, b: &Type| between.same(a, b);
             let (rule, assignments) = match rules.entry(key) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     let assignments = u.body.occurrences()?;
                     u.body
-                        .reads(&assignments, Scope::Rule, selected.len(), &between)?;
+                        .reads(&assignments, Scope::Rule, selected.len(), &Type::compatible)?;
                     let (text, _) = u.body.normal(&assignments)?;
                     let id = by_content.len();
                     let id = match by_content.entry(text) {
@@ -489,9 +515,32 @@ impl Learning<'_> {
                     slot.insert((id, assignments))
                 }
             };
-            u.body.contexts(assignments, &selected, &between)?;
+            let graph = u.body.graph.project(u.body.root)?;
             let (p, y) = u.body.signature()?;
-            if !crate::ports::same_by(args.iter().copied(), p, &same)
+            // The model gives the weights and the signals. The contexts are of the rule.
+            // The types of one port are the same in the model, so the first one is enough
+            // to compare, but each may have a name that the rule shares.
+            let given = u.writes.len() + u.signals.len();
+            let ways = args;
+            let args: Vec<_> = ways.iter().map(|types| types[0]).collect();
+            let mut names = HashSet::new();
+            let ports = p.iter().zip(&ways[..given]);
+            let ports = ports.chain(y.iter().copied().zip(&ways[..u.writes.len()]));
+            for (a, types) in ports {
+                types.iter().for_each(|b| shared(a, b, &mut names))
+            }
+            let part = Part {
+                graph: &graph,
+                dims: named(Scope::Rule),
+                shared: names.clone(),
+            };
+            let between = Between::new(vec![model_part(), part]);
+            let same = |a: &Type, b: &Type| between.same([0, 1], a, b);
+            let own = |a: &Type, b: &Type| between.same([1, 1], a, b);
+            u.body.contexts(assignments, &selected, &own)?;
+            if p.len() != args.len()
+                || !crate::ports::same_by(args[..given].iter().copied(), &p[..given], &same)
+                || !crate::ports::same_by(args[given..].iter().copied(), &p[given..], &own)
                 || y.len() != u.writes.len() + selected.len()
                 || !crate::ports::same_by(
                     args[..u.writes.len()].iter().copied(),
@@ -501,6 +550,7 @@ impl Learning<'_> {
             {
                 return Err(WIRING);
             }
+            all.push((graph, names));
             form.append(format_args!(
                 " update={} {:?} {:?} {:?} {:?}",
                 rule, u.signals, u.writes, u.contexts, u.after
@@ -516,6 +566,20 @@ impl Learning<'_> {
         }
         if states.len() != contexts(Scope::Rule).len() {
             return Err(WIRING);
+        }
+        // Lines 3471, 3674. One run of the record has to fit all of its parts. Each fits
+        // alone, so this takes two that say something. The model stays the first one,
+        // as the others take their shared names from it.
+        let says = |(graph, _): &(AirBuilder, _)| !Domain::new(graph).free();
+        if all.iter().filter(|part| says(part)).count() > 1 {
+            let parts = all.iter().map(|(graph, shared)| Part {
+                graph,
+                dims: vec![],
+                shared: shared.clone(),
+            });
+            if !Between::new(parts.collect()).possible()? {
+                return Err(WIRING);
+            }
         }
         let mut positions = BTreeMap::new();
         for region in &map.preorder {

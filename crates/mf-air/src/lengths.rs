@@ -161,6 +161,14 @@ impl Search {
         self.fuel = self.fuel.checked_sub(1 + n).ok_or(Error::Limit)?;
         Ok(())
     }
+    /// Work with at most this part of the fuel.
+    fn part<T>(&mut self, part: usize, work: impl FnOnce(&mut Self) -> T) -> T {
+        let part = part.min(self.fuel);
+        let rest = std::mem::replace(&mut self.fuel, part) - part;
+        let out = work(self);
+        self.fuel += rest;
+        out
+    }
     fn unknown(&mut self) -> usize {
         self.unknowns += 1;
         self.unknowns - 1
@@ -827,15 +835,16 @@ fn fit_groups(
             }
             _ => ranges,
         };
-        // A part of the fuel is left for the second way.
-        let part = PART.min(search.fuel);
-        search.fuel -= part;
-        let found = fit_group((&group, number), ranges, search);
-        search.fuel += part;
-        let found = match found {
-            Err(Error::Limit) => try_all((&group, number), ranges, search),
-            found => found,
-        };
+        // Each way first gets a part of the fuel, and then all that is left. So a
+        // question with only a few lengths does not take the fuel of the others.
+        let mut found = Err(Error::Limit);
+        for part in [PART, usize::MAX] {
+            for way in [fit_group, try_all] {
+                if found == Err(Error::Limit) {
+                    found = search.part(part, |search| way((&group, number), ranges, search))
+                }
+            }
+        }
         let Some(lengths) = found? else {
             return Ok(None);
         };
@@ -885,32 +894,92 @@ fn narrower(
     Ok(Some(out))
 }
 /// Line 3352. A few lengths are a finite question, also with numbers that are too
-/// large for the rules.
+/// large for the rules. A length that a set makes the same as a size of the ones
+/// before it needs no try.
 fn try_all(
     question: Question,
     ranges: &Ranges,
     search: &mut Search,
 ) -> Result<Option<Lengths>, Error> {
     let (sets, number) = question;
-    let mut names: Vec<_> = sets.iter().flat_map(|set| set.symbols()).collect();
+    let mut names: BTreeSet<_> = sets.iter().flat_map(|set| set.symbols()).collect();
     names.extend(number.into_iter().flat_map(Number::symbols));
     let range = |name: &str| ranges.get(name).copied().unwrap_or((0, u32::MAX));
-    let ends: BTreeMap<_, _> = names.into_iter().map(|name| (name, range(name))).collect();
+    // Each size of a set, and the names in it that have no place yet.
+    let sizes = sets.iter().enumerate();
+    let sizes = sizes.flat_map(|(at, set)| set.dims.iter().map(move |&d| (at, d)));
+    let sizes: Vec<_> = sizes.collect();
+    let mut open = vec![];
+    let mut readers = HashMap::<_, Vec<_>>::new();
+    for (place, (_, d)) in sizes.iter().enumerate() {
+        let mut names = vec![];
+        symbols(d, &mut names);
+        let names: BTreeSet<_> = names.into_iter().collect();
+        open.push(names.len());
+        for name in names {
+            readers.entry(name).or_default().push(place)
+        }
+    }
+    // The names in their order, each with the size that gives its length.
+    let mut order: Vec<(&str, Option<&Dim>)> = vec![];
+    let mut widths: BTreeSet<_> = names
+        .iter()
+        .map(|&n| (range(n).1 - range(n).0, n))
+        .collect();
     let mut count = 1u64;
-    for (min, max) in ends.values() {
-        count = count.saturating_mul((u64::from(*max) + 1).saturating_sub((*min).into()))
+    let mut ready: Vec<_> = (0..sizes.len()).filter(|&at| open[at] == 0).collect();
+    loop {
+        let next: Vec<_> = if let Some(place) = ready.pop() {
+            let (at, d) = sizes[place];
+            let same = sets[at].dims.iter().filter_map(|other| match other {
+                Dim::Var(name) if names.contains(name.as_str()) => Some(name.as_str()),
+                _ => None,
+            });
+            same.map(|name| (name, Some(d))).collect()
+        } else if let Some((width, name)) = widths.first().copied() {
+            count = count.saturating_mul(u64::from(width) + 1);
+            vec![(name, None)]
+        } else {
+            break;
+        };
+        for (name, size) in next {
+            names.remove(name);
+            let (min, max) = range(name);
+            widths.remove(&(max - min, name));
+            order.push((name, size));
+            for &place in readers.get(name).into_iter().flatten() {
+                open[place] -= 1;
+                if open[place] == 0 {
+                    ready.push(place)
+                }
+            }
+        }
     }
     // Choice. More of them are too many.
     if count > PART as u64 {
         return Err(Error::Limit);
     }
-    for mut at in 0..count {
-        search.spend(sets.iter().map(|set| set.dims.len()).sum())?;
+    'next: for mut at in 0..count {
+        search.spend(sizes.len() + order.len())?;
         let mut lengths = Lengths::new();
-        for (name, (min, max)) in &ends {
-            let width = u64::from(max - min) + 1;
-            lengths.insert(name.to_string(), min + (at % width) as u32);
-            at /= width
+        for &(name, size) in &order {
+            let (min, max) = range(name);
+            let n = if let Some(d) = size {
+                let n = match d.extent(&lengths) {
+                    Err(Error::Invalid(_)) => None, // below zero
+                    n => n?,
+                };
+                match n.and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) if (min..=max).contains(&n) => n,
+                    _ => continue 'next,
+                }
+            } else {
+                let width = u64::from(max - min) + 1;
+                let n = min + (at % width) as u32;
+                at /= width;
+                n
+            };
+            lengths.insert(name.to_string(), n);
         }
         if one_size(question, &lengths)? {
             return Ok(Some(lengths));

@@ -1,7 +1,7 @@
 //! Substitution contracts for validated, projected graphs. Only explicit
 //! identities bind across an edit. Each holds a set of compatible schemas,
 //! independent of operand order, sharing and invocation counts.
-use crate::validate::Between;
+use crate::validate::{Between, Domain, Part, shared};
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +16,7 @@ impl InfoFlow {
     }
 }
 
+const BOUNDARY: Error = Error::Invalid("match the replacement port type and role");
 const FLOW: Error = Error::Invalid("keep information flow within the site's class");
 const CHANNELS: Error = Error::Invalid("use only effect channels available at the site");
 
@@ -107,9 +108,19 @@ struct Schema<'a> {
     state: Option<&'a Control>,
 }
 
-impl Schema<'_> {
-    fn same(&self, other: &Self, between: &Between) -> bool {
-        let same = |a: &Type, b: &Type| between.same(a, b);
+impl<'a> Schema<'a> {
+    /// All types of the port, in one order.
+    fn types(&self) -> Vec<&'a Type> {
+        let regions = self.regions.iter();
+        let regions = regions.flat_map(|(p, r)| p.iter().chain(r.iter().copied()));
+        let inputs = self.inputs.iter().copied();
+        [self.result]
+            .into_iter()
+            .chain(inputs)
+            .chain(regions)
+            .collect()
+    }
+    fn same(&self, other: &Self, same: &Same) -> bool {
         same(self.result, other.result)
             && self.roles == other.roles
             && self.state == other.state
@@ -130,6 +141,8 @@ impl Schema<'_> {
     }
 }
 
+/// How the types on the two sides of an edit are compared.
+type Same<'s> = dyn Fn(&Type, &Type) -> bool + 's;
 type Bindings<'a> = HashMap<Port<'a>, Vec<usize>>;
 
 #[derive(Default)]
@@ -303,26 +316,105 @@ impl AirBuilder {
         at: usize,
         other: &Self,
         target: usize,
-        between: &Between,
+        same: &Same,
     ) -> Result<bool, Error> {
-        let same = |a: &Type, b: &Type| between.same(a, b);
         let (inputs, outputs) = self.signature(at)?;
         let (args, results) = other.signature(target)?;
         Ok(ports::same_by(inputs, args, &same) && ports::same_by(outputs, results, &same))
+    }
+
+    /// The names that an edit keeps: those of the rows that stay, and those that a port
+    /// of both designs writes in the same place.
+    fn kept<'a>(&'a self, path: &[usize], other: &Self) -> Result<HashSet<&'a str>, Error> {
+        let (mut site, mut target) = (self.rows.len() - 1, other.rows.len() - 1);
+        let mut names = HashSet::new();
+        let (mut todo, mut seen) = (vec![], HashSet::new());
+        let mut rows = vec![];
+        for &edge in path {
+            let row = &self.rows[site];
+            rows.push(row);
+            let links = row.links.iter().enumerate();
+            todo.extend(links.filter(|&(at, _)| at != edge).map(|(_, &l)| l));
+            site = row.links[edge];
+            target = other.rows[target].links[edge];
+        }
+        while let Some(i) = todo.pop() {
+            if seen.insert(i) {
+                rows.push(&self.rows[i]);
+                todo.extend(&self.rows[i].links)
+            }
+        }
+        for row in rows {
+            let mut dims = vec![];
+            row.types().for_each(|t| t.dims(&mut dims));
+            dims.extend(row.steps());
+            let mut all = vec![];
+            dims.iter()
+                .for_each(|d| crate::lengths::symbols(d, &mut all));
+            names.extend(all)
+        }
+        // The port of the edit, then the ones that have a name of their own.
+        match (&self.rows[site].kind, &other.rows[target].kind) {
+            (Kind::Op(a), Kind::Op(b)) => shared(&a.ty, &b.ty, &mut names),
+            (Kind::Region(_), Kind::Region(_)) => {
+                let (inputs, outputs) = self.signature(site)?;
+                let (args, results) = other.signature(target)?;
+                let old = inputs.iter().zip(args);
+                let new = outputs.into_iter().zip(results);
+                old.chain(new).for_each(|(a, b)| shared(a, b, &mut names));
+            }
+            _ => (),
+        }
+        let old = self.site(vec![self.rows.len() - 1], &self.facts()?).ports;
+        let new = other
+            .site(vec![other.rows.len() - 1], &other.facts()?)
+            .ports;
+        for (key, uses) in &old {
+            let Some(next) = new.get(key) else { continue };
+            let left = uses.iter().map(|&i| Ok(self.schema(*key, i)?.types()));
+            let left = left.collect::<Result<HashSet<_>, Error>>()?;
+            let right = next.iter().map(|&i| Ok(other.schema(*key, i)?.types()));
+            let right = right.collect::<Result<HashSet<_>, Error>>()?;
+            for a in &left {
+                for b in right.iter().filter(|b| b.len() == a.len()) {
+                    a.iter().zip(b).for_each(|(a, b)| shared(a, b, &mut names))
+                }
+            }
+        }
+        Ok(names)
     }
 
     /// The boundary of an edit. The types may only agree by what the ranges and the
     /// slots of the two designs say, but most agree as they are written.
     pub(crate) fn check_edit(&self, path: &[usize], other: &Self) -> Result<(), Error> {
         let (old, new) = (self.resolved_types()?, other.resolved_types()?);
-        let check = |between: &Between| old.check_boundary(path, &new, between);
-        check(&Between::default()).or_else(|_| {
-            let dims = [old.dims(), new.dims()].concat();
-            let designs = [self, other].map(|g| (g, g.rows.len() - 1));
-            check(&Between::new(designs, dims))
-        })
+        let written = old.check_boundary(path, &new, &Type::compatible);
+        if written.is_ok() && [self, other].iter().any(|g| Domain::new(g).free()) {
+            return Ok(());
+        }
+        let between = Between::new(vec![
+            Part {
+                graph: self,
+                dims: old.dims(),
+                shared: HashSet::new(),
+            },
+            Part {
+                graph: other,
+                dims: new.dims(),
+                shared: self.kept(path, other)?,
+            },
+        ]);
+        if written.is_err() {
+            old.check_boundary(path, &new, &|a, b| between.same([0, 1], a, b))?
+        }
+        // A finished design without any lengths has its own refusal.
+        let alone = || Domain::new(other).allowed(&mut (1 << 22));
+        if alone().is_ok_and(|found| found.is_some()) && !between.possible()? {
+            return Err(BOUNDARY);
+        }
+        Ok(())
     }
-    fn check_boundary(&self, path: &[usize], other: &Self, between: &Between) -> Result<(), Error> {
+    fn check_boundary(&self, path: &[usize], other: &Self, same: &Same) -> Result<(), Error> {
         let before = self.facts()?;
         let after = other.facts()?;
         let (mut site, mut target) = (self.rows.len() - 1, other.rows.len() - 1);
@@ -339,10 +431,10 @@ impl AirBuilder {
         }
         match (&self.rows[site].kind, &other.rows[target].kind) {
             (Kind::Op(a), Kind::Op(b))
-                if between.same(&a.ty, &b.ty) && a.boundary_role() == b.boundary_role() => {}
+                if same(&a.ty, &b.ty) && a.boundary_role() == b.boundary_role() => {}
             (Kind::Region(_), Kind::Region(_))
-                if self.same_region(site, other, target, between)? => {}
-            _ => return Err(Error::Invalid("match the replacement port type and role")),
+                if self.same_region(site, other, target, same)? => {}
+            _ => return Err(BOUNDARY),
         }
         let mismatch = Error::Invalid("match each instance's typed ports and state specification");
         // The fresh validator has already checked each declared class
@@ -368,7 +460,7 @@ impl AirBuilder {
                 }
                 return Err(mismatch);
             };
-            if !self.same_schemas(*key, old, other, new, between)? {
+            if !self.same_schemas(*key, old, other, new, same)? {
                 return Err(mismatch);
             }
             if matches!(key, Port::Call(_) | Port::Slot(..)) {
@@ -378,7 +470,7 @@ impl AirBuilder {
                     return Err(CHANNELS);
                 }
                 let slot = |id: &Port| matches!(id, Port::Slot(..));
-                if !self.keep_bindings(&a.ports, other, &b.ports, slot, between)? {
+                if !self.keep_bindings(&a.ports, other, &b.ports, slot, same)? {
                     return Err(mismatch);
                 }
             }
@@ -389,7 +481,7 @@ impl AirBuilder {
                         let a = self.arm(old, index, &before);
                         let b = other.arm(new, index, &after);
                         let kept = |id: &Port| right.ports.contains_key(id);
-                        if !self.keep_bindings(&a, other, &b, kept, between)? {
+                        if !self.keep_bindings(&a, other, &b, kept, same)? {
                             return Err(mismatch);
                         }
                     }
@@ -405,7 +497,7 @@ impl AirBuilder {
         other: &Self,
         new: &Bindings<'_>,
         required: impl Fn(&Port<'a>) -> bool,
-        between: &Between,
+        same: &Same,
     ) -> Result<bool, Error> {
         for (key, uses) in old {
             if !required(key) {
@@ -414,7 +506,7 @@ impl AirBuilder {
             let Some(next) = new.get(key) else {
                 return Ok(false);
             };
-            if !self.same_schemas(*key, uses, other, next, between)? {
+            if !self.same_schemas(*key, uses, other, next, same)? {
                 return Ok(false);
             }
         }
@@ -427,7 +519,7 @@ impl AirBuilder {
         old: &[usize],
         other: &Self,
         new: &[usize],
-        between: &Between,
+        same: &Same,
     ) -> Result<bool, Error> {
         let left = old
             .iter()
@@ -439,12 +531,8 @@ impl AirBuilder {
             .collect::<Result<Vec<_>, _>>()?;
         // Membership in both directions ignores multiplicity. Use type
         // compatibility rather than hashing raw symbolic dimensions.
-        Ok(left
-            .iter()
-            .all(|a| right.iter().any(|b| a.same(b, between)))
-            && right
-                .iter()
-                .all(|b| left.iter().any(|a| a.same(b, between))))
+        Ok(left.iter().all(|a| right.iter().any(|b| a.same(b, same)))
+            && right.iter().all(|b| left.iter().any(|a| a.same(b, same))))
     }
 }
 
