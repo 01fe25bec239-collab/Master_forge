@@ -1,9 +1,10 @@
 //! Validate before allocating a single arena class. All traversal of links is
 //! iterative. Dimensions and structured types on the original wire are flat.
+use crate::lengths::symbols;
 use crate::slots::solve;
 use crate::*;
 use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(crate) type Ranges = HashMap<String, (u32, u32)>;
 /// Add one more declared range. The answer says whether a value is left.
@@ -12,11 +13,78 @@ fn meet(ranges: &mut Ranges, v: &BoundedDim) -> bool {
     *range = (range.0.max(v.min), range.1.min(v.max));
     range.0 <= range.1
 }
-/// All ranges that a graph declares, read when a shape needs them. A check of the
+/// The lengths that a graph allows: those within the declared ranges that give each
+/// of its arrays sizes from zero to the greatest `u64` (3351, 3471, 4345).
+pub(crate) struct Domain<'a> {
+    pub ranges: Ranges,
+    /// The sizes that some lengths within the ranges put outside.
+    pub limits: Vec<&'a Dim>,
+    /// The limits that name each symbol.
+    named: HashMap<&'a str, Vec<usize>>,
+}
+impl<'a> Domain<'a> {
+    fn new(graph: &'a AirBuilder) -> Self {
+        let dims = graph.dims();
+        let mut ranges = Ranges::new();
+        dims.iter().for_each(|d| d.declare(&mut ranges));
+        let possible = |d: &Dim| {
+            crate::lengths::span(d, &ranges)
+                .is_ok_and(|(min, max)| min >= 0 && max <= u64::MAX.into())
+        };
+        let limits: BTreeSet<_> = dims.into_iter().filter(|d| !possible(d)).collect();
+        let limits: Vec<_> = limits.into_iter().collect();
+        let mut named = HashMap::<_, Vec<_>>::new();
+        for (at, d) in limits.iter().enumerate() {
+            let mut names = vec![];
+            symbols(d, &mut names);
+            for name in names {
+                named.entry(name).or_default().push(at)
+            }
+        }
+        Self {
+            ranges,
+            limits,
+            named,
+        }
+    }
+    /// The least of these sizes if every symbol has its greatest length.
+    fn greatest(&self, dims: &[&Dim]) -> Result<Option<u64>, Error> {
+        let mut names = vec![];
+        dims.iter().for_each(|d| symbols(d, &mut names));
+        let length = |name: &str| self.ranges.get(name).map_or(u32::MAX, |range| range.1);
+        let lengths = names.into_iter().map(|name| (name.into(), length(name)));
+        let lengths = lengths.collect();
+        let sizes = dims.iter().map(|d| d.extent(&lengths));
+        Ok(sizes
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .min())
+    }
+    /// The limits that have to do with these sizes, also through other limits.
+    fn around(&self, dims: &[&Dim], fuel: &mut usize) -> Result<Vec<&'a Dim>, Error> {
+        let mut todo = vec![];
+        dims.iter().for_each(|d| symbols(d, &mut todo));
+        let (mut names, mut found) = (HashSet::new(), BTreeSet::new());
+        while let Some(name) = todo.pop() {
+            if !names.insert(name) {
+                continue;
+            }
+            for &at in self.named.get(name).into_iter().flatten() {
+                *fuel = fuel.checked_sub(1).ok_or(Error::Limit)?;
+                if found.insert(at) {
+                    symbols(self.limits[at], &mut todo)
+                }
+            }
+        }
+        Ok(found.into_iter().map(|at| self.limits[at]).collect())
+    }
+}
+/// The lengths that a graph allows, read when a shape needs them. A check of the
 /// types goes on row by row, so the range that makes a size zero may come later.
 pub(crate) struct Declared<'a> {
     graph: &'a AirBuilder,
-    ranges: OnceCell<Ranges>,
+    domain: OnceCell<Domain<'a>>,
     /// Choice of fuel, for all shapes of the graph.
     fuel: Cell<usize>,
 }
@@ -24,38 +92,56 @@ impl<'a> Declared<'a> {
     pub fn new(graph: &'a AirBuilder) -> Self {
         Self {
             graph,
-            ranges: OnceCell::new(),
+            domain: OnceCell::new(),
             fuel: Cell::new(1 << 22),
         }
     }
-    /// Lines 3351, 4344. Whether the array has no elements, whatever its other sizes
-    /// are: one size is the number zero, or no lengths within the ranges make all of
-    /// them positive. A question that needs too much work leaves this open.
-    pub fn empty(&self, dims: &[Dim]) -> bool {
+    pub fn domain(&self) -> &Domain<'a> {
+        self.domain.get_or_init(|| Domain::new(self.graph))
+    }
+    /// Lines 3351, 4344. Whether one of these sizes is zero, whatever the lengths
+    /// are: it is the number zero, or no lengths that the graph allows make all of
+    /// them positive. A graph that allows none has another mistake.
+    pub fn zero<'d>(&self, dims: impl IntoIterator<Item = &'d Dim>) -> Result<bool, Error> {
         let mut open = vec![];
         for d in dims {
             match d.extent(&Default::default()) {
-                Ok(Some(0)) => return true,
+                Ok(Some(0)) => return Ok(true),
                 Ok(None) => open.push(d),
                 _ => (),
             }
         }
         if open.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let ranges = self.ranges.get_or_init(|| self.graph.declared());
+        let domain = self.domain();
         let mut fuel = self.fuel.get();
-        let positive = crate::lengths::positive(&open, ranges, &mut fuel);
+        let zero = domain.around(&open, &mut fuel).and_then(|limits| {
+            // Without a limit any lengths do. The greatest ones answer most questions.
+            if limits.is_empty() && domain.greatest(&open)?.is_some_and(|least| least > 0) {
+                return Ok(false);
+            }
+            let mut sets: BTreeSet<_> = limits.into_iter().map(|d| (0, [d].into())).collect();
+            let allowed = sets.clone();
+            sets.extend(open.into_iter().map(|d| (1, [d].into())));
+            Ok(!crate::lengths::fit(&sets, &domain.ranges, &mut fuel)?
+                && crate::lengths::fit(&allowed, &domain.ranges, &mut fuel)?)
+        });
         self.fuel.set(fuel);
-        positive == Ok(false)
+        zero
+    }
+    /// Whether an array has no elements. A question that needs too much work leaves
+    /// this open.
+    pub fn empty(&self, dims: &[Dim]) -> bool {
+        self.zero(dims) == Ok(true)
     }
 }
 impl Type {
-    fn declare(&self, ranges: &mut Ranges) {
+    fn dims<'a>(&'a self, out: &mut Vec<&'a Dim>) {
         match self {
-            Type::Tensor(_, dims) => dims.iter().for_each(|d| d.declare(ranges)),
-            Type::Tuple(ts) => ts.iter().for_each(|t| t.declare(ranges)),
-            Type::State(t) | Type::Set(t) | Type::Dist(t) => t.declare(ranges),
+            Type::Tensor(_, dims) => out.extend(dims),
+            Type::Tuple(ts) => ts.iter().for_each(|t| t.dims(out)),
+            Type::State(t) | Type::Set(t) | Type::Dist(t) => t.dims(out),
             _ => (),
         }
     }
@@ -163,7 +249,8 @@ impl AirBuilder {
 
     pub(crate) fn check_graph(&self) -> Result<(), Error> {
         self.check_rows()?;
-        self.check_slots()
+        self.check_slots()?;
+        self.check_lengths()
     }
     pub(crate) fn check_slots(&self) -> Result<(), Error> {
         solve(self.slot_sizes()?, &self.ranges()?)
@@ -175,23 +262,23 @@ impl AirBuilder {
         self.check_opaque()
     }
 
-    /// The declared range of each symbol, without any check.
-    fn declared(&self) -> Ranges {
-        let mut ranges = Ranges::new();
+    /// All sizes that the graph names.
+    fn dims(&self) -> Vec<&Dim> {
+        let mut dims = vec![];
         for row in &self.rows {
             match &row.kind {
-                Kind::Region(params) => params.iter().for_each(|t| t.declare(&mut ranges)),
+                Kind::Region(params) => params.iter().for_each(|t| t.dims(&mut dims)),
                 Kind::Op(op) => {
-                    op.ty.declare(&mut ranges);
+                    op.ty.dims(&mut dims);
                     if let Some(Control::Scan { steps, .. }) = &op.control {
-                        steps.declare(&mut ranges)
+                        dims.push(steps)
                     }
                     let inputs = op.opaque.iter().flat_map(|boundary| &boundary.inputs);
-                    inputs.for_each(|t| t.declare(&mut ranges))
+                    inputs.for_each(|t| t.dims(&mut dims))
                 }
             }
         }
-        ranges
+        dims
     }
     /// The declared range of each symbol, after a check of every type.
     pub(crate) fn ranges(&self) -> Result<Ranges, Error> {

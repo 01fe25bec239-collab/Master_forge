@@ -210,7 +210,8 @@ struct Check<'a> {
     again: bool,
     fuel: usize,
 }
-pub(super) fn check(program: &Program) -> Result<()> {
+/// Check all types. The floors draw from the fuel of the run.
+pub(super) fn check(program: &Program, run: &mut usize) -> Result<()> {
     // Choice of fuel, in nodes and operands.
     const FUEL: usize = 16 * mf_wire::MAX_NODES;
     let mut check = Check {
@@ -231,12 +232,16 @@ pub(super) fn check(program: &Program) -> Result<()> {
             if check.table.beyond || check.floors.beyond {
                 return Err(Budget);
             }
-            if floors || !check.table.wide {
+            if floors {
+                *run = check.fuel;
+                return Ok(());
+            }
+            if !check.table.wide {
                 return Ok(());
             }
             // Only the floors are open. They need a pass of their own.
             floors = true;
-            check.fuel = FUEL
+            check.fuel = *run
         }
         check.done.clear();
         check.table = Table::default();

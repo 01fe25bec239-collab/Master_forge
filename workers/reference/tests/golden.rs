@@ -2012,6 +2012,43 @@ node h broadcast 131073 v -> f16SIZE"
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The pass that finds the kept floats draws from the fuel of the run.
+#[test]
+fn the_floors_and_the_run_have_one_fuel() {
+    let run = |floors: bool, elements: u32| {
+        let ty = if floors { "f16" } else { "f32" };
+        let large = format!(
+            "{ty}[2147483648,{}]",
+            if floors { 2147483648u32 } else { 1 }
+        );
+        let many: String = (0..15)
+            .map(|i| format!("node a{i} const 0 -> f32[1048576]\n"))
+            .collect();
+        outcome(&format!(
+            "in f32[] 3ff0000000000000
+region main
+node x input 0 -> f32[]
+node b const 0 -> bool[]
+{many}node last const 0 -> f32[{elements}]
+node y cond 0 b x -> f32[] @never @plain
+return y
+region never
+node p param 0 -> f32[]
+node l const 0 -> {large}
+return p
+region plain
+node q param 0 -> f32[]
+return q"
+        ))
+    };
+    // The nodes, the scalars and the arrays before the last one.
+    let rest = 16 * 1048576 - 15 * 1048576 - (15 + 5) - 4;
+    assert_eq!(run(false, rest), Ok(()));
+    assert_eq!(run(false, rest + 1), Err(Error::Budget));
+    assert_eq!(run(true, rest), Err(Error::Budget));
+    assert_eq!(run(true, rest - 1000), Ok(()));
+}
+
 /// An array with a zero in its shape has no elements, so it is never too large.
 #[test]
 fn an_empty_array_runs() {

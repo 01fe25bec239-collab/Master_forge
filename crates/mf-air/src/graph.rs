@@ -181,7 +181,8 @@ struct Split {
     /// A mistake that holds only if some other rows belong to it too. It is the
     /// first one to name if the design is refused anyway.
     doubt: Option<Error>,
-    /// The mistake of an unread part alone, named after all others.
+    /// The mistake of unread rows without the facts of any other graph, named after
+    /// all others.
     apart: Result<(), Error>,
 }
 impl AirBuilder {
@@ -350,6 +351,7 @@ impl AirBuilder {
         rule(&graph)?;
         graph.check_slots().map_err(named)?;
         self.check_unread(root, unread).map_err(named)?;
+        graph.check_lengths().map_err(named)?;
         apart.map(|()| graph)
     }
     fn split(&self, root: usize) -> Result<Split, Error> {
@@ -400,20 +402,21 @@ impl AirBuilder {
         // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
-        let checked = self.check_unread_rows(&share.unread);
+        let checked = self.unread_rows(&share.unread)?.check_rows();
         let parts = self.connected(&unused);
-        let again = checked.is_err() || parts.len() > 1;
         let reads = |part: &Vec<usize>| part.iter().any(|&i| share.reads[i]);
         let (own, loose): (Vec<_>, Vec<_>) = parts.into_iter().partition(reads);
-        // Lines 3382, 3401. A part that reads no design is a graph alone. Nothing
-        // that a design or another part says about a symbol helps it.
-        let mut parts = loose.iter().filter(|_| again);
-        let apart = parts.try_for_each(|part| self.check_unread_rows(part));
+        // Lines 3382, 3401. The unread rows of this design are one graph, and a part
+        // that reads no design is one alone. No graph helps another one, so
+        // nothing that one says about a symbol counts for the others.
+        let apart = std::iter::once(&own.concat())
+            .chain(&loose)
+            .try_for_each(|rows| self.unread_rows(rows)?.check_graph());
         let mut doubt = None;
         if let Err(e) = checked {
             // Nothing says whether such a part belongs to this design or to another
             // one, so the design may also be good without it.
-            if share.alone || apart.is_err() || self.check_unread_rows(&own.concat()).is_err() {
+            if share.alone || apart.is_err() {
                 return Err(e);
             }
             doubt = Some(e)
@@ -426,13 +429,11 @@ impl AirBuilder {
             apart,
         })
     }
-    fn check_unread_rows(&self, rows: &[usize]) -> Result<(), Error> {
-        if rows.is_empty() {
-            return Ok(());
-        }
+    /// A graph of these rows and what they read.
+    fn unread_rows(&self, rows: &[usize]) -> Result<Self, Error> {
         let (mut graph, _) = self.reachable(rows.to_vec())?;
         graph.region(&[], &[]);
-        graph.check_rows()
+        Ok(graph)
     }
     /// These rows in groups that have no link between them, also through others.
     /// Every link names a row.

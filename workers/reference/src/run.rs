@@ -36,14 +36,15 @@ struct Run<'a> {
 }
 pub fn reference(program: &Program, inputs: &[Tensor]) -> Result<Report> {
     arithmetic()?;
-    types::check(program)?;
     // Choice of fuel for one interpreter invocation, in nodes and tensor elements.
     const FUEL: usize = 16 * MAX_ELEMENTS;
+    let mut fuel = FUEL;
+    types::check(program, &mut fuel)?;
     let mut run = Run {
         program,
         inputs,
         state: vec![],
-        fuel: FUEL,
+        fuel,
     };
     let mut outputs = vec![];
     for value in run.region("main", &[], 0)? {

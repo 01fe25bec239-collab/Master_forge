@@ -127,7 +127,7 @@ impl Entry {
             }
             "shift" => {
                 let axis = x.get((w & 255) as usize).ok_or(Invalid("AxisMissing"))?;
-                if axis.equivalent(&Dim::Lit(0)) {
+                if declared.zero([axis])? {
                     return Err(Invalid("EmptyAxis"));
                 }
                 equal(x, out)
@@ -150,7 +150,7 @@ impl Entry {
                 for (i, d) in x.iter().enumerate() {
                     if w & (1 << i) == 0 {
                         kept.push(d.clone())
-                    } else if arity == 1 && d.equivalent(&Dim::Lit(0)) {
+                    } else if arity == 1 && declared.zero([d])? {
                         return Err(Invalid("EmptyAxis"));
                     }
                 }

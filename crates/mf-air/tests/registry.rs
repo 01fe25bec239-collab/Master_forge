@@ -1995,11 +1995,8 @@ fn a_design_does_not_borrow_a_range_from_another() {
                 (a, weight(&mut g, open("U"), 4))
             };
             g.op(Op::builtin("add", open("T"), 0), &[a, b]);
-            // Unread rows of one design have one set of symbols.
-            let expected = reads && unread == "TU" && beside.is_empty();
             let actual = g.validate(root);
-            let case = format!("{own:?} {beside:?} {unread:?} {reads}: {actual:?}");
-            assert_eq!(actual.is_ok(), expected, "{case}");
+            assert!(actual.is_err(), "{own:?} {beside:?} {unread:?} {reads}");
         }
     }
 }
@@ -2170,4 +2167,331 @@ fn a_range_can_make_an_array_empty() {
     let x = weight(&mut g, Type::f32(sizes), 0);
     let text = "bind each product factor to a finite ordered range";
     assert_eq!(g.validate(x), Err(Error::Invalid(text)));
+}
+
+/// The unread rows that read a design and those that read none are two graphs.
+/// Neither has a fact of the other one, with one design or with two.
+#[test]
+fn unread_rows_do_not_borrow_from_each_other() {
+    let range = |name: &str, min, max| BoundedDim {
+        name: name.into(),
+        min,
+        max,
+    };
+    let open = || Type::f32([Dim::Var("T".into())]);
+    let two = || Type::f32([Dim::Lit(2)]);
+    let fixed = || Type::f32([Dim::Product(range("T", 2, 2), range("one", 1, 1))]);
+    let shape = Err(Error::Invalid(
+        "match operand types, arity and result ports",
+    ));
+    let slot = Err(Error::Invalid(
+        "an input or weight slot holds one value, read it with one type or use another slot",
+    ));
+    // Whether the sum reads the design, where the length is fixed, and the answer.
+    for (attached, pin, expected) in [
+        (true, "nowhere", &shape),
+        (true, "in the design", &shape),
+        (true, "loose", &shape),
+        (true, "with the sum", &Ok(())),
+        (false, "nowhere", &shape),
+        (false, "in the design", &shape),
+        (false, "loose", &shape),
+        (false, "attached", &shape),
+        (false, "with the sum", &Ok(())),
+        (true, "a slot of two sizes", &slot),
+    ] {
+        for (designs, front) in [(1, false), (1, true), (2, false), (2, true)] {
+            let mut g = AirBuilder::new();
+            if pin == "loose" && front {
+                weight(&mut g, fixed(), 10);
+            }
+            let x = weight(&mut g, open(), 0);
+            let y = weight(&mut g, two(), 1);
+            let mut yields = vec![x, y];
+            if pin == "in the design" {
+                yields.push(weight(&mut g, fixed(), 10))
+            }
+            let root = g.region(&[], &yields);
+            if designs == 2 {
+                let z = weight(&mut g, Type::f32([]), 20);
+                g.region(&[], &[z]);
+            }
+            if pin == "a slot of two sizes" {
+                let a = weight(&mut g, two(), 10);
+                let b = weight(&mut g, Type::f32([Dim::Lit(3)]), 10);
+                g.op(
+                    Op::builtin(
+                        "tuple",
+                        Type::Tuple(vec![two(), Type::f32([Dim::Lit(3)])]),
+                        0,
+                    ),
+                    &[a, b],
+                );
+            } else {
+                let (a, b) = if attached {
+                    (x, y)
+                } else {
+                    let a = weight(&mut g, open(), 11);
+                    (a, weight(&mut g, two(), 12))
+                };
+                let sum = g.op(Op::builtin("add", open(), 0), &[a, b]);
+                if pin == "with the sum" {
+                    let c = weight(&mut g, fixed(), 10);
+                    let pair = Type::Tuple(vec![open(), fixed()]);
+                    g.op(Op::builtin("tuple", pair, 0), &[sum, c]);
+                }
+            }
+            if pin == "attached" {
+                let c = weight(&mut g, fixed(), 10);
+                let pair = Type::Tuple(vec![open(), fixed()]);
+                g.op(Op::builtin("tuple", pair, 0), &[x, c]);
+            }
+            if pin == "loose" && !front {
+                weight(&mut g, fixed(), 10);
+            }
+            let case = format!("attached {attached}, {pin}, {designs} designs");
+            assert_eq!(&g.validate(root), expected, "{case}");
+            assert_eq!(&g.ordered(root).map(drop), expected, "{case}");
+        }
+    }
+}
+
+/// What the declared ranges say about a size counts wherever the size counts.
+/// A size is from zero to the greatest `u64`.
+#[test]
+fn a_range_decides_a_size_in_every_rule() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Answer {
+        Zero,
+        Open,
+        Never,
+    }
+    use Answer::*;
+    let length = || Dim::Var("T".into());
+    let times = |n: i64, d: Dim| Dim::Scale(n, Box::new(d));
+    let plus = |a: Dim, b: Dim| Dim::Add(Box::new(a), Box::new(b));
+    let less = |n: u32| times(-1, Dim::Lit(n));
+    let power = |n: u32, d: Dim| times(1 << (n / 2), times(1 << (n - n / 2), d));
+    let array = |sizes: &[Dim]| Type::f32(sizes.to_vec());
+    let never = Err(Error::Invalid(
+        "no lengths within the declared ranges give every array possible sizes, change a size or a range",
+    ));
+    let axis = Err(Error::Invalid("EmptyAxis"));
+    let count = Err(Error::Invalid("ElementCount"));
+    let word = |name: &str| registry::lookup(name, 1).unwrap().clone();
+    for (size, range, kind) in [
+        (length(), None, Open),
+        (length(), Some((0, 0)), Zero),
+        (times(-1, length()), None, Zero),
+        (times(-1, length()), Some((0, 3)), Zero),
+        (times(-1, length()), Some((1, 3)), Never),
+        (plus(Dim::Lit(1), times(-1, length())), Some((0, 3)), Open),
+        (plus(Dim::Lit(1), times(-1, length())), Some((1, 3)), Zero),
+        (plus(Dim::Lit(1), times(-1, length())), Some((2, 3)), Never),
+        (length().floor_div(4).unwrap(), Some((1, 3)), Zero),
+        (length().floor_div(4).unwrap(), Some((1, 4)), Open),
+        (times(4, length()).modulo(2).unwrap(), None, Zero),
+        // Close to the greatest size, and sums of parts far above it.
+        (
+            plus(
+                power(64, length()),
+                times(-1, power(64, length().modulo(2).unwrap())),
+            ),
+            Some((0, 3)),
+            Zero,
+        ),
+        (power(63, length()), Some((0, 2)), Open),
+        (power(64, length()), Some((0, 1)), Zero),
+        (power(64, length()), Some((1, 2)), Never),
+        (plus(power(64, length()), less(1)), Some((0, 1)), Open),
+        (plus(power(64, length()), less(1)), Some((2, 3)), Never),
+        (
+            plus(power(64, length()), power(64, less(1))),
+            Some((1, 2)),
+            Zero,
+        ),
+        (
+            plus(power(64, length()), power(64, less(1))),
+            Some((2, 3)),
+            Never,
+        ),
+    ] {
+        for (rule, expected) in [
+            ("alone", if kind == Never { &never } else { &Ok(()) }),
+            ("unread", if kind == Never { &never } else { &Ok(()) }),
+            (
+                "huge",
+                if kind == Zero {
+                    &Ok(())
+                } else {
+                    &Err(Error::Limit)
+                },
+            ),
+            ("reshape", if kind == Zero { &Ok(()) } else { &count }),
+            ("roll", [&axis, &Ok(()), &never][kind as usize]),
+            ("reduce_max", [&axis, &Ok(()), &never][kind as usize]),
+            ("reduce_sum", if kind == Never { &never } else { &Ok(()) }),
+        ] {
+            let mut g = AirBuilder::new();
+            let mut constant = |ty: Type| g.op(Op::builtin("const", ty, 0), &[]);
+            let huge = Dim::Lit(u32::MAX);
+            let sizes = match rule {
+                "huge" => vec![Dim::Lit(2), huge.clone(), huge, size.clone()],
+                _ => vec![Dim::Lit(3), size.clone()],
+            };
+            let x = constant(array(&sizes));
+            let start = constant(array(&sizes[..1]));
+            let mut yields = vec![x];
+            match rule {
+                "unread" => yields = vec![start],
+                "reshape" => {
+                    let empty = array(&[Dim::Lit(0)]);
+                    yields = vec![g.op(Op::new(word(rule), empty, [0, 0]), &[x])]
+                }
+                "roll" => yields = vec![g.op(Op::new(word(rule), array(&sizes), [1, 0]), &[x])],
+                "reduce_max" => {
+                    yields = vec![g.op(Op::new(word(rule), array(&sizes[..1]), [2, 0]), &[x])]
+                }
+                "reduce_sum" => {
+                    let op = Op::new(word(rule), array(&sizes[..1]), [2, 0]);
+                    yields = vec![g.op(op, &[x, start])]
+                }
+                _ => (),
+            }
+            if let Some((min, max)) = range {
+                let [t, one] =
+                    [("T", min, max), ("one", 1, 1)].map(|(name, min, max)| BoundedDim {
+                        name: name.into(),
+                        min,
+                        max,
+                    });
+                let ty = array(&[Dim::Product(t, one)]);
+                let pin = g.op(Op::builtin("const", ty.clone(), 0), &[]);
+                if rule == "unread" {
+                    let pair = Type::Tuple(vec![array(&sizes), ty]);
+                    g.op(Op::builtin("tuple", pair, 0), &[x, pin]);
+                } else {
+                    yields.push(pin)
+                }
+            }
+            let root = g.region(&[], &yields);
+            assert_eq!(&g.validate(root), expected, "{rule} {size:?} {range:?}");
+        }
+    }
+}
+
+/// A length is one number in the whole design, so all arrays and slots have to be
+/// possible with the same one.
+#[test]
+fn all_sizes_are_possible_together() {
+    let length = |name: &str| Dim::Var(name.into());
+    // The number less or plus a length.
+    let sum = |n: i64, factor: i64, name: &str| {
+        let n = Dim::Scale(n, Box::new(Dim::Lit(1)));
+        Dim::Add(
+            Box::new(n),
+            Box::new(Dim::Scale(factor, Box::new(length(name)))),
+        )
+    };
+    let never = Err(Error::Invalid(
+        "no lengths within the declared ranges give every array possible sizes, change a size or a range",
+    ));
+    let axis = Err(Error::Invalid("EmptyAxis"));
+    let count = Err(Error::Invalid("ElementCount"));
+    // The sizes of the first array, one of another array, whether one slot holds
+    // `T` and `U`, and the answer to a roll and to a shape without elements.
+    for (first, other, slot, rolled, empty) in [
+        (vec![length("T")], length("T"), false, Ok(()), &count),
+        (vec![length("T")], sum(1, -1, "T"), false, Ok(()), &count),
+        (
+            vec![length("T")],
+            sum(0, -1, "T"),
+            false,
+            axis.clone(),
+            &Ok(()),
+        ),
+        (
+            vec![length("T"), sum(0, -1, "T")],
+            length("T"),
+            false,
+            axis.clone(),
+            &Ok(()),
+        ),
+        (
+            vec![length("T"), sum(1, -1, "T")],
+            length("T"),
+            false,
+            Ok(()),
+            &Ok(()),
+        ),
+        (
+            vec![length("T"), sum(2, -1, "T")],
+            length("T"),
+            false,
+            Ok(()),
+            &count,
+        ),
+        (
+            vec![sum(-2, 1, "T")],
+            sum(1, -1, "T"),
+            false,
+            never.clone(),
+            &count,
+        ),
+        (
+            vec![sum(-2, 1, "T"), sum(1, -1, "T")],
+            length("T"),
+            false,
+            never.clone(),
+            &count,
+        ),
+        (
+            vec![sum(-2, 1, "T")],
+            sum(1, -1, "U"),
+            false,
+            Ok(()),
+            &count,
+        ),
+        (
+            vec![sum(-2, 1, "T")],
+            sum(1, -1, "U"),
+            true,
+            never.clone(),
+            &count,
+        ),
+    ] {
+        for rule in ["roll", "reshape"] {
+            for front in [false, true] {
+                let mut g = AirBuilder::new();
+                let mut constant = |sizes: &[Dim]| {
+                    let ty = Type::f32(sizes.to_vec());
+                    g.op(Op::builtin("const", ty, 0), &[])
+                };
+                let mut yields = vec![];
+                if front {
+                    yields.push(constant(std::slice::from_ref(&other)))
+                }
+                let x = constant(&first);
+                if !front {
+                    yields.push(constant(std::slice::from_ref(&other)))
+                }
+                let (shape, expected) = match rule {
+                    "roll" => (first.clone(), &rolled),
+                    _ => (vec![Dim::Lit(0)], empty),
+                };
+                let def = registry::lookup(rule, 1).unwrap().clone();
+                yields.push(g.op(Op::new(def, Type::f32(shape), [0, 0]), &[x]));
+                if slot {
+                    yields.push(weight(&mut g, Type::f32([length("T")]), 0));
+                    yields.push(weight(&mut g, Type::f32([length("U")]), 0));
+                }
+                let root = g.region(&[], &yields);
+                assert_eq!(
+                    &g.validate(root),
+                    expected,
+                    "{rule} {first:?} {other:?} {slot}"
+                );
+            }
+        }
+    }
 }

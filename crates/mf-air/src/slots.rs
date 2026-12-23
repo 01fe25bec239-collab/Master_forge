@@ -323,6 +323,7 @@ pub(crate) fn solve(sets: BTreeSet<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(
     if !solver.solve(&several)? {
         return Err(refused());
     }
+    let sets = sets.into_iter().map(|set| (0, set)).collect();
     if !crate::lengths::fit(&sets, ranges, &mut (1 << 22))? {
         return Err(Error::Invalid(
             "no lengths give each input and weight slot one possible size, change a size or use another slot",
@@ -390,6 +391,24 @@ impl AirBuilder {
         }
         Ok(sets)
     }
+    /// Lines 3351, 3471. Whether some lengths within the declared ranges give each
+    /// slot one size and every array possible ones. All rules on the slots hold.
+    pub(crate) fn check_lengths(&self) -> Result<(), Error> {
+        let declared = crate::validate::Declared::new(self);
+        let domain = declared.domain();
+        if domain.limits.is_empty() {
+            return Ok(());
+        }
+        let limits = domain.limits.iter().map(|&d| [d].into());
+        let sets = self.slot_sizes()?.into_iter().chain(limits);
+        let sets = sets.map(|set| (0, set)).collect();
+        if crate::lengths::fit(&sets, &domain.ranges, &mut (1 << 22))? {
+            return Ok(());
+        }
+        Err(Error::Invalid(
+            "no lengths within the declared ranges give every array possible sizes, change a size or a range",
+        ))
+    }
     /// Whether the unread rows of a design contradict its root. All other rules
     /// hold for these rows already. This accepts nothing: what an unread row
     /// says about a symbol may also make the question easier.
@@ -402,7 +421,7 @@ impl AirBuilder {
         let (all, _) = self.reachable([root].into_iter().chain(unread).collect())?;
         let sizes = all.slot_sizes()?;
         let mut ranges = live.ranges()?;
-        let declared = crate::validate::Declared::new(&all);
+        let declared = crate::validate::Declared::new(&unread_rows);
         for (_, ty) in unread_rows.rows.iter().filter_map(slot) {
             ty.check(false, &mut ranges, &declared)?
         }
