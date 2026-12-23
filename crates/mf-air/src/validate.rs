@@ -557,8 +557,12 @@ impl Links {
                 d.specialize(&self.fixed[i]);
                 d
             });
-            if alike(a, b, &mut self.fuel) || alike(&x, &y, &mut self.fuel) {
+            let fixed = alike(&x, &y, &mut self.fuel);
+            if fixed || alike(a, b, &mut self.fuel) {
                 self.sizes.insert([a.clone(), b.clone()]);
+            }
+            if fixed {
+                self.sizes.insert([x, y]);
             }
         }
     }
@@ -647,6 +651,12 @@ impl<'a> Between<'a> {
     /// Whether a type of one part is the same as a type of another one.
     pub fn same(&self, [i, j]: [usize; 2], a: &Type, b: &Type) -> bool {
         a.compatible_by(b, &|a, b| {
+            // A link says it, also if the designs together allow no lengths. That has its
+            // own refusal.
+            let links = &self.parts[j].links.sizes;
+            if i == 0 && !links.is_empty() && links.contains(&[a.clone(), b.clone()]) {
+                return true;
+            }
             let (a, b) = (self.name(i, a), self.name(j, b));
             a.equivalent(&b) || {
                 let names = self.names.get_or_init(|| {

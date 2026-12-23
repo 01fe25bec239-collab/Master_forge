@@ -1303,3 +1303,27 @@ fn a_port_links_only_what_its_size_proves() {
         assert_eq!(edited(row, (free, any), (two, is)), expected, "{row:?}");
     }
 }
+
+/// An edit whose finished design has no lengths. The port is written the same on both
+/// sides, so the refusal names what is wrong and not the port.
+#[test]
+fn a_port_written_the_same_is_not_the_mistake() {
+    let instance = "match each instance's typed ports and state specification";
+    // The input has the size three in the row that stays, and this size is even.
+    for size in [Dim::Scale(2, Box::new(v("T"))), add(v("T"), v("T"))] {
+        let port = f(std::slice::from_ref(&size));
+        let design = |name: &str, slot: u32| {
+            let mut g = AirBuilder::new();
+            let row = g.op(Op::builtin("input", f(&[lit(3)]), 5), &[]);
+            let at = g.op(Op::builtin(name, port.clone(), slot), &[]);
+            (g.region(&[], &[row, at]), at, g)
+        };
+        let (root, _, g) = design("weight", 1000);
+        let mut arena = Arena::default();
+        let id = arena.intern(&g, root).unwrap();
+        let (root, at, g) = design("input", 5);
+        assert!(g.validate(root).is_err());
+        let edit = arena.replace(id, &[1], (&g, at)).map(drop);
+        assert_eq!(edit, Err(Error::Invalid(instance)), "{size:?}");
+    }
+}
