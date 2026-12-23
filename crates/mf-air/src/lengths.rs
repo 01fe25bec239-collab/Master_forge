@@ -243,7 +243,7 @@ impl Search {
             // The unknown with the fewest rules whose bounds leave no gap.
             let mut found = None;
             let mut hard: Option<(usize, _)> = None;
-            for (_, unknown) in system.order.clone() {
+            for &(_, unknown) in &system.order {
                 let rules: Vec<_> = system.uses[&unknown]
                     .iter()
                     .map(|at| system.rules[at].clone())
@@ -632,14 +632,23 @@ fn one_size(sets: &[&Sizes], lengths: &Lengths) -> Result<bool, Error> {
     Ok(true)
 }
 /// Whether some lengths within their ranges give all sizes of each set one value.
-pub(crate) fn fit(sets: &BTreeSet<Sizes>, ranges: &Ranges) -> Result<bool, Error> {
+pub(crate) fn fit(
+    sets: &BTreeSet<Sizes>,
+    ranges: &Ranges,
+    fuel: &mut usize,
+) -> Result<bool, Error> {
     let mut search = Search {
         unknowns: 0,
-        fuel: 1 << 22,
+        fuel: std::mem::take(fuel),
     };
+    let found = fit_groups(sets, ranges, &mut search);
+    *fuel = search.fuel;
+    found
+}
+fn fit_groups(sets: &BTreeSet<Sizes>, ranges: &Ranges, search: &mut Search) -> Result<bool, Error> {
     for group in groups(sets) {
         let mut builder = Builder {
-            search: &mut search,
+            search: &mut *search,
             system: System::default(),
             symbols: BTreeMap::new(),
             limits: BTreeMap::new(),
@@ -677,4 +686,13 @@ pub(crate) fn fit(sets: &BTreeSet<Sizes>, ranges: &Ranges) -> Result<bool, Error
         }
     }
     Ok(true)
+}
+/// Whether some lengths within their ranges make each of these sizes positive.
+pub(crate) fn positive(dims: &[&Dim], ranges: &Ranges, fuel: &mut usize) -> Result<bool, Error> {
+    let less = |d: &&Dim| {
+        let one = Dim::Scale(-1, Box::new(Dim::Lit(1)));
+        Dim::Add(Box::new((*d).clone()), Box::new(one))
+    };
+    let less: Vec<_> = dims.iter().map(less).collect();
+    fit(&less.iter().map(|d| [d].into()).collect(), ranges, fuel)
 }

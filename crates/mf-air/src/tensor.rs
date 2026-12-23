@@ -1,5 +1,6 @@
 //! Shape rules for inventory operations. Packed settings are checked before
 //! operand arity or compatibility. Never infer a broadcast from equal volumes.
+use crate::validate::Declared;
 use crate::{DType, Dim, Error, Op, Precision, Type, registry::Entry};
 use Error::Invalid;
 
@@ -20,8 +21,8 @@ fn tensor(t: &Type) -> Result<(&Precision, &[Dim]), Error> {
         _ => Err(SHAPE),
     }
 }
-fn volume(dims: &[Dim]) -> Result<(u64, Vec<&Dim>), Error> {
-    let empty = crate::validate::empty(dims);
+fn volume<'a>(dims: &'a [Dim], declared: &Declared) -> Result<(u64, Vec<&'a Dim>), Error> {
+    let empty = declared.empty(dims);
     let mut n = 1u64;
     let mut symbolic = vec![];
     for d in dims {
@@ -80,7 +81,12 @@ fn fits(word: u32, bits: usize) -> bool {
 }
 
 impl Entry {
-    pub(crate) fn check_tensor(&self, op: &Op, args: &[&Type]) -> Result<(), Error> {
+    pub(crate) fn check_tensor(
+        &self,
+        op: &Op,
+        args: &[&Type],
+        declared: &Declared,
+    ) -> Result<(), Error> {
         self.definition.check_registration(&op.def)?;
         let w = op.words[0];
         let (_, out) = tensor(&op.ty)?;
@@ -167,8 +173,8 @@ impl Entry {
                 }) && src.next().is_none()
             }
             "reshape" => {
-                let (n, mut a) = volume(x)?;
-                let (m, b) = volume(out)?;
+                let (n, mut a) = volume(x, declared)?;
+                let (m, b) = volume(out, declared)?;
                 if n != m || a.len() != b.len() {
                     return Err(Invalid("ElementCount"));
                 }

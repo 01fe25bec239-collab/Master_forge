@@ -1943,42 +1943,118 @@ fn a_record_with_an_invalid_design_is_refused() {
     assert_eq!(both, model);
 }
 
-/// The range of a length in one design says nothing about another one.
+/// The range of a length in one design says nothing about another one, and nothing
+/// about an unread part that reads no design.
 #[test]
 fn a_design_does_not_borrow_a_range_from_another() {
-    let two = |name: &str| BoundedDim {
-        name: name.into(),
-        min: 2,
-        max: 2,
+    let open = |name: &str| Type::f32([Dim::Var(name.into())]);
+    let fixed = |name: &str| {
+        let (min, max) = (2, 2);
+        let two = || BoundedDim {
+            name: name.into(),
+            min,
+            max,
+        };
+        Type::f32([Dim::Product(two(), two())])
     };
-    let open = Type::f32([Dim::Var("T".into())]);
-    for (beside, reads) in [(false, true), (true, true), (true, false)] {
-        let mut g = AirBuilder::new();
-        let x = weight(&mut g, open.clone(), 0);
-        let y = weight(&mut g, Type::f32([Dim::Lit(2)]), 1);
-        let root = g.region(&[], &[x, y]);
-        if beside {
-            let square = Type::f32([Dim::Product(two("T"), two("T"))]);
-            let z = weight(&mut g, square, 2);
-            g.region(&[], &[z]);
+    // The lengths that the design, another design and an unread row fix.
+    for (own, beside, unread) in [
+        ("", "", ""),
+        ("", "T", ""),
+        ("T", "U", ""),
+        ("TU", "", ""),
+        ("TU", "TU", ""),
+        ("", "TU", ""),
+        ("", "", "TU"),
+        ("", "T", "U"),
+    ] {
+        for reads in [false, true] {
+            let mut g = AirBuilder::new();
+            let pins = |g: &mut AirBuilder, names: &str, slot| {
+                let pin = |(i, name): (usize, char)| {
+                    let slot = slot + u32::try_from(i).unwrap();
+                    weight(g, fixed(&name.to_string()), slot)
+                };
+                names.chars().enumerate().map(pin).collect::<Vec<_>>()
+            };
+            let x = weight(&mut g, open("T"), 0);
+            let y = weight(&mut g, open("U"), 1);
+            let mut yields = pins(&mut g, own, 10);
+            yields.extend([x, y]);
+            let root = g.region(&[], &yields);
+            if !beside.is_empty() {
+                let yields = pins(&mut g, beside, 20);
+                g.region(&[], &yields);
+            }
+            pins(&mut g, unread, 30);
+            // Without the ranges these two lengths are not the same.
+            let (a, b) = if reads {
+                (x, y)
+            } else {
+                let a = weight(&mut g, open("T"), 3);
+                (a, weight(&mut g, open("U"), 4))
+            };
+            g.op(Op::builtin("add", open("T"), 0), &[a, b]);
+            // Unread rows of one design have one set of symbols.
+            let expected = reads && unread == "TU" && beside.is_empty();
+            let actual = g.validate(root);
+            let case = format!("{own:?} {beside:?} {unread:?} {reads}: {actual:?}");
+            assert_eq!(actual.is_ok(), expected, "{case}");
         }
-        // Without the range these two lengths are not the same.
-        let a = if reads {
-            x
-        } else {
-            weight(&mut g, open.clone(), 3)
-        };
-        let b = if reads {
-            y
-        } else {
-            weight(&mut g, Type::f32([Dim::Lit(2)]), 4)
-        };
-        g.op(Op::builtin("add", open.clone(), 0), &[a, b]);
-        assert_eq!(
-            g.validate(root).is_ok(),
-            !reads,
-            "beside {beside}, reads {reads}"
-        );
+    }
+}
+
+/// A wrong link has no place in any design, so no rule looks behind it.
+#[test]
+fn a_wrong_link_beside_several_designs_is_refused() {
+    fn square(links: &[usize], regions: usize) -> mf_air::Row {
+        mf_air::Row {
+            kind: Kind::Op(Box::new(Op::builtin("square", Type::f32([]), 0))),
+            links: links.to_vec(),
+            regions,
+            derivative: None,
+        }
+    }
+    type Wrong = (&'static str, fn(&mut AirBuilder) -> usize);
+    let wrong: [Wrong; 5] = [
+        ("replace a dangling link", |g| g.push(square(&[99], 0))),
+        ("replace a dangling link", |g| {
+            g.push(square(&[usize::MAX], 0))
+        }),
+        ("replace a dangling link", |g| {
+            let x = g.push(square(&[99], 0));
+            g.push(square(&[x], 0))
+        }),
+        ("use explicit carry and delay instead of a cycle", |g| {
+            let at = g.rows().len();
+            g.push(square(&[at], 0))
+        }),
+        ("supply all child regions", |g| g.push(square(&[], 1))),
+    ];
+    for (text, wrong) in wrong {
+        for designs in 1..4 {
+            for first in [false, true] {
+                let mut g = AirBuilder::new();
+                if first {
+                    wrong(&mut g);
+                }
+                let mut roots = vec![];
+                for slot in 0..designs {
+                    let x = weight(&mut g, Type::f32([]), slot);
+                    roots.push(g.region(&[], &[x]))
+                }
+                if !first {
+                    wrong(&mut g);
+                }
+                // One more part, so that there are parts to compare.
+                weight(&mut g, Type::f32([]), 9);
+                for root in roots {
+                    assert_eq!(g.validate(root), Err(Error::Invalid(text)));
+                    let sealed = g.encode_segment(root).map(drop);
+                    assert_eq!(sealed, Err(Error::Invalid(text)));
+                }
+            }
+        }
     }
 }
 
@@ -2001,4 +2077,67 @@ fn an_empty_array_has_a_possible_size() {
     let mut g = AirBuilder::new();
     let x = weight(&mut g, Type::f32([huge.clone(), huge.clone(), huge]), 0);
     assert_eq!(g.validate(x), Err(Error::Limit));
+}
+
+/// A size that the declared ranges leave at zero counts as zero.
+#[test]
+fn a_range_can_make_an_array_empty() {
+    let range = |name: &str, min, max| BoundedDim {
+        name: name.into(),
+        min,
+        max,
+    };
+    let product =
+        |a: (u32, u32), b: (u32, u32)| Dim::Product(range("A", a.0, a.1), range("B", b.0, b.1));
+    let length = || Dim::Var("A".into());
+    let less = |a: Dim, b: Dim| Dim::Add(Box::new(a), Box::new(Dim::Scale(-1, Box::new(b))));
+    let limit = Err(Error::Limit);
+    // The size, a range that a later row gives, and the answer.
+    for (size, later, expected) in [
+        (product((0, 0), (1, 1)), None, Ok(())),
+        (product((0, 0), (0, 5)), None, Ok(())),
+        (product((0, 1), (1, 1)), None, limit.clone()),
+        (product((0, 5), (1, 1)), Some((0, 0)), Ok(())),
+        (product((0, 5), (1, 1)), Some((0, 1)), limit.clone()),
+        (length(), Some((0, 0)), Ok(())),
+        (length(), Some((0, 1)), limit.clone()),
+        (Dim::Scale(7, Box::new(length())), Some((0, 0)), Ok(())),
+        (length().floor_div(4).unwrap(), Some((0, 3)), Ok(())),
+        (length().floor_div(4).unwrap(), Some((0, 4)), limit.clone()),
+        (
+            Dim::Scale(4, Box::new(length())).modulo(2).unwrap(),
+            None,
+            Ok(()),
+        ),
+        (less(Dim::Lit(1), length()), Some((1, 1)), Ok(())),
+        (less(Dim::Lit(1), length()), Some((0, 1)), limit.clone()),
+    ] {
+        for front in [false, true] {
+            let mut sizes = vec![Dim::Lit(u32::MAX), Dim::Lit(u32::MAX), Dim::Lit(2)];
+            sizes.insert(if front { 0 } else { 3 }, size.clone());
+            let mut g = AirBuilder::new();
+            let x = weight(&mut g, Type::f32(sizes.clone()), 0);
+            let mut yields = vec![x];
+            if expected.is_ok() {
+                // It has as many elements as any other empty array.
+                let reshape = registry::lookup("reshape", 1).unwrap().clone();
+                let short = Type::f32([Dim::Lit(0), Dim::Lit(3)]);
+                yields.push(g.op(Op::new(reshape, short, [0, 0]), &[x]));
+            }
+            if let Some((min, max)) = later {
+                let one = range("one", 1, 1);
+                let ty = Type::f32([Dim::Product(range("A", min, max), one)]);
+                yields.push(weight(&mut g, ty, 1));
+            }
+            let root = g.region(&[], &yields);
+            assert_eq!(g.validate(root), expected, "{sizes:?} {later:?}");
+        }
+    }
+    // The other sizes still follow their own rules.
+    let mut g = AirBuilder::new();
+    let wrong = Dim::Product(range("C", 3, 2), range("D", 1, 1));
+    let sizes = [product((0, 0), (1, 1)), wrong];
+    let x = weight(&mut g, Type::f32(sizes), 0);
+    let text = "bind each product factor to a finite ordered range";
+    assert_eq!(g.validate(x), Err(Error::Invalid(text)));
 }

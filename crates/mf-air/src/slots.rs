@@ -323,7 +323,7 @@ pub(crate) fn solve(sets: BTreeSet<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(
     if !solver.solve(&several)? {
         return Err(refused());
     }
-    if !crate::lengths::fit(&sets, ranges)? {
+    if !crate::lengths::fit(&sets, ranges, &mut (1 << 22))? {
         return Err(Error::Invalid(
             "no lengths give each input and weight slot one possible size, change a size or use another slot",
         ));
@@ -402,8 +402,9 @@ impl AirBuilder {
         let (all, _) = self.reachable([root].into_iter().chain(unread).collect())?;
         let sizes = all.slot_sizes()?;
         let mut ranges = live.ranges()?;
+        let declared = crate::validate::Declared::new(&all);
         for (_, ty) in unread_rows.rows.iter().filter_map(slot) {
-            ty.check(false, &mut ranges)?
+            ty.check(false, &mut ranges, &declared)?
         }
         // The other unread rows tell more about a symbol only where they agree.
         for (name, (min, max)) in unread_rows.ranges()? {

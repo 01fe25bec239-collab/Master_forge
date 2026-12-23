@@ -347,10 +347,7 @@ impl AirBuilder {
         }) {
             return Err(Error::UnsupportedInteraction);
         }
-        let (out, visited) = self.reachable(vec![root])?;
-        let ops = |&i: &usize| matches!(self.rows[i].kind, Kind::Op(_));
-        let unread = (0..self.rows.len()).filter(|&i| visited[i].is_none());
-        let all: Vec<_> = unread.filter(ops).collect();
+        let (out, _) = self.reachable(vec![root])?;
         let unused = share.unused;
         if unused.is_empty() {
             return Ok((out, unused, None));
@@ -379,23 +376,34 @@ impl AirBuilder {
                 run.extend(&row.links)
             }
         }
+        // Lines 3400, 3401. No rule below has an answer for rows with a wrong link.
+        self.reachable(share.unread.clone())?;
         // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
         let checked = self.check_unread_rows(&share.unread);
-        let own = |&i: &usize| share.alone || share.reads[i];
-        let (unused, loose): (Vec<_>, Vec<_>) = unused.into_iter().partition(own);
-        // Nothing says whether the rows that do not read this design belong to it,
-        // to another one or together, so each way is good.
-        if let Err(e) = checked {
-            let good = |rows: &[usize]| self.check_unread_rows(rows).is_ok();
-            let apart = || self.connected(&loose).iter().all(|rows| good(rows));
-            if good(&unused) && (good(&loose) || good(&all) || apart()) {
-                return Ok((out, unused, Some(e)));
+        let parts = self.connected(&unused);
+        let again = checked.is_err() || parts.len() > 1;
+        let reads = |part: &Vec<usize>| part.iter().any(|&i| share.reads[i]);
+        let (own, loose): (Vec<_>, Vec<_>) = parts.into_iter().partition(reads);
+        // Lines 3382, 3401. A part that reads no design is a graph alone. Nothing
+        // that a design or another part says about a symbol helps it.
+        let mut parts = loose.iter().filter(|_| again);
+        let apart = parts.try_for_each(|part| self.check_unread_rows(part));
+        let doubt = match (checked, apart) {
+            (Ok(()), apart) => {
+                apart?;
+                None
             }
-            return Err(e);
-        }
-        Ok((out, unused, None))
+            // Nothing says whether such a part belongs to this design or to another
+            // one, so the design may also be good without it.
+            (Err(e), Ok(())) if !share.alone && self.check_unread_rows(&own.concat()).is_ok() => {
+                Some(e)
+            }
+            (Err(e), _) => return Err(e),
+        };
+        let own = |&i: &usize| share.alone || share.reads[i];
+        Ok((out, unused.into_iter().filter(own).collect(), doubt))
     }
     fn check_unread_rows(&self, rows: &[usize]) -> Result<(), Error> {
         if rows.is_empty() {
@@ -406,6 +414,7 @@ impl AirBuilder {
         graph.check_rows()
     }
     /// These rows in groups that have no link between them, also through others.
+    /// Every link names a row.
     fn connected(&self, rows: &[usize]) -> Vec<Vec<usize>> {
         let mut group: Vec<_> = (0..self.rows.len()).collect();
         let mut todo = rows.to_vec();

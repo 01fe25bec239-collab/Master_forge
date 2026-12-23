@@ -1911,6 +1911,107 @@ node m reduce_max 1 a -> {sum}"
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The carry of a scan, a state and a running sum are kept in f32, and so is all
+/// that has to have the same type. The registry counts these bytes.
+#[test]
+fn a_kept_float_has_a_possible_size_in_f32() {
+    let large = "[2147483648,2147483648]";
+    let regions = "region step
+node c param 0 -> f16SIZE
+node x param 1 -> f16[]
+return c x
+region pair
+node c param 0 -> tuple
+node x param 1 -> f16[]
+return c x
+region same
+node x param 0 -> f16[1]
+return x";
+    let scan = "node a const 0 -> f16SIZE
+node q const 0 -> f16[0]
+node d,e scan 0 a q -> f16SIZE f16[0] @step";
+    let start = "node a const 0 -> f16[1]
+node s const 0 -> f16[1]
+node n const 0 -> f16[1,1]
+node r reduce_sum 1 n s -> f16[1]";
+    let refused = Err(Error::Budget);
+    let mut wrong = vec![];
+    for (size, body, expected) in [
+        (large, scan.to_string(), refused.clone()),
+        ("[2147483648,2147483647]", scan.into(), Ok(())),
+        ("[2147483648,2147483648,0]", scan.into(), Ok(())),
+        (
+            large,
+            "node a const 0 -> f16SIZE
+node b const 0 -> f32[]
+node t tuple 0 b a -> tuple
+node q const 0 -> f16[0]
+node d,e scan 0 t q -> tuple f16[0] @pair"
+                .into(),
+            refused.clone(),
+        ),
+        // The operands of a sum have the type of the sum.
+        (
+            large,
+            "node a const 0 -> f16SIZE
+node s const 0 -> f16[2147483648]
+node r reduce_sum 2 a s -> f16[2147483648]"
+                .into(),
+            refused.clone(),
+        ),
+        // So has what is made of the result.
+        (
+            large,
+            format!("{start}\nnode h broadcast 131073 r -> f16SIZE"),
+            refused.clone(),
+        ),
+        // A conversion and a comparison choose their own type.
+        (
+            large,
+            format!(
+                "{start}\nnode h broadcast 131073 a -> f16SIZE\nnode i convert 0 h -> bf16SIZE"
+            ),
+            Ok(()),
+        ),
+        (
+            large,
+            format!("{start}\nnode h broadcast 131073 a -> f16SIZE\nnode i lt 0 h h -> boolSIZE"),
+            Ok(()),
+        ),
+        // Two calls of one region are two uses with their own types.
+        (
+            large,
+            format!(
+                "{start}
+node u call 0 a -> f16[1] @same
+node v call 0 r -> f16[1] @same
+node h broadcast 131073 u -> f16SIZE"
+            ),
+            Ok(()),
+        ),
+        (
+            large,
+            format!(
+                "{start}
+node u call 0 a -> f16[1] @same
+node v call 0 r -> f16[1] @same
+node h broadcast 131073 v -> f16SIZE"
+            ),
+            refused,
+        ),
+    ] {
+        for place in PLACES {
+            let results = if place == "scan" { "c x" } else { "c" };
+            let program = unrun(place, &body, results) + "\n" + regions;
+            let actual = outcome(&program.replace("SIZE", size));
+            if actual != expected {
+                wrong.push(format!("{size} in {place}: {body}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// An array with a zero in its shape has no elements, so it is never too large.
 #[test]
 fn an_empty_array_runs() {

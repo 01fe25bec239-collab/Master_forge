@@ -75,6 +75,24 @@ impl<'a> Body<'a> {
         }
         self.graph.signature(self.root)
     }
+    /// Whether an occurrence of this body has a derivative of its own. Rows that it
+    /// does not run belong to another design. Nothing is checked yet, so a wrong
+    /// link is left to the checks that name it.
+    fn derivatives(self) -> bool {
+        let rows = self.graph.rows();
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![self.root];
+        while let Some(i) = todo.pop() {
+            let Some(row) = rows.get(i).filter(|_| seen.insert(i)) else {
+                continue;
+            };
+            if row.derivative.is_some() {
+                return true;
+            }
+            todo.extend(&row.links)
+        }
+        false
+    }
     fn normal(self, map: &Occurrences) -> Result<(String, BTreeMap<usize, usize>), Error> {
         let graph = self.graph;
         let mut bodies = BTreeMap::new();
@@ -214,12 +232,7 @@ impl Learning<'_> {
         if self.signals.is_empty()
             && self.updates.is_empty()
             && self.objective.is_none()
-            && !self
-                .model
-                .graph
-                .rows()
-                .iter()
-                .any(|r| r.derivative.is_some())
+            && !self.model.derivatives()
         {
             return Err(Error::Invalid(
                 "empty learning record not checked: declare a signal, rule or objective",

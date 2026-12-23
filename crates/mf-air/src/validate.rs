@@ -2,16 +2,70 @@
 //! iterative. Dimensions and structured types on the original wire are flat.
 use crate::slots::solve;
 use crate::*;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 
 pub(crate) type Ranges = HashMap<String, (u32, u32)>;
-/// Whether the array has no elements, whatever its other sizes are.
-pub(crate) fn empty(dims: &[Dim]) -> bool {
-    let zero = |d: &Dim| d.extent(&Default::default()) == Ok(Some(0));
-    dims.iter().any(zero)
+/// Add one more declared range. The answer says whether a value is left.
+fn meet(ranges: &mut Ranges, v: &BoundedDim) -> bool {
+    let range = ranges.entry(v.name.clone()).or_insert((v.min, v.max));
+    *range = (range.0.max(v.min), range.1.min(v.max));
+    range.0 <= range.1
+}
+/// All ranges that a graph declares, read when a shape needs them. A check of the
+/// types goes on row by row, so the range that makes a size zero may come later.
+pub(crate) struct Declared<'a> {
+    graph: &'a AirBuilder,
+    ranges: OnceCell<Ranges>,
+    /// Choice of fuel, for all shapes of the graph.
+    fuel: Cell<usize>,
+}
+impl<'a> Declared<'a> {
+    pub fn new(graph: &'a AirBuilder) -> Self {
+        Self {
+            graph,
+            ranges: OnceCell::new(),
+            fuel: Cell::new(1 << 22),
+        }
+    }
+    /// Lines 3351, 4344. Whether the array has no elements, whatever its other sizes
+    /// are: one size is the number zero, or no lengths within the ranges make all of
+    /// them positive. A question that needs too much work leaves this open.
+    pub fn empty(&self, dims: &[Dim]) -> bool {
+        let mut open = vec![];
+        for d in dims {
+            match d.extent(&Default::default()) {
+                Ok(Some(0)) => return true,
+                Ok(None) => open.push(d),
+                _ => (),
+            }
+        }
+        if open.is_empty() {
+            return false;
+        }
+        let ranges = self.ranges.get_or_init(|| self.graph.declared());
+        let mut fuel = self.fuel.get();
+        let positive = crate::lengths::positive(&open, ranges, &mut fuel);
+        self.fuel.set(fuel);
+        positive == Ok(false)
+    }
 }
 impl Type {
-    pub(crate) fn check(&self, require_floor: bool, ranges: &mut Ranges) -> Result<(), Error> {
+    fn declare(&self, ranges: &mut Ranges) {
+        match self {
+            Type::Tensor(_, dims) => dims.iter().for_each(|d| d.declare(ranges)),
+            Type::Tuple(ts) => ts.iter().for_each(|t| t.declare(ranges)),
+            Type::State(t) | Type::Set(t) | Type::Dist(t) => t.declare(ranges),
+            _ => (),
+        }
+    }
+    /// Check this type of a graph and add its ranges to those before it.
+    pub(crate) fn check(
+        &self,
+        require_floor: bool,
+        ranges: &mut Ranges,
+        declared: &Declared,
+    ) -> Result<(), Error> {
         match self {
             Type::Scalar(p) | Type::Tensor(p, _) => {
                 let selected = p.selected()?;
@@ -29,7 +83,7 @@ impl Type {
                 }
                 if let Type::Tensor(_, dims) = self {
                     // 4344. One zero is enough, wherever it stands.
-                    let empty = empty(dims);
+                    let mut empty = false;
                     let mut volume = 1usize;
                     for d in dims {
                         let mut pending = vec![d];
@@ -53,11 +107,7 @@ impl Type {
                                 }
                                 Dim::Product(a, b) => {
                                     for v in [a, b] {
-                                        let range =
-                                            ranges.entry(v.name.clone()).or_insert((v.min, v.max));
-                                        range.0 = range.0.max(v.min);
-                                        range.1 = range.1.min(v.max);
-                                        if range.0 > range.1 {
+                                        if !meet(ranges, v) {
                                             return Err(Error::Invalid(
                                                 "dimension ranges have no common value",
                                             ));
@@ -70,14 +120,18 @@ impl Type {
                         if let Some(n) = d.extent(&Default::default())?
                             && !empty
                         {
-                            volume = volume
-                                .checked_mul(usize::try_from(n).map_err(|_| Error::Limit)?)
-                                .ok_or(Error::Limit)?
+                            let n = usize::try_from(n).ok();
+                            match n.and_then(|n| volume.checked_mul(n)) {
+                                Some(n) => volume = n,
+                                None if declared.empty(dims) => empty = true,
+                                None => return Err(Error::Limit),
+                            }
                         }
                     }
-                    volume
-                        .checked_mul(usize::from(selected.bits()).div_ceil(8))
-                        .ok_or(Error::Limit)?;
+                    let bytes = usize::from(selected.bits()).div_ceil(8);
+                    if !empty && volume.checked_mul(bytes).is_none() && !declared.empty(dims) {
+                        return Err(Error::Limit);
+                    }
                 }
             }
             Type::Key(s, v)
@@ -88,14 +142,14 @@ impl Type {
             Type::Token(s) if s.is_empty() => return Err(Error::Invalid("name the token channel")),
             Type::Tuple(ts) => {
                 for t in ts {
-                    t.check(require_floor, ranges)?
+                    t.check(require_floor, ranges, declared)?
                 }
             }
-            Type::State(t) => t.check(true, ranges)?,
+            Type::State(t) => t.check(true, ranges, declared)?,
             Type::Set(t) | Type::Dist(t) if t.linear() || t.contains_state() => {
                 return Err(Error::Invalid("use an explicit resource port"));
             }
-            Type::Set(t) | Type::Dist(t) => t.check(require_floor, ranges)?,
+            Type::Set(t) | Type::Dist(t) => t.check(require_floor, ranges, declared)?,
             _ => (),
         }
         Ok(())
@@ -116,18 +170,40 @@ impl AirBuilder {
     }
     /// All rules but the one on the slots, which binds the rows of one design.
     pub(crate) fn check_rows(&self) -> Result<(), Error> {
-        self.resolved_types()?.check_resolved_ports()?;
+        let declared = Declared::new(self);
+        self.resolved(&declared)?.check_resolved_ports(&declared)?;
         self.check_opaque()
     }
 
+    /// The declared range of each symbol, without any check.
+    fn declared(&self) -> Ranges {
+        let mut ranges = Ranges::new();
+        for row in &self.rows {
+            match &row.kind {
+                Kind::Region(params) => params.iter().for_each(|t| t.declare(&mut ranges)),
+                Kind::Op(op) => {
+                    op.ty.declare(&mut ranges);
+                    if let Some(Control::Scan { steps, .. }) = &op.control {
+                        steps.declare(&mut ranges)
+                    }
+                    let inputs = op.opaque.iter().flat_map(|boundary| &boundary.inputs);
+                    inputs.for_each(|t| t.declare(&mut ranges))
+                }
+            }
+        }
+        ranges
+    }
     /// The declared range of each symbol, after a check of every type.
     pub(crate) fn ranges(&self) -> Result<Ranges, Error> {
+        self.checked_ranges(&Declared::new(self))
+    }
+    fn checked_ranges(&self, declared: &Declared) -> Result<Ranges, Error> {
         let mut ranges = Ranges::new();
         for row in &self.rows {
             match &row.kind {
                 Kind::Region(params) => {
                     for t in params {
-                        t.check(false, &mut ranges)?
+                        t.check(false, &mut ranges, declared)?
                     }
                 }
                 Kind::Op(op) => {
@@ -135,13 +211,14 @@ impl AirBuilder {
                         matches!(op.role, Role::State(_) | Role::Decay | Role::RuleState)
                             || op.def.numerics.sums(),
                         &mut ranges,
+                        declared,
                     )?;
                     if let Some(Control::Scan { steps, .. }) = &op.control {
-                        Type::f32([steps.clone()]).check(false, &mut ranges)?
+                        Type::f32([steps.clone()]).check(false, &mut ranges, declared)?
                     }
                     if let Some(boundary) = &op.opaque {
                         for t in &boundary.inputs {
-                            t.check(false, &mut ranges)?
+                            t.check(false, &mut ranges, declared)?
                         }
                     }
                 }
@@ -153,8 +230,11 @@ impl AirBuilder {
     // Collect the entire constraint set before checking any use. Specialize
     // only the validation copy, preserving the original identity preimage.
     pub(crate) fn resolved_types(&self) -> Result<std::borrow::Cow<'_, Self>, Error> {
+        self.resolved(&Declared::new(self))
+    }
+    fn resolved(&self, declared: &Declared) -> Result<std::borrow::Cow<'_, Self>, Error> {
         let pins: std::collections::BTreeMap<_, _> = self
-            .ranges()?
+            .checked_ranges(declared)?
             .into_iter()
             .filter_map(|(name, (lo, hi))| (lo == hi).then_some((name, lo)))
             .collect();
@@ -166,17 +246,17 @@ impl AirBuilder {
             match &mut row.kind {
                 Kind::Region(params) => {
                     for t in params {
-                        t.specialize(&pins)?
+                        t.specialize(&pins, declared)?
                     }
                 }
                 Kind::Op(op) => {
-                    op.ty.specialize(&pins)?;
+                    op.ty.specialize(&pins, declared)?;
                     if let Some(Control::Scan { steps, .. }) = &mut op.control {
                         steps.specialize(&pins)
                     }
                     if let Some(boundary) = &mut op.opaque {
                         for t in &mut boundary.inputs {
-                            t.specialize(&pins)?
+                            t.specialize(&pins, declared)?
                         }
                     }
                 }
@@ -185,7 +265,7 @@ impl AirBuilder {
         Ok(std::borrow::Cow::Owned(resolved))
     }
 
-    fn check_resolved_ports(&self) -> Result<(), Error> {
+    fn check_resolved_ports(&self, declared: &Declared) -> Result<(), Error> {
         let mut defs = HashMap::new();
         let mut ranges = Ranges::new();
         for row in &self.rows {
@@ -214,7 +294,7 @@ impl AirBuilder {
             if let Some(old) = defs.insert((&d.name, d.version), d) {
                 old.check_registration(d)?
             }
-            self.check_ports(row, op, &args, &mut ranges)?;
+            self.check_ports(row, op, &args, &mut ranges, declared)?;
         }
         self.check_classes()?;
         self.trace()?;
@@ -242,11 +322,15 @@ impl Type {
 }
 
 impl Type {
-    fn specialize(&mut self, pins: &std::collections::BTreeMap<String, u32>) -> Result<(), Error> {
+    fn specialize(
+        &mut self,
+        pins: &std::collections::BTreeMap<String, u32>,
+        declared: &Declared,
+    ) -> Result<(), Error> {
         match self {
             Self::Tuple(ts) => {
                 for t in ts {
-                    t.specialize(pins)?
+                    t.specialize(pins, declared)?
                 }
             }
             Self::Tensor(_, dims) => {
@@ -254,13 +338,26 @@ impl Type {
                     d.specialize(pins)
                 }
             }
-            Self::Set(t) | Self::Dist(t) | Self::State(t) => t.specialize(pins)?,
+            Self::Set(t) | Self::Dist(t) | Self::State(t) => t.specialize(pins, declared)?,
             _ => (),
         }
-        self.check(false, &mut Ranges::new())
+        self.check(false, &mut Ranges::new(), declared)
     }
 }
 impl Dim {
+    fn declare(&self, ranges: &mut Ranges) {
+        match self {
+            Self::Product(a, b) => [a, b].into_iter().for_each(|v| {
+                meet(ranges, v);
+            }),
+            Self::Add(a, b) => {
+                a.declare(ranges);
+                b.declare(ranges)
+            }
+            Self::Scale(_, x) | Self::Mod(x, _) | Self::FloorDiv(x, _) => x.declare(ranges),
+            _ => (),
+        }
+    }
     fn specialize(&mut self, pins: &std::collections::BTreeMap<String, u32>) {
         match self {
             Self::Var(n) => {

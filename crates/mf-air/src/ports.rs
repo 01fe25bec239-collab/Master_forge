@@ -176,6 +176,7 @@ impl AirBuilder {
         op: &Op,
         args: &[&Type],
         ranges: &mut crate::validate::Ranges,
+        declared: &crate::validate::Declared,
     ) -> Result<(), Error> {
         let (children, inputs) = row.links.split_at(row.regions);
         let d = &op.def;
@@ -230,7 +231,7 @@ impl AirBuilder {
             if !simple || op.external || op.opaque.is_some() {
                 return Err(Error::Binding);
             }
-            return e.check_tensor(op, args);
+            return e.check_tensor(op, args, declared);
         }
         let valid = match name {
             "input" => simple && pure && args.is_empty() && !ty.contains_state(),
@@ -318,7 +319,7 @@ impl AirBuilder {
                     && self.projection(inputs[0], op.words[0] as usize, ty)?
             }
             "call" | "cond" | "while" | "scan" => {
-                pure && self.region_ports(op, children, args, results, ranges)?
+                pure && self.region_ports(op, children, args, results, ranges, declared)?
             }
             "emit" => {
                 simple
@@ -377,6 +378,7 @@ impl AirBuilder {
         args: &[&Type],
         results: &[Type],
         ranges: &mut crate::validate::Ranges,
+        declared: &crate::validate::Declared,
     ) -> Result<bool, Error> {
         let fixed = |params: &[Type]| same(params, args.iter().copied());
         let yielded = |ys: &[&Type]| same(ys.iter().copied(), results);
@@ -448,7 +450,7 @@ impl AirBuilder {
                             return Ok(false);
                         }
                         for t in &p[..n] {
-                            t.check(true, ranges)?
+                            t.check(true, ranges, declared)?
                         }
                         let slice = |tensor: &Type, item: &Type| {
                             if let (Type::Tensor(a, dims), Type::Tensor(b, part)) = (tensor, item) {

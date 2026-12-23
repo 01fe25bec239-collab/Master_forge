@@ -135,17 +135,21 @@ pub mod inspection {
             unit: None,
         };
         let ty = crate::Type::Tensor(precision, dims);
-        ty.check(false, &mut Default::default())?;
+        let none = crate::AirBuilder::new();
+        let declared = crate::validate::Declared::new(&none);
+        ty.check(false, &mut Default::default(), &declared)?;
         Ok(ty)
     }
-    /// The element that the registry counts for a result of this operation. It
-    /// keeps narrow floats in f32 where it adds up many of them.
-    pub fn accumulated(name: &str, element: DType) -> Result<DType, Error> {
-        let sums = crate::registry::entry(name, 1).is_some_and(|e| e.definition.numerics.sums());
-        if sums && element.floating() {
-            return element.with_floor(DType::F32);
-        }
-        Ok(element)
+    /// The element that the registry counts for a value with the default floor. It
+    /// keeps narrow floats in f32.
+    pub fn floored(element: DType) -> DType {
+        let floored = element.with_floor(DType::F32);
+        floored.unwrap_or(element)
+    }
+    /// Whether the result of this operation comes from a running sum, which has
+    /// that floor.
+    pub fn accumulates(name: &str) -> bool {
+        crate::registry::entry(name, 1).is_some_and(|e| e.definition.numerics.sums())
     }
     /// Whether an occurrence returns several values, in the typed or the
     /// legacy form. Only a projection reads them.

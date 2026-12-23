@@ -824,3 +824,50 @@ fn gradient_diagnostics_do_not_renumber_a_tapped_definition() {
     };
     assert!(make(false) == make(true));
 }
+
+/// A rule for the derivative in another design says nothing about this model.
+#[test]
+fn a_record_is_empty_whatever_another_design_holds() {
+    use learning::{Body, Learning};
+    let check = |own: bool, beside: bool, wrong: bool| {
+        let mut g = AirBuilder::new();
+        let design = |g: &mut AirBuilder, slot, bound| {
+            let p = op(g, "param", f(), 0, &[]);
+            let y = op(g, "square", f(), 0, &[p]);
+            if bound {
+                g.bind(y, [7; 32]).unwrap()
+            }
+            // The operation can be in a region that the model runs.
+            let body = g.region(&[f()], &[y]);
+            let x = op(g, "input", f(), slot, &[]);
+            let y = g.apply(Op::builtin("call", f(), 0), &[body], &[x]);
+            g.region(&[], &[y])
+        };
+        let root = design(&mut g, 0, own);
+        design(&mut g, 1, beside);
+        let mut links = g.rows()[root].links.clone();
+        if wrong {
+            links.push(99)
+        }
+        let root = g.region(&[], &links);
+        let record = Learning {
+            model: Body { graph: &g, root },
+            objective: None,
+            signals: vec![],
+            parts: vec![],
+            contexts: vec![],
+            updates: vec![],
+        };
+        record.check().map(drop)
+    };
+    let empty = Err(Error::Invalid(
+        "empty learning record not checked: declare a signal, rule or objective",
+    ));
+    for beside in [false, true] {
+        assert_eq!(check(true, beside, false), Ok(()), "{beside}");
+        assert_eq!(check(false, beside, false), empty, "{beside}");
+        assert_eq!(check(false, beside, true), empty, "{beside}");
+        let dangling = Err(Error::Invalid("replace a dangling link"));
+        assert_eq!(check(true, beside, true), dangling, "{beside}");
+    }
+}
