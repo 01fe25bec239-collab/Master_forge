@@ -3800,6 +3800,39 @@ fn closing_work_is_refused_cleanly_when_the_whole_limit_is_reached() {
     assert_eq!(close_all(&busy, used, 1 << 20), CLOSING);
 }
 #[test]
+fn a_report_that_would_grow_the_file_past_its_limit_is_one_abort() {
+    let (d, _) = running();
+    let c = call();
+    // The file may not grow by a page. Sooner or later the row of an abort
+    // still fits and the report does not.
+    for n in 1..400 {
+        let report = || Fact {
+            sequence: Some(n),
+            ..fact(GONE)
+        };
+        let (file, _) = catalog_size(&d);
+        let (control, rows, _) = at_rest(&d);
+        let refused = d.limited(1, file - 1).ack_quiesced(c, report());
+        assert_eq!(catalog_size(&d).0, file, "{n}");
+        let (after, now, _) = at_rest(&d);
+        if refused.is_ok() {
+            continue;
+        }
+        assert_eq!(refused, Err(Error::CatalogFull), "{n}");
+        if now == rows {
+            assert_eq!(after, control);
+        }
+        // The scope is not held, and the same report enters with more room.
+        d.open().ack_quiesced(c, report()).unwrap();
+        if now > rows {
+            assert_eq!(now, rows + 1);
+            assert_eq!(entries(&d)[rows].2, "Aborted.CatalogFull");
+            return;
+        }
+    }
+    panic!("the limit never met a report");
+}
+#[test]
 fn an_old_catalog_above_its_limit_opens_and_only_uses_free_pages() {
     let d = first_version();
     let c = call();
@@ -3825,20 +3858,27 @@ fn a_scope_is_created_only_with_room_for_it() {
     let create = |limit| d.connect_with(true, d.scope(), d.local(), limit, 4096);
     assert_eq!(create(8192).err(), Some(Error::CatalogFull));
     assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
-    // The tables fit now and the first entry does not.
-    let mut created = None;
     let mut limit = 8192;
-    while created.is_none() {
+    while let Err(e) = create(limit) {
+        assert_eq!(e, Error::CatalogFull, "{limit}");
+        assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
         limit += 4096;
-        match create(limit) {
-            Ok(b) => created = Some(b),
-            Err(e) => {
-                assert_eq!(e, Error::CatalogFull, "{limit}");
-                assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
-            }
-        }
     }
     assert!(catalog_size(&d).0 <= limit);
+    // An interrupted creation left its tables and no scope.
+    let d = Dir::new();
+    let create = |limit| d.connect_with(true, d.scope(), d.local(), limit, 4096);
+    drop(create(1 << 30).unwrap());
+    let own = control_file(&d);
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    db.execute_batch("DELETE FROM chain; DELETE FROM writer_scope;")
+        .unwrap();
+    drop(db);
+    fs::remove_file(own).unwrap();
+    let used = catalog_size(&d).1;
+    assert_eq!(create(used + 4096).err(), Some(Error::CatalogFull));
+    assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
+    create(used + 4097).unwrap();
 }
 #[test]
 fn two_writers_at_the_last_free_page_keep_the_limit() {

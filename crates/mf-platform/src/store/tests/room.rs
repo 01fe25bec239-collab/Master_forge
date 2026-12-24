@@ -74,6 +74,7 @@ fn a_new_catalog_must_fit_its_limit() {
     require_local_store!();
     let root = Fixture::new();
     is_full(reopen(&root, 8192, 4096));
+    assert!(size(&root.0).0 <= 4096);
     // Nothing of it stays, so a sufficient limit creates it.
     let mut store = reopen(&root, 1 << 30, 4096).unwrap();
     store.create_project(PROJECT).unwrap();
@@ -97,15 +98,14 @@ fn ordinary_store_writes_stop_before_the_closing_space() {
     for ordinary in [used, used + 1] {
         let mut store = reopen(&root, ordinary + 4096, 4096).unwrap();
         let files = staged(&root.0);
-        let mut refused = 0;
-        for n in 1..10_000 {
-            if let Err(e) = store.create_project(ProjectId::from_raw(1000 + ordinary + n)) {
-                is_full::<()>(Err(e));
-                refused += 1;
-                break;
-            }
-        }
-        assert_eq!(refused, 1);
+        let mut create = (0..10_000).map(|n| {
+            let project = ProjectId::from_raw(1000 + ordinary + n);
+            store.create_project(project)
+        });
+        let created = create.by_ref().take_while(|answer| answer.is_ok()).count();
+        drop(create);
+        assert_eq!(created == 0, ordinary == used, "{created}");
+        is_full(store.create_project(ProjectId::from_raw(1)));
         assert_eq!(staged(&root.0), files);
         if ordinary > used {
             continue;
@@ -299,8 +299,13 @@ fn a_kill_around_a_refusal_changes_nothing_else() {
             let refused = Ok(Err(Refusal::Broker(Error::CatalogFull)));
             assert_eq!(b.recorded::<Review>(at), refused);
         }
-        // The kill left staged bytes. The repeated refusal removes them.
+        // The kill left staged bytes. The repeated refusal removes them, whether
+        // it comes before the reservation or after the effect.
         assert_ne!(staged(&catalog), files);
+        if point == "after position" {
+            drop(b);
+            b = broker(&root.0, size(&catalog).1 + (1 << 16));
+        }
         assert_eq!(b.review(caller(), &wide(1, 7)), Err(Error::CatalogFull));
         assert_eq!(staged(&catalog), files, "{point}");
         drop(b);

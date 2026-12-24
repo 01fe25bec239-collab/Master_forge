@@ -242,8 +242,8 @@ impl Broker {
         ];
         if create {
             let tx = store.db.transaction()?;
-            let before = Pages::of(&tx)?;
-            if !room.is_open(before) {
+            // The first rows go into the pages which each table already has.
+            if !room.is_open(Pages::of(&tx)?) {
                 return Err(Error::CatalogFull);
             }
             if tx.execute(
@@ -252,10 +252,6 @@ impl Broker {
             )? != 1
             {
                 return Err(Error::Conflict);
-            }
-            let now = Pages::of(&tx)?;
-            if !room.spares_closing(now) || !room.holds(before, now) {
-                return Err(Error::CatalogFull);
             }
             control.clean_staging()?;
             control.initialize(tx)?;
