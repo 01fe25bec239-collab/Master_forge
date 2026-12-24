@@ -912,7 +912,7 @@ when = "Type rule and semantics are not one of the allowed pairs."
 phase = 4
 name = "DefinitionInvalid"
 reason = "binders"
-when = "Element variables or lengths do not follow the order of first use, a domain is empty, repeated or unsorted, or no operand and no result names a variable."
+when = "Element variables or lengths do not follow the order of first use, a domain is empty, repeated or unsorted, no operand and no result names a variable, the body does not allow a choice of the domains, or a strict bit of a body changes when its unused rows are gone."
 [[refusal]]
 phase = 4
 name = "DefinitionInvalid"
@@ -982,7 +982,7 @@ when = "A result port, a parameter or a length number that does not exist."
 phase = 5
 name = "Unsupported"
 reason = "element type"
-when = "An element type outside the domain of the operation."
+when = "An element type outside the domain of the operation, no combination of element types that all rows allow, or an element variable that no parameter and no yield names."
 [[refusal]]
 phase = 5
 name = "UnitMismatch"
@@ -1292,7 +1292,7 @@ settings = [
 ]
 children = "exactly 0"
 flow = "tokenwise"
-total = true
+total = false
 nan = "respects"
 numerics = "elementwise"
 commutes = [
@@ -1301,7 +1301,7 @@ faults = [
 ]
 control = "none"
 stops = "0"
-text = "The operands are a State and then its new value, one operand for each part if its type is a tuple. The result is the State after the step. It holds the value."
+text = "The operands are a State and then its new value, one operand for each tensor and each Key in it, depth first and from left to right. The result is the State after the step. It holds the value."
 
 [[primitive]]
 dialect = "core.tensor"
@@ -1346,7 +1346,7 @@ settings = [
 ]
 children = "exactly 0"
 flow = "tokenwise"
-total = true
+total = false
 nan = "respects"
 numerics = "elementwise"
 commutes = [
@@ -1373,7 +1373,7 @@ settings = [
 ]
 children = "exactly 0"
 flow = "tokenwise"
-total = true
+total = false
 nan = "respects"
 numerics = "elementwise"
 commutes = [
@@ -1431,7 +1431,7 @@ settings = [
 ]
 children = "exactly 0"
 flow = "tokenwise"
-total = true
+total = false
 nan = "respects"
 numerics = "elementwise"
 commutes = [

@@ -74,10 +74,10 @@ An auxiliary value is an object of the type `blob`. Code, names, locks and the p
 
 - Kinds 0, 1, 2, 3 and 6 belong to a region record. Kind 0 names a meaning, a region or code. The child list and the operand list of a row are kinds 1 and 2. An empty list is a real object. An operand entry is a link and the port of the source. Kind 3 has the same form for the yields that are not left out.
 - Kinds 4 and 5 belonged to lists of uses. They are refused.
-- Kind 6, the summary: the channels of the yields with a token type in order, the strict one too, one byte whether a row of the region can stop, one byte whether a row or a child of it is not deterministic.
+- Kind 6, the summary: the channels of the yields with a token type in order, the strict one too, one byte whether a row of the region can stop (`can_stop` of section 9.1 there, not the strict token), one byte whether a row or a child of it is not deterministic.
 - Kinds 7 and 8 belong to learning. Their places are fixed here. They may not be written before the learning format has a schema. Their numbers of local definitions are those of the learning walk, never row numbers.
 
-One value has one object. The uses of a row (who reads it) are not stored. A reader builds them after loading, checks them against the links in both directions, and throws a wrong one away.
+One value has one object. One region digest may have two objects, for example two children of one `switch`, of which one uses a row twice and the other holds two equal rows. The uses of a row (who reads it) are not stored. A reader builds them after loading, checks them against the links in both directions, and throws a wrong one away.
 
 ## 12 Order of rows and the strict token
 
@@ -97,7 +97,7 @@ A revision of a design is an object of the type `manifest`. Its first seven byte
 
 - `parents`: the manifests it was made from, none for the first one, no one twice. The first is the one that was edited. For a merge the others follow in the order that the author gave.
 - `generation`: 0 without a parent, else one more than the largest generation of a parent.
-- `record`: the `air-region`. `root`: its region digest. `profile`: the profile object. The three must agree.
+- `record`: the `air-region`. `root`: its region digest. `profile`: the profile object. The three must agree: the profile is the one in the head of the record, else `Unsupported`, reason `header`, and the root is the one that a reader rebuilds, else `DigestMismatch`, reason `root`.
 - `lock`: a `blob` with the registry lock of the program that wrote it. It says where a record comes from. It is not needed to read it.
 - `source`: a `blob` with the source text or import, if there is one.
 - `attachments`: pairs of kind and object, sorted by kind, then by ID, no pair twice. Exactly one of them has the kind provenance.
@@ -108,7 +108,13 @@ A lasting name of a row is the ID of the `air-region`, the row number and the po
 
 A reader checks the bytes left before it uses a count, works without recursion, and reads every object to its last byte. It checks the ID of each object, the kind that the place asks for, the cuts, the lists, the links, the strict spelling and the summary. Then it rebuilds every tuple of `schemas/air-se3` and compares the root. The rebuilt region passes all checks of section 13.1 there. Only then may it be used.
 
-The first mistake answers, in this order: for an object that it is there, its ID, its header or envelope, its kind, its bytes from first to last. Objects are opened in the order in which their fields name them, depth first. After all objects: the order of the rows, the strict spelling, the links, the cuts, the trees, the summary, the root. Reasons stand in `[[refusal]]`.
+The first mistake answers, in this order.
+
+1. **Objects.** For an object: that it is there, its ID, its header or envelope, its kind, its bytes from first to last. A value of `schemas/air-se3` in it is read at its place, with the refusals of phase 2 there. `instance` is checked at its row, after the last field of the row. `dictionary` is checked at the end of its page. The form of an `air-meaning`, then the number and the kinds of its dependencies, are checked at the end of that object. An object is read whole before the first object that it names. These are then opened in the order in which its fields name them, depth first, each one once. So the parameters come before the rows, and a list of a page before the next list. `Cyclic` answers when the walk comes to an object that it has not finished. A missing object that the walk would reach later does not answer then.
+2. **Records.** Only after all objects of the whole record, with all children and bodies. For each region from the leaves up, in the order in which the walk finished them: the strict spelling, the links, the order of the rows, the cuts, the trees. Then the checks of section 13.1 there, phases 4 to 6. Then the summary. Then each digest that a dependency names, in the order of the list.
+3. **Root.** The root that was asked for or that a manifest names. The other rules of a manifest are checked at the end of its bytes.
+
+Reasons stand in `[[refusal]]`.
 
 ## 16 Side tables
 

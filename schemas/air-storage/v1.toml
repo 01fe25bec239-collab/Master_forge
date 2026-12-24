@@ -318,6 +318,10 @@ name = "Malformed"
 reason = "surplus"
 when = "Bytes are left over."
 [[refusal]]
+name = "Malformed"
+reason = "flag"
+when = "An option number or a byte of the summary that is not 0 or 1."
+[[refusal]]
 name = "LimitExceeded"
 reason = "limit"
 when = "A count, a depth or a size is over its limit."
@@ -338,6 +342,10 @@ name = "DigestMismatch"
 reason = "object"
 when = "The bytes of an object do not have its ID."
 [[refusal]]
+name = "DigestMismatch"
+reason = "root"
+when = "A rebuilt digest is not the one that was asked for, or that a manifest or a dependency names."
+[[refusal]]
 name = "Cyclic"
 reason = "object"
 when = "An object reaches itself."
@@ -352,11 +360,11 @@ when = "A page ends at another place than the cutting rule says."
 [[refusal]]
 name = "NotCanonical"
 reason = "tree"
-when = "Wrong level count, a total that is not the sum, or a level that is not needed."
+when = "Wrong level count, a total that is not the sum, an entry with the count 0, or a level that is not needed."
 [[refusal]]
 name = "NotCanonical"
 reason = "link"
-when = "A link of the wrong kind, a wrong shared list, a port 0 written out, or a target that does not exist."
+when = "A link of the wrong kind, a wrong shared list, a port 0 written out, a target that does not exist, or a port beside the link that is not the port of its source."
 [[refusal]]
 name = "NotCanonical"
 reason = "order"
@@ -369,6 +377,10 @@ when = "A strict bit, an omitted link or a written link that the one spelling do
 name = "NotCanonical"
 reason = "instance"
 when = "The instance option and the typed attributes differ."
+[[refusal]]
+name = "NotCanonical"
+reason = "meaning"
+when = "The form is not the one of the record, or the dependencies do not have the number and the kinds of the record."
 [[refusal]]
 name = "NotCanonical"
 reason = "summary"

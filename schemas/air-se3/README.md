@@ -15,7 +15,7 @@ This is the identity format of the model language. It says which bytes a design 
 
 The schema digest is BLAKE3-256 in derive-key mode with the context `w1 air-se/3 schema`. The input is the list (section 2.2) of two fields: the exact bytes of `v1.toml`, then the exact bytes of `README.md`. `examples-v1.txt` begins with the digest. One changed byte in either file is another schema and another profile. This holds for a field that nobody uses too.
 
-Where an example and this text differ, the text is right and the example is a mistake.
+Where an example and this text differ, the text is right and the example is a mistake. For one thing the examples decide: the M of each definition of version 1 is the one in the `meaning` lines of `examples-v1.txt`. Another M under such a name is a mistake of the definition file or of the reader. A new definition adds a line and changes no other one.
 
 ### 1.2 Names and state
 
@@ -79,6 +79,10 @@ A value that a definition gives by default is written out at each use. An absent
 
 For types the examples and `definitions-v1.txt` also use a short form. `E[N, 3]` is a tensor with element E and two axes with the role `none`. `N@time` and `N@batch` give another role. `E floor f32 unit "m"[N]` adds a floor and a unit. `E[*]` is `shaped`. `key` is the type of section 4.9. `token strict` and `token "log"` are tokens. A capital letter in brackets is a length. One capital letter as an element is an element variable. All ports of the short form have the role `value` and no name.
 
+A length in brackets or in a setting may also be written out as a case of `dim`: `add(N, -1)`, `scale(2, N)`, `quotient(N, 2)`. `state T` is a State of T, and `tuple(T, U)` a tuple inside it.
+
+A line `row (parameters) rows` of the examples is a region. Its parameters have the role `input` in place of `value`. Its yields are the results of its last row, in order, and nothing else. All rows before the last one are submitted too. A region with more than that prints its header: the parameters, then the word `yields` and the yields. Text after `where` gives ranges, constraints and entry predicates.
+
 ## 3 Digests
 
 ### 3.1 The function
@@ -139,7 +143,7 @@ An expression is kept as the design has it. Nothing is folded, sorted or simplif
 
 A `product` whose two sides both hold a length is allowed only if every length in it has a range with an upper limit, or as one side of a `conditioned` constraint. Else `ShapeMismatch`, reason `shape`.
 
-The length of an axis is at least 0. A literal below 0 is `ShapeMismatch`. An expression with a length and a negative number is an open check of its row, with the fault `ShapeMismatch` (section 9.1).
+The length of an axis is at least 0. A literal below 0 is `ShapeMismatch`. An expression with a length and a negative number is an open check of its row, with the fault `ShapeMismatch` (section 9.1). All this holds for a length in a setting too.
 
 ### 4.5 Axes and roles
 
@@ -194,6 +198,8 @@ Only `rng_split` and `fold_in` make keys from keys. Two different keys are two d
 
 A value of type `state` goes from a parameter through `core.ctrl/state_out@1` to a yield. It may also be an operand and a result of `call`, `cond` and `switch`, and a carry of `scan` and `while`, with the same type each time. `state_out` takes the State and its new value and gives the State after the step.
 
+The parts of a State are its tensors and its Keys, depth first and from left to right, also those of a tuple inside a tuple. `state_out` takes one operand for each part in this order. A tuple is no operand.
+
 **Reading a State as a plain value has no rule yet.** It is refused with `StateMisused` (entry `state_read` of `[[refused]]`). No operation of version 1 gives the value that a State holds, and no reader takes a State where a tensor or a Key is asked.
 
 ## 5 Lengths
@@ -205,10 +211,9 @@ The name of a length is a label. Its number is its place in the scope. Lengths a
 1. the parameters in order,
 2. the rows in canonical order (section 10.1), of each row its result ports, then its settings, then nothing else,
 3. the ranges of the declarations, in the order of the numbers given so far. A length that is new there gets the next number and its own range is walked later,
-4. the entry predicates,
-5. what is left stands only in `constraints`.
+4. all lengths that steps 1 to 3 did not reach, as one set. They stand in the entry predicates, in `constraints`, or only in the range of such a length.
 
-Inside a port walk the axes from left to right, inside an expression the left side first. For steps 4 and 5 the order of a set is not known before the numbers are. So a length that only stands in entry predicates or constraints is numbered by this rule: try every order of these lengths, write the scope and the entry predicates with their sets sorted, and take the order with the least bytes (`scope`, then `interface`). At most six such lengths are allowed, that is 720 orders. A seventh is refused with `LimitExceeded`, reason `tied lengths`, before any order is tried.
+Inside a port walk the axes from left to right, inside an expression the left side first. For step 4 the order of a set is not known before the numbers are. So these lengths are numbered together by this rule: try every order of the whole set, also an order that puts a length of `constraints` before one of the entry predicates, write the scope and the interface with their sets sorted, and take the order with the least bytes (`scope`, then `interface`). At most six such lengths are allowed in a region, that is 720 orders. A seventh is refused with `LimitExceeded`, reason `tied lengths`, before any order is tried.
 
 For the signature of a definition walk the operand ports, the result ports, then the settings (a `length` setting names its length), then the ranges in fresh sources. A length that stands only in constraints is numbered by the same least-bytes rule.
 
@@ -319,7 +324,7 @@ A setting has one of five types.
 | `number(dtype, low, high)` | `number`, with this dtype and inside the limits that are given |
 | `numbers(dtype)` | `numbers`, a list of elements of this dtype |
 | `axes` | `axes`, axis numbers in the order of the design. No number twice, else `AxisRepeated` |
-| `length(k)` | `length`, gives length k of the signature |
+| `length(k)` | `length`, gives length k of the signature. It is checked like the length of an axis (section 4.4) |
 | `literal` | `literal`, the bits of all elements of the result in row-major order, or `common` |
 
 `common` is `zero`, `minus_zero` or `one` in the element type of the result. `minus_zero` is 0 for whole numbers. For bool `one` is true. `common` stands exactly where the element type of the result is a variable. `literal` stands exactly where it is concrete. The other spelling is refused.
@@ -332,7 +337,9 @@ Only a definition and its bodies may have an element variable. `elements` lists 
 
 A variable stands for the whole precision: element, floor and unit. So all places with one variable have the same floor. Beside a variable in a port the fields floor and unit are absent. `unit_class` absent: this variable takes no unit. Variables with one class number have one unit.
 
-A region that is a body or a child of a body numbers its own variables by first use in its parameters, then in its canonical rows. It does not list domains. The combinations of types it admits are all those that every submitted row admits, also an unused one, an unselected branch and a child. Every choice of the domains of a definition must be admitted by its body, else `DefinitionInvalid`, reason `binders`.
+A region that is a body or a child of a body numbers its own variables by first use in its parameters, then in its canonical rows. It does not list domains. The combinations of types it admits are all those that every submitted row admits, also an unused one, an unselected branch and a child. A variable that no parameter and no yield names is refused (`Unsupported`, reason `element type`), because no signature could say what it is.
+
+A reader sees only the rows that stay. So the writer computes the admitted combinations and every `can_stop` once more from these rows alone, in the children too. If the strict bit of a row differs, the definition is refused with `DefinitionInvalid`, reason `binders`. An unused row that changes no strict bit changes nothing in the record. Every choice of the domains of a definition must be admitted by its body, else `DefinitionInvalid`, reason `binders`.
 
 For a body the type rule fixes which variable of the signature each of its variables is: form 1 and 2 by the ports in order, form 3 by the operand of each view and by the results.
 
@@ -552,10 +559,10 @@ Operands keep the order of the design. `add(a, b)` and `add(b, a)` are two nodes
 
 Every writer and every reader computes `can_stop` for each submitted row, before unused rows are dropped. It reads only the definitions, the types of operands and results, and the settings. It never reads a stored bit, a contract, a range or a proof. The answer is not a field of any record here. It decides where the strict token goes.
 
-1. Do all checks of section 13.1 for the row. If one of them is open (sections 5.7 and 6.5), `can_stop` is 1. Such checks are the shapes of the ports, `constraints`, each `need`, the shape of `gives`, the range of each `scalar`, the guard of a fresh length, an entry predicate of a child, and the sign of a length (section 4.4). `EmptyAxis` counts as open unless it is proven true.
+1. Do all checks of section 13.1 for the row. If one of them is open (sections 5.7 and 6.5), `can_stop` is 1. Such checks are the shapes of the ports, `constraints`, each `need`, the shape of `gives`, the range of each `scalar`, the guard of a fresh length, an entry predicate of a child, and the sign of a length in a port or a setting (section 4.4). `EmptyAxis` counts as open unless it is proven true.
 2. A `scalar` is an open check if its value is open. In a repeated `emit` each round is looked at.
 3. If the definition has a `body_total` that is true for the element types of this row, and the right to it, the answer is 0.
-4. Else look at the operation. For a primitive use `stops` of `v1.toml`: `0` is no, `1` is yes, `integers` is yes for a whole-number element, `cast` is no for two equal types, for a bool operand and for float to float, else yes. `children` is yes if one child can stop, also in a lane or round that may not exist.
+4. Else look at the operation with the element types of this row. For a primitive use `stops` of `v1.toml`: `0` is no, `1` is yes, `integers` is yes for a whole-number element, `cast` is no for two equal types, for a bool operand and for float to float, else yes. `children` is yes if one row of a child can stop with these types, also in a lane or round that may not exist. That a child takes the strict token (section 9.2) is no reason here. It is a reason of its own for the strict bit.
 5. For a definition with a body the answer is yes if one row of the body can stop, with the element types of this row in place of the variables. Lengths of the body stay open. The same holds for children of these rows.
 6. In a region with element variables, the answer of a row is yes if it is yes for one of the combinations that the region admits (section 6.3).
 
@@ -622,7 +629,7 @@ The view digest helps to find similar designs. It is no identity and proves noth
 
 ## 12 Exchange
 
-To hand a region to somebody else, write one `exchange`: profile, schema digest, the R of the root and a table. The table has one entry for each record that the root reaches: every P, D and R, every M, and the records of all bodies. An entry is the tag, the digest and the exact input of the hash. Entries are sorted by the tag number of `record_tag`, then by the digest as unsigned bytes. No entry is missing, double or left over. Code and formal definitions are named by digest and do not stand in the table. Storage objects, evidence, names and learning records are never in it. They travel beside it under their own IDs.
+To hand a region to somebody else, write one `exchange`: profile, schema digest, the R of the root and a table. The table has one entry for each record that the root reaches: every P, D and R, every M, and the records of all bodies. A P is reached only by the reference of an operand or a yield. A parameter that nobody reads stands in its region with its port, and its P is not in the table. An entry is the tag, the digest and the exact input of the hash. Entries are sorted by the tag number of `record_tag`, then by the digest as unsigned bytes. No entry is missing, double or left over. Code and formal definitions are named by digest and do not stand in the table. Storage objects, evidence, names and learning records are never in it. They travel beside it under their own IDs.
 
 ## 13 Reading and refusing
 
@@ -644,7 +651,7 @@ At one row, in this order. Each step looks at the whole row before the next one 
 
 1. The operation is one that may be used (`Unsupported`).
 2. The number of settings (`PortMismatch`).
-3. Each setting in slot order, then the instance (`SettingInvalid`).
+3. Each setting in slot order: its type and range (`SettingInvalid`), then for a `length` a number that does not exist (`Dangling`), a divisor below 1, the product and a negative length, as at a port. Then the instance (`SettingInvalid`).
 4. `AxisRepeated`, in slot order.
 5. The number of children, then of operands, then of results (`PortMismatch`).
 6. Each operand reference: it is a parameter of this region, or a node with this result port (`Dangling`, reason `port`).
@@ -664,14 +671,14 @@ Step 10 for form 0. Two types are compared as a whole: constructor, element with
 | `cond`, `switch` | the children in order, each with the operands after the first |
 | `map`, `scan` | no sliced operand or no sequence (`SettingInvalid`, reason `type`). The group sizes against the ports (`PortMismatch`, reason `count`). For each sliced operand or sequence, then each stacked output: it is a tensor with this axis (`AxisMissing`), and its length against the first one. Each carry against its result. The child |
 | `while` | at least one carry, and as many results (`PortMismatch`, reason `count`). Each carry against its result. The test, then the body |
-| `state_out` | the first operand is a State (`StateMisused`). One more operand for each part, and one result (`PortMismatch`, reason `count`). Each value against its part. The State against the result |
+| `state_out` | the first operand is a State (`StateMisused`). One more operand for each part of section 4.10, and one result (`PortMismatch`, reason `count`). Each value against its part. The State against the result |
 | `index` | the operand has an axis (`AxisMissing`). The result has the other axes |
 | `stack` | each operand against the first one, with the element of the result. The result has the new axis 0 with the number of operands as its length |
 | `const` | all axes are literals and a `literal` has the bytes of all elements (`SettingInvalid`, reason `type`) |
 
 At a child: the number of parameters and of yields without the strict token (`PortMismatch`, reason `count`), then each parameter against its operand, then each yield against its result. A length or an element variable of the child is bound at its first place and compared at every other one.
 
-A writer that builds a design makes the same checks on all submitted rows, before it drops an unused one. A mistake in an unused row, an unselected branch or a loop without rounds refuses the design. The answer follows the submitted design, also if its finished record would equal a clean one.
+A writer that builds a design makes the same checks on all submitted rows, before it drops an unused one. A mistake in an unused row, an unselected branch or a loop without rounds refuses the design. The answer follows the submitted design, also if its finished record would equal a clean one. A writer has no table and no canonical order yet. So it takes the rows of a region in the submitted order, and before a region all children of its rows in this order.
 
 A reader rebuilds every tuple and every digest and compares the bytes. Data that it does not know and that carries no meaning is kept as it is, or the original stays read-only. An unknown needed part blocks the use. A refusal, a stopped search or a limit proves nothing about the design.
 
