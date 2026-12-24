@@ -1387,3 +1387,102 @@ fn only_a_proof_within_the_ranges_links_a_name() {
         }
     }
 }
+
+/// A size that is zero for small lengths only. A region that takes an empty array may be
+/// called with it if the ranges leave no greater length, and not without them.
+#[test]
+fn a_size_is_a_number_only_if_no_length_gives_another() {
+    let half = |d: Dim| d.floor_div(2).unwrap();
+    let called = |[t, u, w]: [Dim; 3], ranges: &[BoundedDim]| {
+        let mut g = AirBuilder::new();
+        let rest = w.clone().modulo(2).unwrap();
+        let slots = [
+            vec![half(w.clone()), rest],
+            vec![w.clone(), half(t.clone())],
+            vec![add(t, lit(1)), half(u)],
+        ];
+        let mut out = known(&mut g, &slots, ranges);
+        let empty = f(&[lit(0)]);
+        let x = new(&mut g, "param", empty.clone(), 0, &[]);
+        let body = g.region(&[empty], &[x]);
+        let arg = weight(&mut g, f(&[half(w)]), 1);
+        let call = Op::new(lookup("call", 1).unwrap().clone(), f(&[lit(0)]), [0, 0]);
+        out.push(g.apply(call, &[body], &[arg]));
+        let root = g.region(&[], &out);
+        g.validate(root)
+    };
+    let refused = Err(Error::Invalid(
+        "match operand types, arity and result ports",
+    ));
+    let names = || [v("T"), v("U"), v("V")];
+    // With U below 14, V is zero. With 14, T may be 6 and V 3, and half of it is 1.
+    assert_eq!(called(names(), &[range("U", 0, 12)]), Ok(()));
+    assert_eq!(called(names(), &[range("U", 0, 14)]), refused);
+    assert_eq!(called(names(), &[]), refused);
+    assert_eq!(called([lit(0), lit(2), lit(0)], &[]), Ok(()));
+    assert_eq!(called([lit(6), lit(14), lit(3)], &[]), refused);
+}
+
+/// Numbers of elements above 128 bits. With finite ranges they still have an exact answer.
+#[test]
+fn a_very_large_number_of_elements_is_compared_exactly() {
+    let top = |name: &str| range(name, u32::MAX - 1, u32::MAX);
+    let big = |a: &str, b: &str| area(top(a), top(b));
+    let wide = |a: &str, b: &str| area(range(a, 0, 1 << 20), range(b, 0, 1 << 20));
+    let small = |name: &str, max: u32| area(range(name, 0, max), range("one", 1, 1));
+    // Always zero.
+    let even = || {
+        let sum = add(area(range("W", 0, 9), range("W", 0, 9)), v("W"));
+        sum.modulo(2).unwrap()
+    };
+    let huge = || area(range("M", MOST, MOST), range("M", MOST, MOST));
+    let (tu, tt) = (|| big("T", "U"), || big("T", "T"));
+    for (from, to, expected) in [
+        (vec![tu(), v("T"), v("U")], vec![lit(0)], Err(COUNT)),
+        (vec![tt(), tt(), tt()], vec![lit(7), lit(0)], Err(COUNT)),
+        (vec![tt(), tu(), tt()], vec![tu(), tu(), tu()], Err(COUNT)),
+        // Without elements in both if V is zero, and else not the same.
+        (vec![tt(), tt(), small("V", 1)], vec![lit(0)], Err(COUNT)),
+        (
+            vec![tt(), tt(), small("V", 1), add(lit(1), even())],
+            vec![tt(), small("V", 1), tt()],
+            Ok(()),
+        ),
+        (
+            vec![tt(), tt(), small("V", 1), add(lit(2), even())],
+            vec![tt(), small("V", 1), tt()],
+            Err(COUNT),
+        ),
+        (vec![tt(), tt(), small("V", 0)], vec![lit(0)], Ok(())),
+        // Long ranges. One side is never greater, and one length shows the difference.
+        (
+            vec![wide("T", "V").modulo(3).unwrap(), wide("T", "U"), v("T")],
+            vec![wide("T", "V").modulo(3).unwrap(), v("T")],
+            Err(COUNT),
+        ),
+        (
+            vec![wide("T", "U").floor_div(5).unwrap(), wide("T", "T")],
+            vec![lit(0)],
+            Err(COUNT),
+        ),
+        // The same with numbers only next to V.
+        (
+            vec![huge(), huge(), small("V", 1)],
+            vec![lit(0)],
+            Err(COUNT),
+        ),
+        (
+            vec![huge(), huge(), huge(), small("V", 1)],
+            vec![huge(), small("V", 1), huge(), add(huge(), even())],
+            Ok(()),
+        ),
+    ] {
+        for (from, to) in [(&from, &to), (&to, &from)] {
+            let mut g = AirBuilder::new();
+            let x = weight(&mut g, f(from), 1);
+            let y = new(&mut g, "reshape", f(to), 0, &[x]);
+            let root = g.region(&[], &[y]);
+            assert_eq!(g.validate(root), expected, "{from:?} {to:?}");
+        }
+    }
+}

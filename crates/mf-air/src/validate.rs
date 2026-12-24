@@ -131,7 +131,7 @@ impl<'a> Domain<'a> {
         let lengths = lengths.collect();
         let sizes = dims.iter().map(|&d| Number(vec![(1, vec![d])]));
         for number in sizes.collect::<Vec<_>>().iter().chain(number) {
-            number.value(&lengths).ok()?.filter(|&n| n > 0)?;
+            number.positive(&lengths).ok()?.filter(|&yes| yes)?;
         }
         Some(lengths)
     }
@@ -382,6 +382,25 @@ impl<'a> Declared<'a> {
         let known = |name: &&str| domain.ranges.contains_key(*name) || finite.contains(*name);
         names.iter().all(known)
     }
+    /// Whether some lengths make a gap positive, or the same one with the other sign. An
+    /// example for one of them is often easy where the other one has no answer, so both
+    /// first get a part of the fuel, and then all that is left.
+    fn apart(gap: impl Fn(i128, usize) -> Positive) -> Positive {
+        for most in [Self::PART, usize::MAX] {
+            let mut open = false;
+            for sign in [1, -1] {
+                match gap(sign, most) {
+                    Positive::Never => (),
+                    Positive::Unknown => open = true,
+                    found => return found,
+                }
+            }
+            if !open {
+                return Positive::Never;
+            }
+        }
+        Positive::Unknown
+    }
     /// Lines 3351, 3382. Whether two numbers of elements, each a number and the sizes
     /// to multiply it with, are the same for all lengths that the graph allows. Only
     /// lengths with a finite range are multiplied with each other, so there is no such
@@ -395,16 +414,16 @@ impl<'a> Declared<'a> {
         if !all.all(|d| self.finite(d)) {
             return None;
         }
-        let never = |sign: i128| {
+        let gap = |sign: i128, most| {
             let (n, m) = (sign * n, -sign * m);
             let gap = Number(vec![(n, a.iter().collect()), (m, b.iter().collect())]);
-            match self.positive(&[], Some(&gap), usize::MAX) {
-                Positive::Never => Answer::Yes(()),
-                Positive::Yes(_) | Positive::NoLengths => Answer::No,
-                Positive::Unknown => Answer::Unknown,
-            }
+            self.positive(&[], Some(&gap), most)
         };
-        let same = Answer::all([1, -1].map(never));
+        let same = match Self::apart(gap) {
+            Positive::Never => Answer::Yes(()),
+            Positive::Yes(_) | Positive::NoLengths => Answer::No,
+            Positive::Unknown => Answer::Unknown,
+        };
         match same {
             Answer::Yes(()) => drop(self.equal.borrow_mut().insert(question)),
             Answer::No | Answer::Unknown => (),
@@ -653,21 +672,15 @@ fn alike(sides: [(&Dim, &Ranges); 2], shared: &BTreeSet<&str>, fuel: &mut usize)
     // Choice. So a question without an answer leaves fuel for some others.
     let part = *fuel / 4;
     facts.fuel.set(part);
-    let mut same = Some(Answer::Yes(()));
-    for (a, b) in [(0, 1), (1, 0)] {
-        match facts.less(&sizes[a], &sizes[b], usize::MAX) {
-            Positive::Never => (),
-            Positive::Yes(_) => {
-                same = Some(Answer::No);
-                break;
-            }
-            Positive::NoLengths => {
-                same = None;
-                break;
-            }
-            Positive::Unknown => same = Some(Answer::Unknown),
-        }
-    }
+    let same = match Declared::apart(|sign, most| match sign {
+        1 => facts.less(&sizes[0], &sizes[1], most),
+        _ => facts.less(&sizes[1], &sizes[0], most),
+    }) {
+        Positive::Never => Some(Answer::Yes(())),
+        Positive::Yes(_) => Some(Answer::No),
+        Positive::NoLengths => None,
+        Positive::Unknown => Some(Answer::Unknown),
+    };
     *fuel = *fuel - part + facts.fuel.get();
     same
 }

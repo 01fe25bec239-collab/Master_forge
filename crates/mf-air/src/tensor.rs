@@ -32,20 +32,20 @@ fn volume(dims: &[Dim], declared: &Declared, open: &mut bool) -> Result<(i128, V
         Answer::Yes(()) => true,
         Answer::No | Answer::Unknown => false,
     };
-    let mut n = 1i128;
-    let mut symbolic = vec![];
+    let (mut known, mut symbolic) = (vec![], vec![]);
     for d in dims {
-        if let Some(k) = d.extent(&Default::default())? {
-            if !empty {
-                n = n.checked_mul(k.into()).ok_or(Error::Limit)?
-            }
-        } else {
-            symbolic.push(d)
+        match d.extent(&Default::default())? {
+            Some(k) => known.push(i128::from(k)),
+            None => symbolic.push(d),
         }
     }
     if empty {
         return Ok((0, vec![]));
     }
+    let Some(n) = known.iter().try_fold(1i128, |n, &k| n.checked_mul(k)) else {
+        // Above 128 bits the numbers stay sizes too.
+        return Ok((1, dims.to_vec()));
+    };
     let (numbers, parts): (Vec<_>, Vec<_>) = symbolic.iter().map(|d| d.apart()).unzip();
     // All or none of them, so that the order of the sizes does not matter.
     let all = numbers.iter().try_fold(n, |n, &k| n.checked_mul(k.into()));

@@ -829,21 +829,54 @@ impl<'a> Number<'a> {
         sizes.for_each(|d| symbols(d, &mut out));
         out
     }
-    /// Its value, if all of these sizes have a possible one.
-    pub fn value(&self, lengths: &Lengths) -> Result<Option<i128>, Error> {
-        let mut sum = 0;
+    /// Whether it is positive, if all of these sizes have a possible value. Exact for
+    /// every product, also for one above 128 bits.
+    pub fn positive(&self, lengths: &Lengths) -> Result<Option<bool>, Error> {
+        // What is added and what is taken away.
+        let mut sums = [Large(vec![]), Large(vec![])];
         for (n, sizes) in &self.0 {
-            let mut product = *n;
+            let factor = n.unsigned_abs();
+            let mut product = Large(vec![factor as u64, (factor >> 64) as u64]);
             for d in sizes {
                 match d.extent(lengths) {
-                    Ok(Some(n)) => product = times(product, n.into())?,
+                    Ok(Some(n)) => product.times(n),
                     Err(Error::Limit) => return Err(Error::Limit),
                     _ => return Ok(None),
                 }
             }
-            sum = plus(sum, product)?
+            sums[usize::from(*n < 0)].plus(product)
         }
-        Ok(Some(sum))
+        let [more, less] = sums.map(Large::digits);
+        Ok(Some((more.len(), more) > (less.len(), less)))
+    }
+}
+/// A number of any size from zero, in digits of 64 bits, the lowest one first.
+struct Large(Vec<u64>);
+impl Large {
+    fn times(&mut self, n: u64) {
+        let mut carry = 0;
+        for digit in &mut self.0 {
+            let all = u128::from(*digit) * u128::from(n) + carry;
+            *digit = all as u64;
+            carry = all >> 64
+        }
+        self.0.push(carry as u64)
+    }
+    fn plus(&mut self, other: Self) {
+        let len = self.0.len().max(other.0.len());
+        self.0.resize(len, 0);
+        let mut carry = 0;
+        let others = other.0.into_iter().chain(std::iter::repeat(0));
+        for (digit, n) in self.0.iter_mut().zip(others) {
+            let all = u128::from(*digit) + u128::from(n) + carry;
+            *digit = all as u64;
+            carry = all >> 64
+        }
+        self.0.push(carry as u64)
+    }
+    /// The highest one first, without zeros in front.
+    fn digits(self) -> Vec<u64> {
+        self.0.into_iter().rev().skip_while(|&n| n == 0).collect()
     }
 }
 pub(crate) type Lengths = BTreeMap<String, u32>;
@@ -926,7 +959,7 @@ fn one_size((sets, number): Question, lengths: &Lengths) -> Result<bool, Error> 
             }
         }
     }
-    let positive = |n: &Number| Ok(n.value(lengths)?.is_some_and(|n| n > 0));
+    let positive = |n: &Number| Ok(n.positive(lengths)? == Some(true));
     number.map_or(Ok(true), positive)
 }
 /// Some lengths within their ranges that give all sizes of each set one possible
@@ -975,13 +1008,14 @@ fn fit_groups(
         // question with only a few lengths does not take the fuel of the others.
         let plain = |q, r: &_, s: &mut _| fit_group(q, r, s, false);
         let rests = |q, r: &_, s: &mut _| fit_group(q, r, s, true);
+        let every = |q, r: &_, s: &mut _| try_all(q, r, s, u64::MAX);
         let mut found = Err(Error::Limit);
         for (part, share, way) in [
             (PART, 1, &plain as &dyn Fn(_, &_, &mut _) -> _),
             (PART, 1, &try_few),
             (PART, 1, &rests),
-            (PART, 1, &try_all),
-            (usize::MAX, 1, &try_all),
+            (PART, 1, &every),
+            (usize::MAX, 1, &every),
             (usize::MAX, 2, &rests),
             (usize::MAX, 1, &plain),
         ] {
@@ -1040,11 +1074,12 @@ fn narrower(
 }
 /// Line 3352. A few lengths are a finite question, also with numbers that are too
 /// large for the rules. A length that a set makes the same as a size of the ones
-/// before it needs no try.
+/// before it needs no try. Only so many lengths of each range are tried, from both ends.
 fn try_all(
     question: Question,
     ranges: &Ranges,
     search: &mut Search,
+    most: u64,
 ) -> Result<Option<Lengths>, Error> {
     let (sets, number) = question;
     let mut names: BTreeSet<_> = sets.iter().flat_map(|set| set.symbols()).collect();
@@ -1072,6 +1107,7 @@ fn try_all(
         .map(|&n| (range(n).1 - range(n).0, n))
         .collect();
     let mut count = 1u64;
+    let some = |min: u32, max: u32| (u64::from(max - min) + 1).min(most);
     let mut ready: Vec<_> = (0..sizes.len()).filter(|&at| open[at] == 0).collect();
     loop {
         let next: Vec<_> = if let Some(place) = ready.pop() {
@@ -1081,8 +1117,9 @@ fn try_all(
                 _ => None,
             });
             same.map(|name| (name, Some(d))).collect()
-        } else if let Some((width, name)) = widths.first().copied() {
-            count = count.saturating_mul(u64::from(width) + 1);
+        } else if let Some((_, name)) = widths.first().copied() {
+            let (min, max) = range(name);
+            count = count.saturating_mul(some(min, max));
             vec![(name, None)]
         } else {
             break;
@@ -1104,6 +1141,8 @@ fn try_all(
     if count.saturating_mul(work) > search.fuel as u64 {
         return Err(Error::Limit);
     }
+    // Other lengths may still be an answer if some have none.
+    let mut open = false;
     'next: for mut at in 0..count {
         search.spend(sizes.len() + order.len())?;
         let mut lengths = Lengths::new();
@@ -1111,41 +1150,49 @@ fn try_all(
             let (min, max) = range(name);
             let n = if let Some(d) = size {
                 let n = match d.extent(&lengths) {
+                    Ok(n) => n,
                     Err(Error::Invalid(_)) => None, // below zero
-                    n => n?,
+                    Err(_) => {
+                        open = true;
+                        None
+                    }
                 };
                 match n.and_then(|n| u32::try_from(n).ok()) {
                     Some(n) if (min..=max).contains(&n) => n,
                     _ => continue 'next,
                 }
             } else {
-                let width = u64::from(max - min) + 1;
-                let n = min + (at % width) as u32;
+                let width = some(min, max);
+                let step = (at % width) as u32;
                 at /= width;
-                n
+                if step.is_multiple_of(2) {
+                    min + step / 2
+                } else {
+                    max - step / 2
+                }
             };
             lengths.insert(name.to_string(), n);
         }
-        if one_size(question, &lengths)? {
-            return Ok(Some(lengths));
+        match one_size(question, &lengths) {
+            Ok(true) => return Ok(Some(lengths)),
+            Ok(false) => (),
+            Err(_) => open = true,
         }
     }
-    Ok(None)
+    if open { Err(Error::Limit) } else { Ok(None) }
 }
-/// The least three lengths of each range. Many questions have an example there, and the
-/// rest of the ranges only makes it harder to find. Without one there is no answer.
+/// Choice. Some lengths at both ends of each range, as many as the fuel is enough for.
+/// Many questions have an example there, and the rest of the ranges only makes it harder
+/// to find. Without one there is no answer.
 fn try_few(
     question: Question,
     ranges: &Ranges,
     search: &mut Search,
 ) -> Result<Option<Lengths>, Error> {
-    let names = question.0.iter().flat_map(|set| set.symbols());
-    let few = names.chain(question.1.into_iter().flat_map(Number::symbols));
-    let few = few.map(|name| {
-        let (min, max) = ranges.get(name).copied().unwrap_or((0, u32::MAX));
-        (name.to_string(), (min, max.min(min.saturating_add(2))))
-    });
-    let found = try_all(question, &few.collect(), search)?;
+    let mut found = (2..=16)
+        .rev()
+        .map(|most| try_all(question, ranges, search, most));
+    let found = found.find(|found| found.is_ok()).ok_or(Error::Limit)??;
     found.map(Some).ok_or(Error::Limit)
 }
 /// With the rests of factors, a small divisor leaves few values also for long ranges. A
