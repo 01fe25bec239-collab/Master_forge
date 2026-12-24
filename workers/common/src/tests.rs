@@ -282,6 +282,7 @@ fn supervisor_loss() {
                     attempt: Some(41),
                     sequence: Some(1),
                     used: vec![],
+                    report: None,
                 }),
             },
         )
@@ -461,4 +462,114 @@ fn load_checks_the_declared_type() {
         matches!(replies.as_slice(), [Message::Final(f)] if f.outcome() == Outcome::Refused),
         "{replies:?}"
     );
+}
+
+fn reports(messages: &[Message]) -> Vec<Option<ExecReport>> {
+    let beats = messages.iter().filter_map(|m| match m {
+        Message::Heartbeat(h) => Some(h.report.clone()),
+        _ => None,
+    });
+    beats.collect()
+}
+/// Each repeat answers, refuses or gives too much, as the text says.
+struct Timed(&'static str, Option<(&'static str, &'static str)>);
+impl Worker for Timed {
+    const ARTIFACT: ObjectType = ObjectType::BLOB;
+    fn load(&mut self, _: &[u8]) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    fn unload(&mut self) {}
+    fn run(&mut self, _: &Call, repeat: u32) -> Result<Answer, String> {
+        std::thread::sleep(Duration::from_millis(2));
+        let value = |i: usize| Value {
+            name: Some(format!("out.{i}")),
+            element: Some(mf_wire::record::ElementType::U8 as i32),
+            shape: vec![],
+            words: Some(vec![1]),
+        };
+        match self.0.as_bytes()[repeat as usize] {
+            b'x' => Err("OperationError".into()),
+            b'+' => Ok(Answer {
+                outputs: (0..=mf_wire::MAX_OBJECTS).map(value).collect(),
+                nonfinite: 100,
+                ..Default::default()
+            }),
+            b'm' => Ok(Answer {
+                nonfinite: u64::MAX,
+                ..Default::default()
+            }),
+            n => Ok(Answer {
+                nonfinite: u64::from(n - b'0'),
+                ..Default::default()
+            }),
+        }
+    }
+    fn backend(&self) -> Option<Backend> {
+        self.1.map(|(device, version)| Backend {
+            device: device.into(),
+            version: version.into(),
+        })
+    }
+}
+#[test]
+fn a_report_sums_up_the_last_case_once() {
+    use CallKind::*;
+    let run = |repeats: &'static str, backend, kinds: &[CallKind]| {
+        exercise(kinds, false, &mut Timed(repeats, backend), |c| {
+            if c.kind() == Run {
+                c.repeats = Some(repeats.len() as u32);
+            }
+        })
+    };
+    let cpu = Some(("cpu", "sample 1"));
+    let messages = run("2030", cpu, &[Report, Load, Run, Run, Report, Report]);
+    let [None, Some(r), None] = &reports(&messages)[..] else {
+        panic!("one report expected: {messages:?}");
+    };
+    assert_eq!((r.case(), r.repeats(), r.nonfinite()), (1, 4, 5));
+    assert_eq!((r.device(), r.backend_version()), ("cpu", "sample 1"));
+    // Four sleeps of 2 ms, one after the other.
+    assert!(r.median_half_ns() >= 4_000_000 && r.p95_ns() >= 2_000_000);
+    assert!(r.wall_ns() >= 8_000_000 && r.wall_ns() >= r.p95_ns());
+    assert_eq!((r.peak_rss, r.peak_footprint), (None, None));
+
+    // A refused repeat leaves no time that speaks for all repeats. The sum is
+    // the one of the captures as they were sent.
+    for repeats in ["2x1", "2+1"] {
+        let messages = run(repeats, None, &[Load, Run, Report]);
+        let [Some(r)] = &reports(&messages)[..] else {
+            panic!("one report expected");
+        };
+        assert_eq!((r.repeats(), r.nonfinite()), (3, 3), "{repeats}");
+        assert_eq!((r.median_half_ns, r.p95_ns), (None, None));
+        assert_eq!((&r.device, &r.backend_version), (&None, &None));
+        assert!(r.wall_ns() >= 6_000_000);
+    }
+    // A sum without a number gives no report instead of a wrong one.
+    assert_eq!(reports(&run("m1", None, &[Load, Run, Report])), [None]);
+    // An empty text ends the work with its reason and never cuts the stream.
+    let messages = run("1", Some(("", "1")), &[Load, Run, Report]);
+    let Some(Message::Final(f)) = messages.last() else {
+        panic!("no final record");
+    };
+    assert_eq!(f.outcome(), Outcome::Refused);
+    assert_eq!(f.reason(), Reason::Missing.to_string());
+}
+#[test]
+fn median_and_nearest_rank() {
+    let of =
+        |times: &[u64]| middle_and_p95(times.iter().map(|&n| Duration::from_nanos(n)).collect());
+    assert_eq!(of(&[]), None);
+    assert_eq!(of(&[7]), Some((14, 7)));
+    // The mean of 3 and 6 is 4.5, or nine halves.
+    assert_eq!(of(&[6, 3]), Some((9, 6)));
+    assert_eq!(of(&[9, 1, 5]), Some((10, 9)));
+    assert_eq!(of(&[5, 5, 1, 5]), Some((10, 5)));
+    // Rank 19 of 20, 20 of 21 and 114 of 120.
+    for (n, twice, rank) in [(20, 21, 19), (21, 22, 20), (120, 121, 114)] {
+        let times: Vec<u64> = (1..=n).rev().collect();
+        assert_eq!(of(&times), Some((twice, rank)));
+    }
+    let long = Duration::from_secs(u64::MAX);
+    assert_eq!(middle_and_p95(vec![long]), None);
 }

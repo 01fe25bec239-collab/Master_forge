@@ -157,9 +157,9 @@ links = ["blake3:static=blake3_neon", "libsqlite3-sys:static=sqlite3"]
 imports = ["/usr/lib/libiconv.2.dylib", "/usr/lib/libSystem.B.dylib"]
 
 [build.generated]
-"crates/mf-wire/contract.proto" = "28974f03135c08c031d76b796b4c2693936e5b3a919b23e8e7bd8fad3e71a4b3"
-"crates/mf-wire/generated/forge.v1.rs" = "7ee74def657e37ec2647c69c18223ecb9244310ca556e7d056e121f8ba0e26f0"
-"crates/mf-wire/generated/schema.bin" = "ba0220f7bf50da0de116eec36b84543fe1ea45f0518d937358f98099e37dd57a"
+"crates/mf-wire/contract.proto" = "42257985d08e8ca22071470393da9e637cc808449033c18b38c9331a29cea576"
+"crates/mf-wire/generated/forge.v1.rs" = "41656a53d44895ac7b29c42965084ed1339e726478eac2ae39c632863969828b"
+"crates/mf-wire/generated/schema.bin" = "fa442ccbcc2d966c1caf752705a4ca42fd29341cd7d673c569ebb492463a7b86"
 
 # Upper bound on third-party features across the locked host graph.
 [build.features]

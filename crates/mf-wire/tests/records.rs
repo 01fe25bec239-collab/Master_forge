@@ -104,6 +104,21 @@ fn capture() -> Capture {
         refusal: None,
     }
 }
+/// Every field of a report. The median of two repeats ends in a half.
+fn measured() -> ExecReport {
+    ExecReport {
+        case: Some(0),
+        repeats: Some(2),
+        nonfinite: Some(0),
+        wall_ns: Some(1_000),
+        median_half_ns: Some(901),
+        p95_ns: Some(500),
+        peak_rss: Some(2 << 20),
+        peak_footprint: Some(1 << 20),
+        device: text("cpu"),
+        backend_version: text("reference 1"),
+    }
+}
 fn finished() -> Final {
     Final {
         attempt: Some(41),
@@ -255,6 +270,7 @@ fn samples() -> Vec<(&'static str, u32, Message)> {
                 attempt: Some(41),
                 sequence: Some(1),
                 used: vec![charge(Meter::CpuNanoseconds, 3)],
+                report: Some(measured()),
             }),
         ),
         (
@@ -399,7 +415,7 @@ fn each_missing_or_repeated_field_is_refused() {
             ("Grant", 4 | 5)
                 | ("Reservation", 4)
                 | ("Assignment", 6..=9)
-                | ("Heartbeat", 3)
+                | ("Heartbeat", 3 | 4)
                 | ("Final", 4)
                 | ("Capture", 7 | 8)
                 | ("Obligation", 5)
@@ -593,6 +609,85 @@ fn fields_stand_only_where_they_belong() {
         }),
         Reason::Missing,
     );
+}
+
+fn heartbeat(report: ExecReport) -> Message {
+    Message::Heartbeat(Heartbeat {
+        attempt: Some(41),
+        sequence: Some(1),
+        used: vec![],
+        report: Some(report),
+    })
+}
+
+#[test]
+fn a_report_is_whole_and_never_holds_an_empty_value() {
+    let sent = |change: fn(&mut ExecReport)| {
+        let mut r = measured();
+        change(&mut r);
+        heartbeat(r)
+    };
+    // What was not measured is missing. A measured zero stays a zero.
+    let least = ExecReport {
+        case: Some(3),
+        repeats: Some(1),
+        nonfinite: Some(0),
+        wall_ns: Some(0),
+        ..Default::default()
+    };
+    for message in [
+        heartbeat(least),
+        sent(|r| (r.median_half_ns, r.p95_ns) = (Some(0), Some(0))),
+        sent(|r| r.p95_ns = r.wall_ns),
+        sent(|r| r.median_half_ns = Some(1_000)),
+    ] {
+        let whole = frame(message);
+        let bytes = codec().encode(whole.clone()).unwrap();
+        assert_eq!(codec().decode(&bytes).unwrap(), whole);
+    }
+    for change in [
+        (|r| *r = ExecReport::default()) as fn(&mut ExecReport),
+        |r| r.case = None,
+        |r| r.repeats = None,
+        |r| r.repeats = Some(0),
+        |r| r.nonfinite = None,
+        |r| r.wall_ns = None,
+        |r| r.median_half_ns = None,
+        |r| r.p95_ns = None,
+        |r| r.device = None,
+        |r| r.backend_version = None,
+        |r| r.peak_rss = Some(0),
+        |r| r.peak_footprint = Some(0),
+        |r| r.device = text(" "),
+        |r| r.backend_version = text(""),
+    ] {
+        refuse(sent(change), Reason::Missing);
+    }
+    refuse(sent(|r| r.p95_ns = Some(1_001)), Reason::Malformed);
+    refuse(sent(|r| r.median_half_ns = Some(1_001)), Reason::Malformed);
+    for long in [
+        (|r| r.device = Some("a".repeat(MAX_TEXT + 1))) as fn(&mut ExecReport),
+        |r| r.backend_version = Some("a".repeat(MAX_TEXT + 1)),
+    ] {
+        refuse(sent(long), Reason::Size);
+    }
+}
+
+/// An older reader knows no field 4 of a heartbeat. It skips the field and
+/// reads the rest, as this one does with a field that it does not know.
+#[test]
+fn a_reader_skips_a_heartbeat_field_it_does_not_know() {
+    let bytes = codec().encode(frame(heartbeat(measured()))).unwrap();
+    let later = with_body(&bytes, |mut parts| {
+        let (tag, field) = parts.last_mut().unwrap();
+        assert_eq!((*tag, field[0]), (4, 4 << 3 | 2));
+        field[0] = 15 << 3 | 2;
+        join(&parts)
+    });
+    let Message::Heartbeat(h) = codec().decode(&later).unwrap().body else {
+        panic!("another record");
+    };
+    assert_eq!((h.attempt(), h.sequence(), h.report), (41, 1, None));
 }
 
 #[test]

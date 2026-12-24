@@ -8,10 +8,10 @@ use crate::Message;
 pub use crate::pb::{
     Admission, Assignment, Call, CallKind, Capture, Certainty, Charge, CheckClass, CheckState,
     Chunk, Closed, Context, Contract, Control, Definition, Dimension, DimensionKind, Direction,
-    ElementType, Evidence, Fact, FactKind, Final, Flow, FlowClass, FlowKind, Grant, Heartbeat,
-    Learning, Lease, LibraryOrigin, Meter, NamedObject, Node, NumericClass, Obligation, Outcome,
-    Part, PartGroup, Pin, Proposal, ProposalAnswer, Region, Reservation, Right, Role, RoleKind,
-    Route, Scope, Setting, Signal, SignalKind, Update, Value, ValueKind, ValueType,
+    ElementType, Evidence, ExecReport, Fact, FactKind, Final, Flow, FlowClass, FlowKind, Grant,
+    Heartbeat, Learning, Lease, LibraryOrigin, Meter, NamedObject, Node, NumericClass, Obligation,
+    Outcome, Part, PartGroup, Pin, Proposal, ProposalAnswer, Region, Reservation, Right, Role,
+    RoleKind, Route, Scope, Setting, Signal, SignalKind, Update, Value, ValueKind, ValueType,
 };
 use mf_types::Reason;
 
@@ -76,6 +76,28 @@ fn only(present: bool, belongs: bool) -> Result<(), Reason> {
         _ => Ok(()),
     }
 }
+/// A report is whole or refused. No value in it is empty, and its times agree.
+fn report(r: &ExecReport) -> Result<(), Reason> {
+    let empty = |text: &Option<String>| text.as_ref().is_some_and(|t| t.trim().is_empty());
+    if r.p95_ns.is_some() != r.median_half_ns.is_some()
+        || r.backend_version.is_some() != r.device.is_some()
+        || r.repeats() == 0
+        || r.peak_rss == Some(0)
+        || r.peak_footprint == Some(0)
+        || empty(&r.device)
+        || empty(&r.backend_version)
+    {
+        return Err(Reason::Missing);
+    }
+    // One repeat takes no longer than all of them, and the time in the middle
+    // is not above the one at rank 95.
+    if r.wall_ns.is_some_and(|wall| r.p95_ns() > wall)
+        || r.median_half_ns() > r.p95_ns().saturating_mul(2)
+    {
+        return Err(Reason::Malformed);
+    }
+    Ok(())
+}
 
 pub(crate) fn check(body: &Message) -> Result<(), Reason> {
     match body {
@@ -101,7 +123,10 @@ pub(crate) fn check(body: &Message) -> Result<(), Reason> {
             }
             values(&c.inputs)
         }
-        Message::Heartbeat(h) => charges(&h.used),
+        Message::Heartbeat(h) => {
+            charges(&h.used)?;
+            h.report.as_ref().map_or(Ok(()), report)
+        }
         Message::Final(f) => {
             named(f.outputs.iter().map(NamedObject::name))?;
             only(f.reason.is_some(), f.outcome() != Outcome::Complete)
