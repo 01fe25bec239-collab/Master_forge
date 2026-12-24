@@ -225,15 +225,15 @@ The scope holds one declaration for each length and one set of constraints.
 
 - `open(range)` is a length that comes from outside. Its range is optional and is then a promise of the caller, checked like an entry predicate.
 - `fresh(range)` is a length that a row makes from data. Its range is needed.
-- A range is `low` and an optional `high`, both included. It must hold at least one length. `2..2` is right. `3..2` is refused with `ShapeMismatch`, reason `empty range`, also when only a use makes it so.
+- A range is `low` and an optional `high`, both included. It must hold at least one length. In a declaration, and in a fresh source of a signature, a literal `low` is at least 0. `open` with the range from 0 without `high` says nothing: write the absent range. `2..2` is right. `3..2` is refused with `ShapeMismatch`, reason `empty range`, also when only a use makes it so.
 
 Constraints:
 
 | Case | Says |
 |---|---|
-| `equal(a, b)` | a = b. The side with the smaller bytes stands first. `equal(a, a)` is refused as `NotCanonical`, reason `spelling` |
-| `divisible(a, n)` | n divides a, n at least 1, else `ShapeMismatch`, reason `shape`. a is no literal |
-| `within(a, range)` | a lies in the range. Only for a compound expression. For a single length use its declaration |
+| `equal(a, b)` | a = b. The side with the smaller bytes stands first. `equal(a, a)` says nothing and is refused. A single length equal to a literal k is not written here but as the range `k..k` in its declaration |
+| `divisible(a, n)` | n divides a. n is at least 2: 1 says nothing, and below 1 is `ShapeMismatch`, reason `shape`. a is no literal |
+| `within(a, range)` | a lies in the range. Only for a compound expression. For a single length use its declaration. A range `k..k` is not written here but as `equal(a, k)` |
 | `conditioned(a, b, premises)` | a = b if the premises hold. The premises are not empty. The sides stand as in `equal` |
 
 Every other spelling of these is `NotCanonical`, reason `spelling`.
@@ -606,6 +606,8 @@ A yield is a port and a reference. The type of the port equals the type of the s
 ### 10.3 State
 
 `states` has one entry for each parameter with the role `state`, in the order of the parameters: the parameter and the yield that holds its next value. The yield has the same type and role. No yield stands there twice. `starts` and `resets` have one entry for each of them. `given`: the run brings the first value. `zeros`: all zero, only for tensors. `literal`: the bits, only for a tensor whose axes are literals. A reset is the start again, `zeros`, a literal, or `never`. Another shape of these is `StateMisused`.
+
+Each of them has one spelling. A `literal` whose bits are all 0, also one without elements, is written `zeros`. The bits of minus zero are not all 0, so it stays a `literal`. A reset to the value of the start is written `start`, never `zeros` beside `zeros` or the same `literal` twice. Another spelling is `NotCanonical`, reason `spelling`.
 
 Only a program root has entries here. A State that passes through a child has the role `value` there.
 
