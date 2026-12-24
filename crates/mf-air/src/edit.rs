@@ -395,17 +395,18 @@ impl AirBuilder {
         let between = Between::new(vec![
             Part {
                 graph: self,
-                dims: old.dims(),
+                dims: vec![],
                 links: Links::default(),
             },
             Part {
                 graph: other,
-                dims: new.dims(),
+                dims: vec![],
                 links: self.kept(path, other)?,
             },
         ]);
         if written.is_err() {
-            old.check_boundary(path, &new, &|a, b| between.same([0, 1], a, b))?
+            // The facts have each fixed length, so the sizes stay as the links know them.
+            self.check_boundary(path, other, &|a, b| between.same([0, 1], a, b))?
         }
         match Domain::new(other).possible(Need::ALL, &mut (1 << 22)) {
             Answer::Yes(()) => between.possible().or(BOUNDARY),

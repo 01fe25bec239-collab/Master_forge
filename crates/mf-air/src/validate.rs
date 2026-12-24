@@ -8,6 +8,8 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) type Ranges = HashMap<String, (u32, u32)>;
+/// The range that a name gets from the ranges of two designs.
+type Choose = fn([&Ranges; 2], &str) -> Option<(u32, u32)>;
 /// A number and the sizes to multiply it with.
 type Count = (i128, Vec<Dim>);
 /// Add one more declared range. The answer says whether a value is left.
@@ -644,6 +646,13 @@ fn either([a, b]: [&Ranges; 2], name: &str) -> Option<(u32, u32)> {
     let (a, b) = (a.get(name)?, b.get(name)?);
     Some((a.0.min(b.0), a.1.max(b.1)))
 }
+/// The lengths that both of two designs declare for this name.
+fn common([a, b]: [&Ranges; 2], name: &str) -> Option<(u32, u32)> {
+    match (a.get(name), b.get(name)) {
+        (Some(a), Some(b)) => Some((a.0.max(b.0), a.1.min(b.1))),
+        (one, other) => one.or(other).copied(),
+    }
+}
 /// Lines 3351, 3382. Whether two sizes are equal for all lengths, each within the ranges of
 /// its own design. The lengths with these names are the same in both, and may be those of
 /// either design. All others are not the same. No answer at all without such lengths.
@@ -795,7 +804,8 @@ impl Links {
     }
     /// Whether two designs write one size here: it is equal for all lengths, if those that
     /// both sides depend on are the same. A length that a design fixes may stand for its
-    /// number there. Without a length on both sides there is nothing to link.
+    /// number there. A name on which one side does not depend says nothing, however it is
+    /// written, and has the range of its own design.
     fn written_the_same(&mut self, a: &Dim, b: &Dim) -> Answer {
         if a.equivalent(b) {
             return Answer::Yes(());
@@ -804,52 +814,71 @@ impl Links {
         symbols(a, &mut names);
         symbols(b, &mut others);
         let both: BTreeSet<_> = names.into_iter().filter(|n| others.contains(n)).collect();
-        if both.is_empty() {
-            return Answer::No;
+        // A name that is the same may have the lengths of either design.
+        let wide = |names: &BTreeSet<&str>| self.with(names, either);
+        let fuel = &mut Cell::new(self.fuel);
+        let ask = |[first, own]: &[Ranges; 2], shared: &_| {
+            let mut left = fuel.get();
+            let same = alike([(a, first), (b, own)], shared, &mut left);
+            fuel.set(left);
+            same
+        };
+        // The names that both sides depend on, or nothing if some name has no answer.
+        let depend = |[first, own]: &[Ranges; 2], names: &BTreeSet<_>| {
+            let mut proven = BTreeSet::new();
+            for &name in names {
+                let mut left = fuel.get();
+                let sides = [(a, first), (b, own)].into_iter();
+                let sides = sides.map(|(d, ranges)| depends(d, ranges, name, &mut left));
+                let found = Answer::all(sides);
+                fuel.set(left);
+                match found {
+                    Answer::Yes(()) => drop(proven.insert(name)),
+                    Answer::No => (),
+                    Answer::Unknown => return None,
+                }
+            }
+            Some(proven)
+        };
+        // Without a name that says nothing, some other one may say nothing as well.
+        let mut shared = Some(both.clone());
+        while let Some(names) = shared.take() {
+            shared = depend(&wide(&names), &names);
+            if shared.as_ref() == Some(&names) {
+                break;
+            }
         }
+        // The same with the lengths of each design alone.
+        let alone = depend(&self.ranges, &both);
+        let other = (alone != shared).then_some(alone);
+        let ways = [Some(shared), other].into_iter().flatten();
+        let ways = ways.map(|shared| match shared {
+            // Without any lengths, this way proves nothing.
+            Some(shared) => ask(&self.ranges, &shared).unwrap_or(Answer::No),
+            // Line 3354. Only what holds for each choice of the names is an answer: equal
+            // for all lengths if none is the same, or different where all of them are.
+            None if ask(&wide(&both), &BTreeSet::new()) == Some(Answer::Yes(())) => Answer::Yes(()),
+            None if ask(&self.with(&both, common), &both) == Some(Answer::No) => Answer::No,
+            None => Answer::Unknown,
+        });
+        let any = Answer::any(ways);
+        self.fuel = fuel.get();
+        any
+    }
+    /// The ranges of the two designs, with this one for these names in both.
+    fn with(&self, names: &BTreeSet<&str>, range: Choose) -> [Ranges; 2] {
         let [first, own] = &self.ranges;
-        // The same ranges for a name on both sides, and then those of each design.
-        let mut wide = self.ranges.clone();
-        for &name in &both {
-            let range = either([first, own], name);
-            for ranges in &mut wide {
+        let mut all = self.ranges.clone();
+        for &name in names {
+            let range = range([first, own], name);
+            for ranges in &mut all {
                 match range {
                     Some(range) => drop(ranges.insert(name.into(), range)),
                     None => drop(ranges.remove(name)),
                 }
             }
         }
-        let fuel = &mut self.fuel;
-        let mut any = Answer::No;
-        for [first, own] in [&wide, &self.ranges] {
-            let (mut proven, mut open) = (BTreeSet::new(), BTreeSet::new());
-            for &name in &both {
-                let sides = [(a, first), (b, own)];
-                match Answer::all(sides.map(|(d, ranges)| depends(d, ranges, name, fuel))) {
-                    Answer::Yes(()) => drop(proven.insert(name)),
-                    Answer::No => (),
-                    Answer::Unknown => drop(open.insert(name)),
-                }
-            }
-            let sides = [(a, first), (b, own)];
-            // Without any lengths, this way proves nothing.
-            let same = match alike(sides, &proven, fuel) {
-                None | Some(Answer::No) if !open.is_empty() => {
-                    open.extend(&proven);
-                    match alike(sides, &open, fuel) {
-                        None | Some(Answer::No) => Answer::No,
-                        Some(Answer::Yes(()) | Answer::Unknown) => Answer::Unknown,
-                    }
-                }
-                None => Answer::No,
-                Some(same) => same,
-            };
-            any = Answer::any([any, same]);
-            if any == Answer::Yes(()) {
-                break;
-            }
-        }
-        any
+        all
     }
 }
 /// Lines 3351, 3382, 3471. Several designs, to compare the types in one with those in

@@ -1611,3 +1611,64 @@ fn a_declared_type_allows_all_lengths_of_its_design() {
         assert_eq!(checked([three, three, own, d]), expected, "{case}");
     }
 }
+
+/// A name counts in a port only if the size depends on it. A design that fixes a length may
+/// leave it out, also where the other one writes it in a term that changes nothing.
+#[test]
+fn a_port_has_one_answer_in_all_its_spellings() {
+    let boundary = Error::Invalid("match the replacement port type and role");
+    let ports = Error::Invalid("match the ordered learning ports");
+    let scale = |n: i64, d: Dim| Dim::Scale(n, Box::new(d));
+    let any = Says::Nothing;
+    let both = || add(v("T"), v("U"));
+    // The ranges of T and of U in the first and in the second design.
+    for (a, first, b, second, same) in [
+        (v("U"), [(0, 1), (1, 1)], both(), [(0, 0), (0, 1)], true),
+        (v("U"), [(0, 1), (0, 5)], both(), [(0, 0), (0, 9)], true),
+        (v("U"), [(0, 1), (0, 5)], both(), [(0, 1), (0, 5)], false),
+        (v("U"), [(0, 0), (0, 5)], both(), [(0, 1), (0, 5)], false),
+        (v("U"), [(0, 0), (0, 5)], both(), [(1, 1), (0, 5)], false),
+        // V is zero in one design, and T in the other one, so both are U.
+        (
+            both(),
+            [(0, 0), (0, 5)],
+            add(v("U"), area(range("T", 0, 9), range("none", 0, 0))),
+            [(0, 9), (0, 5)],
+            true,
+        ),
+    ] {
+        let ways = |d: &Dim, [t, u]: [(u32, u32); 2]| {
+            let square = area(range("T", t.0, t.1), range("T", t.0, t.1));
+            let even = [
+                scale(0, v("T")),
+                add(v("T"), scale(-1, v("T"))),
+                v("T").modulo(1).unwrap(),
+                scale(2, v("T")).modulo(2).unwrap(),
+                add(square, v("T")).modulo(2).unwrap(),
+            ];
+            let more = even.map(|zero| add(d.clone(), zero));
+            let declared = [("T", t), ("U", u)].map(|(name, (min, max))| {
+                let size = area(range(name, min, max), range("one", 1, 1));
+                add(lit(1), scale(0, size))
+            });
+            [vec![d.clone()], more.to_vec()]
+                .concat()
+                .into_iter()
+                .map(move |d| {
+                    let [t, u] = declared.clone();
+                    f(&[d, t, u])
+                })
+        };
+        for a in &ways(&a, first).collect::<Vec<_>>() {
+            for b in &ways(&b, second).collect::<Vec<_>>() {
+                let result = |refusal: &Error| if same { Ok(()) } else { Err(refusal.clone()) };
+                for (a, b) in [(a, b), (b, a)] {
+                    let edit = edited(&f(&[lit(3)]), (a, any), (b, any));
+                    assert_eq!(edit, result(&boundary), "{a:?} {b:?}");
+                    let record = recorded([a, b, a].map(|ty| (ty, any)));
+                    assert_eq!(record, result(&ports), "{a:?} {b:?}");
+                }
+            }
+        }
+    }
+}
