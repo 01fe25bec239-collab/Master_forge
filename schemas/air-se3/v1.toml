@@ -867,7 +867,7 @@ when = "A Boolean byte other than 0 and 1."
 phase = 2
 name = "Malformed"
 reason = "text"
-when = "Bytes that are not valid UTF-8."
+when = "Bytes that are not valid UTF-8, or an empty text where none is allowed."
 [[refusal]]
 phase = 2
 name = "Duplicate"
@@ -1063,6 +1063,11 @@ phase = 5
 name = "NotCanonical"
 reason = "numbering"
 when = "Lengths of a region do not follow the order of first use."
+[[refusal]]
+phase = 5
+name = "LimitExceeded"
+reason = "tied lengths"
+when = "More than constraint_only_lengths lengths stand only in entry predicates or constraints."
 [[refusal]]
 phase = 5
 name = "LimitExceeded"
@@ -1269,7 +1274,7 @@ faults = [
 ]
 control = "while"
 stops = "1"
-text = "The operands are the carries, then the constants. The first child is the test. It takes the carries and the constants and gives one Boolean. The second child is the body. It takes the same and gives the next carries. Run the test. If it is false, stop: the results are the carries. If it is true and the body has run maximum times, stop with LoopBoundExceeded before the body. Else run the body and begin again. Without a maximum there is no such stop."
+text = "The operands are the carries, then the constants. The first child is the test. It takes those carries and constants, in order, that are no Key, State or token, and gives one Boolean. The second child is the body. It takes all carries and constants and gives the next carries. Run the test. If it is false, stop: the results are the carries. If it is true and the body has run maximum times, stop with LoopBoundExceeded before the body. Else run the body and begin again. Without a maximum there is no such stop."
 
 [[primitive]]
 dialect = "core.ctrl"
@@ -1324,7 +1329,7 @@ faults = [
 ]
 control = "none"
 stops = "0"
-text = "The result holds the stored elements in row-major order, bit for bit. Every axis of the result is a literal."
+text = "The result holds the stored elements in row-major order, bit for bit. For a common value every element is this value. Every axis of the result is a literal."
 
 [[primitive]]
 dialect = "core.tensor"

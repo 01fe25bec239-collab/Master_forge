@@ -59,7 +59,7 @@ The bits of one element are its exact bits, little-endian, in the size of its ty
 
 ### 2.7 Text
 
-Text is valid UTF-8, byte for byte as given. Nothing is normalised. Its limit counts bytes. An empty text is refused, except in the field `text` of `numeric_rules`.
+Text is valid UTF-8, byte for byte as given. Nothing is normalised. Its limit counts bytes. An empty text is refused (`Malformed`, reason `text`), except in the field `text` of `numeric_rules`.
 
 ### 2.8 Whole numbers of any size
 
@@ -109,7 +109,7 @@ R = H_region(schema, parameters, scope, states, starts, resets, interface, yield
 
 ### 3.6 References
 
-A reference is (tag, digest, port). The tag is `parameter` or `node`. For a parameter the port is 0. For a node it is the number of the result. `meaning` and `region` are refused here.
+A reference is (tag, digest, port). The tag is `parameter` or `node`. For a parameter the port is 0. For a node it is the number of the result. `meaning` and `region` are refused here with `Dangling`, reason `digest`.
 
 ## 4 Types
 
@@ -133,7 +133,7 @@ So `add`, `sub`, `neg`, `where` on its two values, `reduce_sum`, `reduce_max`, `
 
 ### 4.4 Lengths of axes
 
-A length is written with the seven cases of `dim`. `length(k)` is length number k of the scope. `literal` is a number. In `scale` the number stands first. The divisor of `quotient` and `remainder` is at least 1. `quotient` rounds down, and `0 <= remainder < divisor`.
+A length is written with the seven cases of `dim`. `length(k)` is length number k of the scope. `literal` is a number. In `scale` the number stands first. The divisor of `quotient` and `remainder` is at least 1, else `ShapeMismatch`, reason `shape`. `quotient` rounds down, and `0 <= remainder < divisor`.
 
 An expression is kept as the design has it. Nothing is folded, sorted or simplified: `add(N, M)` and `add(M, N)` are two lengths of which one is another spelling in the design, and they have two digests. There is one exception. An expression that holds no `length` is refused with `NotCanonical`, reason `spelling`. It must be a `literal`.
 
@@ -176,7 +176,7 @@ A port is a type, a role and an optional name. A name is only for a value that t
 
 `parameter(slot, instance)` is a weight. One weight used twice is one parameter used twice. Two slots or two instances are two weights, also with equal values. In a signature every role is `value`, and `value` takes every role of an operand.
 
-The law of a State is `recurrent`, a value that each step replaces, or `append(axis)`, a value that grows along this axis. The delay is at least 1: how many steps later the value is read.
+The law of a State is `recurrent`, a value that each step replaces, or `append(axis)`, a value that grows along this axis. The delay is at least 1: how many steps later the value is read. A delay 0 or an axis that the value does not have is `StateMisused`.
 
 ### 4.8 Rank zero
 
@@ -186,7 +186,7 @@ A single number is a tensor with the shape `[]`. It has one element. There is no
 
 A Key is `key("threefry2x32", 1)`: two u32 words. Another scheme or version is refused with `Unsupported`, reason `operation`. A Key is never a tensor, never an element and never the value of an element variable.
 
-A Key is used at most once on each path. An operand and a yield are uses. The branches of `cond` and `switch` are separate paths, so a Key that goes into the row counts once. A Key may be a carry of `scan` or `while`. It may not be a sliced operand, a sequence or a constant of `map`, `scan` or `while`, except that a `while` may hand an unused one through. A second use is `KeyReused`, also if a result is never read. A Key that nobody uses is allowed.
+A Key is used at most once on each path. An operand and a yield are uses. The branches of `cond` and `switch` are separate paths, so a Key that goes into the row counts once. A Key may be a carry of `scan` or `while`. It may not be a sliced operand, a sequence or a constant of `map`, `scan` or `while`. The test of a `while` never gets it. A second use is `KeyReused`, also if a result is never read. A Key that nobody uses is allowed.
 
 Only `rng_split` and `fold_in` make keys from keys. Two different keys are two different uses. Nothing here says that their bits are independent.
 
@@ -208,7 +208,7 @@ The name of a length is a label. Its number is its place in the scope. Lengths a
 4. the entry predicates,
 5. what is left stands only in `constraints`.
 
-Inside a port walk the axes from left to right, inside an expression the left side first. For steps 4 and 5 the order of a set is not known before the numbers are. So a length that only stands in entry predicates or constraints is numbered by this rule: try every order of these lengths, write the scope and the entry predicates with their sets sorted, and take the order with the least bytes (`scope`, then `interface`). At most six such lengths are allowed, that is 720 orders. A seventh is refused with `LimitExceeded`, reason `count or length`, before any order is tried.
+Inside a port walk the axes from left to right, inside an expression the left side first. For steps 4 and 5 the order of a set is not known before the numbers are. So a length that only stands in entry predicates or constraints is numbered by this rule: try every order of these lengths, write the scope and the entry predicates with their sets sorted, and take the order with the least bytes (`scope`, then `interface`). At most six such lengths are allowed, that is 720 orders. A seventh is refused with `LimitExceeded`, reason `tied lengths`, before any order is tried.
 
 For the signature of a definition walk the operand ports, the result ports, then the settings (a `length` setting names its length), then the ranges in fresh sources. A length that stands only in constraints is numbered by the same least-bytes rule.
 
@@ -227,9 +227,11 @@ Constraints:
 | Case | Says |
 |---|---|
 | `equal(a, b)` | a = b. The side with the smaller bytes stands first. `equal(a, a)` is refused as `NotCanonical`, reason `spelling` |
-| `divisible(a, n)` | n divides a, n at least 1 |
+| `divisible(a, n)` | n divides a, n at least 1, else `ShapeMismatch`, reason `shape`. a is no literal |
 | `within(a, range)` | a lies in the range. Only for a compound expression. For a single length use its declaration |
-| `conditioned(a, b, premises)` | a = b if the premises hold. The premises are not empty |
+| `conditioned(a, b, premises)` | a = b if the premises hold. The premises are not empty. The sides stand as in `equal` |
+
+Every other spelling of these is `NotCanonical`, reason `spelling`.
 
 A constraint says what the region assumes. The set is part of R. A `conditioned` equality is used only to replace one side by the other, with its premises named. Constraints that are not linear, except a `product` as in section 4.4, are refused. An assumed or found range of a value is no constraint of this format.
 
@@ -246,7 +248,7 @@ An entry predicate (section 10.4) is a constraint that is checked when the regio
 | `result(port, path)` | read from the declared type of this result at this use |
 | `fresh(producer)` | made from data (section 5.5) |
 
-`path` has one number, the axis. For an axis inside a State or a tuple the numbers of the parts stand before it. The formal type at that place must be `length(k)` itself, not an expression.
+`path` has one number, the axis. For an axis inside a State or a tuple the numbers of the parts stand before it. The formal type at that place must be `length(k)` itself, not an expression, else `unbound length`.
 
 If several sources are possible, the definition says which one it has. The definitions of `definitions-v1.txt` use the first that exists of: the first operand axis in port order, a setting, the first result axis. Every other place where the length stands is a check that both are equal, not a second source.
 
@@ -302,7 +304,7 @@ For every shape of a port and every product in a rule: count each zero and each 
 
 ### 6.1 Signature
 
-`operands` lists the operand rules, `results` the result rules, without the strict token. `one(port)` is one port. `group(minimum)` stands last and only in a primitive: any number of ports, at least the minimum, whose types the text of the primitive fixes. `repeat(port, count)` is the only result rule of its definition and gives as many equal ports as the expression says. The expression reads only settings and literals. A count of 0 or above the limit `results` is `PortMismatch`.
+`operands` lists the operand rules, `results` the result rules, without the strict token. `one(port)` is one port. `group(minimum)` stands last and only in a primitive: any number of ports, at least the minimum, whose types the text of the primitive fixes. Another place of a `group` or a `repeat` is `DefinitionInvalid`, reason `form`. `repeat(port, count)` is the only result rule of its definition and gives as many equal ports as the expression says. The expression reads only settings and literals. A count of 0 or above the limit `results` is `PortMismatch`.
 
 `children` is `exactly` or `at_least` a number of regions. A definition with a body has `exactly(0)`.
 
@@ -410,7 +412,7 @@ An operation that says nothing about an effect has none. What is seen and not de
 - The working float format is f64, for every float element type. An operand is widened exactly. The result is rounded once to nearest, ties to even, to f64 and stays f64. Only `cast` rounds to the format of its target. A plan that calculates in f32 is a lowering and is compared under its own rule.
 - `numerics`: `reduction(e)` holds the expression for the number of terms at the use. It is evaluated like an expression of a table. 0 is a real count of 0 terms.
 - `nan`: `respects` if replacing a NaN operand by another NaN changes no result except the bits of a NaN. Else `observes`. If nothing is said it is `observes`. A definition that says `respects` and whose body observes is refused as `DefinitionInvalid`, reason `claim`.
-- `commutes`: pairs of operand numbers, the smaller first, sorted, that may be exchanged without changing anything but the bits of a NaN. Only the view uses it.
+- `commutes`: pairs of operand numbers, the smaller first, sorted, that may be exchanged without changing anything but the bits of a NaN. Another order or a number without an operand is `DefinitionInvalid`, reason `claim`. Only the view uses it.
 - `numeric_rules`: the normative text of a primitive and its possible faults in the order in which they are checked. For forms 1 to 3 the text is empty and the list is empty, because the body says it. The faults are part of M.
 
 ### 6.10 The claim about the whole call
@@ -449,10 +451,10 @@ A block `definition` becomes this record. Fields not named here have the same va
 | Line | Field |
 |---|---|
 | `definition dialect/name@version` | dialect, name, version |
-| `element V: domain: class` | one entry of `elements`, in this order |
+| `element V: domain: class` | one entry of `elements`, in this order. The class `none` is an absent `unit_class`, a number is the class |
 | `operand T`, `result T` | `one(port)`, role `value`, no name |
 | `results T: e` | `repeat(port, e)` |
-| `setting name: type low high: presence` | one setting and its default. The name is a label. `none` is an absent limit |
+| `setting name: type low high: presence` | one setting and its default. The name is a label. The two limits may be missing. `none` or a missing one is an absent limit |
 | `rule` and the lines after it | `type_rule`. `let e`, `need e else fault`, `gives e`, `open k`, `emit count [arguments]` |
 | `flow`, `numerics`, `commutes` | the fields of this name |
 | `promise all` or `promise floats` | `body_total` with true for all choices, or for those choices with only float types. Without the line it is absent |
@@ -460,9 +462,16 @@ A block `definition` becomes this record. Fields not named here have the same va
 
 `total` follows from section 6.10, `lengths` from section 5.3.
 
-A block `region name(parameters) -> yields` becomes a region. A line is `results = operation[settings]{children}(operands)`. An operation without a dialect is the primitive of this name, version 1 or the one after `@`. `def:name` is the definition of this name. Settings stand in slot order. `-` is an empty list and `absent` an absent setting. The strict token is not written in the text. Section 9 adds it, in the order of the lines. Yields have the role `value`. All scopes have open lengths without ranges and no constraints.
+A block `region name(parameters) -> yields` becomes a region. A line is `results = operation[settings]{children}(operands)`. An operation without a dialect is the primitive of this name, version 1 or the one after `@`. `def:name` is the definition of this name. Settings stand in slot order. `-` is an empty list and `absent` an absent setting.
 
-A `primitive` of `v1.toml` becomes a record in the same way: `text` and `faults` are `numeric_rules`, `type_rule` and `semantics` are `builtin` with its full name, `body_total` and `formal` are absent, no dependencies, no channels, deterministic, replay `pure`. In its `operands` and `results`, `one` and `group` are the rules of section 6.1. The fields `stops` and the inventory names do not enter.
+- A `number` is written in decimal, `true` or `false`, or as `0x` and its exact bytes. A decimal float is rounded to the nearest value of its type, ties to even.
+- `numbers` and `axes` are written with spaces between the entries.
+- A `literal` is an element type and the elements, as in `i64 1 2`. `common zero` is a `common`.
+- A `length` is a number or a capital letter.
+
+ The strict token is not written in the text. Section 9 adds it, in the order of the lines. Yields have the role `value`. All scopes have open lengths without ranges and no constraints.
+
+A `primitive` of `v1.toml` becomes a record in the same way: `text` and `faults` are `numeric_rules`, `type_rule` and `semantics` are `builtin` with its full name, `body_total` and `formal` are absent, no dependencies, no channels, deterministic, replay `pure`. In its `operands` and `results`, `one` and `group` are the rules of section 6.1. Its `elements` and `settings` have the form of the lines `element` and `setting`. `flow`, `total`, `nan`, `numerics`, `commutes`, `control` and `children` are the fields of these names. An entry of `commutes` is the two numbers of a pair. The fields `stops` and the inventory names do not enter.
 
 ## 7 Primitives
 
@@ -479,7 +488,7 @@ The text in `v1.toml` is the rule. Shapes named there are checked as in section 
 | `map` | sliced operands, constants | one: one slice of each sliced operand, constants | each result stacked |
 | `cond` | one bool[], arguments | two: first for true, second for false | results of the chosen child |
 | `switch` | the index, arguments | one or more, in order | results of the chosen child |
-| `while` | carries, constants | two: the test gives one bool[]. The body gives the next carries. Both take carries and constants | carries |
+| `while` | carries, constants | two. The test takes, in order, those carries and constants that are no Key, State or token, and gives one bool[]. The body takes all of them and gives the next carries | carries |
 
 After these the strict token is the last operand and the last result, if section 9.2 asks for it.
 
@@ -492,7 +501,7 @@ After these the strict token is the last operand and the last result, if section
 - Lanes are ordered. The fault of the first lane that has one is the fault of the row. The order of rounds is the direction. An output stands at the place of its input in both directions.
 - The condition of `cond` and of the test is bool. A float is refused. The index of `switch` is one number of i64, i32, u64 or u32, compared exactly with 0 and the number of children. Outside is the fault `SwitchIndexOutside`, before any child, also if the result is not used. If the index is a literal of a `const` row with such a value, the record is refused with that name.
 - `cond` and `switch` run one child. All their children have equal parameter and yield types.
-- A `while` stops after the body has run `maximum` times and the test is still true, before the body runs again: `LoopBoundExceeded`. The test may not use a Key, a State or a channel. It may stop.
+- A `while` stops after the body has run `maximum` times and the test is still true, before the body runs again: `LoopBoundExceeded`. The test never sees a Key, a State or a channel. It may stop.
 - A Key, a token and a State may go into all children of `cond` and `switch`.
 
 ### 7.3 Scalars
@@ -585,7 +594,7 @@ Walk from the yields in order, the strict token last. Visit the operands of a ro
 
 ### 10.2 Yields
 
-A yield is a port and a reference. The type of the port equals the type of the source. Role and name are those of the yield. A region has at least one yield. One source may be yielded twice, but not a Key or a token.
+A yield is a port and a reference. The type of the port equals the type of the source, else `ShapeMismatch`, reason `shape`. Role and name are those of the yield. A region has at least one yield, and `observations` has one entry for each, else `PortMismatch`, reason `count`. One source may be yielded twice, but not a Key or a token.
 
 ### 10.3 State
 
@@ -624,12 +633,12 @@ A reader gives exactly one answer. It works in phases. The first phase that find
 1. **Envelope.** Size, then the outer count of fields and the bytes of the profile and schema fields, then the profile text, then the schema digest.
 2. **Bytes.** The rest of the exchange from the first byte to the last, then each entry in the order of the table against the type of its tag. Fields are read in order, depth first. At one value: first the count against its limit, then the count against the bytes left (each field needs at least 8 bytes), then the count against the type, then each field. For a sum the tag comes before the fields. For a set or a table all entries are read, then `Duplicate` is looked for, then the order. `NotCanonical`, reason `spelling`, is checked after a value is read whole.
 3. **Table.** Order and doubles of the table were checked in phase 2. Then for each entry in order: its digest. Then for each entry in order and each digest in it in field order: that it is there with the right tag. Then cycles. Then surplus.
-4. **Definitions.** Each M, in the order of the table: `form`, `binders`, `numbering` of the lengths, `defaults`, the lengths (`unbound length`, `multiple length sources`, `empty range`), `rule`, `dependencies`, the numbers in the claims. The check of its body is phase 5 for that region, then the admitted types and the claims.
-5. **Regions.** From the leaves up: a region after the regions of its children and of the bodies its rows use, else in the order of the table. In one region: the parameters in order, the scope, `states`, `starts`, `resets`, `interface`, then each row in canonical order, then the yields. Then over the whole region: States, Keys, tokens, the strict chain, the numbers of the lengths, the nesting.
+4. **Definitions.** Each M, in the order of the table: `form`, `binders` (the variables, then the numbers of the lengths), `defaults`, the lengths (`unbound length`, `multiple length sources`, `empty range`), `rule`, `dependencies`, the numbers in the claims. The check of its body is phase 5 for that region, then the admitted types and the claims.
+5. **Regions.** From the leaves up: a region after the regions of its children and of the bodies its rows use, else in the order of the table. In one region: the parameters in order, the scope, `states`, `starts`, `resets`, `interface`, then each row in canonical order, then the yields. Then over the whole region, each step looking at the whole region before the next one begins: `StateMisused` for the state links, Keys, tokens, `Unsupported`, reason `element type`, if no combination of element types is left (section 6.3), the nesting, the strict chain, the numbers of the lengths. For Keys and for tokens look first at the sliced operands, sequences and constants of `map`, `scan` and `while`, then at the number of uses.
 6. **Rights.** Section 6.13, in the order of the table.
 7. **Program.** Section 5.6, no element variable, no Key primitive, only if the root is used as a program.
 
-At one port: a type or role that may not stand there, then a length number that does not exist (`Dangling`), then the floor, then the product, then a negative length.
+At one port: a type that may not stand there (`Unsupported`), then its role or name (`PortMismatch`), then a length number that does not exist (`Dangling`), then the floor, then a divisor below 1, then the product, then a negative length.
 
 At one row, in this order. Each step looks at the whole row before the next one begins.
 
@@ -638,13 +647,29 @@ At one row, in this order. Each step looks at the whole row before the next one 
 3. Each setting in slot order, then the instance (`SettingInvalid`).
 4. `AxisRepeated`, in slot order.
 5. The number of children, then of operands, then of results (`PortMismatch`).
-6. Each operand reference: the result port exists (`Dangling`).
+6. Each operand reference: it is a parameter of this region, or a node with this result port (`Dangling`, reason `port`).
 7. Each result port by itself, as above.
 8. Element types, operands then results (`Unsupported`).
 9. Units (`UnitMismatch`), then floors (`FloorMismatch`), in the same order.
-10. Shapes, operands then results: constructor, rank, then each axis (`ShapeMismatch`). For a control operation: `SettingInvalid` for zero sequences, `PortMismatch` for the group sizes, for each sequence and output the axis (`AxisMissing`) and its length, then the carries, then the children in order, each with its parameters, then its yields.
+10. Shapes, operands then results: constructor, rank, then each axis (`ShapeMismatch`). A State where the rule has no State is `StateMisused`, here and in every comparison of two types. Then, for form 0, what follows after this list.
 11. `constraints`, then the instructions of a table in order. The first `need` that is false answers with its own name. `ProductTooLarge` comes at the first expression that reaches it.
 12. The lengths that the row leaves without a source, or with two.
+13. For `switch`: an index from a `const` row that is outside (`SwitchIndexOutside`).
+
+Step 10 for form 0. Two types are compared as a whole: constructor, element with floor and unit, rank, then each length. A difference is `ShapeMismatch`, reason `shape`.
+
+| Operation | Checks in order |
+|---|---|
+| `call` | the child |
+| `cond`, `switch` | the children in order, each with the operands after the first |
+| `map`, `scan` | no sliced operand or no sequence (`SettingInvalid`, reason `type`). The group sizes against the ports (`PortMismatch`, reason `count`). For each sliced operand or sequence, then each stacked output: it is a tensor with this axis (`AxisMissing`), and its length against the first one. Each carry against its result. The child |
+| `while` | at least one carry, and as many results (`PortMismatch`, reason `count`). Each carry against its result. The test, then the body |
+| `state_out` | the first operand is a State (`StateMisused`). One more operand for each part, and one result (`PortMismatch`, reason `count`). Each value against its part. The State against the result |
+| `index` | the operand has an axis (`AxisMissing`). The result has the other axes |
+| `stack` | each operand against the first one, with the element of the result. The result has the new axis 0 with the number of operands as its length |
+| `const` | all axes are literals and a `literal` has the bytes of all elements (`SettingInvalid`, reason `type`) |
+
+At a child: the number of parameters and of yields without the strict token (`PortMismatch`, reason `count`), then each parameter against its operand, then each yield against its result. A length or an element variable of the child is bound at its first place and compared at every other one.
 
 A writer that builds a design makes the same checks on all submitted rows, before it drops an unused one. A mistake in an unused row, an unselected branch or a loop without rounds refuses the design. The answer follows the submitted design, also if its finished record would equal a clean one.
 
