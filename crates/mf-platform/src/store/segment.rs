@@ -15,6 +15,8 @@ fn unavailable(e: Diagnostic) -> SegmentError {
 
 /// What a seal has ready before its transaction.
 pub(crate) enum Staged {
+    /// The catalog may have no room for the request. No byte is staged.
+    Full,
     /// The request already has this handle.
     Known(SegmentHandle),
     /// Durable bytes without a pin. `existed` tells whether they were there before.
@@ -54,8 +56,13 @@ impl Store {
             )
             .map_err(sql)
     }
-    /// Check a request and make its bytes durable. Nothing is pinned yet.
-    pub(crate) fn stage_segment(&mut self, request: &SealRequest<'_>) -> SegmentResult<Staged> {
+    /// Check a request and make its bytes durable. Nothing is pinned yet. `rest`
+    /// counts the rows beside those of the segment and of its request.
+    pub(crate) fn stage_segment(
+        &mut self,
+        request: &SealRequest<'_>,
+        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
+    ) -> SegmentResult<Staged> {
         let key = request.request.raw().to_le_bytes();
         let domain = self.domain();
         let prior = self
@@ -118,14 +125,25 @@ impl Store {
         }
         let path = self.files.path(actual);
         let existed = path.try_exists().map_err(|e| unavailable(io_error(e)))?;
-        match self.put(spec, request.bytes, limit) {
+        let room = self.admit(1, |growth| {
+            growth.rows("segment_request", 1)?;
+            rest(growth)
+        });
+        if let Err(e) = room {
+            if e.code != catalog_full(Purpose::New).code {
+                return Err(unavailable(e));
+            }
+            // A full catalog also keeps nothing of a killed seal.
+            self.drop_object(actual).map_err(unavailable)?;
+            return Ok(Staged::Full);
+        }
+        match self.put_bytes(spec, request.bytes, limit) {
             Ok(object) => {
                 self.reap();
                 Ok(Staged::Bytes { object, existed })
             }
             Err(e) => {
-                // A full catalog also keeps nothing of a killed seal.
-                if !existed || e.code == catalog_full().code {
+                if !existed {
                     self.drop_object(actual).map_err(unavailable)?;
                 }
                 Err(sealed(actual)(e))
@@ -140,6 +158,7 @@ impl Store {
         staged: &Staged,
     ) -> SegmentResult<SegmentHandle> {
         let object = match staged {
+            Staged::Full => return Err(unavailable(catalog_full(Purpose::New))),
             Staged::Known(handle) => return self.active(handle).map(|()| *handle),
             Staged::Bytes { object, .. } => *object,
         };
@@ -158,6 +177,23 @@ impl Store {
         )
         .map_err(unavailable)?;
         Ok(SegmentHandle::new(id, pin.owner as u64))
+    }
+    /// Pin staged bytes in a transaction of the store alone.
+    pub(super) fn seal_staged(
+        &self,
+        request: RequestId,
+        staged: &Staged,
+    ) -> SegmentResult<SegmentHandle> {
+        let tx = self
+            .db
+            .unchecked_transaction()
+            .map_err(|e| unavailable(sql(e)))?;
+        let room = self.config.room;
+        let before = room.begin(&tx).map_err(unavailable)?;
+        let handle = self.pin_segment(&tx, request, staged)?;
+        room.end(&tx, before).map_err(unavailable)?;
+        finish(tx).map_err(unavailable)?;
+        Ok(handle)
     }
     /// Take back the bytes which a seal without a pin brought.
     pub(crate) fn unstage_segment(&mut self, staged: &Staged) -> Result<()> {
@@ -225,22 +261,11 @@ fn sealed(id: ObjectId) -> impl Fn(Diagnostic) -> SegmentError {
 // which also records the request.
 impl SegmentStore for Store {
     fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
-        let staged = self.stage_segment(&request)?;
+        let staged = self.stage_segment(&request, |_| Ok(()))?;
         if let Staged::Known(handle) = staged {
             return Ok(handle);
         }
-        let result = (|| {
-            let tx = self
-                .db
-                .unchecked_transaction()
-                .map_err(|e| unavailable(sql(e)))?;
-            let room = self.config.room;
-            let before = room.begin(&tx).map_err(unavailable)?;
-            let handle = self.pin_segment(&tx, request.request, &staged)?;
-            room.end(&tx, before).map_err(unavailable)?;
-            finish(tx).map_err(unavailable)?;
-            Ok(handle)
-        })();
+        let result = self.seal_staged(request.request, &staged);
         if result.is_err() {
             self.unstage_segment(&staged).map_err(unavailable)?;
         }

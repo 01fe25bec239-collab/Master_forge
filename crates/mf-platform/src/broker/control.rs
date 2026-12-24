@@ -56,6 +56,7 @@ fn part(h: &mut blake3::Hasher, bytes: &[u8]) {
 ///
 /// The body holds the time and every other input.
 pub(crate) struct Entry {
+    operation: Operation,
     request: Vec<u8>,
     body: Vec<u8>,
 }
@@ -81,14 +82,21 @@ impl Entry {
             field(&mut body, &c.now.to_le_bytes());
         }
         request.extend(id);
-        Self { request, body }
+        Self {
+            operation,
+            request,
+            body,
+        }
     }
     pub(crate) fn with(mut self, value: impl AsRef<[u8]>) -> Self {
         field(&mut self.body, value.as_ref());
         self
     }
-    fn operation(&self) -> Option<Operation> {
-        operation(&self.request).and_then(Operation::named)
+    /// The bytes of the row which keeps this request with this answer. A row of
+    /// the chain has two digests and a short head beside them.
+    pub(super) fn row(&self, answered: &Answered) -> u64 {
+        let answer = answered.outcome.len().max(32) + answered.result.len();
+        (self.request.len() + self.body.len() + answer + 128) as u64
     }
     /// The first receipt of this request, if it has one. A receipt is an answer
     /// which had an effect, and `given` names that answer. Only the time of a
@@ -173,14 +181,15 @@ fn first_link(previous: Digest, sequence: i64, command: &[u8], state: Digest) ->
 fn link(
     previous: Digest,
     sequence: i64,
-    entry: &Entry,
+    request: &[u8],
+    body: &[u8],
     answered: &Answered,
     state: Digest,
 ) -> Digest {
     let mut h = blake3::Hasher::new_derive_key("mf-platform control link 2");
     h.update(&previous).update(&sequence.to_le_bytes());
-    part(&mut h, &entry.request);
-    h.update(blake3::hash(&entry.body).as_bytes());
+    part(&mut h, request);
+    h.update(blake3::hash(body).as_bytes());
     part(&mut h, answered.outcome.as_bytes());
     part(&mut h, &answered.result);
     h.update(&state);
@@ -394,11 +403,8 @@ impl Control {
                 previous = if table == "prefix" {
                     first_link(previous, i, &row.get::<_, Vec<u8>>(3)?, next)
                 } else {
-                    let entry = Entry {
-                        request: row.get(3)?,
-                        body: row.get(4)?,
-                    };
-                    link(previous, i, &entry, &answered(row, 5)?, next)
+                    let (request, body): (Vec<u8>, Vec<u8>) = (row.get(3)?, row.get(4)?);
+                    link(previous, i, &request, &body, &answered(row, 5)?, next)
                 };
                 if row.get::<_, i64>(0)? != i
                     || previous != row.get::<_, Digest>(1)?
@@ -468,7 +474,7 @@ impl Control {
                 &answered,
             )?
         {
-            result = Err(Error::CatalogFull.into());
+            result = Err(Error::CatalogFull(entry.operation.purpose()).into());
             answered = record(&result);
         }
         self.conclude(reserved, entry, &answered, result.is_ok())?;
@@ -489,11 +495,10 @@ impl Control {
         // can always be settled, for the row of its longest abort fits.
         let before = Pages::of(&tx)?;
         let abort = Answered::update::<()>(&Err(Error::RecoveryOnly));
-        let operation = entry.operation().ok_or(Error::RecoveryOnly)?;
-        if !operation.closes() && !self.room.is_open(before)
+        if !entry.operation.closes() && !self.room.is_open(before)
             || !self.fits(&tx, before, sequence, entry, &abort)?
         {
-            return Err(Error::CatalogFull);
+            return Err(Error::CatalogFull(entry.operation.purpose()));
         }
         // Every way out before the settlement leaves the position unresolved.
         self.blocked.set(true);
@@ -518,7 +523,7 @@ impl Control {
         entry: &Entry,
         answered: &Answered,
     ) -> Result<bool> {
-        let operation = entry.operation().ok_or(Error::RecoveryOnly)?;
+        let operation = entry.operation;
         let now = with_row(tx, sequence, entry, answered)?;
         Ok((operation.closes() || self.room.spares_closing(now))
             && (!operation.is_bound() || self.room.holds(before, now)))
@@ -609,7 +614,14 @@ fn append(
     answered: &Answered,
 ) -> Result<Digest> {
     let state = snapshot(tx)?;
-    let digest = link(previous, sequence, entry, answered, state);
+    let digest = link(
+        previous,
+        sequence,
+        &entry.request,
+        &entry.body,
+        answered,
+        state,
+    );
     insert(tx, sequence, entry, answered, state, digest)?;
     Ok(digest)
 }
@@ -626,7 +638,8 @@ fn a_reservation_precedes_every_effect() {
         AfterCommit,
     }
     let bytes = mf_types::Bytes::new;
-    let config = crate::store::Config::new(Some(1.), bytes(1), bytes(1), bytes(1 << 30), bytes(1));
+    let config =
+        crate::store::Config::new(Some(1.), bytes(1), bytes(1), bytes(1 << 30), bytes(1 << 20));
     let room = config.unwrap().room;
     for cut in [Cut::BeforeEffect, Cut::AfterEffect, Cut::AfterCommit] {
         let file = root.join(format!("position-{cut:?}"));

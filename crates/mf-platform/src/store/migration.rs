@@ -242,7 +242,9 @@ pub(super) fn upgrade(
     cut("before validation");
     validate(&tx, latest)?;
     check_data(&tx)?;
-    // A new catalog must fit its limit. One that exists always opens.
+    // A new catalog must fit its limit. The steps for one that exists may make it
+    // grow past the limit, for a catalog that does not open can stop nothing. No
+    // later write of any handle does so.
     if version == 0 {
         room.end(&tx, before)?;
     }

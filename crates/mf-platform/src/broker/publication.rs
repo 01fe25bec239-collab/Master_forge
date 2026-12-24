@@ -108,15 +108,28 @@ impl Broker {
         // Stage only the bytes of a new request. A repeat needs no room, and the
         // transaction below decides and records its answer.
         let new = owner(db, c, k).and_then(|()| receipt(db, req, run, k, id));
-        let staged = match new {
-            Ok(false) => self.store.stage_all(std::iter::once(data))?.pop(),
-            _ => None,
-        };
         let epoch = k.generation.to_be_bytes();
         let entry = Entry::new(Operation::Publish, Some(c), &req)
             .with(run.to_le_bytes())
             .with(key_bytes(k))
             .with(id.as_bytes());
+        let staged = match new {
+            Ok(false) => {
+                let row = entry.row(&Answered::of("Done", &id));
+                let parts = std::iter::once(data);
+                let staged = self.store.stage_all(parts, |growth| {
+                    growth.rows("issued", 1)?;
+                    growth.rows("publication", 1)?;
+                    // A saved ledger is written again as a whole.
+                    for table in ["ledger_node", "ledger_op", "ledger_post", "ledger_amount"] {
+                        growth.refilled(table)?;
+                    }
+                    growth.long_row("chain", row)
+                });
+                staged?.pop()
+            }
+            _ => None,
+        };
         let result = self.write(c, Right::Promote, &entry, |db| {
             owner(db, c, k)?;
             check(db, c, Right::Read)?;

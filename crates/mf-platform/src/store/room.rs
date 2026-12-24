@@ -39,6 +39,15 @@ impl Pages {
 
 impl Room {
     pub(super) fn new(limit: Bytes, closing: Bytes) -> Result<Self> {
+        if closing.get() < growth::LEAST_CLOSING {
+            return Err(error(
+                18,
+                format!(
+                    "The space for closing work is too small to write one stop. Choose at least {} bytes.",
+                    growth::LEAST_CLOSING
+                ),
+            ));
+        }
         let ordinary = limit.get().checked_sub(closing.get());
         match ordinary {
             Some(ordinary) if ordinary > 0 => Ok(Self {
@@ -54,6 +63,11 @@ impl Room {
     /// Whether an ordinary write may begin.
     pub(crate) fn is_open(&self, now: Pages) -> bool {
         now.used < self.ordinary
+    }
+    /// Whether an ordinary write that adds so many bytes at most may begin.
+    pub(super) fn takes(&self, now: Pages, growth: u64) -> bool {
+        let used = now.used.checked_add(growth);
+        used.is_some_and(|used| used <= self.ordinary)
     }
     /// Whether an ordinary write left the space for closing work alone.
     pub(crate) fn spares_closing(&self, now: Pages) -> bool {
@@ -71,7 +85,7 @@ impl Room {
         if self.is_open(now) {
             Ok(now)
         } else {
-            Err(catalog_full())
+            Err(catalog_full(Purpose::New))
         }
     }
     /// Check it before its commit. A refusal drops the transaction.
@@ -80,14 +94,34 @@ impl Room {
         if self.spares_closing(now) && self.holds(before, now) {
             Ok(())
         } else {
-            Err(catalog_full())
+            Err(catalog_full(Purpose::New))
         }
     }
 }
 
-pub(crate) fn catalog_full() -> Diagnostic {
+/// What a write uses the catalog for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// New records, rights and work.
+    New,
+    /// A read or a check. It adds one line to the log.
+    Read,
+    /// Stop, settle or release work, or take back a right.
+    Closing,
+}
+pub(crate) fn catalog_full(purpose: Purpose) -> Diagnostic {
     error(
         17,
-        "The catalog has no room for new work. Nothing was changed, and nothing is ever deleted to make room. Open work can still be closed. To add new work, open the store again with a larger catalog limit.",
+        match purpose {
+            Purpose::New => {
+                "The catalog has no room for new work. This request had no effect, and nothing is ever deleted to make room. The rest of the limit is kept for stopping and closing open work. To add new work, open the store again with a larger catalog limit."
+            }
+            Purpose::Read => {
+                "The catalog has no room for this read or check. Each one adds a line to the log in the catalog, so nothing was given out. The rest of the limit is kept for stopping and closing open work. Open the store again with a larger catalog limit and ask again."
+            }
+            Purpose::Closing => {
+                "The catalog has used its whole limit. This request to stop or close work was not carried out in the catalog. Open the store again with a larger catalog limit and send it again."
+            }
+        },
     )
 }

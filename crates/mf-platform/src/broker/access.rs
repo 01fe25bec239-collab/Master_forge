@@ -182,7 +182,7 @@ impl Segments {
         self.broker
             .access(self.caller, op, entry, effect, Answered::segment)
             .map_err(|e| match e {
-                Error::CatalogFull => SegmentError::Unavailable(e.to_string()),
+                Error::CatalogFull(_) => SegmentError::Unavailable(e.to_string()),
                 e => hidden(e),
             })?
     }
@@ -191,6 +191,19 @@ impl SegmentStore for Segments {
     fn seal(&mut self, request: SealRequest<'_>) -> SegmentResult<SegmentHandle> {
         const RIGHTS: [Right; 2] = [Right::WriteNew, Right::Read];
         let mut op = Operation::Seal;
+        // Bind the bytes that came in, whether or not they are kept.
+        let submitted = mf_types::ObjectType::AIR_SEGMENT.id_of(request.bytes);
+        let entry = |op| {
+            Entry::new(op, Some(self.caller), &request.request.raw().to_le_bytes())
+                .with(request.expected.as_bytes())
+                .with(submitted.as_bytes())
+                .with((request.bytes.len() as u64).to_le_bytes())
+        };
+        // The answer is one handle.
+        let row = entry(op).row(&Answered {
+            outcome: String::new(),
+            result: vec![0; 64],
+        });
         // Stage outside the transaction. It pins the bytes, and records the
         // request, the access and the handle beside that pin.
         let staged = self.gate(&RIGHTS).and_then(|()| {
@@ -198,14 +211,17 @@ impl SegmentStore for Segments {
             if store.knows_segment(request.request)? {
                 op = Operation::SealReplay;
             }
-            store.stage_segment(&request)
+            store.stage_segment(&request, |growth| {
+                growth.rows("access_log", 1)?;
+                growth.long_row("chain", row)
+            })
         });
-        // Bind the bytes that came in, whether or not they are kept.
-        let submitted = mf_types::ObjectType::AIR_SEGMENT.id_of(request.bytes);
-        let entry = Entry::new(op, Some(self.caller), &request.request.raw().to_le_bytes())
-            .with(request.expected.as_bytes())
-            .with(submitted.as_bytes())
-            .with((request.bytes.len() as u64).to_le_bytes());
+        // Nothing is staged, and so nothing is reserved either.
+        if let Ok(Staged::Full) = staged {
+            let full = Error::CatalogFull(Purpose::New);
+            return Err(SegmentError::Unavailable(full.to_string()));
+        }
+        let entry = entry(op);
         let outcome = self.finish(op, &entry, |db| {
             let staged = staged.as_ref().map_err(Clone::clone)?;
             self.allowed(db, &RIGHTS)?;
@@ -238,13 +254,25 @@ impl SegmentStore for Segments {
         bytes
     }
     fn release(&mut self, handle: SegmentHandle) -> SegmentResult<()> {
-        let entry = Entry::new(Operation::Release, Some(self.caller), &pin_id(&handle));
-        let gate = self.gate(&[Right::WriteNew]);
+        let gate = self
+            .gate(&[Right::WriteNew])
+            .and_then(|()| self.broker.store.active(&handle));
         self.broker.store.reap();
-        self.finish(Operation::Release, &entry, |db| {
-            gate?;
+        let op = match gate {
+            Ok(()) => Operation::Release,
+            Err(_) => Operation::RefusedRelease,
+        };
+        let entry = Entry::new(op, Some(self.caller), &pin_id(&handle));
+        let outcome = self.finish(op, &entry, |db| {
+            gate.clone()?;
             self.allowed(db, &[Right::WriteNew])?;
             self.broker.store.unpin_segment(db, &handle)
-        })
+        });
+        // A release that ends nothing gets no row from the closing space. Its
+        // caller still learns why it was refused.
+        match (outcome, gate) {
+            (Err(SegmentError::Unavailable(_)), Err(why)) => Err(why),
+            (outcome, _) => outcome,
+        }
     }
 }

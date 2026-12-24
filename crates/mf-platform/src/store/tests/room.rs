@@ -1,8 +1,25 @@
 use super::crash::request;
 use super::*;
 use crate::authority::{Actor, Call, Constraint, Factor, Permit, Policy, Right, Scope};
-use crate::broker::{Broker, Cell, Error, Local, Proposal, Refusal, Review};
+use crate::broker::{Broker, Cell, Error, Local, Proposal, Refusal};
 use mf_types::segment::{SealRequest, SegmentError, SegmentStore};
+
+const CLOSING: u64 = Config::LEAST_CLOSING_SPACE;
+
+thread_local! {
+    static MEANWHILE: std::cell::RefCell<Option<Meanwhile>> = const { std::cell::RefCell::new(None) };
+}
+type Meanwhile = (&'static str, Box<dyn FnOnce()>);
+/// Let another handle work once while this thread is at one point.
+fn meanwhile(point: &'static str, work: impl FnOnce() + 'static) {
+    MEANWHILE.set(Some((point, Box::new(work))));
+}
+pub(in crate::store) fn pass(name: &str) {
+    let now = MEANWHILE.with_borrow_mut(|slot| slot.take_if(|(point, _)| *point == name));
+    if let Some((_, work)) = now {
+        work();
+    }
+}
 
 fn limited(limit: u64, closing: u64) -> Config {
     let limits = [64, QUOTA, limit, closing].map(Bytes::new);
@@ -47,14 +64,22 @@ fn staged(root: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn the_space_for_closing_work_is_a_part_of_the_limit() {
-    for (limit, closing) in [(0, 0), (4096, 4096), (4096, 4097), (1, u64::MAX)] {
+    let refused = |limit, closing| {
         let limits = [64, QUOTA, limit, closing].map(Bytes::new);
         let [segment, quota, limit, closing] = limits;
         let refused = Config::new(Some(2.), segment, quota, limit, closing).unwrap_err();
         assert_eq!(refused.code.get(), 6018);
+        refused.message.to_string()
+    };
+    for (limit, closing) in [(CLOSING, CLOSING), (CLOSING, CLOSING + 1), (1, u64::MAX)] {
+        assert!(refused(limit, closing).contains("smaller than the catalog limit"));
     }
-    limited(4096, 4095);
-    limited(u64::MAX, 0);
+    // It must hold one stop with its row.
+    for closing in [0, 1, 4096, 1 << 16, CLOSING - 1] {
+        assert!(refused(u64::MAX, closing).contains(&format!("at least {CLOSING} bytes")));
+    }
+    limited(CLOSING + 1, CLOSING);
+    limited(u64::MAX, CLOSING);
 }
 
 #[test]
@@ -73,10 +98,10 @@ fn a_full_volume_is_not_a_full_catalog() {
 fn a_new_catalog_must_fit_its_limit() {
     require_local_store!();
     let root = Fixture::new();
-    is_full(reopen(&root, 8192, 4096));
+    is_full(reopen(&root, CLOSING + 4096, CLOSING));
     assert!(size(&root.0).0 <= 4096);
     // Nothing of it stays, so a sufficient limit creates it.
-    let mut store = reopen(&root, 1 << 30, 4096).unwrap();
+    let mut store = reopen(&root, 1 << 30, CLOSING).unwrap();
     store.create_project(PROJECT).unwrap();
 }
 
@@ -84,7 +109,7 @@ fn a_new_catalog_must_fit_its_limit() {
 fn ordinary_store_writes_stop_before_the_closing_space() {
     require_local_store!();
     let root = Fixture::new();
-    let mut store = reopen(&root, 1 << 30, 4096).unwrap();
+    let mut store = reopen(&root, 1 << 30, CLOSING).unwrap();
     store.create_project(PROJECT).unwrap();
     let body = put(&mut store);
     let first = store
@@ -96,7 +121,7 @@ fn ordinary_store_writes_stop_before_the_closing_space() {
     let (file, used) = size(&root.0);
     // The first limit leaves no byte, the second one less than a page.
     for ordinary in [used, used + 1] {
-        let mut store = reopen(&root, ordinary + 4096, 4096).unwrap();
+        let mut store = reopen(&root, ordinary + CLOSING, CLOSING).unwrap();
         let files = staged(&root.0);
         let mut create = (0..10_000).map(|n| {
             let project = ProjectId::from_raw(1000 + ordinary + n);
@@ -138,18 +163,18 @@ fn ordinary_store_writes_stop_before_the_closing_space() {
         assert_eq!(size(&root.0), (file, used));
     }
     // Closing work goes on, and the catalog still opens and reads.
-    let mut store = reopen(&root, used + 4096, 4096).unwrap();
+    let mut store = reopen(&root, used + CLOSING, CLOSING).unwrap();
     store.release(pin).unwrap();
     SegmentStore::release(&mut store, handle).unwrap();
     store.gc(1).unwrap();
     assert_eq!(store.snapshot().unwrap().head(PROJECT), Ok(first));
-    assert!(size(&root.0).0 <= used + 4096);
+    assert!(size(&root.0).0 <= used + CLOSING);
 }
 
 #[test]
 fn a_larger_old_catalog_opens_and_does_not_grow() {
     require_local_store!();
-    for (limit, closing) in [(4097, 4096), (8192, 4096)] {
+    for (limit, closing) in [(CLOSING + 1, CLOSING), (CLOSING + 4096, CLOSING)] {
         let root = Fixture::new();
         let mut store = open(&root);
         store.create_project(PROJECT).unwrap();
@@ -178,7 +203,7 @@ const POINTS: [&str; 5] = [
     "before position",
     "after position",
 ];
-fn broker(root: &Path, limit: u64) -> Broker {
+pub(super) fn broker(root: &Path, limit: u64) -> Broker {
     for name in ["control", "catalog", "project", "backup"] {
         fs::create_dir_all(root.join(name)).unwrap();
     }
@@ -199,9 +224,9 @@ fn broker(root: &Path, limit: u64) -> Broker {
         store_id: 1,
         generation: 1,
     };
-    open(&root.join("catalog"), scope, limited(limit, 1 << 16), local).unwrap()
+    open(&root.join("catalog"), scope, limited(limit, CLOSING), local).unwrap()
 }
-fn caller() -> Call {
+pub(super) fn caller() -> Call {
     let actor = Actor {
         principal: 1,
         session: 1,
@@ -216,8 +241,8 @@ fn caller() -> Call {
         now: 1,
     }
 }
-/// A review with one row for each cell, which takes several pages.
-fn wide(id: u64, byte: u8) -> Proposal {
+/// A review with one row for each of many cells.
+pub(super) fn wide(id: u64, byte: u8) -> Proposal {
     Proposal {
         id,
         policy: 1,
@@ -229,12 +254,9 @@ fn wide(id: u64, byte: u8) -> Proposal {
         evidence: vec![1],
     }
 }
-/// A broker whose next wide review crosses the ordinary part of the limit.
-fn nearly_full(root: &Path) -> u64 {
-    let mut b = broker(root, 1 << 30);
-    let rights = [Right::Read, Right::WriteNew, Right::Promote, Right::Cancel];
-    let factors = Factor::ALL.map(|f| (f, Constraint::Rights(rights.into())));
-    let permit = Permit {
+fn permit(rights: &[Right]) -> Permit {
+    let factors = Factor::ALL.map(|f| (f, Constraint::Rights(rights.iter().copied().collect())));
+    Permit {
         policy: Policy {
             factors: factors.into(),
             extension: false,
@@ -245,18 +267,39 @@ fn nearly_full(root: &Path) -> u64 {
         objects: None,
         expires: 100,
         quota: 4096,
-    };
-    b.grant(caller(), permit).unwrap();
-    drop(b);
-    let limit = size(&root.join("catalog")).1 + 1 + (1 << 16);
-    fs::write(root.join("limit"), limit.to_string()).unwrap();
-    limit
+    }
 }
+pub(super) fn granted(root: &Path) {
+    let mut b = broker(root, 1 << 30);
+    let rights = [
+        Right::Read,
+        Right::WriteNew,
+        Right::Promote,
+        Right::Cancel,
+        Right::Execute,
+    ];
+    b.grant(caller(), permit(&rights)).unwrap();
+}
+/// A grant with one row for each object, which takes several pages. It stages
+/// nothing.
+fn wide_grant(b: &mut Broker) -> crate::broker::Result<()> {
+    let mut permit = permit(&[Right::Read]);
+    let objects = (0..200u64).map(|n| (ObjectType::BLOB.id_of(&n.to_le_bytes()), 0..1));
+    permit.objects = Some(objects.collect());
+    b.grant(
+        Call {
+            grant: 2,
+            ..caller()
+        },
+        permit,
+    )
+}
+const FULL: Error = Error::CatalogFull(Purpose::New);
 /// The killed process of the test below.
 pub(super) fn child(root: &Path) {
     let limit = fs::read_to_string(root.join("limit")).unwrap();
     let mut b = broker(root, limit.parse().unwrap());
-    let _ = b.review(caller(), &wide(1, 7));
+    let _ = wide_grant(&mut b);
 }
 
 #[test]
@@ -264,8 +307,11 @@ fn a_kill_around_a_refusal_changes_nothing_else() {
     require_local_store!();
     for point in POINTS {
         let root = Fixture::new();
-        let limit = nearly_full(&root.0);
+        granted(&root.0);
         let catalog = root.0.join("catalog");
+        // The row of an abort has room below the line. The effect has not.
+        let limit = size(&catalog).1 + 8 * 4096 + CLOSING;
+        fs::write(root.0.join("limit"), limit.to_string()).unwrap();
         let control = |root: &Fixture| {
             let file = fs::read_dir(root.0.join("control")).unwrap().next();
             fs::read(file.unwrap().unwrap().path()).unwrap()
@@ -275,9 +321,9 @@ fn a_kill_around_a_refusal_changes_nothing_else() {
             let query = format!("SELECT count(*) FROM {table}");
             db.query_row(&query, [], |r| r.get::<_, i64>(0)).unwrap()
         };
-        let (kept, chain, files) = (control(&root), rows("chain"), staged(&catalog));
-        kill_at(&root.0, "review", point);
-        assert_eq!(rows("proposal") + rows("dependency") + rows("pin"), 0);
+        let (kept, chain) = (control(&root), rows("chain"));
+        kill_at(&root.0, "grant", point);
+        assert_eq!(rows("permission") + rows("grant_range"), 1);
         let settled = i64::from(point.ends_with("position"));
         assert_eq!(rows("chain"), chain + settled, "{point}");
         assert_eq!(control(&root) == kept, point == "row probe", "{point}");
@@ -287,39 +333,175 @@ fn a_kill_around_a_refusal_changes_nothing_else() {
         if !matches!(point, "row probe" | "after position") {
             // A position which was reserved and not settled holds the scope, as
             // for every other request.
-            assert_eq!(
-                b.review(caller(), &wide(1, 7)),
-                Err(Error::RecoveryOnly),
-                "{point}"
-            );
+            assert_eq!(wide_grant(&mut b), Err(Error::RecoveryOnly), "{point}");
             continue;
         }
-        if point == "after position" {
-            let at = b.position().unwrap().sequence;
-            let refused = Ok(Err(Refusal::Broker(Error::CatalogFull)));
-            assert_eq!(b.recorded::<Review>(at), refused);
+        if point == "row probe" {
+            assert_eq!(wide_grant(&mut b), Err(FULL));
+            assert_eq!(rows("chain"), chain + 1);
         }
-        // The kill left staged bytes. The repeated refusal removes them, whether
-        // it comes before the reservation or after the effect.
-        assert_ne!(staged(&catalog), files);
-        if point == "after position" {
-            drop(b);
-            b = broker(&root.0, size(&catalog).1 + (1 << 16));
-        }
-        assert_eq!(b.review(caller(), &wide(1, 7)), Err(Error::CatalogFull));
-        assert_eq!(staged(&catalog), files, "{point}");
+        let at = b.position().unwrap().sequence;
+        let refused = Ok(Err(Refusal::Broker(FULL)));
+        assert_eq!(b.recorded::<()>(at), refused);
         drop(b);
         // With more room the same request succeeds.
-        let mut b = broker(&root.0, 1 << 30);
-        b.review(caller(), &wide(1, 7)).unwrap();
+        wide_grant(&mut broker(&root.0, 1 << 30)).unwrap();
     }
+}
+
+#[test]
+fn a_refusal_before_staging_takes_back_what_a_kill_left() {
+    require_local_store!();
+    let root = Fixture::new();
+    granted(&root.0);
+    let catalog = root.0.join("catalog");
+    let files = staged(&catalog);
+    // As a killed review leaves them: durable, and known to no row.
+    for data in [&[1u8][..], &[7]] {
+        let hex = ObjectType::BLOB.id_of(data).to_hex();
+        let bucket = catalog.join("domains/1/b3-v1/objects").join(&hex[..2]);
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(bucket.join(hex), data).unwrap();
+    }
+    assert_eq!(staged(&catalog).len(), files.len() + 2);
+    let mut b = broker(&root.0, size(&catalog).1 + 4096 + CLOSING);
+    let at = b.position();
+    assert_eq!(b.review(caller(), &wide(1, 7)), Err(FULL));
+    assert_eq!((staged(&catalog), b.position()), (files, at));
+    drop(b);
+    broker(&root.0, 1 << 30)
+        .review(caller(), &wide(1, 7))
+        .unwrap();
+}
+
+/// Another handle uses up the ordinary room between the check and the
+/// reservation. The second line then refuses, and it takes the bytes back.
+#[test]
+fn bytes_staged_before_the_room_was_gone_are_taken_back() {
+    require_local_store!();
+    for request_of in ["review", "seal", "seal after a kill"] {
+        let root = Fixture::new();
+        granted(&root.0);
+        let catalog = root.0.join("catalog");
+        let files = staged(&catalog);
+        let limit = size(&catalog).1 + 120 * 4096 + CLOSING;
+        let line = limit - CLOSING;
+        let mut b = broker(&root.0, limit);
+        let id = ObjectType::AIR_SEGMENT.id_of(b"ab");
+        if request_of == "seal after a kill" {
+            let hex = id.to_hex();
+            let bucket = catalog.join("domains/1/b3-v1/objects").join(&hex[..2]);
+            fs::create_dir_all(&bucket).unwrap();
+            fs::write(bucket.join(hex), b"ab").unwrap();
+        }
+        let (folder, before) = (catalog.clone(), files.len());
+        meanwhile("after directory sync", move || {
+            assert!(staged(&folder).len() > before);
+            // Stands for the many rows of another handle. No table changes, so the
+            // chain still verifies.
+            rusqlite::Connection::open(folder.join("catalog.sqlite"))
+                .unwrap()
+                .execute_batch("CREATE INDEX filler ON chain(zeroblob(250000))")
+                .unwrap();
+            assert!(size(&folder).1 >= line);
+        });
+        if request_of == "review" {
+            let mut one = wide(1, 7);
+            one.cells.retain(|&cell, _| cell == 0);
+            assert_eq!(b.review(caller(), &one), Err(FULL));
+        } else {
+            let refused = b.segments(caller()).seal(SealRequest {
+                request: RequestId::from_raw(1),
+                bytes: b"ab",
+                expected: id,
+            });
+            let Err(SegmentError::Unavailable(why)) = refused else {
+                panic!("the catalog is full: {refused:?}");
+            };
+            assert_eq!(why, FULL.to_string());
+        }
+        assert!(MEANWHILE.take().is_none(), "nothing was staged");
+        assert_eq!(staged(&catalog), files, "{request_of}");
+        assert!(size(&catalog).0 <= limit);
+    }
+}
+
+/// Each write of the store alone that begins below the line and would cross it.
+#[test]
+fn each_store_write_checks_the_line_at_its_end() {
+    require_local_store!();
+    for way in ["commit", "pin", "seal"] {
+        let root = Fixture::new();
+        let mut store = reopen(&root, 1 << 30, CLOSING).unwrap();
+        store.create_project(PROJECT).unwrap();
+        let body = put(&mut store);
+        let mut head = store
+            .commit(PROJECT, Some(Head::EMPTY), change(body, 1))
+            .unwrap();
+        store.seal(request()).unwrap();
+        drop(store);
+        let used = size(&root.0).1;
+        let mut store = reopen(&root, used + 1 + CLOSING, CLOSING).unwrap();
+        let mut passed = 0;
+        let refused = loop {
+            let n = 5000 + passed;
+            let answer = match way {
+                "commit" => store
+                    .commit(PROJECT, Some(head), change(body, n))
+                    .map(|next| head = next)
+                    .map_err(|e| e.message.to_string()),
+                "pin" => store.pin(body).map(drop).map_err(|e| e.message.to_string()),
+                // The bytes are staged already, so only the pin is new.
+                _ => {
+                    let staged = crate::store::Staged::Bytes {
+                        object: body,
+                        existed: true,
+                    };
+                    store
+                        .seal_staged(RequestId::from_raw(n), &staged)
+                        .map(drop)
+                        .map_err(|e| format!("{e:?}"))
+                }
+            };
+            match answer {
+                Ok(()) => passed += 1,
+                Err(why) => break why,
+            }
+            assert!(passed < 5_000);
+        };
+        assert!(refused.contains("larger catalog limit"), "{way}: {refused}");
+        assert!(passed > 0, "{way}");
+        assert_eq!(size(&root.0).1, used, "{way} crossed the line");
+    }
+}
+
+/// Free pages are room for new work.
+#[test]
+fn free_pages_are_room_for_new_work() {
+    require_local_store!();
+    let root = Fixture::new();
+    let mut store = open(&root);
+    store.create_project(PROJECT).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(root.0.join("catalog.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE gone(b); INSERT INTO gone VALUES(zeroblob(200000)); DROP TABLE gone;",
+    )
+    .unwrap();
+    drop(db);
+    let (file, used) = size(&root.0);
+    assert!(file > used + 100_000, "{file} {used}");
+    // The line lies above what is used and below the size of the file.
+    let mut store = reopen(&root, used + 40_960 + CLOSING, CLOSING).unwrap();
+    store.create_project(ProjectId::from_raw(99)).unwrap();
+    assert_eq!(size(&root.0).0, file);
 }
 
 #[test]
 fn a_seal_after_a_kill_leaves_no_bytes_in_a_full_catalog() {
     require_local_store!();
     let root = Fixture::new();
-    nearly_full(&root.0);
+    granted(&root.0);
     let catalog = root.0.join("catalog");
     let files = staged(&catalog);
     // As a killed seal leaves them: durable, and known to no row.
@@ -328,7 +510,7 @@ fn a_seal_after_a_kill_leaves_no_bytes_in_a_full_catalog() {
     let bucket = catalog.join("domains/1/b3-v1/objects").join(&hex[..2]);
     fs::create_dir_all(&bucket).unwrap();
     fs::write(bucket.join(hex), b"ab").unwrap();
-    let full = size(&catalog).1 + (1 << 16);
+    let full = size(&catalog).1 + CLOSING;
     let mut s = broker(&root.0, full).segments(caller());
     let refused = s.seal(SealRequest {
         request: RequestId::from_raw(1),

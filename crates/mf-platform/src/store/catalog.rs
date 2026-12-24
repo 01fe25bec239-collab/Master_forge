@@ -17,9 +17,21 @@ pub struct Config {
 }
 
 impl Config {
+    /// The least `closing_space` in bytes. It holds one stop with its row.
+    pub const LEAST_CLOSING_SPACE: u64 = growth::LEAST_CLOSING;
+
     /// `catalog_limit` counts the whole catalog file, for all domains together.
     /// The last `closing_space` bytes of it are only for writes which stop,
-    /// settle or release work. Neither has a default.
+    /// settle or release work or take back a right. Neither has a default.
+    ///
+    /// Each closing request adds a row, and a stop writes the whole ledger again.
+    /// So the space must grow with the work that can be open at one time. The
+    /// least one is enough for a single stop in a small scope.
+    ///
+    /// The catalog file does not keep these two numbers. They bind each handle by
+    /// itself, so the caller gives all handles of one file the same ones. A handle
+    /// with a smaller limit never lets the file grow, whatever another one did,
+    /// and still closes work in its free pages.
     pub fn new(
         max_age_seconds: Option<f64>,
         segment_limit: Bytes,
@@ -353,8 +365,17 @@ impl Store {
         input: impl io::Read,
         limit: Bytes,
     ) -> Result<VerifiedObject> {
-        // Bytes which the catalog cannot register are never staged.
-        self.config.room.begin(&self.db)?;
+        // Bytes which the catalog may not be able to register are never staged.
+        self.admit(1, |_| Ok(()))?;
+        self.put_bytes(spec, input, limit)
+    }
+    /// Stage bytes for which the catalog has room.
+    pub(super) fn put_bytes(
+        &mut self,
+        spec: ObjectSpec,
+        input: impl io::Read,
+        limit: Bytes,
+    ) -> Result<VerifiedObject> {
         self.files.reserve(spec, self.quota()?)?;
         self.files.put(spec, input, limit)
     }

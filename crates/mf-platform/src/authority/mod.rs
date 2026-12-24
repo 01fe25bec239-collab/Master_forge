@@ -110,7 +110,12 @@ pub struct Permit {
 impl Permit {
     /// Every field in a fixed order, for the control chain.
     pub(crate) fn entry(&self, c: Call) -> Entry {
-        let mut entry = Entry::new(Operation::Grant, Some(c), &c.grant.to_le_bytes());
+        // Whatever a parent leaves of it, this grant holds no other right.
+        let operation = match self.policy.intersection() {
+            Ok(mask) if mask == bit(Right::Cancel) => Operation::GrantCancel,
+            _ => Operation::Grant,
+        };
+        let mut entry = Entry::new(operation, Some(c), &c.grant.to_le_bytes());
         for (&factor, constraint) in &self.policy.factors {
             entry = entry.with([factor as u8]);
             entry = match constraint {

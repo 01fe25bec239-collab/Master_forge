@@ -15,7 +15,8 @@ macro_rules! require_local_store {
     };
 }
 mod crash;
-mod room;
+pub(super) mod growth;
+pub(super) mod room;
 use super::*;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -145,7 +146,7 @@ fn killed_file() {
                 .unwrap();
             panic!("commit missed cut");
         }
-        if action == "review" {
+        if action == "grant" {
             room::child(&root);
             panic!("broker missed cut");
         }

@@ -3,6 +3,7 @@ mod access;
 pub(crate) mod control;
 mod operation;
 pub(crate) mod outcome;
+pub use crate::store::Purpose;
 use crate::{
     authority::{Call, Permit, Right, Scope, check, standing},
     store::{Config, Pages, Store, VerifiedObject, catalog_full},
@@ -23,8 +24,8 @@ pub enum Error {
     Conflict,
     Unavailable,
     RecoveryOnly,
-    /// The catalog file has no room for this write. Nothing was changed.
-    CatalogFull,
+    /// The catalog file has no room for this write, which had no effect.
+    CatalogFull(Purpose),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,7 +36,7 @@ impl std::fmt::Display for Error {
             Self::RecoveryOnly => {
                 "This scope waits for recovery. Until then work can only be stopped."
             }
-            Self::CatalogFull => return f.write_str(&catalog_full().message),
+            Self::CatalogFull(purpose) => return f.write_str(&catalog_full(*purpose).message),
         })
     }
 }
@@ -48,8 +49,9 @@ impl From<rusqlite::Error> for Error {
 }
 impl From<mf_types::Diagnostic> for Error {
     fn from(e: mf_types::Diagnostic) -> Self {
-        if e.code == catalog_full().code {
-            return Self::CatalogFull;
+        // The store alone refuses only new work.
+        if e.code == catalog_full(Purpose::New).code {
+            return Self::CatalogFull(Purpose::New);
         }
         Self::Unavailable
     }
@@ -244,7 +246,7 @@ impl Broker {
             let tx = store.db.transaction()?;
             // The first rows go into the pages which each table already has.
             if !room.is_open(Pages::of(&tx)?) {
-                return Err(Error::CatalogFull);
+                return Err(Error::CatalogFull(Purpose::New));
             }
             if tx.execute(
                 "INSERT OR IGNORE INTO writer_scope VALUES(1,?,?,?,1,1,?)",
@@ -364,14 +366,19 @@ impl Broker {
         // and current. The transaction below decides and records the answer.
         let fresh =
             matches!(reviewed(db, &review, c), Ok(false)) && validate(db, &review, c).is_ok();
+        let entry =
+            Entry::new(Operation::Review, Some(c), &p.id.to_le_bytes()).with(review.binding);
         let mut objects = Vec::new();
         if fresh {
             let cells = p.cells.values().map(|(_, data)| data.as_slice());
             let parts = std::iter::once(p.evidence.as_slice()).chain(cells);
-            objects = self.store.stage_all(parts)?;
+            let row = entry.row(&Answered::of("Done", &review));
+            objects = self.store.stage_all(parts, |growth| {
+                growth.rows("proposal", 1)?;
+                growth.rows("dependency", p.cells.len() as u64)?;
+                growth.long_row("chain", row)
+            })?;
         }
-        let entry =
-            Entry::new(Operation::Review, Some(c), &p.id.to_le_bytes()).with(review.binding);
         let result = self.control()?.update(&self.store.db, &entry, |tx| {
             check(tx, c, Right::WriteNew)?;
             check(tx, c, Right::Read)?;
@@ -409,7 +416,7 @@ impl Broker {
     /// chain already has its answer. What cannot be removed here is an orphan
     /// which the next collection takes.
     fn take_back<T>(&mut self, result: &Result<T>, staged: &[VerifiedObject]) {
-        if matches!(result, Err(Error::CatalogFull)) {
+        if matches!(result, Err(Error::CatalogFull(_))) {
             let _ = self.store.unstage(staged);
         }
     }

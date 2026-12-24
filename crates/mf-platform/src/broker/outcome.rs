@@ -78,10 +78,10 @@ impl Answered {
         let &(_, route) = T::OPERATIONS.iter().find(|(name, _)| *name == operation)?;
         let mut input = self.result.as_slice();
         let answer = if let Some(kind) = self.outcome.strip_prefix("Aborted.") {
-            Err(Refusal::Broker(Error::named(kind)?))
+            Err(Refusal::Broker(Error::named(kind, operation)?))
         } else if let Some(kind) = self.outcome.strip_prefix("Refused.") {
             Err(match route {
-                Route::Access => Refusal::Broker(Error::named(kind)?),
+                Route::Access => Refusal::Broker(Error::named(kind, operation)?),
                 Route::Segment => Refusal::Segment(segment_error(kind, &mut input)?),
                 Route::Update => return None,
             })
@@ -143,18 +143,26 @@ pub enum Route {
     Segment,
 }
 
-const ERRORS: [(Error, &str); 5] = [
+const FULL: &str = "CatalogFull";
+const ERRORS: [(Error, &str); 4] = [
     (Error::NotFound, "NotFound"),
     (Error::Conflict, "Conflict"),
     (Error::Unavailable, "Unavailable"),
     (Error::RecoveryOnly, "RecoveryOnly"),
-    (Error::CatalogFull, "CatalogFull"),
 ];
 impl Error {
     fn name(self) -> &'static str {
+        if matches!(self, Self::CatalogFull(_)) {
+            return FULL;
+        }
         ERRORS.iter().find(|(e, _)| *e == self).unwrap().1
     }
-    fn named(name: &str) -> Option<Self> {
+    /// The chain keeps no purpose beside a full catalog. The operation tells it.
+    /// One name stands for two there: any grant reads as new work.
+    fn named(name: &str, operation: &str) -> Option<Self> {
+        if name == FULL {
+            return Operation::named(operation).map(|o| Self::CatalogFull(o.purpose()));
+        }
         ERRORS.iter().find(|(_, n)| *n == name).map(|&(e, _)| e)
     }
 }

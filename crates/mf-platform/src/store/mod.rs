@@ -2,6 +2,7 @@
 mod catalog;
 mod commit;
 mod files;
+mod growth;
 mod queries;
 mod room;
 pub use queries::{Discovery, Filter};
@@ -12,10 +13,12 @@ pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};
 use files::Files;
 pub(crate) use files::{is_upload, upload_uuid};
+pub(crate) use growth::Growth;
 pub use handles::Pin;
 use mf_types::ProjectId;
 use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};
 use mf_types::{BackingId, RequestId, RevisionId, SemDigest};
+pub use room::Purpose;
 pub(crate) use room::{Pages, Room, catalog_full};
 pub(crate) use segment::Staged;
 use std::io;
@@ -100,6 +103,8 @@ pub(crate) fn cut(_name: &str) {
     #[cfg(test)]
     tests::publication::record(std::path::Path::new(_name));
     #[cfg(test)]
+    tests::room::pass(_name);
+    #[cfg(test)]
     if std::env::var("MF_TEST_CUT").as_deref() == Ok(_name)
         && std::env::var_os("MF_TEST_ACTION").is_some()
     {
@@ -131,31 +136,51 @@ impl Store {
     pub(crate) fn stage(&mut self, data: &[u8]) -> Result<VerifiedObject> {
         let kind = ObjectType::BLOB;
         let length = Bytes::new(data.len() as u64);
-        let object = self.put(
-            ObjectSpec {
-                kind,
-                length,
-                expected: kind.id_of(data),
-            },
-            data,
-            self.config.segment_limit,
-        )?;
+        let spec = ObjectSpec {
+            kind,
+            length,
+            expected: kind.id_of(data),
+        };
+        let object = self.put_bytes(spec, data, self.config.segment_limit)?;
         self.files.durable(object)?;
         Ok(object)
     }
-    /// Stage every part. If the catalog is full, none of them stays, also not
-    /// what a killed request left of them.
+    /// Stage every part of one request. `rest` counts the rows of the request
+    /// which do not register or pin a part. If the catalog may have no room for
+    /// all of its rows, no part is staged, and none stays which a killed request
+    /// left.
     pub(crate) fn stage_all<'a>(
         &mut self,
         parts: impl Iterator<Item = &'a [u8]> + Clone,
+        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
     ) -> Result<Vec<VerifiedObject>> {
-        let staged = parts.clone().map(|part| self.stage(part)).collect();
-        if matches!(&staged, Err::<Vec<_>, _>(e) if e.code == catalog_full().code) {
-            for part in parts {
-                self.drop_object(ObjectType::BLOB.id_of(part))?;
+        let count = parts.clone().count() as u64;
+        if let Err(e) = self.admit(count, rest) {
+            if e.code == catalog_full(Purpose::New).code {
+                for part in parts {
+                    self.drop_object(ObjectType::BLOB.id_of(part))?;
+                }
             }
+            return Err(e);
         }
-        staged
+        parts.map(|part| self.stage(part)).collect()
+    }
+    /// Refuse a request before it stages a byte, unless all of its rows surely
+    /// fit below the closing space: those for this many objects and the rest.
+    pub(super) fn admit(
+        &self,
+        objects: u64,
+        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let now = self.config.room.begin(&self.db)?;
+        let mut growth = Growth::new(&self.db)?;
+        growth.objects(objects)?;
+        rest(&mut growth)?;
+        if self.config.room.takes(now, growth.bytes()) {
+            Ok(())
+        } else {
+            Err(catalog_full(Purpose::New))
+        }
     }
     /// Take back staged bytes which no transaction registered.
     pub(crate) fn unstage(&mut self, objects: &[VerifiedObject]) -> Result<()> {

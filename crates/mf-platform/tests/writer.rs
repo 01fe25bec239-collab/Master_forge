@@ -3418,6 +3418,11 @@ fn a_publication_for_an_unknown_attempt_takes_a_position() {
     assert_eq!((kept.2.as_str(), kept.3), ("Aborted.NotFound", state));
 }
 
+const NEW: Error = Error::CatalogFull(Purpose::New);
+const READ: Error = Error::CatalogFull(Purpose::Read);
+const CLOSE: Error = Error::CatalogFull(Purpose::Closing);
+/// The least space for closing work.
+const SPACE: u64 = Config::LEAST_CLOSING_SPACE;
 /// The catalog file and the part of it in use, both in bytes.
 fn catalog_size(d: &Dir) -> (u64, u64) {
     let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
@@ -3504,10 +3509,6 @@ fn ordinary(busy: &Busy) -> Vec<Try<'_>> {
                 .map(drop)
         }),
         way("expire reviews", |b| b.expire_reviews(5)),
-        way("advance evidence", move |b| b.advance_evidence(c, 2)),
-        way("advance policy", move |b| {
-            b.advance_policy(Call { grant: 10, ..c }, 2)
-        }),
         way("pin campaign", move |b| {
             b.pin_campaign(c, 12, 1, busy.cell).map(drop)
         }),
@@ -3540,23 +3541,34 @@ fn ordinary(busy: &Busy) -> Vec<Try<'_>> {
         }),
         way("campaign", move |b| b.campaign(c, 11).map(drop)),
         way("running pin", move |b| b.running_pin(c, 21).map(drop)),
+        way("budget", move |b| b.budget_state(c, 0).map(drop)),
+        way("holds", move |b| b.resolve(c, key()).map(drop)),
     ];
     for right in (1..=9).filter_map(|n| Right::try_from(n).ok()) {
-        if right != Right::Cancel {
-            all.push(way(right.as_str_name(), move |b| b.authorize(c, right)));
-        }
+        all.push(way(right.as_str_name(), move |b| b.authorize(c, right)));
     }
     all
 }
-/// Close everything that [`busy`] opened, and look at what is still open.
+/// The refusal of one of these requests by a full catalog.
+fn full(name: &str) -> Error {
+    match name {
+        "list" | "cell" | "read" | "campaign" | "running pin" | "budget" | "holds" => READ,
+        name if name.starts_with("RIGHT_") => READ,
+        _ => NEW,
+    }
+}
+fn cancel_only(revision: u64, expires: u64) -> Permit {
+    let mut permit = permit(&[Right::Cancel]);
+    (permit.policy.revision, permit.expires) = (revision, expires);
+    permit
+}
+/// Close everything that [`busy`] opened and take back every right. No step
+/// needs a read of a budget or of the holds: each report gives back its own.
 fn close_all(busy: &Busy, ordinary: u64, closing: u64) -> Vec<String> {
     use mf_types::segment::SegmentStore;
     let (d, c) = (&busy.d, call());
     let before = entries(d).len();
     let mut b = d.limited(ordinary, closing);
-    b.authorize(c, Right::Cancel).unwrap();
-    b.budget_state(c, 0).unwrap();
-    assert!(!b.resolve(c, key()).unwrap().stopped);
     assert_eq!(b.settle(c, key(), packet(1, 2)), Ok(Answer::Posted));
     // One stop which only this process holds, and one with its record.
     stop_locally(d, &mut b, 1);
@@ -3575,6 +3587,15 @@ fn close_all(busy: &Busy, ordinary: u64, closing: u64) -> Vec<String> {
     b.invalidate(c, 11).unwrap();
     b.revoke(8).unwrap();
     b.segments(c).release(busy.handle).unwrap();
+    // Also after a restart. The new policy ends every grant, and then somebody
+    // still gets the right to stop.
+    let mut b = d.limited(ordinary, closing);
+    b.advance_evidence(c, 2).unwrap();
+    b.advance_policy(Call { grant: 10, ..c }, 2).unwrap();
+    assert_eq!(b.stop(c, 0), Err(Error::NotFound));
+    let last = Call { grant: 12, ..c };
+    b.grant(last, cancel_only(2, 100)).unwrap();
+    assert_eq!(b.stop(last, 0), Ok(Answer::Stopped));
     let all = entries(d);
     let mut names: Vec<_> = all[before..].iter().map(operation).collect();
     names.sort();
@@ -3582,11 +3603,11 @@ fn close_all(busy: &Busy, ordinary: u64, closing: u64) -> Vec<String> {
     names
 }
 const CLOSING: [&str; 11] = [
-    "RIGHT_CANCEL",
-    "budget",
+    "advance evidence",
+    "advance policy",
     "close",
     "fact",
-    "holds",
+    "grant",
     "invalidate campaign",
     "record stop",
     "release",
@@ -3601,27 +3622,163 @@ fn a_full_catalog_refuses_new_work_and_closes_all_open_work() {
     let (d, c) = (&busy.d, call());
     let used = catalog_size(d).1;
     let kept = at_rest(d);
-    let mut b = d.limited(used, 1 << 20);
+    let mut b = d.limited(used, SPACE);
     let position = b.position();
     for (name, run) in ordinary(&busy) {
-        assert_eq!(run(&mut b), Err(Error::CatalogFull), "{name}");
+        assert_eq!(run(&mut b), Err(full(name)), "{name}");
         assert_eq!(at_rest(d), kept, "{name}");
         assert_eq!(b.position(), position, "{name}");
     }
     let mut s = b.segments(c);
-    let full = Error::CatalogFull.to_string();
-    assert!(full.contains("larger catalog limit") && full.contains("Nothing was changed"));
-    let refused = SegmentError::Unavailable(full);
-    assert_eq!(s.seal(sealed(49, b"new")), Err(refused.clone()));
-    assert_eq!(s.seal(sealed(48, b"ab")), Err(refused.clone()));
-    assert_eq!(s.read(&busy.handle), Err(refused));
+    let refused = |why: Error| SegmentError::Unavailable(why.to_string());
+    assert_eq!(s.seal(sealed(49, b"new")), Err(refused(NEW)));
+    assert_eq!(s.seal(sealed(48, b"ab")), Err(refused(NEW)));
+    assert_eq!(s.read(&busy.handle), Err(refused(READ)));
     assert_eq!(at_rest(d), kept);
     drop(s);
 
-    assert_eq!(close_all(&busy, used, 1 << 20), CLOSING);
+    assert_eq!(close_all(&busy, used, SPACE), CLOSING);
     // The scope never waits for recovery, and more room lets new work in.
-    let b = d.open();
-    assert_eq!(b.cell(c, 1), Ok(busy.cell));
+    let mut b = d.open();
+    let reader = Call { grant: 13, ..c };
+    let mut read = permit(&[Right::Read]);
+    read.policy.revision = 2;
+    b.grant(reader, read).unwrap();
+    assert_eq!(b.cell(reader, 1), Ok(busy.cell));
+}
+#[test]
+fn each_refusal_says_what_happened_and_what_to_do() {
+    let texts = [NEW, READ, CLOSE].map(|e| e.to_string());
+    for text in &texts {
+        assert!(
+            text.contains("open the store again with a larger catalog limit")
+                || text.contains("Open the store again with a larger catalog limit")
+        );
+    }
+    let [new, read, close] = texts;
+    assert!(new.contains("no room for new work") && new.contains("had no effect"));
+    assert!(read.contains("adds a line to the log") && read.contains("nothing was given out"));
+    // Only this one means the whole limit. It promises no room for closing work.
+    assert!(close.contains("used its whole limit") && close.contains("send it again"));
+    assert!(!close.contains("is kept for") && !close.contains("new work"));
+}
+/// Whoever holds no right leaves the closing space alone, also with a thousand
+/// requests, and so does a caller who only looks.
+#[test]
+fn only_a_right_can_use_the_closing_space() {
+    use mf_types::segment::{SegmentError, SegmentStore};
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let used = catalog_size(d).1;
+    let kept = at_rest(d);
+    // One grant does not exist, one has ended, and one holds other rights.
+    let strangers = [
+        Call { grant: 99, ..c },
+        Call { now: 100, ..c },
+        Call { grant: 8, ..c },
+        Call {
+            actor: Actor {
+                session: 9,
+                ..c.actor
+            },
+            ..c
+        },
+    ];
+    for x in strangers {
+        let mut b = d.limited(used, SPACE);
+        for _ in 0..3 {
+            let answers = [
+                b.stop(x, 0).map(drop),
+                b.ack_quiesced(x, stop_fact(41)).map(drop),
+                b.ack_quiesced(x, fact(GONE)).map(drop),
+                b.settle(x, key(), packet(1, 2)).map(drop),
+                b.close_budget(x, 1, true).map(drop),
+                b.close_budget(x, 1, false).map(drop),
+                b.invalidate(x, 11),
+                b.advance_evidence(x, 2),
+                b.advance_policy(x, 2),
+                b.authorize(x, Right::Cancel),
+                b.budget_state(x, 0).map(drop),
+                b.resolve(x, key()).map(drop),
+            ];
+            for (n, answer) in answers.into_iter().enumerate() {
+                // The last three are refused before anybody looks at the right.
+                let expected = if n < 9 { Error::NotFound } else { READ };
+                assert_eq!(answer, Err(expected), "{n}");
+            }
+        }
+        let mut s = b.segments(x);
+        for _ in 0..3 {
+            assert_eq!(s.release(busy.handle), Err(SegmentError::UnknownHandle));
+        }
+        assert_eq!(at_rest(d), kept);
+    }
+    // The owner of a right cannot release what is not there either.
+    let mut s = d.limited(used, SPACE).segments(c);
+    let unknown = mf_types::segment::SegmentHandle::new(busy.handle.id(), 7);
+    assert_eq!(s.release(unknown), Err(SegmentError::UnknownHandle));
+    assert_eq!(at_rest(d), kept);
+    drop(s);
+    let mut b = d.limited(used, SPACE);
+    for _ in 0..300 {
+        assert_eq!(b.budget_state(c, 0).map(drop), Err(READ));
+    }
+    assert_eq!(at_rest(d), kept);
+    assert_eq!(b.stop(c, 0), Ok(Answer::Stopped));
+    drop(b);
+    // With room, a refused release still has its row.
+    let rows = entries(d).len();
+    let mut s = d.open().segments(strangers[0]);
+    assert_eq!(s.release(busy.handle), Err(SegmentError::UnknownHandle));
+    assert_eq!(entries(d).len(), rows + 1);
+}
+/// A stop needs a grant that still holds. At a full catalog a new one is possible
+/// for the right to cancel alone.
+#[test]
+fn somebody_can_still_get_the_right_to_stop() {
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let used = catalog_size(d).1;
+    let late = Call { now: 100, ..c };
+    let mut revision = 1;
+    for (n, how) in ["ended by time", "ended by a new policy"]
+        .into_iter()
+        .enumerate()
+    {
+        let n = n as u128;
+        let old = match n {
+            0 => late,
+            _ => {
+                let mut b = d.limited(used, SPACE);
+                b.advance_policy(Call { grant: 10, ..c }, 2).unwrap();
+                revision = 2;
+                c
+            }
+        };
+        let mut b = d.limited(used, SPACE);
+        assert_eq!(b.stop(old, 1), Err(Error::NotFound), "{how}");
+        let new = Call {
+            grant: 30 + n,
+            ..old
+        };
+        for rights in [
+            &[Right::Cancel, Right::Read][..],
+            &[Right::Read],
+            &[Right::Execute],
+            &[Right::Cancel, Right::PolicyAdmin],
+        ] {
+            let mut more = permit(rights);
+            (more.policy.revision, more.expires) = (revision, 200);
+            let kept = at_rest(d);
+            assert_eq!(b.grant(new, more), Err(NEW), "{how}");
+            assert_eq!(at_rest(d), kept);
+        }
+        b.grant(new, cancel_only(revision, 200)).unwrap();
+        assert_eq!(operation(&last(d)), "grant");
+        drop(b);
+        let mut b = d.limited(used, SPACE);
+        assert_eq!(b.stop(new, n as u64), Ok(Answer::Stopped), "{how}");
+    }
 }
 #[test]
 fn new_work_is_possible_again_with_more_room() {
@@ -3629,50 +3786,50 @@ fn new_work_is_possible_again_with_more_room() {
     let used = catalog_size(&busy.d).1;
     for (name, run) in ordinary(&busy) {
         // A retry of the refused request, in the order in which they depend on
-        // each other. A new policy ends the grant, so it comes last.
-        if matches!(name, "advance evidence" | "advance policy") {
-            continue;
-        }
-        let mut b = busy.d.limited(used, 1 << 20);
+        // each other.
+        let mut b = busy.d.limited(used, SPACE);
         let refused = run(&mut b);
         drop(b);
-        assert_eq!(refused, Err(Error::CatalogFull), "{name}");
+        assert_eq!(refused, Err(full(name)), "{name}");
         let mut b = busy.d.open();
         let before = entries(&busy.d).len();
-        assert_ne!(run(&mut b), Err(Error::CatalogFull), "{name}");
+        assert_ne!(run(&mut b), Err(full(name)), "{name}");
         assert_eq!(entries(&busy.d).len(), before + 1, "{name}");
     }
 }
 #[test]
 fn a_write_that_crosses_the_line_is_one_abort_without_an_effect() {
     let (d, b) = setup();
-    let c = call();
-    let mut wide = proposal(1, Cell::default(), 42);
-    wide.cells = (0..200)
-        .map(|cell| (cell, (Cell::default(), vec![42])))
-        .collect();
-    b.list(c).unwrap();
     drop(b);
-    let used = catalog_size(&d).1;
+    let other = Call { grant: 9, ..call() };
+    // It stages nothing. The row of its abort takes four pages, and its effect
+    // several more.
+    let wide = || {
+        let mut wide = permit(&[Right::Read]);
+        let objects = (0..200u64).map(|n| (ObjectType::BLOB.id_of(&n.to_le_bytes()), 0..1));
+        wide.objects = Some(objects.collect());
+        wide
+    };
+    let line = catalog_size(&d).1 + 8 * 4096;
     let (_, chain, files) = at_rest(&d);
     let state = last(&d).3;
-    let mut b = d.limited(used + 1, 1 << 20);
+    let mut b = d.limited(line, SPACE);
     let at = b.position().unwrap().sequence;
-    assert_eq!(b.review(c, &wide), Err(Error::CatalogFull));
+    assert_eq!(b.grant(other, wide()), Err(NEW));
     assert_eq!(b.position().unwrap().sequence, at + 1);
     let kept = last(&d);
     assert_eq!((kept.2.as_str(), kept.3), ("Aborted.CatalogFull", state));
     let (_, now, after) = at_rest(&d);
     assert_eq!((now, after), (chain + 1, files));
-    let refused = Ok(Err(Refusal::Broker(Error::CatalogFull)));
-    assert_eq!(b.recorded::<Review>(at + 1), refused);
+    assert!(catalog_size(&d).1 <= line);
+    let refused = Ok(Err(Refusal::Broker(NEW)));
+    assert_eq!(b.recorded::<()>(at + 1), refused);
     // The scope is not held, also not after a restart.
-    b.budget_state(c, 0).unwrap_err();
     drop(b);
     let mut b = d.open();
-    assert_eq!(b.recorded::<Review>(at + 1), refused);
+    assert_eq!(b.recorded::<()>(at + 1), refused);
     // The same request ID succeeds with more room.
-    b.review(c, &wide).unwrap();
+    b.grant(other, wide()).unwrap();
     assert_eq!(last(&d).2, "Done");
 }
 /// Another scope with the same content and the same identity.
@@ -3694,57 +3851,80 @@ fn copy(d: &Dir) -> Dir {
     below(&d.0, &other.0);
     other
 }
+/// Every request that stages bytes, at many levels of a catalog. It is measured
+/// with room, and then sent with less and less room below the line. Either it
+/// succeeds or it changes nothing. It never stages bytes and then crosses.
 #[test]
-fn crossing_bytes_are_taken_back_and_can_be_sent_again() {
-    use mf_types::segment::{SegmentError, SegmentStore};
+fn a_request_that_may_not_fit_stages_nothing() {
+    use mf_types::segment::SegmentStore;
     let (d, mut b) = running();
     let (c, k) = (call(), key());
     b.submit(c, 5, k).unwrap();
     b.ack_quiesced(c, capture(b"result")).unwrap();
     b.ack_quiesced(c, fact(BILL)).unwrap();
     drop(b);
-    let request = RequestId::from_raw(1000);
-    let publish = |b: &mut Broker| b.publish(c, 5, k, request, b"result").map(drop);
-    let full = SegmentError::Unavailable(Error::CatalogFull.to_string());
-    let seal = |b: Broker| b.segments(c).seal(sealed(1000, b"segment")).map(drop);
-    // More rows bring a page near its end, until each request needs a new one.
-    let mut crossed = [false; 2];
-    for n in 0..200 {
-        d.open()
-            .review(c, &proposal(n, Cell::default(), 42))
-            .unwrap();
-        for (way, crossed) in crossed.iter_mut().enumerate() {
-            let d = copy(&d);
-            let rest = at_rest(&d);
-            let (_, rows, files) = rest.clone();
-            let limited = || d.limited(catalog_size(&d).1 + 1, 1 << 20);
-            let refused = match way {
-                0 => publish(&mut limited()) == Err(Error::CatalogFull),
-                _ => seal(limited()) == Err(full.clone()),
-            };
-            if *crossed || !refused {
-                continue;
+    let send = |way: &str, mut b: Broker| -> std::result::Result<(), String> {
+        let text = |e: Error| e.to_string();
+        let mut wide = proposal(1000, Cell::default(), 42);
+        match way {
+            "review" => b.review(c, &wide).map(drop).map_err(text),
+            "wide review" => {
+                wide.cells = (0..60)
+                    .map(|cell| (cell, (Cell::default(), vec![cell as u8])))
+                    .collect();
+                b.review(c, &wide).map(drop).map_err(text)
             }
-            let (control, now, after) = at_rest(&d);
-            if now == rows {
-                // Not even the row of an abort had room, so nothing began.
-                assert_eq!((control, now, after), rest);
-                continue;
+            "publish" => {
+                let request = RequestId::from_raw(1000);
+                let done = b.publish(c, 5, k, request, b"result");
+                done.map(drop).map_err(text)
             }
-            *crossed = true;
-            assert_eq!((now, after), (rows + 1, files));
-            assert_eq!(last(&d).2, "Aborted.CatalogFull");
-            let mut b = d.open();
-            match way {
-                0 => publish(&mut b).unwrap(),
-                _ => seal(b).unwrap(),
+            _ => match b.segments(c).seal(sealed(1000, b"segment")) {
+                Err(mf_types::segment::SegmentError::Unavailable(why)) => Err(why),
+                done => {
+                    done.unwrap();
+                    Ok(())
+                }
+            },
+        }
+    };
+    let (mut accepted, mut refused) = (0, 0);
+    for level in 0..16u64 {
+        for way in ["review", "wide review", "publish", "seal"] {
+            let used = catalog_size(&d).1;
+            let measured = copy(&d);
+            send(way, measured.open()).unwrap();
+            let growth = catalog_size(&measured).1 - used;
+            // Less than it needs, far more, and at some levels all between.
+            let rooms = [growth.max(1) - 1, 1 << 23, growth, growth + 4096, 1 << 18];
+            for &room in &rooms[..if level % 4 == 0 { 5 } else { 2 }] {
+                let d = copy(&d);
+                let kept = at_rest(&d);
+                match send(way, d.limited(used + room.max(1), SPACE)) {
+                    Ok(()) => {
+                        assert!(room >= growth, "{level} {way}: {room} < {growth}");
+                        assert!(catalog_size(&d).1 <= used + room.max(1));
+                        accepted += 1;
+                    }
+                    Err(why) => {
+                        assert_eq!(why, NEW.to_string(), "{level} {way}");
+                        assert_eq!(at_rest(&d), kept, "{level} {way}: {room} of {growth}");
+                        refused += 1;
+                        // Nothing stands in the way of the same request.
+                        if room == growth {
+                            send(way, d.open()).unwrap();
+                        }
+                    }
+                }
             }
         }
-        if crossed == [true; 2] {
-            return;
+        let mut b = d.open();
+        for n in 0..1 + level % 5 {
+            b.review(c, &proposal(level * 10 + n, Cell::default(), level as u8))
+                .unwrap();
         }
     }
-    panic!("no request crossed the line: {crossed:?}");
+    assert!(accepted > 60 && refused > 60, "{accepted} {refused}");
 }
 #[test]
 fn a_thousand_refusals_leave_the_closing_space_alone() {
@@ -3752,7 +3932,7 @@ fn a_thousand_refusals_leave_the_closing_space_alone() {
     let (d, c) = (&busy.d, call());
     // Two pages of room, so that some requests still succeed and one crosses.
     let line = catalog_size(d).1 + 8192;
-    let b = d.limited(line, 1 << 20);
+    let b = d.limited(line, SPACE);
     let mut refused = 0;
     let mut rows = 0;
     while refused < 1000 {
@@ -3760,7 +3940,7 @@ fn a_thousand_refusals_leave_the_closing_space_alone() {
         match b.cell(c, 1) {
             Ok(_) => assert_eq!(refused, rows),
             Err(e) => {
-                assert_eq!(e, Error::CatalogFull);
+                assert_eq!(e, READ);
                 refused += 1;
                 rows += usize::from(b.position() != before);
             }
@@ -3770,8 +3950,8 @@ fn a_thousand_refusals_leave_the_closing_space_alone() {
     assert!(rows < 100, "{rows}");
     assert!(catalog_size(d).1 <= line);
     drop(b);
-    assert_eq!(close_all(&busy, line, 1 << 20), CLOSING);
-    assert!(catalog_size(d).0 <= line + (1 << 20));
+    assert_eq!(close_all(&busy, line, SPACE), CLOSING);
+    assert!(catalog_size(d).0 <= line + SPACE);
 }
 #[test]
 fn a_long_request_cannot_use_up_the_closing_space() {
@@ -3782,44 +3962,154 @@ fn a_long_request_cannot_use_up_the_closing_space() {
     let mut long = permit(&[Right::Read]);
     let objects = (0..4000u64).map(|n| (ObjectType::BLOB.id_of(&n.to_le_bytes()), 0..1));
     long.objects = Some(objects.collect());
-    let mut b = d.limited(line, 1 << 20);
+    let mut b = d.limited(line, SPACE);
     let other = Call { grant: 9, ..call() };
-    assert_eq!(b.grant(other, long), Err(Error::CatalogFull));
+    assert_eq!(b.grant(other, long), Err(NEW));
     assert_eq!(at_rest(&d), kept);
     // A short request still fits.
     b.grant(other, permit(&[Right::Read])).unwrap();
     assert!(catalog_size(&d).1 <= line);
+}
+/// Closing rows until the whole limit is used, which ends with the file.
+fn use_up(d: &Dir, b: &mut Broker) {
+    let (file, _) = catalog_size(d);
+    // Long closing rows first, then short ones.
+    let (mut objects, mut grant) = (1_024u64, 5_000);
+    while objects > 0 {
+        let mut long = cancel_only(1, 100);
+        let ids = (0..objects).map(|n| (ObjectType::BLOB.id_of(&n.to_le_bytes()), 0..1));
+        long.objects = Some(ids.collect());
+        match b.grant(Call { grant, ..call() }, long) {
+            Ok(()) => (),
+            refused => {
+                assert_eq!(refused, Err(CLOSE));
+                objects /= 4;
+            }
+        }
+        grant += 1;
+    }
+    for n in 0..3_000 {
+        let kept = at_rest(d);
+        match b.revoke(1_000 + n) {
+            Err(Error::NotFound) => (),
+            refused => {
+                assert_eq!(refused, Err(CLOSE));
+                assert_eq!(at_rest(d), kept);
+                assert_eq!(catalog_size(d).0, file);
+                return;
+            }
+        }
+    }
+    panic!("the closing space never ended");
 }
 #[test]
 fn closing_work_is_refused_cleanly_when_the_whole_limit_is_reached() {
     let busy = busy();
     let (d, c) = (&busy.d, call());
     let (file, used) = catalog_size(d);
-    // The closing space ends with the file. Its free pages are still there.
-    let closing = file - used + 1;
-    let mut b = d.limited(used - 1, closing);
-    let mut done = 0;
-    let refused = loop {
-        let kept = at_rest(d);
-        match b.budget_state(c, 0) {
-            Ok(_) => done += 1,
-            Err(e) => {
-                assert_eq!(at_rest(d), kept);
-                break e;
-            }
-        }
-        assert!(done < 2_000);
-    };
-    assert_eq!(refused, Error::CatalogFull);
-    assert_eq!(catalog_size(d).0, file);
+    let mut b = d.limited(file - SPACE, SPACE);
+    use_up(d, &mut b);
     let kept = at_rest(d);
-    // A stop with a report is a larger row. None of them changes anything.
-    assert_eq!(b.ack_quiesced(c, fact(BILL)), Err(Error::CatalogFull));
-    assert_eq!(b.revoke(8), Err(Error::CatalogFull));
+    // None of them changes anything, and each says so.
+    assert_eq!(b.ack_quiesced(c, fact(BILL)), Err(CLOSE));
+    assert_eq!(b.revoke(8), Err(CLOSE));
+    assert_eq!(b.settle(c, key(), packet(1, 2)), Err(CLOSE));
+    assert_eq!(b.close_budget(c, 1, true), Err(CLOSE));
+    assert_eq!(b.invalidate(c, 11), Err(CLOSE));
+    assert_eq!(b.advance_evidence(c, 2), Err(CLOSE));
+    let admin = Call { grant: 10, ..c };
+    assert_eq!(b.advance_policy(admin, 2), Err(CLOSE));
+    let new = Call { grant: 12, ..c };
+    assert_eq!(b.grant(new, cancel_only(1, 100)), Err(CLOSE));
+    {
+        use mf_types::segment::{SegmentError, SegmentStore};
+        let mut s = b.segments(c);
+        let why = SegmentError::Unavailable(CLOSE.to_string());
+        assert_eq!(s.release(busy.handle), Err(why));
+    }
     assert_eq!(at_rest(d), kept);
-    drop(b);
     // The owner gives the file more room, and everything closes.
-    assert_eq!(close_all(&busy, used, 1 << 20), CLOSING);
+    assert_eq!(close_all(&busy, used, file + SPACE), CLOSING);
+}
+/// The answer is no, and still nothing of this process runs on.
+#[test]
+fn a_stop_without_room_holds_in_the_running_program() {
+    for reported in [false, true] {
+        let busy = busy();
+        let (d, c) = (&busy.d, call());
+        let file = catalog_size(d).0;
+        let mut b = d.limited(file - SPACE, SPACE);
+        use_up(d, &mut b);
+        let kept = at_rest(d);
+        // The right and the node come first.
+        let stranger = Call { grant: 8, ..c };
+        assert_eq!(b.stop(stranger, 1), Err(Error::NotFound));
+        assert_eq!(b.stop(c, 77), Err(CLOSE));
+        let foreign = b.ack_quiesced(stranger, stop_fact(41));
+        assert_eq!(foreign, Err(Error::NotFound));
+        assert_eq!(b.ack_quiesced(c, stop_fact(99)), Err(CLOSE));
+        assert_eq!(pending(&b), []);
+        assert_eq!(b.cell(c, 1), Err(READ));
+        // Attempt 41 belongs to node 0.
+        let node = if reported {
+            assert_eq!(b.ack_quiesced(c, stop_fact(41)), Err(CLOSE));
+            0
+        } else {
+            assert_eq!(b.stop(c, 1), Err(CLOSE));
+            1
+        };
+        assert_eq!(pending(&b), [node]);
+        // Nothing new begins in this process, whichever handle it uses.
+        assert_eq!(b.submit(c, 6, key()), Err(Error::RecoveryOnly));
+        assert_eq!(d.open().cell(c, 1), Err(Error::RecoveryOnly));
+        // A repeat stays the same answer.
+        assert_eq!(b.stop(c, node), Err(CLOSE));
+        assert_eq!(pending(&b), [node]);
+        assert_eq!(at_rest(d), kept);
+        drop(b);
+        // With more room the same request is written and the fence ends.
+        let mut b = d.open();
+        assert_eq!(b.stop(c, node), Ok(Answer::Stopped));
+        if node == 0 {
+            b.ack_quiesced(c, stop_fact(41)).unwrap();
+        }
+        assert_eq!(pending(&b), []);
+        assert_eq!(b.cell(c, 1), Ok(busy.cell));
+    }
+}
+/// A stop that the catalog keeps already needs no fence of the process.
+#[test]
+fn a_repeated_stop_without_room_adds_no_second_fence() {
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let mut b = d.open();
+    b.ack_quiesced(c, stop_fact(41)).unwrap();
+    b.stop(c, 1).unwrap();
+    assert_eq!(pending(&b), []);
+    drop(b);
+    let file = catalog_size(d).0;
+    let mut b = d.limited(file - SPACE, SPACE);
+    use_up(d, &mut b);
+    assert_eq!(b.stop(c, 1), Err(CLOSE));
+    assert_eq!(b.ack_quiesced(c, stop_fact(41)), Err(CLOSE));
+    assert_eq!(pending(&b), []);
+    assert_eq!(b.cell(c, 1), Err(READ));
+}
+/// The least closing space holds a stop, at any level of a page.
+#[test]
+fn the_least_closing_space_holds_a_stop() {
+    let (d, _) = with_child();
+    let c = call();
+    for level in 0..60 {
+        let d = copy(&d);
+        for n in 0..level {
+            let _ = d.open().cell(c, n);
+        }
+        let used = catalog_size(&d).1;
+        let mut b = d.limited(used, SPACE);
+        assert_eq!(b.stop(c, 1), Ok(Answer::Stopped), "{level}");
+        assert!(catalog_size(&d).1 <= used + SPACE);
+    }
 }
 #[test]
 fn a_report_that_would_grow_the_file_past_its_limit_is_one_abort() {
@@ -3834,13 +4124,13 @@ fn a_report_that_would_grow_the_file_past_its_limit_is_one_abort() {
         };
         let (file, _) = catalog_size(&d);
         let (control, rows, _) = at_rest(&d);
-        let refused = d.limited(1, file - 1).ack_quiesced(c, report());
+        let refused = d.limited(file - SPACE, SPACE).ack_quiesced(c, report());
         assert_eq!(catalog_size(&d).0, file, "{n}");
         let (after, now, _) = at_rest(&d);
         if refused.is_ok() {
             continue;
         }
-        assert_eq!(refused, Err(Error::CatalogFull), "{n}");
+        assert_eq!(refused, Err(CLOSE), "{n}");
         if now == rows {
             assert_eq!(after, control);
         }
@@ -3855,41 +4145,80 @@ fn a_report_that_would_grow_the_file_past_its_limit_is_one_abort() {
     panic!("the limit never met a report");
 }
 #[test]
-fn an_old_catalog_above_its_limit_opens_and_only_uses_free_pages() {
+fn an_old_catalog_above_its_limit_still_closes_work() {
     let d = first_version();
     let c = call();
-    let b = d.limited(1, 4096);
+    let old = catalog_size(&d).0;
+    // The steps to the present version may make the file grow past its limit. A
+    // catalog that does not open could stop nothing.
+    let mut b = d.limited(old - SPACE, SPACE);
     let (file, used) = catalog_size(&d);
-    assert!(file > 4097 && used > 1);
-    let kept = at_rest(&d);
-    assert_eq!(b.cell(c, 1), Err(Error::CatalogFull));
-    assert_eq!(b.list(c), Err(Error::CatalogFull));
-    assert_eq!(at_rest(&d), kept);
-    let closed = (0..2_000).take_while(|_| b.resolve(c, key()).is_ok());
-    let closed = closed.count();
-    assert_eq!(b.resolve(c, key()), Err(Error::CatalogFull));
+    assert!(file > old && used > old - SPACE, "{old} {file}");
+    drop(b);
+    // Nothing else does so: not a second opening, no read, no closing write and
+    // no larger space.
+    for (ordinary, closing) in [(1, SPACE), (old - SPACE, SPACE), (1, old - 1)] {
+        b = d.limited(ordinary, closing);
+        assert_eq!(catalog_size(&d).0, file);
+        let kept = at_rest(&d);
+        assert_eq!(b.cell(c, 1), Err(READ));
+        assert_eq!(b.list(c), Err(READ));
+        assert_eq!(b.review(c, &proposal(9, Cell::default(), 1)), Err(NEW));
+        assert_eq!(at_rest(&d), kept);
+        assert_eq!(b.revoke(1), Err(Error::NotFound), "{ordinary}");
+        assert_eq!(catalog_size(&d).0, file);
+        drop(b);
+    }
+    // Its free pages still take closing rows, until they are gone.
+    let mut b = d.limited(1, SPACE);
+    use_up(&d, &mut b);
     assert_eq!(catalog_size(&d).0, file);
     drop(b);
-    let b = d.open();
-    assert_eq!(b.resolve(c, key()).unwrap().money, 8);
-    assert!(closed < 2_000);
+    assert_eq!(d.open().resolve(c, key()).unwrap().money, 8);
+}
+/// The limit belongs to each handle. One with a smaller limit never lets the
+/// file grow, whatever another handle did.
+#[test]
+fn a_smaller_handle_never_grows_what_a_larger_one_grew() {
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let file = catalog_size(d).0;
+    let mut small = d.limited(file - SPACE, SPACE);
+    let mut large = d.limited(file, 1 << 24);
+    let mut n = 0;
+    while catalog_size(d).0 == file {
+        // The second handle of a process only stops.
+        assert_eq!(large.stop(c, 77), Ok(Answer::Refused));
+        n += 1;
+        assert!(n < 3_000);
+    }
+    let (file, _) = catalog_size(d);
+    let kept = at_rest(d);
+    assert_eq!(small.review(c, &proposal(9, Cell::default(), 1)), Err(NEW));
+    assert_eq!(small.cell(c, 1), Err(READ));
+    assert_eq!(at_rest(d), kept);
+    // It closes work in the free part of the grown file, and stops there.
+    use_up(d, &mut small);
+    assert_eq!(catalog_size(d).0, file);
+    // The larger one goes on.
+    assert_eq!(large.stop(c, 1), Ok(Answer::Stopped));
 }
 #[test]
 fn a_scope_is_created_only_with_room_for_it() {
     let d = Dir::new();
-    let create = |limit| d.connect_with(true, d.scope(), d.local(), limit, 4096);
-    assert_eq!(create(8192).err(), Some(Error::CatalogFull));
+    let create = |limit| d.connect_with(true, d.scope(), d.local(), limit + SPACE, SPACE);
+    assert_eq!(create(4096).err(), Some(NEW));
     assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
-    let mut limit = 8192;
+    let mut limit = 4096;
     while let Err(e) = create(limit) {
-        assert_eq!(e, Error::CatalogFull, "{limit}");
+        assert_eq!(e, NEW, "{limit}");
         assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
         limit += 4096;
     }
-    assert!(catalog_size(&d).0 <= limit);
+    assert!(catalog_size(&d).0 <= limit + SPACE);
     // An interrupted creation left its tables and no scope.
     let d = Dir::new();
-    let create = |limit| d.connect_with(true, d.scope(), d.local(), limit, 4096);
+    let create = |limit| d.connect_with(true, d.scope(), d.local(), limit + SPACE, SPACE);
     drop(create(1 << 30).unwrap());
     let own = control_file(&d);
     let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
@@ -3898,18 +4227,18 @@ fn a_scope_is_created_only_with_room_for_it() {
     drop(db);
     fs::remove_file(own).unwrap();
     let used = catalog_size(&d).1;
-    assert_eq!(create(used + 4096).err(), Some(Error::CatalogFull));
+    assert_eq!(create(used).err(), Some(NEW));
     assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
-    create(used + 4097).unwrap();
+    create(used + 1).unwrap();
 }
 #[test]
 fn two_writers_at_the_last_free_page_keep_the_limit() {
     let busy = busy();
     let (d, c) = (&busy.d, call());
     let line = catalog_size(d).1 + 8192;
-    let first = d.limited(line, 1 << 20);
+    let first = d.limited(line, SPACE);
     // The second handle only stops, and it has its own connection.
-    let mut second = d.limited(line, 1 << 20);
+    let mut second = d.limited(line, SPACE);
     let start = std::sync::Barrier::new(2);
     let full = std::thread::scope(|threads| {
         let reads = threads.spawn(|| {
@@ -3923,15 +4252,12 @@ fn two_writers_at_the_last_free_page_keep_the_limit() {
         }
         let (answers, first) = reads.join().unwrap();
         for answer in &answers {
-            assert!(
-                matches!(answer, Ok(_) | Err(Error::CatalogFull)),
-                "{answer:?}"
-            );
+            assert!(matches!(answer, Ok(_) | Err(READ)), "{answer:?}");
         }
-        (0..200).any(|_| first.cell(c, 1) == Err(Error::CatalogFull))
+        (0..200).any(|_| first.cell(c, 1) == Err(READ))
     });
     assert!(full);
-    assert!(catalog_size(d).0 <= line + (1 << 20));
+    assert!(catalog_size(d).0 <= line + SPACE);
     drop(second);
     // Every position is settled, and both stops are there.
     let b = d.open();
@@ -3943,13 +4269,13 @@ fn bytes_read_before_are_not_given_out_by_a_full_catalog() {
     let busy = busy();
     let (d, c) = (&busy.d, call());
     let object = busy.cell.object.unwrap();
-    let mut b = d.limited(catalog_size(d).1 + 8192, 1 << 20);
+    let mut b = d.limited(catalog_size(d).1 + 8192, SPACE);
     let mut answers = (0..1000).map(|_| b.read(c, object, 0..1));
     assert_eq!(answers.next(), Some(Ok(vec![42])));
-    assert!(answers.any(|answer| answer == Err(Error::CatalogFull)));
+    assert!(answers.any(|answer| answer == Err(READ)));
     drop(answers);
     let kept = at_rest(d);
-    assert_eq!(b.read(c, object, 0..1), Err(Error::CatalogFull));
+    assert_eq!(b.read(c, object, 0..1), Err(READ));
     assert_eq!(at_rest(d), kept);
     let names: Vec<_> = entries(d).iter().map(operation).collect();
     assert!(names.contains(&"cache".into()));

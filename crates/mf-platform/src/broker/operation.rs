@@ -1,5 +1,5 @@
 //! Every operation that writes to the control chain.
-use super::Right;
+use super::{Purpose, Right};
 
 macro_rules! operations {
     ($($(#[$a:meta])* $v:ident $name:literal,)*) => {
@@ -12,8 +12,10 @@ macro_rules! operations {
             pub(crate) fn name(self) -> &'static str {
                 match self { $($(#[$a])* Self::$v => $name,)* }
             }
+            /// The first operation with this stored name.
             pub(super) fn named(name: &str) -> Option<Self> {
-                match name { $($(#[$a])* $name => Some(Self::$v),)* _ => None }
+                let all = [$($(#[$a])* Self::$v,)*];
+                all.into_iter().find(|operation| operation.name() == name)
             }
         }
     };
@@ -21,6 +23,8 @@ macro_rules! operations {
 operations! {
     Create "create",
     Grant "grant",
+    // A grant of the right to cancel alone.
+    GrantCancel "grant",
     Revoke "revoke",
     Review "review",
     Decide "decide",
@@ -43,6 +47,8 @@ operations! {
     Seal "seal",
     SealReplay "seal replay",
     Release "release",
+    // A release without its right or without an active pin.
+    RefusedRelease "release",
     List "list",
     Cell "cell",
     Read "read",
@@ -67,17 +73,25 @@ operations! {
     WithdrawRead "withdraw read",
 }
 impl Operation {
-    /// Whether it ends work or finds out what is still open. Such a write may
-    /// use the catalog space that ordinary writes must leave alone.
-    pub(super) fn closes(self) -> bool {
+    /// What it uses the catalog for. Only a closing write may use the space that
+    /// ordinary writes must leave alone. So nobody may write a closing row
+    /// without a right: each of them checks the right before its reservation, or
+    /// it comes from the controller itself, as a grant and its withdrawal do.
+    pub(super) fn purpose(self) -> Purpose {
         match self {
-            // Take back a permission or a pin.
-            Self::Revoke | Self::InvalidateCampaign | Self::Release => true,
+            // Take back a permission, a review or a pin.
+            Self::Revoke
+            | Self::AdvancePolicy
+            | Self::AdvanceEvidence
+            | Self::InvalidateCampaign
+            | Self::Release => Purpose::Closing,
             // Stop work, learn how it ended and settle what it used.
-            Self::RecordStop | Self::Stop | Self::Fact | Self::Settle | Self::Close => true,
-            // The state of open budgets and assignments, and the check before a
-            // cancellation is sent.
-            Self::Budget | Self::Holds | Self::RightCancel => true,
+            Self::RecordStop | Self::Stop | Self::Fact | Self::Settle | Self::Close => {
+                Purpose::Closing
+            }
+            // The right to stop, and no other one. Every old grant can have ended
+            // when the catalog is full, and then somebody must still get it.
+            Self::GrantCancel => Purpose::Closing,
             // New records, rights and work.
             Self::Create
             | Self::Grant
@@ -91,19 +105,20 @@ impl Operation {
             | Self::Submit
             | Self::Publish
             | Self::Seal
-            | Self::SealReplay => false,
-            // They free nothing. A decision checks the deadline, the evidence
-            // and the policy again.
-            Self::ExpireReviews | Self::AdvanceEvidence | Self::AdvancePolicy => false,
-            // Reads of finished records. No open work waits for them.
+            | Self::SealReplay => Purpose::New,
+            // It takes nothing away. A decision checks the deadline again.
+            Self::ExpireReviews => Purpose::New,
+            // Reads. No stop, settlement or release waits for one of them.
             Self::List
             | Self::Cell
             | Self::Read
             | Self::Cache
             | Self::Segment
             | Self::Campaign
-            | Self::RunningPin => false,
-            // A check before any other effect.
+            | Self::RunningPin
+            | Self::Budget
+            | Self::Holds => Purpose::Read,
+            // A check before any other effect. A stop checks its right itself.
             Self::RightRead
             | Self::RightExecute
             | Self::RightWriteNew
@@ -111,10 +126,16 @@ impl Operation {
             | Self::RightShare
             | Self::RightProvision
             | Self::RightPromote
-            | Self::RightPolicyAdmin => false,
+            | Self::RightCancel
+            | Self::RightPolicyAdmin => Purpose::Read,
+            // It ends nothing.
+            Self::RefusedRelease => Purpose::Read,
             #[cfg(test)]
-            Self::Effect | Self::WithdrawRead => false,
+            Self::Effect | Self::WithdrawRead => Purpose::New,
         }
+    }
+    pub(super) fn closes(self) -> bool {
+        self.purpose() == Purpose::Closing
     }
     /// Whether the limit of the whole file binds it. It binds every operation,
     /// also one that closes work.
@@ -143,7 +164,10 @@ impl Operation {
 fn stored_names_never_change() {
     // Written out, so that a changed name fails here and not in an old catalog.
     let closing = [
+        "grant",
         "revoke",
+        "advance evidence",
+        "advance policy",
         "invalidate campaign",
         "record stop",
         "stop",
@@ -151,18 +175,15 @@ fn stored_names_never_change() {
         "settle",
         "close",
         "release",
-        "budget",
-        "holds",
-        "RIGHT_CANCEL",
     ];
+    // A grant of more than the right to cancel, and a release that fails.
     let ordinary = [
+        "release",
         "create",
         "grant",
         "review",
         "decide",
         "expire reviews",
-        "advance evidence",
-        "advance policy",
         "pin campaign",
         "start work",
         "fund",
@@ -179,6 +200,8 @@ fn stored_names_never_change() {
         "segment",
         "campaign",
         "running pin",
+        "budget",
+        "holds",
         "RIGHT_READ",
         "RIGHT_EXECUTE",
         "RIGHT_WRITE_NEW",
@@ -186,6 +209,7 @@ fn stored_names_never_change() {
         "RIGHT_SHARE",
         "RIGHT_PROVISION",
         "RIGHT_PROMOTE",
+        "RIGHT_CANCEL",
         "RIGHT_POLICY_ADMIN",
         "effect",
         "withdraw read",
@@ -200,9 +224,6 @@ fn stored_names_never_change() {
             sorted(found.map(|o| o.name()).collect()),
             sorted(expected.to_vec())
         );
-    }
-    for &operation in Operation::ALL {
-        assert_eq!(Operation::named(operation.name()), Some(operation));
     }
     for right in (1..=9).map(|n| Right::try_from(n).unwrap()) {
         let operation = Operation::check_of(right).unwrap();

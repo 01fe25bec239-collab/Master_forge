@@ -189,6 +189,9 @@ impl Broker {
         }
         Ok(())
     }
+    /// Stop one node and all below it. If the catalog has no room for the stop,
+    /// the answer is [`Error::CatalogFull`], and the stop holds only in this
+    /// process until it is sent again.
     pub fn stop(&mut self, c: Call, node: u64) -> Result<Answer> {
         let db = &self.store.db;
         check(db, c, Right::Cancel)?;
@@ -203,7 +206,32 @@ impl Broker {
             local.insert(node);
             return Ok(Answer::Stopped);
         }
-        self.reconcile(c, &mut local, &[node])?;
+        let answer = self.stop_in_order(c, node, &mut local);
+        self.fence_unwritten(&answer, || Ok(node), &mut local);
+        answer
+    }
+    /// A stop for which the catalog has no room still holds in this process: its
+    /// known node becomes a local stop until a request can write it. A stop that
+    /// the catalog already keeps needs no second fence.
+    fn fence_unwritten<T>(
+        &self,
+        answer: &Result<T>,
+        node: impl FnOnce() -> Result<u64>,
+        local: &mut BTreeSet<u64>,
+    ) {
+        if !matches!(answer, Err(Error::CatalogFull(_))) {
+            return;
+        }
+        let db = &self.store.db;
+        if let Ok(node) = node()
+            && Ledger::load(db).is_ok_and(|ledger| ledger.state(node).is_some())
+            && !matches!(delivery(db, node), Ok(Some(_)))
+        {
+            local.insert(node);
+        }
+    }
+    fn stop_in_order(&self, c: Call, node: u64, local: &mut BTreeSet<u64>) -> Result<Answer> {
+        self.reconcile(c, local, &[node])?;
         let recovery =
             self.store.stop_only || self.store.verify_pins().is_err() || !local.is_empty();
         let entry = Entry::new(Operation::Stop, Some(c), &node.to_le_bytes());
@@ -424,7 +452,9 @@ impl Broker {
         })
     }
     /// JOIN: the trusted supervisor supplies a validated report, never a release command.
-    /// A repeat gives back the first holds. `resolve` gives those of now.
+    /// A repeat gives back the first holds. `resolve` gives those of now. If the
+    /// catalog has no room for a report of a stop, the node of that attempt is
+    /// fenced in this process, as in [`Broker::stop`].
     pub fn ack_quiesced(&mut self, c: Call, f: Fact) -> Result<Holds> {
         let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL)
             .map_err(|_| Error::Unavailable)?;
@@ -446,13 +476,39 @@ impl Broker {
         if !stopping && !local.is_empty() {
             return Err(Error::RecoveryOnly);
         }
+        let result = self.report_in_order(c, right, &f, &body, &codec, &mut local);
+        if stopping {
+            let node = || {
+                let db = &self.store.db;
+                let (node, key, ..) = assignment(db, attempt?, f.epoch())?;
+                // The catalog already holds the stop of this attempt.
+                if has(db, key, FactKind::StopAsked)? {
+                    return Err(Error::Conflict);
+                }
+                Ok(node)
+            };
+            self.fence_unwritten(&result, node, &mut local);
+        }
+        result
+    }
+    fn report_in_order(
+        &self,
+        c: Call,
+        right: Right,
+        f: &Fact,
+        body: &[u8],
+        codec: &Codec,
+        local: &mut BTreeSet<u64>,
+    ) -> Result<Holds> {
+        let attempt = u32::try_from(f.attempt()).map_err(|_| Error::NotFound);
+        let stopping = right == Right::Cancel;
         if !local.is_empty() {
             let db = &self.store.db;
             // The request below refuses an unknown assignment and records that.
             match attempt.and_then(|attempt| assignment(db, attempt, f.epoch())) {
                 Ok((node, ..)) => {
                     let above: Vec<_> = Ledger::load(db)?.path(node).collect();
-                    self.reconcile(c, &mut local, &above)?;
+                    self.reconcile(c, local, &above)?;
                 }
                 Err(Error::NotFound) => (),
                 Err(e) => return Err(e),
@@ -465,7 +521,7 @@ impl Broker {
         id.extend(f.epoch().to_le_bytes());
         id.extend((f.kind() as i32).to_le_bytes());
         id.extend(f.sequence().to_le_bytes());
-        let entry = Entry::new(Operation::Fact, Some(c), &id).with(&body);
+        let entry = Entry::new(Operation::Fact, Some(c), &id).with(body);
         let result = self.authorized_update(c, right, &entry, |db| {
             let attempt = attempt?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;
@@ -520,7 +576,7 @@ impl Broker {
                 conflict |= v.sequence() == f.sequence()
                     || v.certainty() != f.certainty()
                     || v.object != f.object
-                    || charges(&v) != charges(&f);
+                    || charges(&v) != charges(f);
             }
             db.execute(
                 "INSERT INTO supervisor_fact VALUES(?,?,?,?,?,?)",
@@ -536,10 +592,10 @@ impl Broker {
             if f.kind() == FactKind::BillFinal {
                 // Occupancy uncertainty must not suppress a verified spend.
                 if !confirmed_bill && f.certainty() == Certainty::Confirmed {
-                    conflict |= ledger.bill(n, k, charges(&f)) == Answer::SettlementConflict;
+                    conflict |= ledger.bill(n, k, charges(f)) == Answer::SettlementConflict;
                 }
                 if conflict {
-                    ledger.challenge_bill(n, k, charges(&f));
+                    ledger.challenge_bill(n, k, charges(f));
                 }
             }
             if conflict || quarantined {
