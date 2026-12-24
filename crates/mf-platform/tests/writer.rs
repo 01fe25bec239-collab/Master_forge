@@ -3987,6 +3987,7 @@ fn use_up(d: &Dir, b: &mut Broker) {
             }
         }
         grant += 1;
+        assert!(grant < 5_100, "the limit does not hold");
     }
     for n in 0..3_000 {
         let kept = at_rest(d);

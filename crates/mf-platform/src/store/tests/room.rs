@@ -430,7 +430,7 @@ fn bytes_staged_before_the_room_was_gone_are_taken_back() {
 #[test]
 fn each_store_write_checks_the_line_at_its_end() {
     require_local_store!();
-    for way in ["commit", "pin", "seal"] {
+    for way in ["project", "commit", "pin", "seal"] {
         let root = Fixture::new();
         let mut store = reopen(&root, 1 << 30, CLOSING).unwrap();
         store.create_project(PROJECT).unwrap();
@@ -449,6 +449,10 @@ fn each_store_write_checks_the_line_at_its_end() {
                 "commit" => store
                     .commit(PROJECT, Some(head), change(body, n))
                     .map(|next| head = next)
+                    .map_err(|e| e.message.to_string()),
+                "project" => store
+                    .create_project(ProjectId::from_raw(n as u64))
+                    .map(drop)
                     .map_err(|e| e.message.to_string()),
                 "pin" => store.pin(body).map(drop).map_err(|e| e.message.to_string()),
                 // The bytes are staged already, so only the pin is new.

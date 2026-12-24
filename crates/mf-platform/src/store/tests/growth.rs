@@ -143,12 +143,19 @@ fn the_bound_is_never_below_the_growth_of_new_rows() {
                 TABLES.iter().for_each(|table| add(&db, table, order, rows));
                 rows += 1;
             }
-            for count in [1, 2, 7, 40, 300] {
-                if count > 7 && level % 5 != 0 {
+            for count in [1, 2, 7, 40, 300, 2_000] {
+                if count > 7 && level % 5 != 0 || count > 300 && level % 350 != 0 {
                     continue;
                 }
-                let one = TABLES[level as usize / 3 % TABLES.len()];
-                for tables in [&TABLES[..], &[one]] {
+                // Many rows go to each table alone, so that no other one hides them.
+                let one = level as usize / 3 % TABLES.len();
+                let alone = if count > 300 {
+                    0..TABLES.len()
+                } else {
+                    one..one + 1
+                };
+                let all = std::iter::once(&TABLES[..]);
+                for tables in all.chain(TABLES[alone].chunks(1)) {
                     let (bound, real) = compare(
                         &db,
                         |growth| {
@@ -214,11 +221,12 @@ fn the_bound_holds_for_a_row_of_any_length() {
     }
 }
 
-/// A ledger of this size, with waiting and admitted work.
-fn ledger(work: u32) -> Ledger {
+/// A ledger of this size, with waiting and admitted work. Larger amounts make
+/// each of its rows longer.
+fn ledger(work: u32, unit: u64) -> Ledger {
     let limit = |n: u64| -> Amounts {
         [Meter::Money, Meter::Fuel, Meter::Tokens, Meter::DiskBytes]
-            .map(|meter| (meter, n))
+            .map(|meter| (meter, n * unit))
             .into()
     };
     let mut ledger = Ledger::new(0, limit(u64::from(work) * 2)).unwrap();
@@ -255,15 +263,17 @@ fn the_bound_holds_for_a_ledger_that_is_written_again() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(tables, TABLES);
+    let mut most = 0;
     for work in (0..120).chain((2..12).map(|n| n * 71)) {
-        let first = ledger(work);
+        let first = ledger(work, 1);
         first.save(&db).unwrap();
         // Each of these makes the most of the rows longer.
-        for change in 0..3 {
+        for change in 0..4 {
             let mut next = first.clone();
             match change {
                 0 => next.advance(1_765_000_000_000),
                 1 => assert_eq!(next.stop(0), Answer::Stopped),
+                2 => next = ledger(work, 1 << 45),
                 _ => next.expire_waiters(u64::MAX),
             }
             let bound = |growth: &mut Growth<'_>| {
@@ -271,8 +281,10 @@ fn the_bound_holds_for_a_ledger_that_is_written_again() {
             };
             let (bound, real) = compare(&db, bound, || next.save(&db).unwrap());
             assert!(real <= bound, "{work}, {change}: {real} > {bound}");
+            most = most.max(real);
         }
     }
+    assert!(most > 3, "{most}");
 }
 
 /// Every row that a request writes after it staged its bytes is in the count that
