@@ -16,7 +16,7 @@ An object has a type name and bytes. Its ID is plain BLAKE3-256 over: the length
 
 ## 3 Profile object and boundary
 
-The profile object is a `blob` whose bytes are the tuple `storage_profile` alone: core text, profile text, schema digest. It has no envelope. Every region record and every auxiliary value names it. Storage has its own version. A new packing changes IDs and no region digest.
+The profile object is a `blob` whose bytes are the tuple `storage_profile` alone: core text, profile text, schema digest. It has no envelope. Every region record and every auxiliary value names it. It must be there, because it says which definitions the record means. Another ID in this place is `Unsupported`, reason `header`, found when the ID is read. The right ID without the object is `Missing`, reason `object`, found when the object is opened. Storage has its own version. A new packing changes IDs and no region digest.
 
 The boundary is the tuple `region_boundary`: scope, states, starts, resets, interface, and all yield ports in order, the strict one too. The parameters stand beside it. Lengths are the numbers of the region, never the lengths of a run.
 
@@ -26,7 +26,7 @@ The fields stand in the order of `v1.toml`. The first seven bytes are the letter
 
 ## 5 Trees and lists
 
-A tree with no items is the one byte 0. Else it is the number of list levels, the ID of the top object and the number of items below it, which equals the count before it. With one leaf there are no list levels, and the top object is the leaf. With more leaves the leaves stand in `air-list` pages, these again in `air-list` pages, until one is left. An entry of a list holds the ID and the number of items below it, which is at least 1. A list with one entry is used only if the cut leaves it as the last page of a level that has other pages. More than eight levels are refused.
+A tree with no items is one byte, which is 0. Else it is the number of list levels, the ID of the top object and the number of items below it, which equals the count before it. With one leaf there are no list levels, and the top object is the leaf. With more leaves the leaves stand in `air-list` pages, these again in `air-list` pages, until one is left. An entry of a list holds the ID and the number of items below it, which is at least 1. A list with one entry is used only if the cut leaves it as the last page of a level that has other pages. More than eight levels are refused.
 
 The place says what the leaves are: rows or gaps. A list does not say it.
 
@@ -43,6 +43,8 @@ A link names the source of an operand or a yield. Its number is 8 x value + 2 x 
 - Kind 0: the value is the number of the parameter.
 - Kind 1: the value is the distance back, at least 1. A row counts from itself. A yield counts from the place after the last row, so 1 is the last row.
 - Kind 2: the value is the place in the shared list.
+
+The number of links in `exits`, with the one that section 12 leaves out, is the number of yield ports in the boundary, else `NotCanonical`, reason `link`.
 
 A row is shared if at least 8 operand references in the operand lists of the rows go to it. All its ports count together. A repeated reference counts each time. Yields do not count, and references that are left out by section 12 do not count. All operand references to a shared row have kind 2, all others to a row have kind 1. Yields have only kinds 0 and 1, also to a shared row. A shared row stands before the row that uses it.
 
@@ -62,7 +64,7 @@ A reader checks every cut. Equal rows give equal hashes. So a long run of equal 
 
 ## 9 air-gaps
 
-The shared rows in rising order, each as the distance from the one before. The first one counts from -1, so row 0 is written as 1. The page has no count of its own.
+The shared rows in rising order, each as the distance from the one before. The first one counts from -1, so row 0 is written as 1. The page has no count of its own: it is read number by number to its last byte. How many there are is compared with the entry of the tree in step 2 of section 15.
 
 ## 10 air-meaning
 
@@ -89,7 +91,7 @@ If it does not have the token, all bits are 0 and nothing is left out. If a regi
 
 ## 13 What each use needs
 
-`[closure]` lists the objects that must be there and checked before a use begins. All named objects are followed to the end. A missing one stops the use. A proof gets the sorted list of (kind, ID) with the bytes, not a path. An exchange is written anew from the record. The table never holds more than the use needs, so an unused object is no error in the store but is one in a proof list.
+`[closure]` lists the objects that must be there and checked before a use begins. The profile object belongs to every one of these sets. All named objects are followed to the end. A missing one stops the use. A proof gets the sorted list of (kind, ID) with the bytes, not a path. An exchange is written anew from the record. The table never holds more than the use needs, so an unused object is no error in the store but is one in a proof list.
 
 ## 14 Manifest
 
@@ -110,9 +112,16 @@ A reader checks the bytes left before it uses a count, works without recursion, 
 
 The first mistake answers, in this order.
 
-1. **Objects.** For an object: that it is there, its ID, its header or envelope, its kind, its bytes from first to last. A value of `schemas/air-se3` in it is read at its place, with the refusals of phase 2 there. `instance` is checked at its row, after the last field of the row. `dictionary` is checked at the end of its page. The form of an `air-meaning`, then the number and the kinds of its dependencies, are checked at the end of that object. An object is read whole before the first object that it names. These are then opened in the order in which its fields name them, depth first, each one once. So the parameters come before the rows, and a list of a page before the next list. `Cyclic` answers when the walk comes to an object that it has not finished. A missing object that the walk would reach later does not answer then.
-2. **Records.** Only after all objects of the whole record, with all children and bodies. For each region from the leaves up, in the order in which the walk finished them: the strict spelling, the links, the order of the rows, the cuts, the trees. Then the checks of section 13.1 there, phases 4 to 6. Then the summary. A digest that a dependency names is compared when that object is rebuilt, so before the regions that use the definition.
-3. **Root.** The root that was asked for or that a manifest names. The other rules of a manifest are checked at the end of its bytes.
+1. **Objects.** For an object: that it is there, its ID, its header or envelope, its kind, its bytes from first to last. A value of `schemas/air-se3` in it, also a port beside a link and a channel of the summary, is read at its place, with the refusals of phase 2 there. The payload of an auxiliary value is read at its place, before bytes that are left over after it. `instance` is checked at its row, after the last field of the row. `dictionary` is checked at the end of its page. The form of an `air-meaning`, then the number and the kinds of its dependencies, are checked at the end of that object. An object is read whole before the first object that it names. These are then opened in the order in which its fields name them, depth first, each one once. So the profile object comes first, the parameters come before the rows, and a list of a page before the next list. `Cyclic` answers when the walk comes to an object that it has not finished. A missing object that the walk would reach later does not answer then. Of a manifest only the profile object and the record are opened here, in this order. Its other objects are opened by the use that needs them (section 13).
+2. **Records.** Only after all objects of the whole record, with all children and bodies. For each region from the leaves up, in the order in which the walk finished them, each step over the whole region before the next one:
+   - the strict spelling: bits, last results, links to a token that is left out,
+   - the links, with the shared list as the pages of gaps really hold it: every source and port, that exactly the rows with enough references are shared, and that there are as many exits as yields,
+   - the order of the rows,
+   - the cuts: every page of rows, of gaps and of a list ends where section 8 says. What counts is the number of items that a page really has, not the number beside its ID,
+   - the trees: the one byte of an empty tree is 0. The number in an entry is at least 1 and is the number of items below it, also the row count that a page of rows gives itself. The total is the sum and the count in the head. No list level stands above a single page. All these are `NotCanonical`, reason `tree`.
+
+   Then the checks of section 13.1 there, phases 4 to 6. Then the summary. A digest that a dependency names is compared when that object is rebuilt, so before the regions that use the definition.
+3. **Root.** The root that was asked for or that a manifest names. The profile ID of a manifest is checked at its place, its other rules at the end of its bytes.
 
 Reasons stand in `[[refusal]]`.
 

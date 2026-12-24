@@ -267,14 +267,14 @@ answers = [
 
 [closure]
 sets = [
-  "record: air-region, its trees and pages, exits, summary, component, children and operand blobs",
-  "meaning: air-meaning, its components, the region records of its bodies, the pinned code",
+  "record: the profile object, air-region, its trees and pages, exits, summary, component, children and operand blobs",
+  "meaning: the profile object, air-meaning, its components, the region records of its bodies, the pinned code",
   "exchange: record and meaning of the root and of every child, written as the table of air-se/3",
   "run: record and meaning of the root and of every child, the weights and first states of the request",
   "proof: record and meaning of the subject and of every child, as the sorted list (kind, id) with bytes",
   "revision: manifest, the record closure, the lock, the source and every attachment",
   "learning: record closure, the learning schema, the site and link blobs, the map from local numbers to rows",
-  "side: manifest, the one attachment, the record closure of the address",
+  "side: the profile object, manifest, the one attachment, the record closure of the address",
 ]
 
 [packed_layout]
@@ -360,11 +360,11 @@ when = "A page ends at another place than the cutting rule says."
 [[refusal]]
 name = "NotCanonical"
 reason = "tree"
-when = "Wrong level count, a total that is not the sum, an entry with the count 0, or a level that is not needed."
+when = "Wrong level count, a total that is not the sum, an entry whose number is 0 or is not the number of items below it, an empty tree whose byte is not 0, or a level that is not needed."
 [[refusal]]
 name = "NotCanonical"
 reason = "link"
-when = "A link of the wrong kind, a wrong shared list, a port 0 written out, a target that does not exist, or a port beside the link that is not the port of its source."
+when = "A link of the wrong kind, a wrong shared list, a port 0 written out, a target that does not exist, another number of exits than yields, or a port beside the link that is not the port of its source."
 [[refusal]]
 name = "NotCanonical"
 reason = "order"
