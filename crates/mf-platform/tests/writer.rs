@@ -3715,7 +3715,8 @@ fn crossing_bytes_are_taken_back_and_can_be_sent_again() {
             .unwrap();
         for (way, crossed) in crossed.iter_mut().enumerate() {
             let d = copy(&d);
-            let (_, rows, files) = at_rest(&d);
+            let rest = at_rest(&d);
+            let (_, rows, files) = rest.clone();
             let limited = || d.limited(catalog_size(&d).1 + 1, 1 << 20);
             let refused = match way {
                 0 => publish(&mut limited()) == Err(Error::CatalogFull),
@@ -3724,8 +3725,13 @@ fn crossing_bytes_are_taken_back_and_can_be_sent_again() {
             if *crossed || !refused {
                 continue;
             }
+            let (control, now, after) = at_rest(&d);
+            if now == rows {
+                // Not even the row of an abort had room, so nothing began.
+                assert_eq!((control, now, after), rest);
+                continue;
+            }
             *crossed = true;
-            let (_, now, after) = at_rest(&d);
             assert_eq!((now, after), (rows + 1, files));
             assert_eq!(last(&d).2, "Aborted.CatalogFull");
             let mut b = d.open();
@@ -3762,11 +3768,27 @@ fn a_thousand_refusals_leave_the_closing_space_alone() {
     }
     // Only a refusal below the line has a row.
     assert!(rows < 100, "{rows}");
-    // The last row can take one page beyond the line.
-    assert!(catalog_size(d).1 <= line + 4096);
+    assert!(catalog_size(d).1 <= line);
     drop(b);
     assert_eq!(close_all(&busy, line, 1 << 20), CLOSING);
     assert!(catalog_size(d).0 <= line + (1 << 20));
+}
+#[test]
+fn a_long_request_cannot_use_up_the_closing_space() {
+    let (d, _) = running();
+    let line = catalog_size(&d).1 + 8192;
+    let kept = at_rest(&d);
+    // The row of its refusal alone would take many pages.
+    let mut long = permit(&[Right::Read]);
+    let objects = (0..4000u64).map(|n| (ObjectType::BLOB.id_of(&n.to_le_bytes()), 0..1));
+    long.objects = Some(objects.collect());
+    let mut b = d.limited(line, 1 << 20);
+    let other = Call { grant: 9, ..call() };
+    assert_eq!(b.grant(other, long), Err(Error::CatalogFull));
+    assert_eq!(at_rest(&d), kept);
+    // A short request still fits.
+    b.grant(other, permit(&[Right::Read])).unwrap();
+    assert!(catalog_size(&d).1 <= line);
 }
 #[test]
 fn closing_work_is_refused_cleanly_when_the_whole_limit_is_reached() {
@@ -3786,7 +3808,7 @@ fn closing_work_is_refused_cleanly_when_the_whole_limit_is_reached() {
                 break e;
             }
         }
-        assert!(done < 100_000);
+        assert!(done < 2_000);
     };
     assert_eq!(refused, Error::CatalogFull);
     assert_eq!(catalog_size(d).0, file);
@@ -3843,14 +3865,14 @@ fn an_old_catalog_above_its_limit_opens_and_only_uses_free_pages() {
     assert_eq!(b.cell(c, 1), Err(Error::CatalogFull));
     assert_eq!(b.list(c), Err(Error::CatalogFull));
     assert_eq!(at_rest(&d), kept);
-    let closed = (0..100_000).take_while(|_| b.resolve(c, key()).is_ok());
+    let closed = (0..2_000).take_while(|_| b.resolve(c, key()).is_ok());
     let closed = closed.count();
     assert_eq!(b.resolve(c, key()), Err(Error::CatalogFull));
     assert_eq!(catalog_size(&d).0, file);
     drop(b);
     let b = d.open();
     assert_eq!(b.resolve(c, key()).unwrap().money, 8);
-    assert!(closed < 100_000);
+    assert!(closed < 2_000);
 }
 #[test]
 fn a_scope_is_created_only_with_room_for_it() {

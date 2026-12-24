@@ -459,7 +459,15 @@ impl Control {
         let (reserved, _guard) = self.reserve(db, entry)?;
         let mut result = effect(&reserved.tx);
         let mut answered = record(&result);
-        if result.is_ok() && !self.fits(&reserved, entry, &answered)? {
+        if result.is_ok()
+            && !self.fits(
+                &reserved.tx,
+                reserved.before,
+                reserved.sequence,
+                entry,
+                &answered,
+            )?
+        {
             result = Err(Error::CatalogFull.into());
             answered = record(&result);
         }
@@ -480,13 +488,10 @@ impl Control {
         // Refuse a full catalog while nothing is reserved. A request which begins
         // can always be settled, for the row of its longest abort fits.
         let before = Pages::of(&tx)?;
-        let operation = entry.operation().ok_or(Error::RecoveryOnly)?;
         let abort = Answered::update::<()>(&Err(Error::RecoveryOnly));
+        let operation = entry.operation().ok_or(Error::RecoveryOnly)?;
         if !operation.closes() && !self.room.is_open(before)
-            || operation.is_bound()
-                && !self
-                    .room
-                    .holds(before, with_row(&tx, sequence, entry, &abort)?)
+            || !self.fits(&tx, before, sequence, entry, &abort)?
         {
             return Err(Error::CatalogFull);
         }
@@ -503,18 +508,20 @@ impl Control {
         };
         Ok((reserved, guard))
     }
-    /// Whether the catalog has room for this effect and the row of its answer. An
-    /// ordinary effect must also spare the space for closing work.
-    fn fits(&self, reserved: &Reserved<'_>, entry: &Entry, answered: &Answered) -> Result<bool> {
-        let (tx, before) = (&reserved.tx, reserved.before);
+    /// Whether the catalog has room for all that the transaction wrote and for the
+    /// row of its answer. An ordinary request also spares the closing space.
+    fn fits(
+        &self,
+        tx: &Connection,
+        before: Pages,
+        sequence: i64,
+        entry: &Entry,
+        answered: &Answered,
+    ) -> Result<bool> {
         let operation = entry.operation().ok_or(Error::RecoveryOnly)?;
-        if !operation.closes() && !self.room.spares_closing(Pages::of(tx)?) {
-            return Ok(false);
-        }
-        Ok(!operation.is_bound()
-            || self
-                .room
-                .holds(before, with_row(tx, reserved.sequence, entry, answered)?))
+        let now = with_row(tx, sequence, entry, answered)?;
+        Ok((operation.closes() || self.room.spares_closing(now))
+            && (!operation.is_bound() || self.room.holds(before, now)))
     }
     fn conclude(
         &self,
