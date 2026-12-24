@@ -1,7 +1,7 @@
 //! Validate before allocating a single arena class. All traversal of links is
 //! iterative. Dimensions and structured types on the original wire are flat.
 use crate::graph::{first, join};
-use crate::lengths::{Lengths, Need, Number, Sizes, active, alike, fit, symbols};
+use crate::lengths::{Answer, Lengths, Need, Number, Sizes, fit, symbols};
 use crate::slots::{Conditions, solve};
 use crate::*;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -33,9 +33,6 @@ pub(crate) struct Domain<'a> {
     broken: bool,
     /// The limits that name each symbol.
     named: HashMap<&'a str, Vec<usize>>,
-    /// The symbols with a finite range (3352): a declared one, or a slot makes the
-    /// length the same as a size of such symbols.
-    finite: OnceCell<HashSet<&'a str>>,
 }
 impl<'a> Domain<'a> {
     pub fn new(graph: &'a AirBuilder) -> Self {
@@ -56,16 +53,18 @@ impl<'a> Domain<'a> {
         }
         let mut ranges = Ranges::new();
         dims.iter().for_each(|d| d.declare(&mut ranges));
-        let possible = |d: &Dim| {
-            crate::lengths::span(d, &ranges)
-                .is_ok_and(|(min, max)| min >= 0 && max <= u64::MAX.into())
-        };
-        let limits = dims.into_iter().filter(|d| !possible(d));
+        let limits = dims.into_iter().filter(|d| !always(d, &ranges));
         let mut limits: BTreeSet<BTreeSet<_>> = limits.map(|d| [d].into()).collect();
         let empty = ranges.values().any(|(min, max)| min > max);
         let broken = empty
             || match &slots {
-                Ok(slots) => matches!(solve(slots.clone(), &ranges), Err(Error::Invalid(_))),
+                Ok(slots) => match solve(slots.clone(), &ranges) {
+                    Ok(()) => false,
+                    // Each question that comes later has the same limits, so it has no
+                    // answer either.
+                    Err(Error::Limit) => false,
+                    Err(_) => true,
+                },
                 Err(_) => true,
             };
         limits.extend(
@@ -74,7 +73,15 @@ impl<'a> Domain<'a> {
                 .into_iter()
                 .filter(|set| set.len() > 1),
         );
-        let limits: Vec<_> = limits.into_iter().collect();
+        needs.retain(|need| !need.always(&ranges));
+        Self::with(ranges, limits.into_iter().collect(), needs, broken)
+    }
+    fn with(
+        ranges: Ranges,
+        limits: Vec<BTreeSet<&'a Dim>>,
+        needs: BTreeSet<Need<'a>>,
+        broken: bool,
+    ) -> Self {
         let mut named = HashMap::<_, Vec<_>>::new();
         for (at, set) in limits.iter().enumerate() {
             let mut names = vec![];
@@ -83,14 +90,12 @@ impl<'a> Domain<'a> {
                 named.entry(name).or_default().push(at)
             }
         }
-        needs.retain(|need| !need.always(&ranges));
         Self {
             ranges,
             limits,
             needs,
             broken,
             named,
-            finite: OnceCell::new(),
         }
     }
     /// Whether it says nothing, so all lengths are allowed.
@@ -98,9 +103,9 @@ impl<'a> Domain<'a> {
         self.ranges.is_empty() && self.limits.is_empty() && self.needs.is_empty() && !self.broken
     }
     /// Whether some lengths that it allows meet all needs up to this kind.
-    pub fn possible(&self, kinds: usize, fuel: &mut usize) -> Result<bool, Error> {
+    pub fn possible(&self, kinds: usize, fuel: &mut usize) -> Answer {
         if self.broken {
-            return Ok(false);
+            return Answer::No;
         }
         let limits = self.limits.iter();
         let limits = limits.map(|set| Sizes::from(0, set.clone())).collect();
@@ -108,16 +113,17 @@ impl<'a> Domain<'a> {
         crate::lengths::meet(&limits, &needs.cloned().collect(), &self.ranges, fuel)
     }
     /// Some lengths that it allows, if there are any.
-    fn allowed(&self, fuel: &mut usize) -> Result<Option<Lengths>, Error> {
+    fn allowed(&self, fuel: &mut usize) -> Answer<Lengths> {
         if self.broken {
-            return Ok(None);
+            return Answer::No;
         }
         let limits = self.limits.iter();
         let limits = limits.map(|set| Sizes::from(0, set.clone())).collect();
         fit(&limits, None, &self.ranges, fuel)
     }
     /// The greatest lengths, if they make all of these sizes and the number positive.
-    fn greatest(&self, dims: &[&Dim], number: Option<&Number>) -> Result<Option<Lengths>, Error> {
+    /// Without them, others may.
+    fn greatest(&self, dims: &[&Dim], number: Option<&Number>) -> Option<Lengths> {
         let mut names = number.map_or(vec![], Number::symbols);
         dims.iter().for_each(|d| symbols(d, &mut names));
         let length = |name: &str| self.ranges.get(name).map_or(u32::MAX, |range| range.1);
@@ -125,22 +131,215 @@ impl<'a> Domain<'a> {
         let lengths = lengths.collect();
         let sizes = dims.iter().map(|&d| Number(vec![(1, vec![d])]));
         for number in sizes.collect::<Vec<_>>().iter().chain(number) {
-            if number.value(&lengths)?.is_none_or(|n| n < 1) {
-                return Ok(None);
+            number.value(&lengths).ok()?.filter(|&n| n > 0)?;
+        }
+        Some(lengths)
+    }
+    /// The limits that have to do with these sizes, also through other limits, or
+    /// nothing if there is too little fuel to find them.
+    fn around<'d>(
+        &'d self,
+        mut todo: Vec<&'d str>,
+        fuel: &mut usize,
+    ) -> Option<Vec<&'d BTreeSet<&'a Dim>>> {
+        let (mut names, mut found) = (HashSet::new(), BTreeSet::new());
+        while let Some(name) = todo.pop() {
+            if !names.insert(name) {
+                continue;
+            }
+            for &at in self.named.get(name).into_iter().flatten() {
+                *fuel = fuel.checked_sub(1)?;
+                if found.insert(at) {
+                    let set = self.limits[at].iter();
+                    set.for_each(|d| symbols(d, &mut todo))
+                }
             }
         }
-        Ok(Some(lengths))
+        Some(found.into_iter().map(|at| &self.limits[at]).collect())
+    }
+}
+/// Whether some lengths make a number positive.
+enum Positive {
+    Yes(Lengths),
+    /// There are lengths, and none of them does.
+    Never,
+    /// The facts allow no lengths. Nothing follows from that, and the design has another
+    /// mistake.
+    NoLengths,
+    Unknown,
+}
+/// The words for the sizes of a graph.
+struct Names {
+    /// One name for all that are proven to be the same.
+    proven: HashMap<Dim, Dim>,
+    /// The same if each pair without an answer was equal as well.
+    perhaps: Option<HashMap<Dim, Dim>>,
+}
+impl Names {
+    /// Whether the facts make two sizes the same.
+    fn same(&self, a: &Dim, b: &Dim) -> Answer {
+        let same = |names: &HashMap<Dim, Dim>| {
+            let name = |d| names.get(d).unwrap_or(d).clone();
+            name(a).equivalent(&name(b))
+        };
+        if a.equivalent(b) || same(&self.proven) {
+            return Answer::Yes(());
+        }
+        // No lengths make two numbers equal.
+        if let (Dim::Lit(_), Dim::Lit(_)) = (a, b) {
+            return Answer::No;
+        }
+        match &self.perhaps {
+            Some(names) if same(names) => Answer::Unknown,
+            _ => Answer::No,
+        }
+    }
+}
+/// The lengths that a graph allows, read when a shape needs them. A check of the
+/// types goes on row by row, so the range that makes a size zero may come later.
+pub(crate) struct Declared<'a> {
+    graph: Option<&'a AirBuilder>,
+    domain: OnceCell<Domain<'a>>,
+    /// Lengths that the graph allows, from the answers so far. They answer most
+    /// questions that come later.
+    found: RefCell<Lengths>,
+    /// The numbers of elements that are the same. Each is proven once.
+    equal: RefCell<HashSet<[Count; 2]>>,
+    /// The symbols with a finite range (3352): a declared one, or a slot makes the
+    /// length the same as a size of such symbols.
+    finite: OnceCell<HashSet<&'a str>>,
+    /// Choice of fuel, for all shapes of the graph.
+    fuel: Cell<usize>,
+}
+impl<'a> Declared<'a> {
+    pub fn new(graph: &'a AirBuilder) -> Self {
+        Self::with(Some(graph), OnceCell::new())
+    }
+    /// The same for facts that are known.
+    fn known(domain: Domain<'a>) -> Self {
+        Self::with(None, domain.into())
+    }
+    fn with(graph: Option<&'a AirBuilder>, domain: OnceCell<Domain<'a>>) -> Self {
+        Self {
+            graph,
+            domain,
+            found: RefCell::default(),
+            equal: RefCell::default(),
+            finite: OnceCell::new(),
+            fuel: Cell::new(1 << 22),
+        }
+    }
+    /// Take this much fuel, if there is enough.
+    pub fn spend(&self, work: usize) -> Option<()> {
+        self.fuel.set(self.fuel.get().checked_sub(work)?);
+        Some(())
+    }
+    pub fn domain(&self) -> &Domain<'a> {
+        self.domain.get_or_init(|| {
+            let none = || Domain::of([], &[]);
+            self.graph.map_or_else(none, Domain::new)
+        })
+    }
+    /// Lines 3351, 4344. Whether one of these sizes is zero, whatever the lengths
+    /// are: it is the number zero, or no lengths that the graph allows make all of
+    /// them positive. A graph that allows none has another mistake.
+    pub fn zero<'d>(&self, dims: impl IntoIterator<Item = &'d Dim>) -> Answer {
+        let mut open = vec![];
+        for d in dims {
+            match d.extent(&Default::default()) {
+                Ok(Some(0)) => return Answer::Yes(()),
+                Ok(None) => open.push(d),
+                // One that is no possible size has its own refusal.
+                Ok(Some(_)) | Err(_) => (),
+            }
+        }
+        if open.is_empty() {
+            return Answer::No;
+        }
+        let positive = |d: &&Dim| matches!(d.extent(&self.found.borrow()), Ok(Some(1..)));
+        if open.iter().all(positive) {
+            return Answer::No;
+        }
+        match self.positive(&open, None, usize::MAX) {
+            Positive::Yes(lengths) => {
+                self.found.borrow_mut().extend(lengths);
+                Answer::No
+            }
+            Positive::Never => Answer::Yes(()),
+            Positive::NoLengths => Answer::No,
+            Positive::Unknown => Answer::Unknown,
+        }
+    }
+    /// Whether some lengths make these sizes and the number positive. The question takes
+    /// at most this much fuel.
+    fn positive(&self, dims: &[&Dim], number: Option<&Number>, most: usize) -> Positive {
+        let mut fuel = self.fuel.get().min(most);
+        let rest = self.fuel.get() - fuel;
+        let found = self.positive_with(dims, number, &mut fuel);
+        self.fuel.set(rest + fuel);
+        found
+    }
+    fn positive_with(&self, dims: &[&Dim], number: Option<&Number>, fuel: &mut usize) -> Positive {
+        let domain = self.domain();
+        if domain.broken {
+            return Positive::NoLengths;
+        }
+        let mut names = number.map_or(vec![], Number::symbols);
+        dims.iter().for_each(|d| symbols(d, &mut names));
+        let Some(limits) = domain.around(names, fuel) else {
+            return Positive::Unknown;
+        };
+        // Without a limit any lengths do. The greatest ones answer most questions.
+        if limits.is_empty()
+            && let Some(lengths) = domain.greatest(dims, number)
+        {
+            return Positive::Yes(lengths);
+        }
+        let sets = |least| -> BTreeSet<_> {
+            let limits = limits.iter();
+            limits.map(|&set| Sizes::from(least, set.clone())).collect()
+        };
+        let ask = |least, fuel: &mut usize| {
+            let mut sets = sets(least);
+            sets.extend(dims.iter().map(|&d| Sizes::from(1, [d].into())));
+            fit(&sets, number, &domain.ranges, fuel)
+        };
+        // If all sizes can be positive, one answer is enough for all questions. If not,
+        // or if that has no answer, the real question comes next.
+        if !limits.is_empty() {
+            let mut part = *fuel / 2;
+            *fuel -= part;
+            let all = ask(1, &mut part);
+            *fuel += part;
+            if let Answer::Yes(lengths) = all {
+                return Positive::Yes(lengths);
+            }
+        }
+        match ask(0, fuel) {
+            Answer::Yes(lengths) => Positive::Yes(lengths),
+            Answer::No => match fit(&sets(0), None, &domain.ranges, fuel) {
+                Answer::Yes(_) => Positive::Never,
+                Answer::No => Positive::NoLengths,
+                Answer::Unknown => Positive::Unknown,
+            },
+            Answer::Unknown => Positive::Unknown,
+        }
+    }
+    /// Whether some lengths make the second size greater than the first one.
+    fn less(&self, a: &Dim, b: &Dim, most: usize) -> Positive {
+        self.positive(&[], Some(&Number(vec![(1, vec![b]), (-1, vec![a])])), most)
     }
     /// Whether all lengths in this size have a finite range (3352). What is known is
     /// kept, and each new symbol is told once to the sizes that name it, so the order
     /// of the questions and of the slots does not count.
     fn finite(&self, d: &Dim) -> bool {
+        let domain = self.domain();
         let finite = self.finite.get_or_init(|| {
             // The other symbols of each size in a slot that are not known yet.
             let mut open = vec![];
             let mut readers = HashMap::<_, Vec<_>>::new();
             let mut todo: Vec<_> = vec![];
-            for (at, set) in self.limits.iter().enumerate() {
+            for (at, set) in domain.limits.iter().enumerate() {
                 for d in set.iter().filter(|_| set.len() > 1) {
                     let mut names = vec![];
                     symbols(d, &mut names);
@@ -150,7 +349,7 @@ impl<'a> Domain<'a> {
                     names
                         .iter()
                         .for_each(|&name| readers.entry(name).or_default().push(place));
-                    todo.extend(names.into_iter().filter(|&n| self.ranges.contains_key(n)));
+                    todo.extend(names.into_iter().filter(|&n| domain.ranges.contains_key(n)));
                 }
             }
             let mut finite = HashSet::new();
@@ -158,7 +357,7 @@ impl<'a> Domain<'a> {
             loop {
                 if let Some(at) = ready.pop() {
                     // One finite size makes the ones that are a length alone finite.
-                    let names = self.limits[at].iter().filter_map(|d| match d {
+                    let names = domain.limits[at].iter().filter_map(|d| match d {
                         Dim::Var(name) => Some(name.as_str()),
                         _ => None,
                     });
@@ -180,201 +379,52 @@ impl<'a> Domain<'a> {
         });
         let mut names = vec![];
         symbols(d, &mut names);
-        let known = |name: &&str| self.ranges.contains_key(*name) || finite.contains(*name);
+        let known = |name: &&str| domain.ranges.contains_key(*name) || finite.contains(*name);
         names.iter().all(known)
     }
-    /// The limits that have to do with these sizes, also through other limits.
-    fn around<'d>(
-        &'d self,
-        mut todo: Vec<&'d str>,
-        fuel: &mut usize,
-    ) -> Result<Vec<&'d BTreeSet<&'a Dim>>, Error> {
-        let (mut names, mut found) = (HashSet::new(), BTreeSet::new());
-        while let Some(name) = todo.pop() {
-            if !names.insert(name) {
-                continue;
-            }
-            for &at in self.named.get(name).into_iter().flatten() {
-                *fuel = fuel.checked_sub(1).ok_or(Error::Limit)?;
-                if found.insert(at) {
-                    let set = self.limits[at].iter();
-                    set.for_each(|d| symbols(d, &mut todo))
-                }
-            }
-        }
-        Ok(found.into_iter().map(|at| &self.limits[at]).collect())
-    }
-}
-/// The lengths that a graph allows, read when a shape needs them. A check of the
-/// types goes on row by row, so the range that makes a size zero may come later.
-pub(crate) struct Declared<'a> {
-    graph: Option<&'a AirBuilder>,
-    domain: OnceCell<Domain<'a>>,
-    /// Lengths that the graph allows, from the answers so far. They answer most
-    /// questions that come later.
-    found: RefCell<Lengths>,
-    /// The numbers of elements that are the same. Each is proven once.
-    equal: RefCell<HashSet<[Count; 2]>>,
-    /// Choice of fuel, for all shapes of the graph.
-    fuel: Cell<usize>,
-}
-impl<'a> Declared<'a> {
-    pub fn new(graph: &'a AirBuilder) -> Self {
-        Self::with(Some(graph), OnceCell::new())
-    }
-    /// The same for facts that are known.
-    fn known(domain: Domain<'a>) -> Self {
-        Self::with(None, domain.into())
-    }
-    fn with(graph: Option<&'a AirBuilder>, domain: OnceCell<Domain<'a>>) -> Self {
-        Self {
-            graph,
-            domain,
-            found: RefCell::default(),
-            equal: RefCell::default(),
-            fuel: Cell::new(1 << 22),
-        }
-    }
-    /// Take this much fuel, if there is enough.
-    pub fn spend(&self, work: usize) -> Option<()> {
-        self.fuel.set(self.fuel.get().checked_sub(work)?);
-        Some(())
-    }
-    pub fn domain(&self) -> &Domain<'a> {
-        self.domain.get_or_init(|| {
-            let none = || Domain::of([], &[]);
-            self.graph.map_or_else(none, Domain::new)
-        })
-    }
-    /// Lines 3351, 4344. Whether one of these sizes is zero, whatever the lengths
-    /// are: it is the number zero, or no lengths that the graph allows make all of
-    /// them positive. A graph that allows none has another mistake.
-    pub fn zero<'d>(&self, dims: impl IntoIterator<Item = &'d Dim>) -> Result<bool, Error> {
-        let mut open = vec![];
-        for d in dims {
-            match d.extent(&Default::default()) {
-                Ok(Some(0)) => return Ok(true),
-                Ok(None) => open.push(d),
-                _ => (),
-            }
-        }
-        if open.is_empty() {
-            return Ok(false);
-        }
-        let positive = |d: &&Dim| matches!(d.extent(&self.found.borrow()), Ok(Some(1..)));
-        let domain = self.domain();
-        if domain.broken || open.iter().all(positive) {
-            return Ok(false);
-        }
-        Ok(match self.positive(&open, None)? {
-            Ok(lengths) => {
-                self.found.borrow_mut().extend(lengths);
-                false
-            }
-            Err(allowed) => allowed,
-        })
-    }
-    /// Some lengths that make these sizes and the number positive, or whether the limits
-    /// allow any.
-    fn positive(
-        &self,
-        dims: &[&Dim],
-        number: Option<&Number>,
-    ) -> Result<Result<Lengths, bool>, Error> {
-        let mut fuel = self.fuel.get();
-        let found = self.positive_with(dims, number, &mut fuel);
-        self.fuel.set(fuel);
-        found
-    }
-    fn positive_with(
-        &self,
-        dims: &[&Dim],
-        number: Option<&Number>,
-        fuel: &mut usize,
-    ) -> Result<Result<Lengths, bool>, Error> {
-        let domain = self.domain();
-        let mut names = number.map_or(vec![], Number::symbols);
-        dims.iter().for_each(|d| symbols(d, &mut names));
-        let limits = domain.around(names, fuel)?;
-        // Without a limit any lengths do. The greatest ones answer most questions.
-        if limits.is_empty()
-            && let Ok(Some(lengths)) = domain.greatest(dims, number)
-        {
-            return Ok(Ok(lengths));
-        }
-        let sets = |least| -> BTreeSet<_> {
-            let limits = limits.iter();
-            limits.map(|&set| Sizes::from(least, set.clone())).collect()
-        };
-        let ask = |least, fuel: &mut usize| {
-            let mut sets = sets(least);
-            sets.extend(dims.iter().map(|&d| Sizes::from(1, [d].into())));
-            fit(&sets, number, &domain.ranges, fuel)
-        };
-        // If all sizes can be positive, one answer is enough for all questions.
-        let mut part = *fuel / 2;
-        *fuel -= part;
-        let all = ask(1, &mut part);
-        *fuel += part;
-        if let Ok(Some(lengths)) = all {
-            return Ok(Ok(lengths));
-        }
-        if let Some(lengths) = ask(0, fuel)? {
-            return Ok(Ok(lengths));
-        }
-        Ok(Err(fit(&sets(0), None, &domain.ranges, fuel)?.is_some()))
-    }
-    /// Lengths that the graph allows and that make this number positive, if there are
-    /// any.
-    fn above(&self, number: &Number) -> Result<Option<Lengths>, Error> {
-        if self.domain().broken {
-            return Err(Error::Limit);
-        }
-        match self.positive(&[], Some(number))? {
-            Ok(lengths) => Ok(Some(lengths)),
-            Err(true) => Ok(None),
-            // Without any lengths, nothing about a size follows.
-            Err(false) => Err(Error::Limit),
-        }
-    }
-    /// The same for the first size less than the other one.
-    fn less(&self, a: &Dim, b: &Dim) -> Result<Option<Lengths>, Error> {
-        self.above(&Number(vec![(1, vec![b]), (-1, vec![a])]))
-    }
     /// Lines 3351, 3382. Whether two numbers of elements, each a number and the sizes
-    /// to multiply it with, are the same for all lengths that the graph allows. What
-    /// needs too much work is not. Only lengths with a finite range are multiplied
-    /// with each other (3352, 3353).
-    pub fn same(&self, (n, a): (i128, &[Dim]), (m, b): (i128, &[Dim])) -> bool {
+    /// to multiply it with, are the same for all lengths that the graph allows. Only
+    /// lengths with a finite range are multiplied with each other, so there is no such
+    /// question for others (3352, 3353).
+    pub fn same(&self, (n, a): (i128, &[Dim]), (m, b): (i128, &[Dim])) -> Option<Answer> {
         let question = [(n, a.to_vec()), (m, b.to_vec())];
         if self.equal.borrow().contains(&question) {
-            return true;
+            return Some(Answer::Yes(()));
         }
         let mut all = [a, b].into_iter().filter(|dims| dims.len() > 1).flatten();
-        if !all.all(|d| self.domain().finite(d)) {
-            return false;
+        if !all.all(|d| self.finite(d)) {
+            return None;
         }
-        let none = |sign: i128| {
+        let never = |sign: i128| {
             let (n, m) = (sign * n, -sign * m);
             let gap = Number(vec![(n, a.iter().collect()), (m, b.iter().collect())]);
-            matches!(self.above(&gap), Ok(None))
+            match self.positive(&[], Some(&gap), usize::MAX) {
+                Positive::Never => Answer::Yes(()),
+                Positive::Yes(_) | Positive::NoLengths => Answer::No,
+                Positive::Unknown => Answer::Unknown,
+            }
         };
-        let same = none(1) && none(-1);
-        if same {
-            self.equal.borrow_mut().insert(question);
+        let same = Answer::all([1, -1].map(never));
+        match same {
+            Answer::Yes(()) => drop(self.equal.borrow_mut().insert(question)),
+            Answer::No | Answer::Unknown => (),
         }
-        same
+        Some(same)
     }
     /// One name for all of these sizes that are the same, a number if they are one.
     /// The sizes of one slot are. Of the others, only those need a proof that have
     /// the same value for the lengths in `samples`.
-    fn names(&self, dims: BTreeSet<&Dim>) -> HashMap<Dim, Dim> {
+    fn names(&self, dims: BTreeSet<&Dim>) -> Names {
         let domain = self.domain();
         let mut fuel = self.fuel.get();
         let found = domain.allowed(&mut fuel);
         self.fuel.set(fuel);
-        if found == Ok(None) {
-            return HashMap::new();
+        // Without any lengths, nothing about a size follows.
+        if found == Answer::No {
+            return Names {
+                proven: HashMap::new(),
+                perhaps: None,
+            };
         }
         // The first one of a group gives the name. The order is always the same.
         let mut dims: Vec<_> = dims.into_iter().collect();
@@ -399,23 +449,41 @@ impl<'a> Declared<'a> {
                 d
             });
         }
-        let proved = match found {
-            Ok(Some(lengths)) => self.proved(ones, lengths),
-            _ => HashMap::new(),
-        };
-        let mut names = HashMap::new();
-        for (i, &d) in dims.iter().enumerate() {
-            let one = one[&first(&mut group, i)];
-            let name = proved.get(one).unwrap_or(one).clone();
-            if !matches!(d, Dim::Lit(_)) && *d != name {
-                names.insert(d.clone(), name);
+        let (proven, open) = match found {
+            Answer::Yes(lengths) => self.proved(ones, lengths),
+            // No lengths tell any two sizes apart.
+            _ => {
+                let any = Dim::Lit(1);
+                let open = ones.into_iter().map(|d| (d, any.clone())).collect();
+                (HashMap::new(), open)
             }
+        };
+        let mut words = |perhaps: bool| {
+            let mut names = HashMap::new();
+            for (i, &d) in dims.iter().enumerate() {
+                let one = one[&first(&mut group, i)];
+                let name = proven.get(one).unwrap_or(one);
+                let open = open.get(one).filter(|_| perhaps);
+                let name = open.unwrap_or(name);
+                if (perhaps || !matches!(d, Dim::Lit(_))) && d != name {
+                    names.insert(d.clone(), name.clone());
+                }
+            }
+            names
+        };
+        Names {
+            proven: words(false),
+            perhaps: (!open.is_empty()).then(|| words(true)),
         }
-        names
     }
-    /// The same for sizes that no slot has together, with a proof for each.
-    fn proved<'d>(&self, dims: Vec<&'d Dim>, lengths: Lengths) -> HashMap<&'d Dim, Dim> {
-        let mut names = HashMap::new();
+    /// The same for sizes that no slot has together, with a proof for each. The second
+    /// names are for those that have no answer.
+    fn proved<'d>(
+        &self,
+        dims: Vec<&'d Dim>,
+        lengths: Lengths,
+    ) -> (HashMap<&'d Dim, Dim>, HashMap<&'d Dim, Dim>) {
+        let (mut names, mut open) = (HashMap::new(), HashMap::new());
         // No limit has to do with the other lengths, so they are free.
         let mut free = vec![];
         dims.iter().for_each(|d| symbols(d, &mut free));
@@ -431,112 +499,262 @@ impl<'a> Declared<'a> {
             lengths
         };
         let mut samples = vec![any(false), any(true)];
-        let mut groups = vec![(dims, 0)];
-        while let Some((group, at)) = groups.pop() {
+        // A question first gets a part of the fuel, and at the end all that is left. So
+        // one that needs much of it does not take it from the others.
+        let mut groups = vec![(dims, 0, Self::PART)];
+        let mut late = vec![];
+        while let Some((group, at, part)) = groups.pop().or_else(|| late.pop()) {
             if let Some(sample) = samples.get(at) {
+                // Without fuel for this the sizes are not told apart.
                 if self.spend(group.len()).is_none() {
-                    return names;
+                    open.extend(group.iter().map(|&d| (d, group[0].clone())));
+                    continue;
                 }
                 let mut parts = BTreeMap::<_, Vec<_>>::new();
                 for d in group {
                     let size = d.extent(sample).ok().flatten();
                     parts.entry(size).or_default().push(d)
                 }
-                groups.extend(parts.into_values().map(|part| (part, at + 1)));
+                groups.extend(parts.into_values().map(|group| (group, at + 1, part)));
                 continue;
             }
             let size = |sample| group[0].extent(sample).ok().flatten();
             let number = size(&samples[0]).and_then(|n| u32::try_from(n).ok());
             let number = number
                 .filter(|&n| samples.iter().all(|s| size(s) == Some(n.into())))
-                .map(Dim::Lit)
-                .filter(|n| matches!(self.less(n, group[0]), Ok(None)))
-                .filter(|n| matches!(self.less(group[0], n), Ok(None)));
+                .map(Dim::Lit);
+            // Only a proof makes the number the name. Without one, the first size is it.
+            let never = |a: &Dim, b: &Dim| matches!(self.less(a, b, part), Positive::Never);
+            let number = number.filter(|n| never(n, group[0]) && never(group[0], n));
             let name = number.unwrap_or_else(|| group[0].clone());
+            let (mut found, mut left) = (None, vec![]);
             for &d in &group {
-                let other = match self.less(&name, d) {
-                    Ok(None) => self.less(d, &name),
-                    other => other,
-                };
-                match other {
-                    Ok(None) => {
-                        names.insert(d, name.clone());
+                if *d == name || names.contains_key(d) {
+                    continue;
+                }
+                let mut unknown = false;
+                for (a, b) in [(&name, d), (d, &name)] {
+                    match self.less(a, b, part) {
+                        Positive::Never => (),
+                        Positive::Yes(lengths) => {
+                            found = Some(lengths);
+                            break;
+                        }
+                        // The facts allow some lengths, so the last answer had no fuel.
+                        Positive::NoLengths | Positive::Unknown => unknown = true,
                     }
-                    Ok(Some(lengths)) => {
-                        let mut sample = samples[0].clone();
-                        sample.extend(lengths);
-                        samples.push(sample);
-                        groups.push((group, at));
-                        break;
-                    }
-                    Err(_) => return names,
+                }
+                if found.is_some() {
+                    break;
+                }
+                if unknown {
+                    left.push(d)
+                } else {
+                    names.insert(d, name.clone());
                 }
             }
+            if let Some(lengths) = found {
+                let mut sample = samples[0].clone();
+                sample.extend(lengths);
+                samples.push(sample);
+                groups.push((group, at, part));
+                continue;
+            }
+            if name != *group[0] {
+                names.insert(group[0], name.clone());
+            }
+            if left.is_empty() {
+                continue;
+            }
+            left.insert(0, group[0]);
+            if part < usize::MAX {
+                late.push((left, at, usize::MAX));
+                continue;
+            }
+            open.extend(left.into_iter().map(|d| (d, name.clone())))
         }
-        names
+        // A first size may have got its number later.
+        let numbers = names.clone();
+        for name in names.values_mut().chain(open.values_mut()) {
+            if let Some(number) = numbers.get(name) {
+                *name = number.clone()
+            }
+        }
+        (names, open)
     }
-    /// Whether an array has no elements. A question that needs too much work leaves
-    /// this open.
-    pub fn empty(&self, dims: &[Dim]) -> bool {
-        self.zero(dims) == Ok(true)
-    }
+    /// Choice. The fuel that each question about a pair of sizes gets first.
+    const PART: usize = 1 << 19;
     /// Whether some lengths that the graph allows make an array one without elements.
-    /// It is not one if that needs too much work.
-    fn may_be_empty(&self, dims: &[Dim]) -> bool {
+    fn may_be_empty(&self, dims: &[Dim]) -> Answer {
         let domain = self.domain();
-        let zero = |d: &Dim| {
+        if domain.broken {
+            return Answer::No;
+        }
+        Answer::any(dims.iter().map(|d| {
             let mut names = vec![];
             symbols(d, &mut names);
             let mut fuel = self.fuel.get();
-            let found = domain.around(names, &mut fuel).and_then(|limits| {
-                let sets = limits.into_iter().map(|set| Sizes::from(0, set.clone()));
-                let (least, most, dims) = (0, 0, [d].into());
-                let sets = sets.chain([Sizes { least, most, dims }]).collect();
-                fit(&sets, None, &domain.ranges, &mut fuel)
-            });
+            let found = match domain.around(names, &mut fuel) {
+                Some(limits) => {
+                    let sets = limits.into_iter().map(|set| Sizes::from(0, set.clone()));
+                    let (least, most, dims) = (0, 0, [d].into());
+                    let sets = sets.chain([Sizes { least, most, dims }]).collect();
+                    match fit(&sets, None, &domain.ranges, &mut fuel) {
+                        Answer::Yes(_) => Answer::Yes(()),
+                        Answer::No => Answer::No,
+                        Answer::Unknown => Answer::Unknown,
+                    }
+                }
+                None => Answer::Unknown,
+            };
             self.fuel.set(fuel);
-            matches!(found, Ok(Some(_)))
-        };
-        !domain.broken && dims.iter().any(zero)
+            found
+        }))
+    }
+}
+/// Whether each length within the ranges makes the size a possible one.
+fn always(d: &Dim, ranges: &Ranges) -> bool {
+    crate::lengths::span(d, ranges).is_ok_and(|(min, max)| min >= 0 && max <= u64::MAX.into())
+}
+/// The lengths that at least one of two designs declares for this name, and those between
+/// them. Nothing if one of them declares none.
+fn either([a, b]: [&Ranges; 2], name: &str) -> Option<(u32, u32)> {
+    let (a, b) = (a.get(name)?, b.get(name)?);
+    Some((a.0.min(b.0), a.1.max(b.1)))
+}
+/// Lines 3351, 3382. Whether two sizes are equal for all lengths, each within the ranges of
+/// its own design. The lengths with these names are the same in both, and may be those of
+/// either design. All others are not the same. No answer at all without such lengths.
+fn alike(sides: [(&Dim, &Ranges); 2], shared: &BTreeSet<&str>, fuel: &mut usize) -> Option<Answer> {
+    let (mut ranges, mut sizes) = (Ranges::new(), vec![]);
+    for (i, (d, own)) in sides.into_iter().enumerate() {
+        let word = |name: &str| format!("{}:{name}", if shared.contains(name) { 2 } else { i });
+        let mut names = vec![];
+        symbols(d, &mut names);
+        for name in names {
+            let range = if shared.contains(name) {
+                either(sides.map(|side| side.1), name)
+            } else {
+                own.get(name).copied()
+            };
+            if let Some(range) = range {
+                ranges.insert(word(name), range);
+            }
+        }
+        sizes.push(d.renamed(&word))
+    }
+    sizes.iter().for_each(|d| d.declare(&mut ranges));
+    if ranges.values().any(|(min, max)| min > max) {
+        return None;
+    }
+    let limits = sizes.iter().filter(|d| !always(d, &ranges));
+    let limits = limits.map(|d| [d].into()).collect();
+    let facts = Declared::known(Domain::with(ranges, limits, BTreeSet::new(), false));
+    // Choice. So a question without an answer leaves fuel for some others.
+    let part = *fuel / 4;
+    facts.fuel.set(part);
+    let mut same = Some(Answer::Yes(()));
+    for (a, b) in [(0, 1), (1, 0)] {
+        match facts.less(&sizes[a], &sizes[b], usize::MAX) {
+            Positive::Never => (),
+            Positive::Yes(_) => {
+                same = Some(Answer::No);
+                break;
+            }
+            Positive::NoLengths => {
+                same = None;
+                break;
+            }
+            Positive::Unknown => same = Some(Answer::Unknown),
+        }
+    }
+    *fuel = *fuel - part + facts.fuel.get();
+    same
+}
+/// Whether the size depends on this length: some lengths within the ranges differ in it
+/// alone and change the size.
+fn depends(d: &Dim, ranges: &Ranges, name: &str, fuel: &mut usize) -> Answer {
+    let mut others = vec![];
+    symbols(d, &mut others);
+    let others = others.into_iter().filter(|&n| n != name).collect();
+    match alike([(d, ranges); 2], &others, fuel) {
+        Some(Answer::No) => Answer::Yes(()),
+        Some(Answer::Yes(())) | None => Answer::No,
+        Some(Answer::Unknown) => Answer::Unknown,
     }
 }
 /// What a design has in common with the first one of a comparison (3351, 3382). Only a
 /// row or a port that both have proves it.
 #[derive(Clone, Default)]
 pub(crate) struct Links {
+    /// What is proven. Only this joins the designs.
+    proven: Shared,
+    /// What has no answer within the limit of work.
+    open: Shared,
+    /// The declared ranges of the two designs.
+    ranges: [Ranges; 2],
+    /// The ports so far.
+    seen: HashSet<[Dim; 2]>,
+    /// Choice of fuel, for all proofs.
+    fuel: usize,
+}
+#[derive(Clone, Default)]
+struct Shared {
     /// The names that are the ones of the first design.
     names: HashSet<String>,
     /// Equal sizes, each as the first design and as this one writes it.
     sizes: BTreeSet<[Dim; 2]>,
-    /// The lengths that the ranges of each of the two designs fix.
-    fixed: [Lengths; 2],
-    /// Choice of fuel, for all proofs.
-    fuel: usize,
 }
 impl Links {
     pub fn new(first: &AirBuilder, own: &AirBuilder) -> Self {
-        let fixed = [first, own].map(|graph| {
+        let ranges = [first, own].map(|graph| {
             let mut ranges = Ranges::new();
             graph.dims().iter().for_each(|d| d.declare(&mut ranges));
-            let one = ranges.into_iter().filter(|(_, (min, max))| min == max);
-            one.map(|(name, (n, _))| (name, n)).collect()
+            ranges
         });
         Self {
-            fixed,
-            fuel: 1 << 22,
+            ranges,
+            fuel: 1 << 23,
             ..Self::default()
         }
     }
-    /// A size in a row that both designs have. Its names are the same in both. One that
-    /// cancels out says nothing.
+    fn open(&self) -> bool {
+        !self.open.names.is_empty() || !self.open.sizes.is_empty()
+    }
+    /// What is proven, and with it all that has no answer.
+    fn shared(&self, open: bool) -> impl Iterator<Item = &Shared> {
+        [&self.proven].into_iter().chain(open.then_some(&self.open))
+    }
+    /// A size in a row that both designs have, so it is equal. A name in it is the same
+    /// in both if the size depends on it within the ranges of one of them. One that
+    /// cancels out, or that changes nothing there, says nothing.
     pub fn row(&mut self, d: &Dim) {
-        let names = active(d, &mut self.fuel).into_iter();
-        self.names.extend(names.map(String::from))
+        if let Dim::Var(name) = d {
+            self.proven.names.insert(name.clone());
+            return;
+        }
+        let mut names = vec![];
+        symbols(d, &mut names);
+        let mut all = true;
+        for name in BTreeSet::from_iter(names) {
+            let ranges = self.ranges.iter();
+            match Answer::any(ranges.map(|ranges| depends(d, ranges, name, &mut self.fuel))) {
+                Answer::Yes(()) => drop(self.proven.names.insert(name.into())),
+                Answer::No => all = false,
+                Answer::Unknown => {
+                    self.open.names.insert(name.into());
+                    all = false
+                }
+            }
+        }
+        if !all {
+            self.proven.sizes.insert([d.clone(), d.clone()]);
+        }
     }
     /// One port of both designs. Where both write the same size, this size is equal, and
     /// no more than that: a sum does not say that its parts are the same.
     pub fn port(&mut self, first: &Type, own: &Type) {
-        if !first.compatible_by(own, &|_, _| true) {
+        if first.compatible_by(own, &|_, _| Answer::Yes(())) != Answer::Yes(()) {
             return;
         }
         let [mut a, mut b] = [vec![], vec![]];
@@ -546,25 +764,79 @@ impl Links {
             match (a, b) {
                 (Dim::Lit(_), Dim::Lit(_)) => continue,
                 (Dim::Var(a), Dim::Var(b)) if a == b => {
-                    self.names.insert(a.clone());
+                    self.proven.names.insert(a.clone());
                     continue;
                 }
                 _ => (),
             }
-            // A design may also write the length that its range fixes.
-            let [x, y] = [(a, 0), (b, 1)].map(|(d, i)| {
-                let mut d = d.clone();
-                d.specialize(&self.fixed[i]);
-                d
-            });
-            let fixed = alike(&x, &y, &mut self.fuel);
-            if fixed || alike(a, b, &mut self.fuel) {
-                self.sizes.insert([a.clone(), b.clone()]);
+            let pair = [a.clone(), b.clone()];
+            if !self.seen.insert(pair.clone()) {
+                continue;
             }
-            if fixed {
-                self.sizes.insert([x, y]);
+            match self.written_the_same(a, b) {
+                Answer::Yes(()) => drop(self.proven.sizes.insert(pair)),
+                Answer::No => (),
+                Answer::Unknown => drop(self.open.sizes.insert(pair)),
             }
         }
+    }
+    /// Whether two designs write one size here: it is equal for all lengths, if those that
+    /// both sides depend on are the same. A length that a design fixes may stand for its
+    /// number there. Without a length on both sides there is nothing to link.
+    fn written_the_same(&mut self, a: &Dim, b: &Dim) -> Answer {
+        if a.equivalent(b) {
+            return Answer::Yes(());
+        }
+        let [mut names, mut others] = [vec![], vec![]];
+        symbols(a, &mut names);
+        symbols(b, &mut others);
+        let both: BTreeSet<_> = names.into_iter().filter(|n| others.contains(n)).collect();
+        if both.is_empty() {
+            return Answer::No;
+        }
+        let [first, own] = &self.ranges;
+        // The same ranges for a name on both sides, and then those of each design.
+        let mut wide = self.ranges.clone();
+        for &name in &both {
+            let range = either([first, own], name);
+            for ranges in &mut wide {
+                match range {
+                    Some(range) => drop(ranges.insert(name.into(), range)),
+                    None => drop(ranges.remove(name)),
+                }
+            }
+        }
+        let fuel = &mut self.fuel;
+        let mut any = Answer::No;
+        for [first, own] in [&wide, &self.ranges] {
+            let (mut proven, mut open) = (BTreeSet::new(), BTreeSet::new());
+            for &name in &both {
+                let sides = [(a, first), (b, own)];
+                match Answer::all(sides.map(|(d, ranges)| depends(d, ranges, name, fuel))) {
+                    Answer::Yes(()) => drop(proven.insert(name)),
+                    Answer::No => (),
+                    Answer::Unknown => drop(open.insert(name)),
+                }
+            }
+            let sides = [(a, first), (b, own)];
+            // Without any lengths, this way proves nothing.
+            let same = match alike(sides, &proven, fuel) {
+                None | Some(Answer::No) if !open.is_empty() => {
+                    open.extend(&proven);
+                    match alike(sides, &open, fuel) {
+                        None | Some(Answer::No) => Answer::No,
+                        Some(Answer::Yes(()) | Answer::Unknown) => Answer::Unknown,
+                    }
+                }
+                None => Answer::No,
+                Some(same) => same,
+            };
+            any = Answer::any([any, same]);
+            if any == Answer::Yes(()) {
+                break;
+            }
+        }
+        any
     }
 }
 /// Lines 3351, 3382, 3471. Several designs, to compare the types in one with those in
@@ -573,7 +845,8 @@ impl Links {
 /// that these facts allow.
 pub(crate) struct Between<'a> {
     parts: Vec<Part<'a>>,
-    names: OnceCell<HashMap<Dim, Dim>>,
+    /// The words for all sizes, without and with the links that have no answer.
+    names: [OnceCell<Answer<Names>>; 2],
 }
 pub(crate) struct Part<'a> {
     pub graph: &'a AirBuilder,
@@ -595,85 +868,123 @@ impl<'a> Between<'a> {
     pub fn new(parts: Vec<Part<'a>>) -> Self {
         Self {
             parts,
-            names: OnceCell::new(),
+            names: Default::default(),
         }
+    }
+    /// Whether some link has no answer.
+    fn open(&self) -> bool {
+        self.parts.iter().any(|part| part.links.open())
     }
     /// This size with the names of its part. No two parts have such a name together,
     /// but for those that a link has.
-    fn name(&self, part: usize, d: &Dim) -> Dim {
-        let names = &self.parts[part].links.names;
+    fn name(&self, part: usize, d: &Dim, open: bool) -> Dim {
+        let links = &self.parts[part].links;
         d.renamed(&|name| {
-            let part = if names.contains(name) { 0 } else { part };
-            format!("{part}:{name}")
+            let linked = links.shared(open).any(|shared| shared.names.contains(name));
+            format!("{}:{name}", if linked { 0 } else { part })
         })
     }
-    fn joined(&self) -> Result<Joined, Error> {
+    fn joined(&self, open: bool) -> Result<Joined, Error> {
         let (mut graphs, mut links) = (vec![], vec![]);
         for (i, part) in self.parts.iter().enumerate() {
-            let own = |d: &mut Dim| *d = self.name(i, d);
+            let own = |d: &mut Dim| *d = self.name(i, d, open);
             graphs.push(part.graph.with_sizes(&own, None)?);
-            let sizes = part.links.sizes.iter();
-            links.extend(sizes.map(|[a, b]| [self.name(0, a), self.name(i, b)]))
+            let sizes = part.links.shared(open).flat_map(|shared| &shared.sizes);
+            links.extend(sizes.map(|[a, b]| [self.name(0, a, open), self.name(i, b, open)]))
         }
         Ok(Joined { graphs, links })
     }
     /// Whether some lengths meet all conditions of all these designs, so that one run
     /// may have them.
-    pub fn possible(&self) -> Result<bool, Error> {
+    pub fn possible(&self) -> Answer {
         // Each design has passed with this much alone.
         let mut fuel = self.parts.len() << 22;
+        match self.possible_with(false, &mut fuel) {
+            // A link without an answer could take these lengths away.
+            Answer::Yes(()) if self.open() => match self.possible_with(true, &mut fuel) {
+                Answer::Yes(()) => Answer::Yes(()),
+                Answer::No | Answer::Unknown => Answer::Unknown,
+            },
+            possible => possible,
+        }
+    }
+    fn possible_with(&self, open: bool, fuel: &mut usize) -> Answer {
         let mut ask = |parts: &Self, part: usize| {
-            let mut part = fuel / part;
-            fuel -= part;
-            let found = parts.joined()?.domain().possible(Need::ALL, &mut part);
-            fuel += part;
+            let Ok(joined) = parts.joined(open) else {
+                return Answer::Unknown;
+            };
+            let mut part = *fuel / part;
+            *fuel -= part;
+            let found = joined.domain().possible(Need::ALL, &mut part);
+            *fuel += part;
             found
         };
-        // Lengths with the same names in an equal size are the easier question, and
-        // they make it equal. Only their absence says nothing.
-        if self.parts.iter().any(|part| !part.links.sizes.is_empty()) {
+        // Lengths with the same names in an equal size are the easier question. Only
+        // their absence says nothing.
+        let sizes = |links: &Links| links.shared(open).any(|shared| !shared.sizes.is_empty());
+        if self.parts.iter().any(|part| sizes(&part.links)) {
             let parts = self.parts.iter().map(|part| {
                 let mut links = part.links.clone();
-                let sizes = std::mem::take(&mut links.sizes);
-                sizes.iter().flatten().for_each(|d| links.row(d));
+                let mut names = vec![];
+                let sizes = part.links.shared(open).flat_map(|shared| &shared.sizes);
+                sizes.flatten().for_each(|d| symbols(d, &mut names));
+                links
+                    .proven
+                    .names
+                    .extend(names.into_iter().map(String::from));
                 Part {
                     graph: part.graph,
                     dims: vec![],
                     links,
                 }
             });
-            if ask(&Between::new(parts.collect()), 2) == Ok(true) {
-                return Ok(true);
+            match ask(&Between::new(parts.collect()), 2) {
+                Answer::Yes(()) => return Answer::Yes(()),
+                Answer::No | Answer::Unknown => (),
             }
         }
         ask(self, 1)
     }
     /// Whether a type of one part is the same as a type of another one.
-    pub fn same(&self, [i, j]: [usize; 2], a: &Type, b: &Type) -> bool {
+    pub fn same(&self, [i, j]: [usize; 2], a: &Type, b: &Type) -> Answer {
         a.compatible_by(b, &|a, b| {
             // A link says it, also if the designs together allow no lengths. That has its
             // own refusal.
-            let links = &self.parts[j].links.sizes;
+            let links = &self.parts[j].links.proven.sizes;
             if i == 0 && !links.is_empty() && links.contains(&[a.clone(), b.clone()]) {
-                return true;
+                return Answer::Yes(());
             }
-            let (a, b) = (self.name(i, a), self.name(j, b));
-            a.equivalent(&b) || {
-                let names = self.names.get_or_init(|| {
-                    let Ok(joined) = self.joined() else {
-                        return HashMap::new();
-                    };
-                    let mut dims: BTreeSet<_> =
-                        joined.graphs.iter().flat_map(AirBuilder::dims).collect();
-                    let parts = self.parts.iter().enumerate();
-                    let more = parts.flat_map(|(i, p)| p.dims.iter().map(move |d| (i, d)));
-                    let more: Vec<_> = more.map(|(i, d)| self.name(i, d)).collect();
-                    dims.extend(joined.links.iter().flatten().chain(&more));
-                    Declared::known(joined.domain()).names(dims)
-                });
-                let name = |d| names.get(d).unwrap_or(d);
-                name(&a).equivalent(name(&b))
+            let ask = |open| {
+                let (a, b) = (self.name(i, a, open), self.name(j, b, open));
+                if a.equivalent(&b) {
+                    return Answer::Yes(());
+                }
+                match self.names(open) {
+                    Answer::Yes(names) => names.same(&a, &b),
+                    Answer::No | Answer::Unknown => Answer::Unknown,
+                }
+            };
+            match ask(false) {
+                // A link without an answer could make them equal.
+                Answer::No if self.open() => match ask(true) {
+                    Answer::No => Answer::No,
+                    Answer::Yes(()) | Answer::Unknown => Answer::Unknown,
+                },
+                same => same,
             }
+        })
+    }
+    fn names(&self, open: bool) -> &Answer<Names> {
+        self.names[usize::from(open)].get_or_init(|| {
+            let Ok(joined) = self.joined(open) else {
+                return Answer::Unknown;
+            };
+            let mut dims: BTreeSet<_> = joined.graphs.iter().flat_map(AirBuilder::dims).collect();
+            let parts = self.parts.iter().enumerate();
+            let more = parts.flat_map(|(i, p)| p.dims.iter().map(move |d| (i, d)));
+            let more: Vec<_> = more.map(|(i, d)| self.name(i, d, open)).collect();
+            dims.extend(joined.links.iter().flatten().chain(&more));
+            Answer::Yes(Declared::known(joined.domain()).names(dims))
         })
     }
 }
@@ -751,15 +1062,16 @@ impl Type {
                             let n = usize::try_from(n).ok();
                             match n.and_then(|n| volume.checked_mul(n)) {
                                 Some(n) => volume = n,
-                                None if declared.may_be_empty(dims) => empty = true,
-                                None => return Err(Error::Limit),
+                                None => {
+                                    declared.may_be_empty(dims).or(Error::Limit)?;
+                                    empty = true
+                                }
                             }
                         }
                     }
                     let bytes = usize::from(selected.bits()).div_ceil(8);
-                    if !empty && volume.checked_mul(bytes).is_none() && !declared.may_be_empty(dims)
-                    {
-                        return Err(Error::Limit);
+                    if !empty && volume.checked_mul(bytes).is_none() {
+                        declared.may_be_empty(dims).or(Error::Limit)?
                     }
                 }
             }
@@ -829,16 +1141,30 @@ impl AirBuilder {
             // slots say about their sizes. This is the only way that needs a proof.
             let equal = Declared::new(self);
             let names = equal.names(self.dims().into_iter().chain(resolved.dims()).collect());
-            if names.is_empty() {
-                return Err(e);
-            }
-            let size = |d: &mut Dim| {
-                if let Some(name) = names.get(d) {
-                    *d = name.clone()
+            let check = |names: &HashMap<Dim, Dim>, refusal: &Error| {
+                if names.is_empty() {
+                    return Err(refusal.clone());
                 }
+                let size = |d: &mut Dim| {
+                    if let Some(name) = names.get(d) {
+                        *d = name.clone()
+                    }
+                };
+                let named = resolved.with_sizes(&size, Some(&declared));
+                named
+                    .map_err(|_| refusal.clone())?
+                    .check_resolved_ports(&declared)
             };
-            let named = resolved.with_sizes(&size, Some(&declared)).map_err(|_| e)?;
-            named.check_resolved_ports(&declared)?
+            if let Err(e) = check(&names.proven, &e) {
+                // Line 3354. A pair without an answer is no mismatch. The refusal stands
+                // if it does not rest on such a pair.
+                let perhaps = names.perhaps.as_ref();
+                return Err(match perhaps.map(|names| check(names, &Error::Limit)) {
+                    None => e,
+                    Some(Err(other)) if other == e => e,
+                    Some(_) => Error::Limit,
+                });
+            }
         }
         self.check_opaque()
     }

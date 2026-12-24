@@ -7,7 +7,7 @@
 //! refuse most mistakes, and then exactly. Some lengths have to fit, and they are
 //! put in once more. What needs more work than the limit has no answer and is
 //! refused too.
-use crate::lengths::{Need, Sizes, fit};
+use crate::lengths::{Answer, Need, Sizes, fit};
 use crate::validate::Ranges;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -325,12 +325,12 @@ pub(crate) fn solve(sets: BTreeSet<BTreeSet<&Dim>>, ranges: &Ranges) -> Result<(
         return Err(refused());
     }
     let sets = sets.into_iter().map(|set| Sizes::from(0, set)).collect();
-    if fit(&sets, None, ranges, &mut (1 << 22))?.is_none() {
-        return Err(Error::Invalid(
-            "no lengths give each input and weight slot one possible size, change a size or use another slot",
-        ));
-    }
-    Ok(())
+    let refusal = Error::Invalid(
+        "no lengths give each input and weight slot one possible size, change a size or use another slot",
+    );
+    fit(&sets, None, ranges, &mut (1 << 22))
+        .or(refusal)
+        .map(drop)
 }
 fn refused() -> Error {
     Error::Invalid(
@@ -422,8 +422,10 @@ impl AirBuilder {
             return Ok(());
         }
         let possible = |kinds: usize| domain.possible(kinds, &mut (1 << 22));
-        if possible(Need::ALL)? {
-            return Ok(());
+        match possible(Need::ALL) {
+            Answer::Yes(()) => return Ok(()),
+            Answer::No => (),
+            Answer::Unknown => return Err(Error::Limit),
         }
         // The first kind that is not possible with the ones before it. Each has the
         // refusal of a design with numbers only.
@@ -436,9 +438,7 @@ impl AirBuilder {
             (2, crate::ports::MARKER),
         ];
         for (kind, refusal) in kinds {
-            if !possible(kind)? {
-                return Err(refusal);
-            }
+            possible(kind).or(refusal)?
         }
         Err(Error::Limit)
     }

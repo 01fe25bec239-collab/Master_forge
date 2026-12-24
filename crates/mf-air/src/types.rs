@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::lengths::Answer;
 use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -240,21 +241,36 @@ impl Type {
         Ok(())
     }
     pub(crate) fn compatible(&self, other: &Self) -> bool {
-        self.compatible_by(other, &|a, b| a.equivalent(b))
+        self.compatible_by(other, &|a, b| Answer::plain(a.equivalent(b))) == Answer::Yes(())
+    }
+    /// Whether they agree as they are written. If not, the facts about their lengths may
+    /// still say so.
+    pub(crate) fn written(&self, other: &Self) -> Answer {
+        self.compatible_by(other, &|a, b| {
+            if a.equivalent(b) {
+                Answer::Yes(())
+            } else {
+                Answer::Unknown
+            }
+        })
     }
     /// The same with another rule for the sizes.
-    pub(crate) fn compatible_by(&self, other: &Self, size: &impl Fn(&Dim, &Dim) -> bool) -> bool {
+    pub(crate) fn compatible_by(
+        &self,
+        other: &Self,
+        size: &impl Fn(&Dim, &Dim) -> Answer,
+    ) -> Answer {
         match (self, other) {
-            (Self::Tensor(a, x), Self::Tensor(b, y)) => {
-                a == b && x.len() == y.len() && x.iter().zip(y).all(|(l, r)| size(l, r))
+            (Self::Tensor(a, x), Self::Tensor(b, y)) if a == b && x.len() == y.len() => {
+                Answer::all(x.iter().zip(y).map(|(l, r)| size(l, r)))
             }
-            (Self::Tuple(x), Self::Tuple(y)) => {
-                x.len() == y.len() && x.iter().zip(y).all(|(l, r)| l.compatible_by(r, size))
+            (Self::Tuple(x), Self::Tuple(y)) if x.len() == y.len() => {
+                Answer::all(x.iter().zip(y).map(|(l, r)| l.compatible_by(r, size)))
             }
             (Self::State(x), Self::State(y))
             | (Self::Set(x), Self::Set(y))
             | (Self::Dist(x), Self::Dist(y)) => x.compatible_by(y, size),
-            _ => self == other,
+            _ => Answer::plain(self == other),
         }
     }
 }

@@ -1,6 +1,7 @@
 //! The closed signature table for builders and segment decoding. Operations
 //! outside this table require an explicit external definition.
 use crate::control::outputs;
+use crate::lengths::Answer;
 use crate::*;
 
 /// Information flow from the closed signature table. It is derived metadata,
@@ -41,15 +42,18 @@ pub(crate) fn same<'a, 'b>(
     a: impl IntoIterator<Item = &'a Type>,
     b: impl IntoIterator<Item = &'b Type>,
 ) -> bool {
-    same_by(a, b, &Type::compatible)
+    same_by(a, b, &|a, b| Answer::plain(a.compatible(b))) == Answer::Yes(())
 }
 pub(crate) fn same_by<'a, 'b>(
     a: impl IntoIterator<Item = &'a Type>,
     b: impl IntoIterator<Item = &'b Type>,
-    same: &impl Fn(&Type, &Type) -> bool,
-) -> bool {
-    let mut b = b.into_iter();
-    a.into_iter().all(|x| b.next().is_some_and(|y| same(x, y))) && b.next().is_none()
+    same: &impl Fn(&Type, &Type) -> Answer,
+) -> Answer {
+    let (a, b): (Vec<_>, Vec<_>) = (a.into_iter().collect(), b.into_iter().collect());
+    if a.len() != b.len() {
+        return Answer::No;
+    }
+    Answer::all(a.into_iter().zip(b).map(|(a, b)| same(a, b)))
 }
 pub(crate) fn marker(ty: &Type) -> bool {
     matches!(ty, Type::Tensor(_,dims) if dims==&[Dim::Lit(u32::MAX)] && *ty==Type::f32([Dim::Lit(u32::MAX)]))

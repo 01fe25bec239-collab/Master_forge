@@ -1327,3 +1327,63 @@ fn a_port_written_the_same_is_not_the_mistake() {
         assert_eq!(edit, Err(Error::Invalid(instance)), "{size:?}");
     }
 }
+
+/// Sizes that are equal only within the ranges of their lengths. Without the ranges the
+/// question has no end, and no answer is not a yes.
+#[test]
+fn only_a_proof_within_the_ranges_links_a_name() {
+    let boundary = Error::Invalid("match the replacement port type and role");
+    let ports = Error::Invalid("match the ordered learning ports");
+    let t = |max: u32| range("T", 0, max);
+    let one = |d: Dim| add(lit(1), d);
+    // T * T + T is even, so the rest is always zero.
+    let even = |max: u32| add(area(t(max), t(max)), v("T")).modulo(2).unwrap();
+    // Long ranges and a large divisor.
+    let long = |a: &str, b: &str| area(range(a, 0, 100_000), range(b, 0, 100_000));
+    let rests = |n: i64| {
+        let more = Dim::Scale(n, Box::new(v("V")));
+        let sum = add(add(long("T", "U"), long("U", "V")), more);
+        sum.modulo(1000).unwrap()
+    };
+    let (two, free) = (&f(&[lit(2)]), &f(&[v("T")]));
+    let (is, any) = (Says::Is(2), Says::Nothing);
+    for (row, linked) in [
+        (one(even(4)), false),
+        (one(even(100_000)), false),
+        (add(one(even(4)), v("T")), true),
+        (one(area(t(4), t(4)).modulo(2).unwrap()), true),
+    ] {
+        let stays = &f(std::slice::from_ref(&row));
+        let expected = if linked {
+            Ok(())
+        } else {
+            Err(boundary.clone())
+        };
+        assert_eq!(edited(stays, (two, is), (free, any)), expected, "{row:?}");
+        assert_eq!(edited(stays, (free, any), (two, is)), expected, "{row:?}");
+    }
+    for (a, b, same) in [
+        (one(even(4)), lit(1), true),
+        (one(even(100_000)), lit(1), true),
+        (add(even(4), v("U")), v("U"), true),
+        (add(even(4), v("T")), v("T"), true),
+        (rests(0), rests(1000), true),
+        (rests(0), rests(1001), false),
+        (one(even(4)), lit(2), false),
+        (one(area(t(4), t(4)).modulo(2).unwrap()), lit(1), false),
+        (add(even(4), v("U")), v("T"), false),
+    ] {
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let case = format!("{a:?} {b:?}");
+            let result = |refusal: &Error| if same { Ok(()) } else { Err(refusal.clone()) };
+            let [a, b] = [a, b].map(|d| f(std::slice::from_ref(d)));
+            let (stays, a, b) = (&f(&[lit(3)]), &a, &b);
+            let edit = edited(stays, (a, any), (b, any));
+            assert_eq!(edit, result(&boundary), "{case}");
+            for parts in [[a, b, a], [a, a, b], [a, b, b]] {
+                let record = recorded(parts.map(|ty| (ty, any)));
+                assert_eq!(record, result(&ports), "{case}");
+            }
+        }
+    }
+}

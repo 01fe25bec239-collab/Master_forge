@@ -1,5 +1,6 @@
 //! Structural learning checks. The normal form is diagnostic text, never a
 //! persisted training identity or evidence of derivative correctness.
+use crate::lengths::Answer;
 use crate::validate::{Between, Domain, Links, Part};
 use crate::{AirBuilder, Error, Kind, Role, Type, control::outputs, registry};
 mod gradient;
@@ -154,7 +155,7 @@ impl<'a> Body<'a> {
         map: &Occurrences,
         scope: Scope,
         context_count: usize,
-        same: &impl Fn(&Type, &Type) -> bool,
+        same: &impl Fn(&Type, &Type) -> Answer,
     ) -> Result<BTreeMap<Slot, Vec<&'a Type>>, Error> {
         self.graph.validate(self.root)?;
         let (params, _) = self.signature()?;
@@ -187,8 +188,8 @@ impl<'a> Body<'a> {
                         return Err(WRITER);
                     }
                     let types = slots.entry((slot, instance)).or_default();
-                    if types.first().is_some_and(|t| !same(t, &op.ty)) {
-                        return Err(WRITER);
+                    if let Some(first) = types.first() {
+                        same(first, &op.ty).or(WRITER)?
                     }
                     if written.insert((slot, instance, &op.ty)) {
                         types.push(&op.ty)
@@ -204,7 +205,7 @@ impl<'a> Body<'a> {
         self,
         map: &Occurrences,
         contexts: &[&Context<'_>],
-        same: &impl Fn(&Type, &Type) -> bool,
+        same: &impl Fn(&Type, &Type) -> Answer,
     ) -> Result<(), Error> {
         if contexts.is_empty() {
             return Ok(());
@@ -214,9 +215,8 @@ impl<'a> Body<'a> {
         let end = results.len().checked_sub(contexts.len()).ok_or(WIRING)?;
         let order = &map.regions[&self.root];
         for (k, c) in contexts.iter().enumerate() {
-            if !same(c.ty, &inputs[offset + k]) || !same(c.ty, results[end + k]) {
-                return Err(WIRING);
-            }
+            let (input, result) = (&inputs[offset + k], results[end + k]);
+            Answer::all([same(c.ty, input), same(c.ty, result)]).or(WIRING)?;
             let port = self.graph.rows()[self.root].links[end + k];
             let state=order.keys().any(|&i|matches!(&self.graph.rows()[i].kind,Kind::Op(op)
                 if op.def.name=="param" && op.words[0] as usize==offset+k && op.role==Role::RuleState));
@@ -374,9 +374,7 @@ impl Learning<'_> {
         for s in &self.signals {
             let local = sites.get(&s.site).ok_or(WIRING)?;
             let ty = self.model.graph.value_type(s.site)?;
-            if !outputs(ty).get(s.port).is_some_and(|p| inside(p, s.ty)) {
-                return Err(WIRING);
-            }
+            inside(outputs(ty).get(s.port).ok_or(WIRING)?, s.ty).or(WIRING)?;
             if s.mode == Mode::Gradient {
                 if !floating(s.ty) {
                     return Err(DERIVATIVE);
@@ -395,7 +393,7 @@ impl Learning<'_> {
                 &objective,
                 Scope::Objective,
                 objective_contexts.len(),
-                &Type::compatible,
+                &Type::written,
             )?;
             let graph = o.graph.project(o.root)?;
             let (params, _) = o.signature()?;
@@ -412,13 +410,11 @@ impl Learning<'_> {
             let between = Between::new(vec![model_part(), part]);
             let own = |a: &Type, b: &Type| between.same([1, 1], a, b);
             o.contexts(&objective, &objective_contexts, &own)?;
-            if params.len() - objective_contexts.len() < n
-                || !crate::ports::same_by(ys[..n].iter().copied(), &params[..n], &|a, b| {
-                    between.same([0, 1], a, b)
-                })
-            {
+            if params.len() - objective_contexts.len() < n {
                 return Err(WIRING);
             }
+            let same = |a: &Type, b: &Type| between.same([0, 1], a, b);
+            crate::ports::same_by(ys[..n].iter().copied(), &params[..n], &same).or(WIRING)?;
             all.push((graph, links));
             if gradients {
                 let losses=o.graph.rows()[o.root].links.iter().copied().filter(|&i|matches!(&o.graph.rows()[i].kind,Kind::Op(op) if op.role==Role::Objective && floating(&op.ty))).collect::<Vec<_>>();
@@ -502,7 +498,7 @@ impl Learning<'_> {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     let assignments = u.body.occurrences()?;
                     u.body
-                        .reads(&assignments, Scope::Rule, selected.len(), &Type::compatible)?;
+                        .reads(&assignments, Scope::Rule, selected.len(), &Type::written)?;
                     let (text, _) = u.body.normal(&assignments)?;
                     let id = by_content.len();
                     let id = match by_content.entry(text) {
@@ -538,18 +534,21 @@ impl Learning<'_> {
             let same = |a: &Type, b: &Type| between.same([0, 1], a, b);
             let own = |a: &Type, b: &Type| between.same([1, 1], a, b);
             u.body.contexts(assignments, &selected, &own)?;
-            if p.len() != args.len()
-                || !crate::ports::same_by(args[..given].iter().copied(), &p[..given], &same)
-                || !crate::ports::same_by(args[given..].iter().copied(), &p[given..], &own)
-                || y.len() != u.writes.len() + selected.len()
-                || !crate::ports::same_by(
-                    args[..u.writes.len()].iter().copied(),
-                    y[..u.writes.len()].iter().copied(),
-                    &same,
-                )
-            {
+            let writes = u.writes.len();
+            if p.len() != args.len() || y.len() != writes + selected.len() {
                 return Err(WIRING);
             }
+            let (from, contexts) = args.split_at(given);
+            Answer::all([
+                crate::ports::same_by(from.iter().copied(), &p[..given], &same),
+                crate::ports::same_by(contexts.iter().copied(), &p[given..], &own),
+                crate::ports::same_by(
+                    from[..writes].iter().copied(),
+                    y[..writes].iter().copied(),
+                    &same,
+                ),
+            ])
+            .or(WIRING)?;
             all.push((graph, links));
             form.append(format_args!(
                 " update={} {:?} {:?} {:?} {:?}",
@@ -577,9 +576,7 @@ impl Learning<'_> {
                 dims: vec![],
                 links: links.clone(),
             });
-            if !Between::new(parts.collect()).possible()? {
-                return Err(WIRING);
-            }
+            Between::new(parts.collect()).possible().or(WIRING)?
         }
         let mut positions = BTreeMap::new();
         for region in &map.preorder {

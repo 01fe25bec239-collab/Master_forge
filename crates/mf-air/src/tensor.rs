@@ -1,5 +1,6 @@
 //! Shape rules for inventory operations. Packed settings are checked before
 //! operand arity or compatibility. Never infer a broadcast from equal volumes.
+use crate::lengths::Answer;
 use crate::validate::Declared;
 use crate::{DType, Dim, Error, Op, Precision, Type, registry::Entry};
 use Error::Invalid;
@@ -22,9 +23,15 @@ fn tensor(t: &Type) -> Result<(&Precision, &[Dim]), Error> {
     }
 }
 /// A number of elements: a number, and the sizes that depend on a length, without the
-/// numbers that divide them.
-fn volume(dims: &[Dim], declared: &Declared) -> Result<(i128, Vec<Dim>), Error> {
-    let empty = declared.empty(dims);
+/// numbers that divide them. Without an answer whether it is empty the sizes stay, and
+/// `open` is set.
+fn volume(dims: &[Dim], declared: &Declared, open: &mut bool) -> Result<(i128, Vec<Dim>), Error> {
+    let zero = declared.zero(dims);
+    *open |= zero == Answer::Unknown;
+    let empty = match zero {
+        Answer::Yes(()) => true,
+        Answer::No | Answer::Unknown => false,
+    };
     let mut n = 1i128;
     let mut symbolic = vec![];
     for d in dims {
@@ -86,8 +93,10 @@ pub(crate) fn selection(ty: &Type, args: &[&Type]) -> Result<(), Error> {
 }
 fn filled(op: &Op, from: &Type, declared: &Declared) -> Result<(), Error> {
     for axis in occupied(op, from) {
-        if declared.zero([axis])? {
-            return Err(Invalid("EmptyAxis"));
+        match declared.zero([axis]) {
+            Answer::Yes(()) => return Err(Invalid("EmptyAxis")),
+            Answer::No => (),
+            Answer::Unknown => return Err(Error::Limit),
         }
     }
     Ok(())
@@ -197,8 +206,9 @@ impl Entry {
                 }) && src.next().is_none()
             }
             "reshape" => {
-                let (n, mut a) = volume(x, declared)?;
-                let (m, mut b) = volume(out, declared)?;
+                let mut open = false;
+                let (n, mut a) = volume(x, declared, &mut open)?;
+                let (m, mut b) = volume(out, declared, &mut open)?;
                 let same = |a: &[Dim], b: &[Dim]| declared.same((n, a), (m, b));
                 let (whole, other) = (a.clone(), b.clone());
                 // A size on both sides is left out, whatever its value is.
@@ -209,11 +219,26 @@ impl Entry {
                     });
                     b.is_empty() && a.is_empty() && n == m
                 };
-                if !left_out(&mut a, &Dim::equivalent) && !same(&whole, &other) {
+                if !left_out(&mut a, &Dim::equivalent) {
                     let one = std::slice::from_ref::<Dim>;
-                    left_out(&mut a, &|x, y| declared.same((1, one(x)), (1, one(y))));
-                    if !same(&a, &b) {
-                        return Err(Invalid("ElementCount"));
+                    let count = Invalid("ElementCount");
+                    match same(&whole, &other) {
+                        Some(Answer::Yes(())) => (),
+                        Some(Answer::No) => return Err(count),
+                        // Only what is proven is left out. If the rest is not the same,
+                        // the whole may still be, where a size that is left out is zero.
+                        whole @ (None | Some(Answer::Unknown)) => {
+                            left_out(&mut a, &|x, y| {
+                                declared.same((1, one(x)), (1, one(y))) == Some(Answer::Yes(()))
+                            });
+                            match same(&a, &b) {
+                                Some(Answer::Yes(())) => (),
+                                None | Some(Answer::No) if whole.is_none() && !open => {
+                                    return Err(count);
+                                }
+                                _ => return Err(Error::Limit),
+                            }
+                        }
                     }
                 }
                 true
