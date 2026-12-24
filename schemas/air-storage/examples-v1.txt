@@ -1,7 +1,7 @@
 # Worked examples of the stored records, packing 04. Built by a script from the
 # machine-readable files. No line is written by hand.
 
-storage-schema 47a69c16de6c1fddcd96ecb402f8bbefc1d4ec9632d9070c7a11faf1a43d8f4f
+storage-schema fbbd7e54a72680c5cc88457c032ff93130ed63753f8391250ee9b682ab57a4ed
 language-schema ca98482d248524bba86b4cff208f6273c554ad1749f07510685f15de5d36061f
 
 # The number n.

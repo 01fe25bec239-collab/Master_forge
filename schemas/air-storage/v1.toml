@@ -123,7 +123,9 @@ fields = [
   "dependency.component: id of kind 0",
 ]
 
-[object.blob]
+# An auxiliary value. Its type name is blob. Other blobs have no envelope.
+
+[object.auxiliary]
 fields = [
   "envelope: t of the text mf-air-aux/03",
   "profile: id",
@@ -374,7 +376,11 @@ when = "The summary is not the computed one."
 [[refusal]]
 name = "NotCanonical"
 reason = "manifest"
-when = "Parents or attachments are repeated, attachments are not sorted, or the generation is wrong."
+when = "Parents or attachments are repeated, attachments are not sorted, not exactly one is the provenance, or the generation is wrong."
+[[refusal]]
+name = "LayoutRefused"
+reason = "record"
+when = "A field of the record has a value that the rules of this layout do not allow."
 [[refusal]]
 name = "LayoutRefused"
 reason = "word"

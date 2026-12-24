@@ -70,7 +70,7 @@ The shared rows in rising order, each as the distance from the one before. The f
 
 ## 11 Auxiliary values
 
-An auxiliary value is a `blob`: `t` of the text `mf-air-aux/03`, the ID of the profile object, the kind, `t` of the payload. The payloads stand in `v1.toml`.
+An auxiliary value is an object of the type `blob`. Code, names, locks and the profile object are blobs too, but without this envelope. The place says which one is asked for. The bytes of an auxiliary value are: `t` of the text `mf-air-aux/03`, the ID of the profile object, the kind, `t` of the payload. The payloads stand in `v1.toml`.
 
 - Kinds 0, 1, 2, 3 and 6 belong to a region record. Kind 0 names a meaning, a region or code. The child list and the operand list of a row are kinds 1 and 2. An empty list is a real object. An operand entry is a link and the port of the source. Kind 3 has the same form for the yields that are not left out.
 - Kinds 4 and 5 belonged to lists of uses. They are refused.
@@ -100,7 +100,7 @@ A revision of a design is an object of the type `manifest`. Its first seven byte
 - `record`: the `air-region`. `root`: its region digest. `profile`: the profile object. The three must agree.
 - `lock`: a `blob` with the registry lock of the program that wrote it. It says where a record comes from. It is not needed to read it.
 - `source`: a `blob` with the source text or import, if there is one.
-- `attachments`: pairs of kind and object, sorted by kind, then by ID, no pair twice. The provenance is one of them.
+- `attachments`: pairs of kind and object, sorted by kind, then by ID, no pair twice. Exactly one of them has the kind provenance.
 
 A lasting name of a row is the ID of the `air-region`, the row number and the port. A page and a place in it are never such a name, and a D alone is not either, because two rows may have it. One region digest may have many records and revisions. All of them are kept.
 
@@ -139,7 +139,7 @@ Fields: `port` is the name of the weight in its file. `type` is the logical type
 - **sign.** `twos`: a digit d stands for d - (d quot 2^(w-1)) x 2^w. Only for `bits`, or if B is 2^w with w at most 32. Else `none`. `plain` always has `none`, its type holds the sign.
 - The order is always row-major. Another order is another layout with its own name.
 
-Refused at load, checked in this order, all as `LayoutRefused`: a wrong number of bytes (`size`), another digest of the stored bytes (`digest`), a word of B^m or more (`word`), places after the last number of a run that are not zero (`filling`), a value outside the range (`range`), another digest of the logical numbers (`digest`).
+Refused at load, checked in this order, all as `LayoutRefused`: a field that breaks one of these rules (`record`), a wrong number of bytes (`size`), another digest of the stored bytes (`digest`), a word of B^m or more (`word`), places after the last number of a run that are not zero (`filling`), a value outside the range (`range`), another digest of the logical numbers (`digest`).
 
 The packed bytes are kept in a weight file as a tensor of u8, with this record beside it.
 
