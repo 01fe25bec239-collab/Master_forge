@@ -763,7 +763,9 @@ Four rules unpack stored weights inside a program. They are ordinary definitions
 
 ## 18 What is not decided or not here
 
-- How a State is read as a plain value (4.10). Units of a comparison and of a condition (4.3). A `map` without a sliced operand (7.2). All three are refused, each by one entry of `[[refused]]`. A decision changes this entry, its text and its test values, and gives a new schema digest.
+- How a State is read as a plain value (4.10). Units of a comparison and of a condition (4.3). A `map` without a sliced operand (7.2). All three are refused, each by one entry of `[[refused]]`.
+- Which operations take a unit at all (4.3 and the unit classes), and whether the units of a definition are checked in its body. The start and reset values of a State (10.3) and the least delay (4.7). These stand here as they are now, but may still change.
+- A decision changes the entry or the sentence, the text and the test values, and gives a new schema digest.
 - The learning format (14). The numeric rule of a quantizer that rounds in the run: it is built by definitions from `cast@2` and is not registered here.
 - Nodes that nobody reads are refused by the SDK when a design is finished. That is a rule for authors and no rule of this format. A record of another writer drops them after all checks.
 - Timing fields, delivery of events, the test envelope of the private writer, dynamics and interactions of several models, and any claim that a converted model is as good as its source.
