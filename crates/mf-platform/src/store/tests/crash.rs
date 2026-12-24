@@ -32,7 +32,14 @@ pub(super) fn child(root: &Path, action: &str) {
         "open" => (),
         "stream" => {
             drop(store);
-            let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(1 << 20)).unwrap();
+            let cfg = Config::new(
+                Some(2.),
+                Bytes::new(64),
+                Bytes::new(1 << 20),
+                Bytes::new(1 << 30),
+                Bytes::new(1 << 20),
+            )
+            .unwrap();
             store = Store::open(root, Grant::fixed(DOMAIN), cfg).unwrap();
             let data = vec![17; 131_072];
             let kind = ObjectType::BLOB;
@@ -413,7 +420,7 @@ fn related_metadata_writes() {
     }
 }
 
-fn request() -> SealRequest<'static> {
+pub(super) fn request() -> SealRequest<'static> {
     SealRequest {
         request: R1,
         bytes: SEGMENT,

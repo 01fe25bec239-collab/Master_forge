@@ -124,8 +124,9 @@ impl Store {
                 Ok(Staged::Bytes { object, existed })
             }
             Err(e) => {
-                if !existed {
-                    self.drop_segment(actual).map_err(unavailable)?;
+                // A full catalog also keeps nothing of a killed seal.
+                if !existed || e.code == catalog_full().code {
+                    self.drop_object(actual).map_err(unavailable)?;
                 }
                 Err(sealed(actual)(e))
             }
@@ -164,13 +165,13 @@ impl Store {
             Staged::Bytes {
                 object,
                 existed: false,
-            } => self.drop_segment(object.id()),
+            } => self.drop_object(object.id()),
             _ => Ok(()),
         }
     }
     // A failed commit may be ambiguous. Remove only an unregistered new
     // publication after the transaction has ended and rollback is observable.
-    fn drop_segment(&mut self, id: ObjectId) -> Result<()> {
+    pub(super) fn drop_object(&mut self, id: ObjectId) -> Result<()> {
         if !self.db.is_autocommit() || self.registered(id)? {
             return Ok(());
         }
@@ -233,7 +234,10 @@ impl SegmentStore for Store {
                 .db
                 .unchecked_transaction()
                 .map_err(|e| unavailable(sql(e)))?;
+            let room = self.config.room;
+            let before = room.begin(&tx).map_err(unavailable)?;
             let handle = self.pin_segment(&tx, request.request, &staged)?;
+            room.end(&tx, before).map_err(unavailable)?;
             finish(tx).map_err(unavailable)?;
             Ok(handle)
         })();

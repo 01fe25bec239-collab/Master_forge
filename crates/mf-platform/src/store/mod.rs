@@ -3,6 +3,7 @@ mod catalog;
 mod commit;
 mod files;
 mod queries;
+mod room;
 pub use queries::{Discovery, Filter};
 mod handles;
 mod migration;
@@ -15,6 +16,8 @@ pub use handles::Pin;
 use mf_types::ProjectId;
 use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};
 use mf_types::{BackingId, RequestId, RevisionId, SemDigest};
+pub(crate) use room::{Pages, Room, catalog_full};
+pub(crate) use segment::Staged;
 use std::io;
 
 #[cfg(test)]
@@ -93,7 +96,7 @@ impl VerifiedObject {
 }
 
 #[inline]
-fn cut(_name: &str) {
+pub(crate) fn cut(_name: &str) {
     #[cfg(test)]
     tests::publication::record(std::path::Path::new(_name));
     #[cfg(test)]
@@ -139,6 +142,24 @@ impl Store {
         )?;
         self.files.durable(object)?;
         Ok(object)
+    }
+    /// Stage every part. If the catalog is full, none of them stays, also not
+    /// what a killed request left of them.
+    pub(crate) fn stage_all<'a>(
+        &mut self,
+        parts: impl Iterator<Item = &'a [u8]> + Clone,
+    ) -> Result<Vec<VerifiedObject>> {
+        let staged = parts.clone().map(|part| self.stage(part)).collect();
+        if matches!(&staged, Err::<Vec<_>, _>(e) if e.code == catalog_full().code) {
+            for part in parts {
+                self.drop_object(ObjectType::BLOB.id_of(part))?;
+            }
+        }
+        staged
+    }
+    /// Take back staged bytes which no transaction registered.
+    pub(crate) fn unstage(&mut self, objects: &[VerifiedObject]) -> Result<()> {
+        objects.iter().try_for_each(|o| self.drop_object(o.id()))
     }
     pub(crate) fn retain(db: &rusqlite::Connection, object: VerifiedObject) -> Result<()> {
         handles::add_pin(db, object).map(drop)

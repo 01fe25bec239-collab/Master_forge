@@ -55,6 +55,13 @@ fn full() -> Diagnostic {
     )
 }
 
+pub(super) fn volume_full() -> Diagnostic {
+    error(
+        9,
+        "The volume has too little free space. Free some space and retry.",
+    )
+}
+
 fn local(root: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     let ok = {
@@ -342,10 +349,7 @@ impl Files {
             return Err(full());
         }
         if growth > mf_os::free_bytes(&self.incoming).map_err(io_error)? {
-            return Err(error(
-                9,
-                "The volume has too little free space. Free some space and retry.",
-            ));
+            return Err(volume_full());
         }
         Ok(used)
     }

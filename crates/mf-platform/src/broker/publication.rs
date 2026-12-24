@@ -47,7 +47,7 @@ impl Broker {
     pub fn submit(&mut self, c: Call, run: u64, k: Key) -> Result<()> {
         // One run has one submission in each epoch.
         let id = [run, k.generation].map(u64::to_le_bytes).concat();
-        let entry = Entry::new("submit", Some(c), &id).with(key_bytes(k));
+        let entry = Entry::new(Operation::Submit, Some(c), &id).with(key_bytes(k));
         self.write(c, Right::Execute, &entry, |db| {
             owner(db, c, k)?;
             // The epoch and the attempt name exactly one key, which `owner` checked.
@@ -109,15 +109,15 @@ impl Broker {
         // transaction below decides and records its answer.
         let new = owner(db, c, k).and_then(|()| receipt(db, req, run, k, id));
         let staged = match new {
-            Ok(false) => Some(self.store.stage(data)?),
+            Ok(false) => self.store.stage_all(std::iter::once(data))?.pop(),
             _ => None,
         };
         let epoch = k.generation.to_be_bytes();
-        let entry = Entry::new("publish", Some(c), &req)
+        let entry = Entry::new(Operation::Publish, Some(c), &req)
             .with(run.to_le_bytes())
             .with(key_bytes(k))
             .with(id.as_bytes());
-        self.write(c, Right::Promote, &entry, |db| {
+        let result = self.write(c, Right::Promote, &entry, |db| {
             owner(db, c, k)?;
             check(db, c, Right::Read)?;
             check(db, c, Right::WriteNew)?;
@@ -165,6 +165,8 @@ impl Broker {
                 params![req, run as i64, epoch, id.as_bytes()],
             )?;
             Ok(id)
-        })
+        });
+        self.take_back(&result, staged.as_slice());
+        result
     }
 }

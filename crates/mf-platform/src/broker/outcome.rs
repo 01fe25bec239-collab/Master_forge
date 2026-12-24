@@ -143,11 +143,12 @@ pub enum Route {
     Segment,
 }
 
-const ERRORS: [(Error, &str); 4] = [
+const ERRORS: [(Error, &str); 5] = [
     (Error::NotFound, "NotFound"),
     (Error::Conflict, "Conflict"),
     (Error::Unavailable, "Unavailable"),
     (Error::RecoveryOnly, "RecoveryOnly"),
+    (Error::CatalogFull, "CatalogFull"),
 ];
 impl Error {
     fn name(self) -> &'static str {

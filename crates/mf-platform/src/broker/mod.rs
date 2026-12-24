@@ -1,16 +1,18 @@
 //! The only way to the catalog and the store for a caller.
 mod access;
 pub(crate) mod control;
+mod operation;
 pub(crate) mod outcome;
 use crate::{
     authority::{Call, Permit, Right, Scope, check, standing},
-    store::{Config, Store},
+    store::{Config, Pages, Store, VerifiedObject, catalog_full},
 };
 use access::fresh;
 pub use access::{Disclosed, Listing, Segments};
 use control::Entry;
 pub use control::{Local, Position};
 use mf_types::{ObjectId, RequestId};
+pub(crate) use operation::Operation;
 use outcome::Answered;
 pub use outcome::{Outcome, Refusal};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -21,7 +23,23 @@ pub enum Error {
     Conflict,
     Unavailable,
     RecoveryOnly,
+    /// The catalog file has no room for this write. Nothing was changed.
+    CatalogFull,
 }
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "Nothing to see here. Check the ID and your rights.",
+            Self::Conflict => "The request does not fit the current state. Read the state again.",
+            Self::Unavailable => "The store could not do this. Check the local disk and retry.",
+            Self::RecoveryOnly => {
+                "This scope waits for recovery. Until then work can only be stopped."
+            }
+            Self::CatalogFull => return f.write_str(&catalog_full().message),
+        })
+    }
+}
+impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 impl From<rusqlite::Error> for Error {
     fn from(_: rusqlite::Error) -> Self {
@@ -29,7 +47,10 @@ impl From<rusqlite::Error> for Error {
     }
 }
 impl From<mf_types::Diagnostic> for Error {
-    fn from(_: mf_types::Diagnostic) -> Self {
+    fn from(e: mf_types::Diagnostic) -> Self {
+        if e.code == catalog_full().code {
+            return Self::CatalogFull;
+        }
         Self::Unavailable
     }
 }
@@ -210,7 +231,8 @@ impl Broker {
         local: Local,
         create: bool,
     ) -> Result<Self> {
-        let control = control::Control::new(root, scope, local)?;
+        let room = config.room;
+        let control = control::Control::new(root, scope, local, room)?;
         let mut store = Store::managed(root, scope.domain, config)?;
         let ids = params![
             scope.domain.raw() as i64,
@@ -220,12 +242,20 @@ impl Broker {
         ];
         if create {
             let tx = store.db.transaction()?;
+            let before = Pages::of(&tx)?;
+            if !room.is_open(before) {
+                return Err(Error::CatalogFull);
+            }
             if tx.execute(
                 "INSERT OR IGNORE INTO writer_scope VALUES(1,?,?,?,1,1,?)",
                 ids,
             )? != 1
             {
                 return Err(Error::Conflict);
+            }
+            let now = Pages::of(&tx)?;
+            if !room.spares_closing(now) || !room.holds(before, now) {
+                return Err(Error::CatalogFull);
             }
             control.clean_staging()?;
             control.initialize(tx)?;
@@ -302,7 +332,7 @@ impl Broker {
     /// the way of the withdrawal when that grant is issued later.
     pub fn revoke(&mut self, id: u128) -> Result<()> {
         self.ready()?;
-        let entry = Entry::new("revoke", None, &id.to_le_bytes());
+        let entry = Entry::new(Operation::Revoke, None, &id.to_le_bytes());
         self.control()?.update(&self.store.db, &entry, |db| {
             if entry.receipt::<()>(db, "Done")?.is_some() {
                 return Ok(());
@@ -340,13 +370,13 @@ impl Broker {
             matches!(reviewed(db, &review, c), Ok(false)) && validate(db, &review, c).is_ok();
         let mut objects = Vec::new();
         if fresh {
-            objects.push(self.store.stage(&p.evidence)?);
-            for (_, data) in p.cells.values() {
-                objects.push(self.store.stage(data)?);
-            }
+            let cells = p.cells.values().map(|(_, data)| data.as_slice());
+            let parts = std::iter::once(p.evidence.as_slice()).chain(cells);
+            objects = self.store.stage_all(parts)?;
         }
-        let entry = Entry::new("review", Some(c), &p.id.to_le_bytes()).with(review.binding);
-        self.control()?.update(&self.store.db, &entry, |tx| {
+        let entry =
+            Entry::new(Operation::Review, Some(c), &p.id.to_le_bytes()).with(review.binding);
+        let result = self.control()?.update(&self.store.db, &entry, |tx| {
             check(tx, c, Right::WriteNew)?;
             check(tx, c, Right::Read)?;
             if reviewed(tx, &review, c)? {
@@ -371,11 +401,21 @@ impl Broker {
                     [p.id as i64, *id as i64],
                 )?;
             }
-            for object in objects {
+            for &object in &objects {
                 Store::retain(tx, object)?;
             }
             Ok(review)
-        })
+        });
+        self.take_back(&result, &objects);
+        result
+    }
+    /// A full catalog keeps none of the bytes staged for the refused request. The
+    /// chain already has its answer. What cannot be removed here is an orphan
+    /// which the next collection takes.
+    fn take_back<T>(&mut self, result: &Result<T>, staged: &[VerifiedObject]) {
+        if matches!(result, Err(Error::CatalogFull)) {
+            let _ = self.store.unstage(staged);
+        }
     }
     pub fn decide(
         &mut self,
@@ -395,7 +435,7 @@ impl Broker {
         // The supplied binding names the proposal. The other one is made from
         // the content, so two refused contents are two bodies.
         let content = review.bind(self.scope, c);
-        let entry = Entry::new("decide", Some(c), &req)
+        let entry = Entry::new(Operation::Decide, Some(c), &req)
             .with(review.binding)
             .with(content)
             .with(action.name());
@@ -533,18 +573,14 @@ impl Broker {
     pub fn authorize(&self, c: Call, intent: Right) -> Result<()> {
         self.ready()?;
         // No operation has this name, so the chain could not give it back.
-        if intent == Right::Unspecified {
-            return Err(Error::NotFound);
-        }
-        self.logged(c, intent.as_str_name(), &fresh()?, &[], |db| {
-            check(db, c, intent)
-        })
+        let operation = Operation::check_of(intent).ok_or(Error::NotFound)?;
+        self.logged(c, operation, &fresh()?, &[], |db| check(db, c, intent))
     }
     /// End every review whose deadline has passed. A retry for the same time
     /// changes nothing. A decision checks the deadline again.
     pub fn expire_reviews(&mut self, now: u64) -> Result<()> {
         self.ready()?;
-        let entry = Entry::new("expire reviews", None, &now.to_le_bytes());
+        let entry = Entry::new(Operation::ExpireReviews, None, &now.to_le_bytes());
         self.control()?.update(&self.store.db, &entry, |db| {
             if entry.receipt::<()>(db, "Done")?.is_some() {
                 return Ok(());
@@ -557,7 +593,7 @@ impl Broker {
         })
     }
     pub fn advance_evidence(&mut self, c: Call, next: u64) -> Result<()> {
-        let entry = Entry::new("advance evidence", Some(c), &next.to_le_bytes());
+        let entry = Entry::new(Operation::AdvanceEvidence, Some(c), &next.to_le_bytes());
         self.write(c, Right::Promote, &entry, |db| {
             if repeated::<()>(db, c, &entry, "Done")?.is_some() {
                 return Ok(());
@@ -579,7 +615,7 @@ impl Broker {
     /// A new policy ends every grant of the old one, also the caller's. A retry
     /// under it is refused like any other request of an ended grant.
     pub fn advance_policy(&mut self, c: Call, next: u64) -> Result<()> {
-        let entry = Entry::new("advance policy", Some(c), &next.to_le_bytes());
+        let entry = Entry::new(Operation::AdvancePolicy, Some(c), &next.to_le_bytes());
         self.write(c, Right::PolicyAdmin, &entry, |db| {
             if db.execute(
                 "UPDATE writer_scope SET policy=?1 WHERE policy<?1",
@@ -615,7 +651,14 @@ fn decision_needs_current_read() {
             project: ProjectId::from_raw(2),
             incarnation: 1,
         },
-        Config::new(Some(30.), Bytes::new(4096), Bytes::new(1 << 18)).unwrap(),
+        Config::new(
+            Some(30.),
+            Bytes::new(4096),
+            Bytes::new(1 << 18),
+            Bytes::new(1 << 30),
+            Bytes::new(1 << 20),
+        )
+        .unwrap(),
         Local {
             control: dir("control"),
             project: dir("project"),
@@ -715,7 +758,7 @@ fn decision_needs_current_read() {
     b.pin_campaign(c, 11, 1, head).unwrap();
     b.start_under(c, 11, 21).unwrap();
     // Isolate removal of just the read right after dispatch, keeping promotion.
-    let entry = Entry::new("withdraw read", Some(c), &[1]);
+    let entry = Entry::new(Operation::WithdrawRead, Some(c), &[1]);
     b.write(c, Right::WriteNew, &entry, |db| {
         db.execute(
             "UPDATE permission SET rights=rights & ~?",

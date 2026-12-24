@@ -41,14 +41,28 @@ impl Dir {
         self.connect_as(create, self.scope(), self.local())
     }
     fn connect_as(&self, create: bool, scope: Scope, local: Local) -> Result<Broker> {
+        self.connect_with(create, scope, local, 1 << 30, 1 << 20)
+    }
+    fn connect_with(
+        &self,
+        create: bool,
+        scope: Scope,
+        local: Local,
+        catalog_limit: u64,
+        closing_space: u64,
+    ) -> Result<Broker> {
         let open = if create { Broker::create } else { Broker::open };
-        open(
-            &self.0.join("catalog"),
-            scope,
-            // Room for every fixture where each folder takes a block as well.
-            Config::new(Some(30.), Bytes::new(4096), Bytes::new(1 << 18)).unwrap(),
-            local,
-        )
+        // Room for every fixture where each folder takes a block as well.
+        let quota = Bytes::new(1 << 18);
+        let [limit, closing] = [catalog_limit, closing_space].map(Bytes::new);
+        let config = Config::new(Some(30.), Bytes::new(4096), quota, limit, closing);
+        open(&self.0.join("catalog"), scope, config.unwrap(), local)
+    }
+    /// Open the catalog with this much of its limit for ordinary writes.
+    fn limited(&self, ordinary: u64, closing: u64) -> Broker {
+        let limit = ordinary + closing;
+        self.connect_with(false, self.scope(), self.local(), limit, closing)
+            .unwrap()
     }
 }
 impl Drop for Dir {
@@ -3402,4 +3416,479 @@ fn a_publication_for_an_unknown_attempt_takes_a_position() {
     assert_eq!(entries(&d).len(), count + 1);
     let kept = last(&d);
     assert_eq!((kept.2.as_str(), kept.3), ("Aborted.NotFound", state));
+}
+
+/// The catalog file and the part of it in use, both in bytes.
+fn catalog_size(d: &Dir) -> (u64, u64) {
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    let read = |name: &str| {
+        let query = format!("PRAGMA {name}");
+        db.query_row(&query, [], |r| r.get::<_, i64>(0)).unwrap() as u64
+    };
+    let (file, page) = (read("page_count"), read("page_size"));
+    (file * page, (file - read("freelist_count")) * page)
+}
+/// All that a refusal before the reservation must leave alone: the control
+/// record, the chain and the staged and published bytes.
+fn at_rest(d: &Dir) -> (Vec<u8>, usize, Vec<PathBuf>) {
+    let mut files = vec![];
+    let mut folders = vec![d.0.join("catalog/domains")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => folders.push(path),
+                false => files.push(path),
+            }
+        }
+    }
+    files.sort();
+    (fs::read(control_file(d)).unwrap(), entries(d).len(), files)
+}
+fn operation(entry: &Entry) -> String {
+    let length = u64::from_le_bytes(entry.0[..8].try_into().unwrap()) as usize;
+    String::from_utf8(entry.0[8..8 + length].to_vec()).unwrap()
+}
+fn sealed(n: u128, bytes: &[u8]) -> mf_types::segment::SealRequest<'_> {
+    mf_types::segment::SealRequest {
+        request: RequestId::from_raw(n),
+        bytes,
+        expected: ObjectType::AIR_SEGMENT.id_of(bytes),
+    }
+}
+/// A scope with one of everything that can be open.
+struct Busy {
+    d: Dir,
+    waiting: Review,
+    cell: Cell,
+    handle: mf_types::segment::SegmentHandle,
+}
+fn busy() -> Busy {
+    use mf_types::segment::SegmentStore;
+    let c = call();
+    let (d, mut b) = with_child();
+    b.submit(c, 5, key()).unwrap();
+    b.grant(Call { grant: 8, ..c }, permit(&[Right::Read]))
+        .unwrap();
+    b.grant(Call { grant: 10, ..c }, permit(&[Right::PolicyAdmin]))
+        .unwrap();
+    let first = b.review(c, &proposal(1, Cell::default(), 42)).unwrap();
+    let accepted = b.decide(c, RequestId::from_raw(1), &first, Action::Accept);
+    let cell = accepted.unwrap().cells[&1];
+    b.pin_campaign(c, 11, 1, cell).unwrap();
+    b.start_under(c, 11, 21).unwrap();
+    let waiting = b.review(c, &proposal(2, cell, 43)).unwrap();
+    let handle = b.segments(c).seal(sealed(48, b"ab")).unwrap();
+    Busy {
+        d,
+        waiting,
+        cell,
+        handle,
+    }
+}
+type Try<'a> = (&'a str, Box<dyn Fn(&mut Broker) -> Result<()> + 'a>);
+fn ordinary(busy: &Busy) -> Vec<Try<'_>> {
+    let c = call();
+    fn way<'a>(name: &'a str, run: impl Fn(&mut Broker) -> Result<()> + 'a) -> Try<'a> {
+        (name, Box::new(run))
+    }
+    let mut all = vec![
+        way("grant", move |b| {
+            b.grant(Call { grant: 9, ..c }, permit(&[Right::Read]))
+        }),
+        way("review", move |b| {
+            b.review(c, &proposal(3, busy.cell, 77)).map(drop)
+        }),
+        way("decide", move |b| {
+            b.decide(c, RequestId::from_raw(2), &busy.waiting, Action::Accept)
+                .map(drop)
+        }),
+        way("expire reviews", |b| b.expire_reviews(5)),
+        way("advance evidence", move |b| b.advance_evidence(c, 2)),
+        way("advance policy", move |b| {
+            b.advance_policy(Call { grant: 10, ..c }, 2)
+        }),
+        way("pin campaign", move |b| {
+            b.pin_campaign(c, 12, 1, busy.cell).map(drop)
+        }),
+        way("start work", move |b| b.start_under(c, 11, 22).map(drop)),
+        way("fund", move |b| b.fund(c, budget(10))),
+        way("delegate", move |b| {
+            b.delegate(c, 0, 2, [(Meter::Fuel, 1)].into()).map(drop)
+        }),
+        way("reserve", move |b| {
+            let request = Request {
+                key: Key {
+                    attempt: 43,
+                    ..key()
+                },
+                upper: [(Meter::Money, 1)].into(),
+                deadline: 70,
+                covered_by: None,
+            };
+            b.reserve(c, 1, request, Occupancy::default()).map(drop)
+        }),
+        way("submit", move |b| b.submit(c, 6, key())),
+        way("publish", move |b| {
+            b.publish(c, 5, key(), RequestId::from_raw(3), b"new")
+                .map(drop)
+        }),
+        way("list", move |b| b.list(c).map(drop)),
+        way("cell", move |b| b.cell(c, 1).map(drop)),
+        way("read", move |b| {
+            b.read(c, busy.cell.object.unwrap(), 0..1).map(drop)
+        }),
+        way("campaign", move |b| b.campaign(c, 11).map(drop)),
+        way("running pin", move |b| b.running_pin(c, 21).map(drop)),
+    ];
+    for right in (1..=9).filter_map(|n| Right::try_from(n).ok()) {
+        if right != Right::Cancel {
+            all.push(way(right.as_str_name(), move |b| b.authorize(c, right)));
+        }
+    }
+    all
+}
+/// Close everything that [`busy`] opened, and look at what is still open.
+fn close_all(busy: &Busy, ordinary: u64, closing: u64) -> Vec<String> {
+    use mf_types::segment::SegmentStore;
+    let (d, c) = (&busy.d, call());
+    let before = entries(d).len();
+    let mut b = d.limited(ordinary, closing);
+    b.authorize(c, Right::Cancel).unwrap();
+    b.budget_state(c, 0).unwrap();
+    assert!(!b.resolve(c, key()).unwrap().stopped);
+    assert_eq!(b.settle(c, key(), packet(1, 2)), Ok(Answer::Posted));
+    // One stop which only this process holds, and one with its record.
+    stop_locally(d, &mut b, 1);
+    drop(b);
+    let mut b = d.limited(ordinary, closing);
+    assert_eq!(b.stop(c, 1), Ok(Answer::Stopped));
+    assert_eq!(b.stop(c, 0), Ok(Answer::Stopped));
+    b.ack_quiesced(c, stop_fact(41)).unwrap();
+    b.ack_quiesced(c, fact(GONE)).unwrap();
+    b.ack_quiesced(c, fact(QUIET)).unwrap();
+    let held = b.ack_quiesced(c, fact(BILL)).unwrap();
+    assert_eq!(held.occupancy, Occupancy::default());
+    assert!(b.recovery_stops().next().is_none());
+    assert_eq!(b.close_budget(c, 1, true), Ok(Answer::Closed));
+    assert_eq!(b.close_budget(c, 0, true), Ok(Answer::Closed));
+    b.invalidate(c, 11).unwrap();
+    b.revoke(8).unwrap();
+    b.segments(c).release(busy.handle).unwrap();
+    let all = entries(d);
+    let mut names: Vec<_> = all[before..].iter().map(operation).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+const CLOSING: [&str; 11] = [
+    "RIGHT_CANCEL",
+    "budget",
+    "close",
+    "fact",
+    "holds",
+    "invalidate campaign",
+    "record stop",
+    "release",
+    "revoke",
+    "settle",
+    "stop",
+];
+#[test]
+fn a_full_catalog_refuses_new_work_and_closes_all_open_work() {
+    use mf_types::segment::{SegmentError, SegmentStore};
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let used = catalog_size(d).1;
+    let kept = at_rest(d);
+    let mut b = d.limited(used, 1 << 20);
+    let position = b.position();
+    for (name, run) in ordinary(&busy) {
+        assert_eq!(run(&mut b), Err(Error::CatalogFull), "{name}");
+        assert_eq!(at_rest(d), kept, "{name}");
+        assert_eq!(b.position(), position, "{name}");
+    }
+    let mut s = b.segments(c);
+    let full = Error::CatalogFull.to_string();
+    assert!(full.contains("larger catalog limit") && full.contains("Nothing was changed"));
+    let refused = SegmentError::Unavailable(full);
+    assert_eq!(s.seal(sealed(49, b"new")), Err(refused.clone()));
+    assert_eq!(s.seal(sealed(48, b"ab")), Err(refused.clone()));
+    assert_eq!(s.read(&busy.handle), Err(refused));
+    assert_eq!(at_rest(d), kept);
+    drop(s);
+
+    assert_eq!(close_all(&busy, used, 1 << 20), CLOSING);
+    // The scope never waits for recovery, and more room lets new work in.
+    let b = d.open();
+    assert_eq!(b.cell(c, 1), Ok(busy.cell));
+}
+#[test]
+fn new_work_is_possible_again_with_more_room() {
+    let busy = busy();
+    let used = catalog_size(&busy.d).1;
+    for (name, run) in ordinary(&busy) {
+        // A retry of the refused request, in the order in which they depend on
+        // each other. A new policy ends the grant, so it comes last.
+        if matches!(name, "advance evidence" | "advance policy") {
+            continue;
+        }
+        let mut b = busy.d.limited(used, 1 << 20);
+        let refused = run(&mut b);
+        drop(b);
+        assert_eq!(refused, Err(Error::CatalogFull), "{name}");
+        let mut b = busy.d.open();
+        let before = entries(&busy.d).len();
+        assert_ne!(run(&mut b), Err(Error::CatalogFull), "{name}");
+        assert_eq!(entries(&busy.d).len(), before + 1, "{name}");
+    }
+}
+#[test]
+fn a_write_that_crosses_the_line_is_one_abort_without_an_effect() {
+    let (d, b) = setup();
+    let c = call();
+    let mut wide = proposal(1, Cell::default(), 42);
+    wide.cells = (0..200)
+        .map(|cell| (cell, (Cell::default(), vec![42])))
+        .collect();
+    b.list(c).unwrap();
+    drop(b);
+    let used = catalog_size(&d).1;
+    let (_, chain, files) = at_rest(&d);
+    let state = last(&d).3;
+    let mut b = d.limited(used + 1, 1 << 20);
+    let at = b.position().unwrap().sequence;
+    assert_eq!(b.review(c, &wide), Err(Error::CatalogFull));
+    assert_eq!(b.position().unwrap().sequence, at + 1);
+    let kept = last(&d);
+    assert_eq!((kept.2.as_str(), kept.3), ("Aborted.CatalogFull", state));
+    let (_, now, after) = at_rest(&d);
+    assert_eq!((now, after), (chain + 1, files));
+    let refused = Ok(Err(Refusal::Broker(Error::CatalogFull)));
+    assert_eq!(b.recorded::<Review>(at + 1), refused);
+    // The scope is not held, also not after a restart.
+    b.budget_state(c, 0).unwrap_err();
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.recorded::<Review>(at + 1), refused);
+    // The same request ID succeeds with more room.
+    b.review(c, &wide).unwrap();
+    assert_eq!(last(&d).2, "Done");
+}
+/// Another scope with the same content and the same identity.
+fn copy(d: &Dir) -> Dir {
+    fn below(from: &std::path::Path, to: &std::path::Path) {
+        for entry in fs::read_dir(from).unwrap() {
+            let from = entry.unwrap().path();
+            let to = to.join(from.file_name().unwrap());
+            if from.is_dir() {
+                fs::create_dir_all(&to).unwrap();
+                below(&from, &to);
+            } else {
+                fs::copy(from, to).unwrap();
+            }
+        }
+    }
+    let mut other = Dir::new();
+    other.1 = d.1;
+    below(&d.0, &other.0);
+    other
+}
+#[test]
+fn crossing_bytes_are_taken_back_and_can_be_sent_again() {
+    use mf_types::segment::{SegmentError, SegmentStore};
+    let (d, mut b) = running();
+    let (c, k) = (call(), key());
+    b.submit(c, 5, k).unwrap();
+    b.ack_quiesced(c, capture(b"result")).unwrap();
+    b.ack_quiesced(c, fact(BILL)).unwrap();
+    drop(b);
+    let request = RequestId::from_raw(1000);
+    let publish = |b: &mut Broker| b.publish(c, 5, k, request, b"result").map(drop);
+    let full = SegmentError::Unavailable(Error::CatalogFull.to_string());
+    let seal = |b: Broker| b.segments(c).seal(sealed(1000, b"segment")).map(drop);
+    // More rows bring a page near its end, until each request needs a new one.
+    let mut crossed = [false; 2];
+    for n in 0..200 {
+        d.open()
+            .review(c, &proposal(n, Cell::default(), 42))
+            .unwrap();
+        for (way, crossed) in crossed.iter_mut().enumerate() {
+            let d = copy(&d);
+            let (_, rows, files) = at_rest(&d);
+            let limited = || d.limited(catalog_size(&d).1 + 1, 1 << 20);
+            let refused = match way {
+                0 => publish(&mut limited()) == Err(Error::CatalogFull),
+                _ => seal(limited()) == Err(full.clone()),
+            };
+            if *crossed || !refused {
+                continue;
+            }
+            *crossed = true;
+            let (_, now, after) = at_rest(&d);
+            assert_eq!((now, after), (rows + 1, files));
+            assert_eq!(last(&d).2, "Aborted.CatalogFull");
+            let mut b = d.open();
+            match way {
+                0 => publish(&mut b).unwrap(),
+                _ => seal(b).unwrap(),
+            }
+        }
+        if crossed == [true; 2] {
+            return;
+        }
+    }
+    panic!("no request crossed the line: {crossed:?}");
+}
+#[test]
+fn a_thousand_refusals_leave_the_closing_space_alone() {
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    // Two pages of room, so that some requests still succeed and one crosses.
+    let line = catalog_size(d).1 + 8192;
+    let b = d.limited(line, 1 << 20);
+    let mut refused = 0;
+    let mut rows = 0;
+    while refused < 1000 {
+        let before = b.position();
+        match b.cell(c, 1) {
+            Ok(_) => assert_eq!(refused, rows),
+            Err(e) => {
+                assert_eq!(e, Error::CatalogFull);
+                refused += 1;
+                rows += usize::from(b.position() != before);
+            }
+        }
+    }
+    // Only a refusal below the line has a row.
+    assert!(rows < 100, "{rows}");
+    // The last row can take one page beyond the line.
+    assert!(catalog_size(d).1 <= line + 4096);
+    drop(b);
+    assert_eq!(close_all(&busy, line, 1 << 20), CLOSING);
+    assert!(catalog_size(d).0 <= line + (1 << 20));
+}
+#[test]
+fn closing_work_is_refused_cleanly_when_the_whole_limit_is_reached() {
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let (file, used) = catalog_size(d);
+    // The closing space ends with the file. Its free pages are still there.
+    let closing = file - used + 1;
+    let mut b = d.limited(used - 1, closing);
+    let mut done = 0;
+    let refused = loop {
+        let kept = at_rest(d);
+        match b.budget_state(c, 0) {
+            Ok(_) => done += 1,
+            Err(e) => {
+                assert_eq!(at_rest(d), kept);
+                break e;
+            }
+        }
+        assert!(done < 100_000);
+    };
+    assert_eq!(refused, Error::CatalogFull);
+    assert_eq!(catalog_size(d).0, file);
+    let kept = at_rest(d);
+    // A stop with a report is a larger row. None of them changes anything.
+    assert_eq!(b.ack_quiesced(c, fact(BILL)), Err(Error::CatalogFull));
+    assert_eq!(b.revoke(8), Err(Error::CatalogFull));
+    assert_eq!(at_rest(d), kept);
+    drop(b);
+    // The owner gives the file more room, and everything closes.
+    assert_eq!(close_all(&busy, used, 1 << 20), CLOSING);
+}
+#[test]
+fn an_old_catalog_above_its_limit_opens_and_only_uses_free_pages() {
+    let d = first_version();
+    let c = call();
+    let b = d.limited(1, 4096);
+    let (file, used) = catalog_size(&d);
+    assert!(file > 4097 && used > 1);
+    let kept = at_rest(&d);
+    assert_eq!(b.cell(c, 1), Err(Error::CatalogFull));
+    assert_eq!(b.list(c), Err(Error::CatalogFull));
+    assert_eq!(at_rest(&d), kept);
+    let closed = (0..100_000).take_while(|_| b.resolve(c, key()).is_ok());
+    let closed = closed.count();
+    assert_eq!(b.resolve(c, key()), Err(Error::CatalogFull));
+    assert_eq!(catalog_size(&d).0, file);
+    drop(b);
+    let b = d.open();
+    assert_eq!(b.resolve(c, key()).unwrap().money, 8);
+    assert!(closed < 100_000);
+}
+#[test]
+fn a_scope_is_created_only_with_room_for_it() {
+    let d = Dir::new();
+    let create = |limit| d.connect_with(true, d.scope(), d.local(), limit, 4096);
+    assert_eq!(create(8192).err(), Some(Error::CatalogFull));
+    assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
+    // The tables fit now and the first entry does not.
+    let mut created = None;
+    let mut limit = 8192;
+    while created.is_none() {
+        limit += 4096;
+        match create(limit) {
+            Ok(b) => created = Some(b),
+            Err(e) => {
+                assert_eq!(e, Error::CatalogFull, "{limit}");
+                assert_eq!(fs::read_dir(d.0.join("control")).unwrap().count(), 0);
+            }
+        }
+    }
+    assert!(catalog_size(&d).0 <= limit);
+}
+#[test]
+fn two_writers_at_the_last_free_page_keep_the_limit() {
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let line = catalog_size(d).1 + 8192;
+    let first = d.limited(line, 1 << 20);
+    // The second handle only stops, and it has its own connection.
+    let mut second = d.limited(line, 1 << 20);
+    let start = std::sync::Barrier::new(2);
+    let full = std::thread::scope(|threads| {
+        let reads = threads.spawn(|| {
+            start.wait();
+            let answers = (0..60).map(|_| first.cell(c, 1)).collect::<Vec<_>>();
+            (answers, first)
+        });
+        start.wait();
+        for node in [1, 0] {
+            assert_eq!(second.stop(c, node), Ok(Answer::Stopped));
+        }
+        let (answers, first) = reads.join().unwrap();
+        for answer in &answers {
+            assert!(
+                matches!(answer, Ok(_) | Err(Error::CatalogFull)),
+                "{answer:?}"
+            );
+        }
+        (0..200).any(|_| first.cell(c, 1) == Err(Error::CatalogFull))
+    });
+    assert!(full);
+    assert!(catalog_size(d).0 <= line + (1 << 20));
+    drop(second);
+    // Every position is settled, and both stops are there.
+    let b = d.open();
+    assert_eq!(b.cell(c, 1), Ok(busy.cell));
+    assert_eq!(pending(&b), [0]);
+}
+#[test]
+fn bytes_read_before_are_not_given_out_by_a_full_catalog() {
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let object = busy.cell.object.unwrap();
+    let mut b = d.limited(catalog_size(d).1 + 8192, 1 << 20);
+    let mut answers = (0..1000).map(|_| b.read(c, object, 0..1));
+    assert_eq!(answers.next(), Some(Ok(vec![42])));
+    assert!(answers.any(|answer| answer == Err(Error::CatalogFull)));
+    drop(answers);
+    let kept = at_rest(d);
+    assert_eq!(b.read(c, object, 0..1), Err(Error::CatalogFull));
+    assert_eq!(at_rest(d), kept);
+    let names: Vec<_> = entries(d).iter().map(operation).collect();
+    assert!(names.contains(&"cache".into()));
 }

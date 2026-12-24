@@ -165,7 +165,7 @@ impl Broker {
             if !local.contains(&node) {
                 continue;
             }
-            let entry = Entry::new("record stop", Some(c), &node.to_le_bytes());
+            let entry = Entry::new(Operation::RecordStop, Some(c), &node.to_le_bytes());
             let mut done = false;
             // Without a verified chain this fails, and the fence stays.
             self.control()?.verify(&self.store.db)?;
@@ -206,7 +206,7 @@ impl Broker {
         self.reconcile(c, &mut local, &[node])?;
         let recovery =
             self.store.stop_only || self.store.verify_pins().is_err() || !local.is_empty();
-        let entry = Entry::new("stop", Some(c), &node.to_le_bytes());
+        let entry = Entry::new(Operation::Stop, Some(c), &node.to_le_bytes());
         self.authorized_update(c, Right::Cancel, &entry, |db| {
             if let Some(kept) = repeated(db, c, &entry, "Stopped")? {
                 return Ok(kept);
@@ -232,7 +232,8 @@ impl Broker {
     /// Open the one root budget of this scope. A retry with the same limits
     /// changes nothing. Any other second request is refused.
     pub fn fund(&mut self, c: Call, limit: Amounts) -> Result<()> {
-        let entry = Entry::new("fund", Some(c), &ROOT.to_le_bytes()).with(amount_bytes(&limit));
+        let entry =
+            Entry::new(Operation::Fund, Some(c), &ROOT.to_le_bytes()).with(amount_bytes(&limit));
         self.write(c, Right::Execute, &entry, |db| {
             if repeated::<()>(db, c, &entry, "Done")?.is_some() {
                 return Ok(());
@@ -249,7 +250,7 @@ impl Broker {
         })
     }
     pub fn delegate(&mut self, c: Call, parent: u64, n: u64, limit: Amounts) -> Result<Answer> {
-        let entry = Entry::new("delegate", Some(c), &n.to_le_bytes())
+        let entry = Entry::new(Operation::Delegate, Some(c), &n.to_le_bytes())
             .with(parent.to_le_bytes())
             .with(amount_bytes(&limit));
         self.write(c, Right::Execute, &entry, |db| {
@@ -270,7 +271,7 @@ impl Broker {
         hold: Occupancy,
     ) -> Result<Answer> {
         let k = request.key;
-        let mut entry = Entry::new("reserve", Some(c), &key_bytes(k))
+        let mut entry = Entry::new(Operation::Reserve, Some(c), &key_bytes(k))
             .with(node.to_le_bytes())
             .with(amount_bytes(&request.upper))
             .with(request.deadline.to_le_bytes());
@@ -354,7 +355,7 @@ impl Broker {
     pub fn settle(&mut self, c: Call, k: Key, p: Posting) -> Result<Answer> {
         let mut id = key_bytes(k);
         id.extend(p.measurement.to_le_bytes());
-        let entry = Entry::new("settle", Some(c), &id)
+        let entry = Entry::new(Operation::Settle, Some(c), &id)
             .with(p.sequence.to_le_bytes())
             .with(p.unit_version.to_le_bytes())
             .with(p.scale.to_le_bytes())
@@ -383,7 +384,7 @@ impl Broker {
         if !local.is_empty() {
             return Err(Error::RecoveryOnly);
         }
-        self.logged(c, "budget", &fresh()?, &n.to_le_bytes(), |db| {
+        self.logged(c, Operation::Budget, &fresh()?, &n.to_le_bytes(), |db| {
             check(db, c, Right::Read)?;
             let l = live_ledger(db, c.now)?;
             l.save(db)?;
@@ -393,7 +394,7 @@ impl Broker {
     pub fn close_budget(&mut self, c: Call, n: u64, verified: bool) -> Result<Answer> {
         let mut id = n.to_le_bytes().to_vec();
         id.push(verified as u8);
-        let entry = Entry::new("close", Some(c), &id);
+        let entry = Entry::new(Operation::Close, Some(c), &id);
         let given = if verified { "Closed" } else { "Held" };
         self.write(c, Right::Execute, &entry, |db| {
             if let Some(kept) = repeated(db, c, &entry, given)? {
@@ -417,7 +418,7 @@ impl Broker {
     }
     pub fn resolve(&self, c: Call, k: Key) -> Result<Holds> {
         self.ready()?;
-        self.logged(c, "holds", &fresh()?, &key_bytes(k), |db| {
+        self.logged(c, Operation::Holds, &fresh()?, &key_bytes(k), |db| {
             check(db, c, Right::Read)?;
             holds(db, &fenced_ledger(db, c.now)?, k)
         })
@@ -464,7 +465,7 @@ impl Broker {
         id.extend(f.epoch().to_le_bytes());
         id.extend((f.kind() as i32).to_le_bytes());
         id.extend(f.sequence().to_le_bytes());
-        let entry = Entry::new("fact", Some(c), &id).with(&body);
+        let entry = Entry::new(Operation::Fact, Some(c), &id).with(&body);
         let result = self.authorized_update(c, right, &entry, |db| {
             let attempt = attempt?;
             let (n, k, _, quarantined, _) = assignment(db, attempt, f.epoch())?;

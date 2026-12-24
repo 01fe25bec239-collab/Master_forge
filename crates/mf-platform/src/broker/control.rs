@@ -1,6 +1,7 @@
 //! Local authority assumes the installation key and record survived.
 //! Rolling both storage and authority back together can go undetected.
 use super::*;
+use crate::store::Room;
 use rusqlite::{Transaction, types::ValueRef};
 use std::{
     cell::Cell as Slot,
@@ -29,6 +30,7 @@ pub(crate) struct Control {
     path: PathBuf,
     key: Digest,
     pub(super) identity: Digest,
+    room: Room,
     confirmed: Slot<Option<Position>>,
     blocked: Slot<bool>,
 }
@@ -68,10 +70,10 @@ fn operation(request: &[u8]) -> Option<&str> {
     std::str::from_utf8(name).ok()
 }
 impl Entry {
-    pub(crate) fn new(operation: &str, caller: Option<Call>, id: &[u8]) -> Self {
-        debug_assert!(!id.is_empty(), "{operation} needs a request ID");
+    pub(crate) fn new(operation: Operation, caller: Option<Call>, id: &[u8]) -> Self {
+        debug_assert!(!id.is_empty(), "{operation:?} needs a request ID");
         let (mut request, mut body) = (Vec::new(), Vec::new());
-        field(&mut request, operation.as_bytes());
+        field(&mut request, operation.name().as_bytes());
         request.push(caller.is_some() as u8);
         if let Some(c) = caller {
             request.extend(c.actor.bytes());
@@ -84,6 +86,9 @@ impl Entry {
     pub(crate) fn with(mut self, value: impl AsRef<[u8]>) -> Self {
         field(&mut self.body, value.as_ref());
         self
+    }
+    fn operation(&self) -> Option<Operation> {
+        operation(&self.request).and_then(Operation::named)
     }
     /// The first receipt of this request, if it has one. A receipt is an answer
     /// which had an effect, and `given` names that answer. Only the time of a
@@ -193,7 +198,7 @@ fn reservation(sequence: i64, entry: &Entry) -> Vec<u8> {
     out
 }
 impl Control {
-    pub(super) fn new(root: &Path, scope: Scope, l: Local) -> Result<Self> {
+    pub(super) fn new(root: &Path, scope: Scope, l: Local, room: Room) -> Result<Self> {
         let dir = l.control.canonicalize()?;
         for forbidden in [root, &l.project, &l.backup] {
             if dir.starts_with(forbidden.canonicalize()?) {
@@ -212,6 +217,7 @@ impl Control {
             path,
             key: l.key,
             identity: *h.finalize().as_bytes(),
+            room,
             confirmed: Slot::new(None),
             blocked: Slot::new(false),
         })
@@ -328,7 +334,7 @@ impl Control {
         if self.path.try_exists()? {
             return Err(Error::Conflict);
         }
-        let entry = Entry::new("create", None, &self.identity);
+        let entry = Entry::new(Operation::Create, None, &self.identity);
         let digest = append(&tx, 0, self.identity, &entry, &Answered::of("Done", &()))?;
         tx.commit()?;
         self.save(
@@ -441,17 +447,22 @@ impl Control {
     }
     /// Run one request. Its position is reserved durably before the first
     /// effect, and nothing is answered before that position is settled. A
-    /// refusal rolls its effects back and settles the position as an abort.
+    /// refusal rolls its effects back and settles the position as an abort. An
+    /// effect for which the catalog has no room is refused in the same way.
     pub(crate) fn settle<T, E: From<Error>>(
         &self,
         db: &Connection,
         entry: &Entry,
         effect: impl FnOnce(&Connection) -> std::result::Result<T, E>,
-        record: impl FnOnce(&std::result::Result<T, E>) -> Answered,
+        record: impl Fn(&std::result::Result<T, E>) -> Answered,
     ) -> std::result::Result<T, E> {
         let (reserved, _guard) = self.reserve(db, entry)?;
-        let result = effect(&reserved.tx);
-        let answered = record(&result);
+        let mut result = effect(&reserved.tx);
+        let mut answered = record(&result);
+        if result.is_ok() && !self.fits(&reserved, entry, &answered)? {
+            result = Err(Error::CatalogFull.into());
+            answered = record(&result);
+        }
         self.conclude(reserved, entry, &answered, result.is_ok())?;
         result
     }
@@ -466,16 +477,44 @@ impl Control {
             .sequence
             .checked_add(1)
             .ok_or(Error::RecoveryOnly)?;
+        // Refuse a full catalog while nothing is reserved. A request which begins
+        // can always be settled, for the row of its longest abort fits.
+        let before = Pages::of(&tx)?;
+        let operation = entry.operation().ok_or(Error::RecoveryOnly)?;
+        let abort = Answered::update::<()>(&Err(Error::RecoveryOnly));
+        if !operation.closes() && !self.room.is_open(before)
+            || operation.is_bound()
+                && !self
+                    .room
+                    .holds(before, with_row(&tx, sequence, entry, &abort)?)
+        {
+            return Err(Error::CatalogFull);
+        }
         // Every way out before the settlement leaves the position unresolved.
         self.blocked.set(true);
         self.save(previous, &reservation(sequence, entry), false)?;
+        crate::store::cut("after reservation");
         tx.execute_batch("SAVEPOINT effect")?;
         let reserved = Reserved {
             tx,
             previous,
             sequence,
+            before,
         };
         Ok((reserved, guard))
+    }
+    /// Whether the catalog has room for this effect and the row of its answer. An
+    /// ordinary effect must also spare the space for closing work.
+    fn fits(&self, reserved: &Reserved<'_>, entry: &Entry, answered: &Answered) -> Result<bool> {
+        let (tx, before) = (&reserved.tx, reserved.before);
+        let operation = entry.operation().ok_or(Error::RecoveryOnly)?;
+        if !operation.closes() && !self.room.spares_closing(Pages::of(tx)?) {
+            return Ok(false);
+        }
+        Ok(!operation.is_bound()
+            || self
+                .room
+                .holds(before, with_row(tx, reserved.sequence, entry, answered)?))
     }
     fn conclude(
         &self,
@@ -488,14 +527,18 @@ impl Control {
             tx,
             previous,
             sequence,
+            ..
         } = reserved;
         if !keep {
             tx.execute_batch("ROLLBACK TO effect")?;
         }
         tx.execute_batch("RELEASE effect")?;
         let digest = append(&tx, sequence, previous.digest, entry, answered)?;
+        crate::store::cut("before settlement");
         tx.commit()?;
+        crate::store::cut("before position");
         self.save(Position { sequence, digest }, &[], false)?;
+        crate::store::cut("after position");
         self.blocked.set(false);
         Ok(())
     }
@@ -505,6 +548,45 @@ struct Reserved<'a> {
     tx: Transaction<'a>,
     previous: Position,
     sequence: i64,
+    before: Pages,
+}
+/// The size of the catalog with the row of one answer.
+///
+/// This is no effect. It writes only the row which the settlement writes in any
+/// case, with empty digests, and takes it back at once. No transaction commits
+/// it, so nobody ever sees it, and a kill here leaves nothing behind. No effect
+/// of the request runs here.
+fn with_row(tx: &Connection, sequence: i64, entry: &Entry, answered: &Answered) -> Result<Pages> {
+    tx.execute_batch("SAVEPOINT size")?;
+    let empty = Digest::default();
+    let pages = insert(tx, sequence, entry, answered, empty, empty).and_then(|()| {
+        crate::store::cut("row probe");
+        Ok(Pages::of(tx)?)
+    });
+    tx.execute_batch("ROLLBACK TO size; RELEASE size")?;
+    pages
+}
+fn insert(
+    tx: &Connection,
+    sequence: i64,
+    entry: &Entry,
+    answered: &Answered,
+    state: Digest,
+    digest: Digest,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO chain VALUES(?,?,?,?,?,?,?)",
+        params![
+            sequence,
+            entry.request,
+            entry.body,
+            answered.outcome,
+            answered.result,
+            state,
+            digest
+        ],
+    )?;
+    Ok(())
 }
 fn answered(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Answered> {
     Ok(Answered {
@@ -521,18 +603,7 @@ fn append(
 ) -> Result<Digest> {
     let state = snapshot(tx)?;
     let digest = link(previous, sequence, entry, answered, state);
-    tx.execute(
-        "INSERT INTO chain VALUES(?,?,?,?,?,?,?)",
-        params![
-            sequence,
-            entry.request,
-            entry.body,
-            answered.outcome,
-            answered.result,
-            state,
-            digest
-        ],
-    )?;
+    insert(tx, sequence, entry, answered, state, digest)?;
     Ok(digest)
 }
 
@@ -547,6 +618,9 @@ fn a_reservation_precedes_every_effect() {
         AfterEffect,
         AfterCommit,
     }
+    let bytes = mf_types::Bytes::new;
+    let config = crate::store::Config::new(Some(1.), bytes(1), bytes(1), bytes(1 << 30), bytes(1));
+    let room = config.unwrap().room;
     for cut in [Cut::BeforeEffect, Cut::AfterEffect, Cut::AfterCommit] {
         let file = root.join(format!("position-{cut:?}"));
         let catalog = root.join(format!("catalog-{cut:?}"));
@@ -554,6 +628,7 @@ fn a_reservation_precedes_every_effect() {
             path: file.clone(),
             key: [23; 32],
             identity: [31; 32],
+            room,
             confirmed: Slot::new(None),
             blocked: Slot::new(false),
         };
@@ -567,7 +642,7 @@ fn a_reservation_precedes_every_effect() {
         let record = open();
         record.initialize(db.transaction().unwrap()).unwrap();
         let initial = record.position().unwrap();
-        let entry = Entry::new("effect", None, &[7; 16]).with(b"body");
+        let entry = Entry::new(Operation::Effect, None, &[7; 16]).with(b"body");
         let write = |db: &Connection| {
             // The durable file already names the position, its predecessor,
             // the request and the body, while the catalog is unchanged.

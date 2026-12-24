@@ -21,7 +21,7 @@ impl Broker {
     /// Pin the content of a cell. A retry gives back the same pin while it is
     /// valid, also when the cell has moved on.
     pub fn pin_campaign(&mut self, c: Call, id: u128, cell: u64, expected: Cell) -> Result<Pin> {
-        let mut entry = Entry::new("pin campaign", Some(c), &id.to_le_bytes())
+        let mut entry = Entry::new(Operation::PinCampaign, Some(c), &id.to_le_bytes())
             .with(cell.to_le_bytes())
             .with(expected.generation.to_le_bytes());
         if let Some(object) = expected.object {
@@ -54,13 +54,13 @@ impl Broker {
     }
     pub fn campaign(&self, c: Call, id: u128) -> Result<Pin> {
         self.ready()?;
-        self.logged(c, "campaign", &fresh()?, &id.to_le_bytes(), |db| {
+        self.logged(c, Operation::Campaign, &fresh()?, &id.to_le_bytes(), |db| {
             check(db, c, Right::Read)?;
             lookup(db, id)
         })
     }
     pub fn invalidate(&mut self, c: Call, id: u128) -> Result<()> {
-        let entry = Entry::new("invalidate campaign", Some(c), &id.to_le_bytes());
+        let entry = Entry::new(Operation::InvalidateCampaign, Some(c), &id.to_le_bytes());
         self.write(c, Right::Cancel, &entry, |db| {
             if db.execute("UPDATE campaign SET valid=0 WHERE id=?", [id.to_le_bytes()])? != 1 {
                 return Err(Error::NotFound);
@@ -71,7 +71,8 @@ impl Broker {
     /// Admit one work under a valid pin. A retry admits nothing and gives back
     /// the pin which the work keeps.
     pub fn start_under(&mut self, c: Call, id: u128, work: u64) -> Result<Pin> {
-        let entry = Entry::new("start work", Some(c), &work.to_le_bytes()).with(id.to_le_bytes());
+        let entry =
+            Entry::new(Operation::StartWork, Some(c), &work.to_le_bytes()).with(id.to_le_bytes());
         self.write(c, Right::Execute, &entry, |db| {
             check(db, c, Right::Read)?;
             if let Some(pin) = repeated(db, c, &entry, "Done")? {
@@ -91,20 +92,26 @@ impl Broker {
     }
     pub fn running_pin(&self, c: Call, work: u64) -> Result<Pin> {
         self.ready()?;
-        self.logged(c, "running pin", &fresh()?, &work.to_le_bytes(), |db| {
-            check(db, c, Right::Read)?;
-            let id = db
-                .query_row(
-                    "SELECT campaign FROM campaign_work WHERE work=?",
-                    [work as i64],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or(Error::NotFound)?;
-            let mut pin = lookup(db, u128::from_le_bytes(id))?;
-            // Report validity at the time of admission. New work always reads campaign.
-            pin.valid = Some(true);
-            Ok(pin)
-        })
+        self.logged(
+            c,
+            Operation::RunningPin,
+            &fresh()?,
+            &work.to_le_bytes(),
+            |db| {
+                check(db, c, Right::Read)?;
+                let id = db
+                    .query_row(
+                        "SELECT campaign FROM campaign_work WHERE work=?",
+                        [work as i64],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or(Error::NotFound)?;
+                let mut pin = lookup(db, u128::from_le_bytes(id))?;
+                // Report validity at the time of admission. New work always reads campaign.
+                pin.valid = Some(true);
+                Ok(pin)
+            },
+        )
     }
 }

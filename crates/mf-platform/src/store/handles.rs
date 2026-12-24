@@ -113,7 +113,9 @@ impl Store {
         self.files.durable(object)?;
         self.reap();
         let tx = self.db.transaction().map_err(sql)?;
+        let before = self.config.room.begin(&tx)?;
         let pin = add_pin(&tx, object)?;
+        self.config.room.end(&tx, before)?;
         finish(tx)?;
         Ok(pin)
     }
