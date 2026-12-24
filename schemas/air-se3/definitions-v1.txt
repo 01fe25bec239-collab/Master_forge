@@ -225,10 +225,10 @@ need equal(product(each(setting(0), product(each(setting(1), choose(equal(local(
 let keep(range(count(declared)), equal(product(each(setting(0), choose(equal(local(1), local(0)), int(0), int(1)))), int(1)))
 need equal(shape(0), each(local(0), choose(equal(product(each(setting(1), choose(equal(local(2), local(1)), int(0), int(1)))), int(1)), at(declared, local(1)), int(1)))) else ShapeMismatch
 gives declared
-emit none [view(0, each(range(count(declared)), list(digit, [digit(at(declared, local(1)), choose(and(equal(product(each(setting(0), choose(equal(local(2), local(1)), int(0), int(1)))), int(1)), equal(product(each(setting(1), choose(equal(local(2), local(1)), int(0), int(1)))), int(1))), stride(shape(0), find(local(0), local(1))), int(0)))])))]
+emit none [view(0, list(list(digit), [each(range(count(declared)), digit(at(declared, local(1)), choose(and(equal(product(each(setting(0), choose(equal(local(2), local(1)), int(0), int(1)))), int(1)), equal(product(each(setting(1), choose(equal(local(2), local(1)), int(0), int(1)))), int(1))), stride(shape(0), find(local(0), local(1))), int(0))))]))]
 flow tokenwise
 numerics elementwise
-body copy_any
+body copy
 
 definition core.tensor/reshape@1
 element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0
