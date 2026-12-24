@@ -1,0 +1,397 @@
+# Stored records of the model language, packing 04, schema version 1.
+#
+# README.md holds the rules in words. The fields that carry meaning are bytes of
+# schemas/air-se3. The storage digest covers the exact bytes of both files.
+#
+# Form: as in schemas/air-se3/v1.toml.
+#
+# Types of fields:
+#   n        shortest unsigned base-128 number of a u64
+#   t        n for the length in bytes, then the bytes. t(X) holds the bytes of
+#            the type X of schemas/air-se3
+#   id       32 bytes, a platform object ID
+#   digest   32 bytes, a digest that is no object ID
+#   raw(H)   the bytes H, in hexadecimal
+#   byte     one byte
+#   many X   n for the count, then the entries
+#   if ...   the field stands only then
+
+version = 1
+
+[format]
+packing = 4
+language_schema = "air-se3"
+storage_context = "w1 air-storage/1 schema"
+schema_files = [
+  "v1.toml",
+  "README.md",
+]
+writes = "off"
+
+[limit]
+number_bytes = 10
+rows = 16777216
+tree_levels = 8
+region_depth = 64
+parents = 16
+attachments = 65536
+object_bytes = 67108864
+name_bytes = 1024
+
+[cut]
+rows_low = 16
+rows_high = 256
+rows_bits = 6
+gaps_low = 16
+gaps_high = 256
+gaps_bits = 6
+list_low = 8
+list_high = 64
+list_bits = 4
+window = 8
+shared_from = 8
+
+[object]
+id = "BLAKE3-256, plain mode, over u64 length of the tag, tag, u64 length of the bytes, bytes"
+tag = "mf-object/1 "
+types = [
+  "air-region",
+  "air-rows",
+  "air-list",
+  "air-gaps",
+  "air-meaning",
+  "blob",
+  "manifest",
+]
+
+[object.air-region]
+fields = [
+  "header: raw(4d462d41495204)",
+  "profile: id",
+  "boundary: t(region_boundary)",
+  "parameters: many t(port)",
+  "exits: id of kind 3",
+  "row_count: n",
+  "rows: tree of air-rows",
+  "shared_count: n",
+  "gaps: tree of air-gaps",
+  "summary: id of kind 6",
+]
+
+[object.tree]
+fields = [
+  "empty: raw(00) if the count is 0",
+  "levels: n if the count is not 0",
+  "root: id if the count is not 0",
+  "total: n if the count is not 0",
+]
+
+[object.air-list]
+fields = [
+  "entries: many entry",
+  "entry.child: id",
+  "entry.items: n",
+]
+
+[object.air-rows]
+fields = [
+  "operations: many id of kind 0",
+  "results: many t(port)",
+  "children: many id of kind 1",
+  "operands: many id of kind 2",
+  "row_count: n",
+  "rows: row, row_count times",
+  "row.operation: n, twice the index plus the strict bit",
+  "row.results: many n, indices into results",
+  "row.attributes: t(attributes)",
+  "row.instance: n 0, or n 1 and then the value n",
+  "row.children: n, index into children",
+  "row.operands: n, index into operands",
+]
+
+[object.air-gaps]
+fields = [
+  "gaps: n, one for each shared row of the leaf",
+]
+
+[object.air-meaning]
+fields = [
+  "record: t(meaning)",
+  "form: n",
+  "dependencies: many dependency",
+  "dependency.kind: n",
+  "dependency.component: id of kind 0",
+]
+
+[object.blob]
+fields = [
+  "envelope: t of the text mf-air-aux/03",
+  "profile: id",
+  "kind: n",
+  "payload: t",
+]
+
+[object.profile]
+fields = [
+  "record: storage_profile, the whole blob",
+]
+
+[object.manifest]
+fields = [
+  "header: raw(4d462d52455601)",
+  "parents: many id",
+  "generation: n",
+  "record: id",
+  "root: digest",
+  "profile: id",
+  "lock: id",
+  "source: n 0, or n 1 and then an id",
+  "attachments: many attachment",
+  "attachment.kind: n",
+  "attachment.object: id",
+]
+
+[link]
+form = "n for 8 x value + 2 x kind + has_port, then n for the port if has_port is 1"
+kinds = [
+  "0 parameter: number of the parameter",
+  "1 row: distance back to the row, at least 1",
+  "2 shared: place of the row in the shared list",
+  "3 refused",
+]
+
+[form]
+codes = [
+  "0 primitive",
+  "1 match",
+  "2 elementwise",
+  "3 table",
+]
+
+[storage]
+kinds = [
+  "0 component",
+  "1 children",
+  "2 operands",
+  "3 exits",
+  "4 refused",
+  "5 refused",
+  "6 summary",
+  "7 learning_links",
+  "8 site",
+]
+targets = [
+  "0 meaning",
+  "1 region",
+  "2 code",
+]
+
+[payload.component]
+fields = [
+  "target_kind: n",
+  "target: id",
+]
+
+[payload.children]
+fields = [
+  "children: many id of kind 0 with target 1",
+]
+
+[payload.operands]
+fields = [
+  "links: many typed_link",
+  "typed_link.link: link",
+  "typed_link.port: t(port)",
+]
+
+[payload.exits]
+fields = [
+  "links: many typed_link",
+  "typed_link.link: link of kind 0 or 1",
+  "typed_link.port: t(port)",
+]
+
+[payload.summary]
+fields = [
+  "channels: many t(channel)",
+  "can_stop: byte 0 or 1",
+  "nondeterministic: byte 0 or 1",
+]
+
+[payload.learning_links]
+fields = [
+  "learning_schema: digest",
+  "list: n 0 operands, 1 roots",
+  "links: many learning_link",
+  "learning_link.root_kind: n if the list is 1",
+  "learning_link.source: n 0 parameter, 1 local definition",
+  "learning_link.position: n",
+  "learning_link.port: n",
+  "learning_link.schema: t(port)",
+]
+
+[payload.site]
+fields = [
+  "learning_schema: digest",
+  "primal: digest",
+  "derivative: n 0, or n 1 and then a digest",
+  "boundary: t",
+  "accumulation: t",
+  "context: t",
+  "operands: id of kind 7",
+  "children: many digest",
+]
+
+[attachment]
+kinds = [
+  "0 names: names and layout",
+  "1 provenance",
+  "2 display_roles",
+  "3 evidence: references to contracts and evidence of other owners",
+  "4 learning",
+]
+
+[side]
+answers = [
+  "value",
+  "absent",
+  "detached",
+  "unsupported",
+  "refused",
+]
+
+# What must be there, whole and checked, for one use. Every entry includes the
+# profile blob and every object it names, down to the end.
+
+[closure]
+sets = [
+  "record: air-region, its trees and pages, exits, summary, component, children and operand blobs",
+  "meaning: air-meaning, its components, the region records of its bodies, the pinned code",
+  "exchange: record and meaning of the root and of every child, written as the table of air-se/3",
+  "run: record and meaning of the root and of every child, the weights and first states of the request",
+  "proof: record and meaning of the subject and of every child, as the sorted list (kind, id) with bytes",
+  "revision: manifest, the record closure, the lock, the source and every attachment",
+  "learning: record closure, the learning schema, the site and link blobs, the map from local numbers to rows",
+  "side: manifest, the one attachment, the record closure of the address",
+]
+
+[packed_layout]
+name = "packed_layout"
+version = 1
+fields = [
+  "header: t of the text mf-packed-layout/1",
+  "port: t, UTF-8",
+  "type: n, tag of dtype",
+  "range: n 0, or n 1 and then two whole numbers low and high",
+  "shape: many n",
+  "kind: n",
+  "plain.word: n, tag of dtype if the kind is 0",
+  "digits.base: n if the kind is 1",
+  "digits.count: n if the kind is 1",
+  "digits.word: n, tag of u8, u16, u32 or u64 if the kind is 1",
+  "digits.first: n 0 low, 1 high if the kind is 1",
+  "bits.width: n if the kind is 2",
+  "start: n 0 tensor, 1 row",
+  "sign: n 0 none, 1 twos",
+  "stored: digest",
+  "logical: digest",
+]
+kinds = [
+  "0 plain",
+  "1 digits",
+  "2 bits",
+]
+digests = "BLAKE3-256, plain mode, over the exact bytes"
+
+[[refusal]]
+name = "Malformed"
+reason = "number"
+when = "A number has more than ten bytes, does not fit u64 or has a longer spelling than needed."
+[[refusal]]
+name = "Malformed"
+reason = "short"
+when = "A length or a count asks for more bytes than are left."
+[[refusal]]
+name = "Malformed"
+reason = "surplus"
+when = "Bytes are left over."
+[[refusal]]
+name = "LimitExceeded"
+reason = "limit"
+when = "A count, a depth or a size is over its limit."
+[[refusal]]
+name = "Unsupported"
+reason = "header"
+when = "Another header, envelope text, packing or profile."
+[[refusal]]
+name = "Unsupported"
+reason = "kind"
+when = "A kind that is refused or unknown, or another kind than the place asks for."
+[[refusal]]
+name = "Missing"
+reason = "object"
+when = "A named object is not there."
+[[refusal]]
+name = "DigestMismatch"
+reason = "object"
+when = "The bytes of an object do not have its ID."
+[[refusal]]
+name = "Cyclic"
+reason = "object"
+when = "An object reaches itself."
+[[refusal]]
+name = "NotCanonical"
+reason = "dictionary"
+when = "A list of a page is not unique in the order of first use."
+[[refusal]]
+name = "NotCanonical"
+reason = "cut"
+when = "A page ends at another place than the cutting rule says."
+[[refusal]]
+name = "NotCanonical"
+reason = "tree"
+when = "Wrong level count, a total that is not the sum, or a level that is not needed."
+[[refusal]]
+name = "NotCanonical"
+reason = "link"
+when = "A link of the wrong kind, a wrong shared list, a port 0 written out, or a target that does not exist."
+[[refusal]]
+name = "NotCanonical"
+reason = "order"
+when = "The rows are not in the canonical order."
+[[refusal]]
+name = "NotCanonical"
+reason = "strict"
+when = "A strict bit, an omitted link or a written link that the one spelling does not have."
+[[refusal]]
+name = "NotCanonical"
+reason = "instance"
+when = "The instance option and the typed attributes differ."
+[[refusal]]
+name = "NotCanonical"
+reason = "summary"
+when = "The summary is not the computed one."
+[[refusal]]
+name = "NotCanonical"
+reason = "manifest"
+when = "Parents or attachments are repeated, attachments are not sorted, or the generation is wrong."
+[[refusal]]
+name = "LayoutRefused"
+reason = "word"
+when = "A word of base^count or more."
+[[refusal]]
+name = "LayoutRefused"
+reason = "filling"
+when = "Filling that is not zero."
+[[refusal]]
+name = "LayoutRefused"
+reason = "size"
+when = "Another number of bytes than the layout needs."
+[[refusal]]
+name = "LayoutRefused"
+reason = "range"
+when = "A value outside the declared range."
+[[refusal]]
+name = "LayoutRefused"
+reason = "digest"
+when = "Another digest of the stored bytes or of the logical words."

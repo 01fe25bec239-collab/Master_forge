@@ -219,7 +219,6 @@ cases = [
 [type.scope]
 kind = "tuple"
 fields = [
-  "elements: u64",
   "lengths: list(length, lengths)",
   "constraints: set(constraint, constraints)",
 ]
@@ -815,10 +814,9 @@ name = "OpaqueFault"
 need = false
 decided = "stop"
 
-# Refusals of the strict reader. The order of this table is the order of the
-# checks. phase = 1 envelope, 2 bytes, 3 table, 4 definition, 5 region, 6 right,
-# 7 program. The first phase with a mistake answers. Inside a phase the first
-# place answers, and at one place the first line of this table.
+# Refusals of the strict reader. phase = 1 envelope, 2 bytes, 3 table,
+# 4 definition, 5 region, 6 right, 7 program. The first phase with a mistake
+# answers. README.md section 13.1 gives the order of the checks inside a phase.
 
 [[refusal]]
 phase = 1
@@ -960,6 +958,11 @@ phase = 5
 name = "PortMismatch"
 reason = "count"
 when = "Another number of operands, results, children or settings than the signature gives."
+[[refusal]]
+phase = 5
+name = "PortMismatch"
+reason = "role"
+when = "A role where it may not stand, or a port with a name inside a program."
 [[refusal]]
 phase = 5
 name = "SettingInvalid"
@@ -1293,7 +1296,7 @@ faults = [
 ]
 control = "none"
 stops = "0"
-text = "The operands are a State of a type and a value of that type. The result is the State after the step. It holds the value."
+text = "The operands are a State and then its new value, one operand for each part if its type is a tuple. The result is the State after the step. It holds the value."
 
 [[primitive]]
 dialect = "core.tensor"
@@ -1463,7 +1466,7 @@ faults = [
 ]
 control = "none"
 stops = "integers"
-text = "a + b. Floats: the exact sum rounded once to nearest, ties to even, in the working float format. A NaN operand gives NaN. Integers: the exact sum, and IntegerOverflow if it does not fit the type."
+text = "a + b. Floats: the exact sum rounded once to nearest, ties to even, in f64. A NaN operand gives NaN. Integers: the exact sum, and IntegerOverflow if it does not fit the type."
 
 [[primitive]]
 dialect = "core.scalar"
@@ -1493,7 +1496,7 @@ faults = [
 ]
 control = "none"
 stops = "integers"
-text = "a - b. Floats: the exact difference rounded once to nearest, ties to even, in the working float format. A NaN operand gives NaN. Integers: the exact difference, and IntegerOverflow if it does not fit the type."
+text = "a - b. Floats: the exact difference rounded once to nearest, ties to even, in f64. A NaN operand gives NaN. Integers: the exact difference, and IntegerOverflow if it does not fit the type."
 
 [[primitive]]
 dialect = "core.scalar"
@@ -1524,7 +1527,7 @@ faults = [
 ]
 control = "none"
 stops = "integers"
-text = "a * b. Floats: the exact product rounded once to nearest, ties to even, in the working float format. A NaN operand gives NaN. Integers: the exact product, and IntegerOverflow if it does not fit the type."
+text = "a * b. Floats: the exact product rounded once to nearest, ties to even, in f64. A NaN operand gives NaN. Integers: the exact product, and IntegerOverflow if it does not fit the type."
 
 [[primitive]]
 dialect = "core.scalar"
@@ -1553,7 +1556,7 @@ faults = [
 ]
 control = "none"
 stops = "0"
-text = "a / b, rounded once to nearest, ties to even, in the working float format. A NaN operand, 0 / 0 and infinity / infinity give NaN. Another number divided by zero gives infinity with the sign of the two signs."
+text = "a / b, rounded once to nearest, ties to even, in f64. A NaN operand, 0 / 0 and infinity / infinity give NaN. Another number divided by zero gives infinity with the sign of the two signs."
 
 [[primitive]]
 dialect = "core.scalar"
@@ -1581,7 +1584,7 @@ faults = [
 ]
 control = "none"
 stops = "0"
-text = "The square root, rounded once to nearest, ties to even, in the working float format. The root of -0 is -0. A number below zero and a NaN give NaN."
+text = "The square root, rounded once to nearest, ties to even, in f64. The root of -0 is -0. A number below zero and a NaN give NaN."
 
 [[primitive]]
 dialect = "core.scalar"
@@ -1609,7 +1612,7 @@ faults = [
 ]
 control = "none"
 stops = "0"
-text = "The value of the working float format nearest to the true e^a, ties to even. exp(-infinity) is +0, exp(+infinity) is +infinity, a NaN gives NaN."
+text = "The f64 value nearest to the true e^a, ties to even. exp(-infinity) is +0, exp(+infinity) is +infinity, a NaN gives NaN."
 
 [[primitive]]
 dialect = "core.scalar"
@@ -1725,7 +1728,7 @@ faults = [
 ]
 control = "none"
 stops = "cast"
-text = "The same number in type T. Float to float: rounded once to nearest, ties to even, in the format of T, infinities and NaN stay. True is 1 and false is 0. Every other pair: only if T holds the number exactly, else NotExact. The type bool holds 0 and 1. A NaN or an infinity to an integer is NotExact."
+text = "The same number in type T. Float to float: rounded once to nearest, ties to even, in the format of T, also if E is T. Infinities and NaN stay. True is 1 and false is 0. Every other pair: only if T holds the number exactly, else NotExact. The type bool holds 0 and 1. A NaN or an infinity to an integer is NotExact."
 
 [[primitive]]
 dialect = "core.scalar"
@@ -1761,13 +1764,14 @@ dialect = "core.scalar"
 name = "mod"
 version = 1
 elements = [
+  "E: i64 u64: none",
 ]
 operands = [
-  "one i64[]",
-  "one i64[]",
+  "one E[]",
+  "one E[]",
 ]
 results = [
-  "one i64[]",
+  "one E[]",
 ]
 settings = [
 ]
@@ -1790,13 +1794,14 @@ dialect = "core.scalar"
 name = "quot"
 version = 1
 elements = [
+  "E: i64 u64: none",
 ]
 operands = [
-  "one i64[]",
-  "one i64[]",
+  "one E[]",
+  "one E[]",
 ]
 results = [
-  "one i64[]",
+  "one E[]",
 ]
 settings = [
 ]

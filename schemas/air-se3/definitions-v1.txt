@@ -280,6 +280,93 @@ numerics elementwise
 promise all
 body child
 
+definition core.weights/digits@1
+element W: u64 u32 u16 u8: none
+operand W[R,P]
+result i64[R,C]
+setting base: number u64 2 none: required
+setting count: number u64 1 64: required
+setting high: number bool: required
+setting twos: number bool: required
+rule table
+need and(less(mul(sub(at(shape(0), int(1)), int(1)), setting(1)), at(declared, int(1))), not(less(mul(at(shape(0), int(1)), setting(1)), at(declared, int(1))))) else ShapeMismatch
+need or(not(setting(3)), less(int(0), count(keep(range(int(33)), equal(power(int(2), local(0)), setting(0)))))) else SettingInvalid
+gives list(int, [at(shape(0), int(0)), at(declared, int(1))])
+emit none [view(0, list(list(digit), [list(digit, [digit(at(shape(0), int(0)), at(shape(0), int(1)))]), list(digit, [digit(at(shape(0), int(1)), int(1))])])), scalar(i64, setting(0)), scalar(i64, setting(1)), scalar(i64, choose(setting(2), int(1), int(0))), scalar(i64, choose(setting(3), int(1), int(0)))]
+flow derived
+numerics elementwise
+body digits
+
+definition core.weights/bits@1
+operand u8[R,P]
+result i64[R,C]
+setting width: number u64 1 32: required
+setting twos: number bool: required
+rule table
+need and(not(less(mul(at(shape(0), int(1)), int(8)), mul(at(declared, int(1)), setting(0)))), less(sub(mul(at(shape(0), int(1)), int(8)), mul(at(declared, int(1)), setting(0))), int(8))) else ShapeMismatch
+gives list(int, [at(shape(0), int(0)), at(declared, int(1))])
+emit none [view(0, list(list(digit), [list(digit, [digit(at(shape(0), int(0)), at(shape(0), int(1)))]), list(digit, [digit(at(shape(0), int(1)), int(1))])])), scalar(i64, setting(0)), scalar(i64, power(int(2), setting(0))), scalar(i64, choose(setting(1), int(1), int(0)))]
+flow derived
+numerics elementwise
+body bits
+
+definition core.weights/group_dequantize@1
+element S: i64 i32 i16 i8 u64 u32 u16 u8: none
+element F: f64 f32 bf16 f16: none
+operand S[R,C]
+operand S[R,G]
+operand F[R,G]
+result F[R,C]
+setting group: number u64 1 none: required
+rule table
+need and(equal(at(shape(1), int(0)), at(shape(0), int(0))), equal(shape(2), shape(1))) else ShapeMismatch
+need and(less(mul(sub(at(shape(1), int(1)), int(1)), setting(0)), at(shape(0), int(1))), not(less(mul(at(shape(1), int(1)), setting(0)), at(shape(0), int(1))))) else ShapeMismatch
+gives shape(0)
+emit none [view(0, list(list(digit), [list(digit, [digit(at(shape(0), int(0)), at(shape(0), int(1)))]), list(digit, [digit(at(shape(0), int(1)), int(1))])])), view(1, list(list(digit), [list(digit, [digit(at(shape(1), int(0)), at(shape(1), int(1)))]), list(digit, [digit(at(shape(1), int(1)), int(1))])])), view(2, list(list(digit), [list(digit, [digit(at(shape(2), int(0)), at(shape(2), int(1)))]), list(digit, [digit(at(shape(2), int(1)), int(1))])])), scalar(i64, setting(0))]
+flow derived
+numerics elementwise
+body dequantize
+
+definition core.weights/codebook@1
+element E: f32 bf16 f16: none
+element F: f64 f32: none
+operand E[M,J,K,D]
+operand u32[R,B,M]
+result F[R,C]
+rule table
+let shape(0)
+let shape(1)
+need equal(at(local(0), int(0)), at(local(1), int(2))) else ShapeMismatch
+need less(int(0), at(local(0), int(0))) else ShapeMismatch
+need or(equal(at(local(0), int(1)), int(1)), equal(at(local(0), int(1)), at(local(1), int(1)))) else ShapeMismatch
+need and(less(mul(sub(at(local(1), int(1)), int(1)), at(local(0), int(3))), at(declared, int(1))), not(less(mul(at(local(1), int(1)), at(local(0), int(3))), at(declared, int(1))))) else ShapeMismatch
+gives list(int, [at(local(1), int(0)), at(declared, int(1))])
+emit none [view(0, list(list(digit), [list(digit, [digit(at(local(1), int(1)), choose(equal(at(local(0), int(1)), int(1)), int(0), stride(local(0), int(1))))]), list(digit, [digit(at(local(0), int(0)), stride(local(0), int(0)))]), list(digit, [digit(at(local(0), int(2)), stride(local(0), int(2)))]), list(digit, [digit(at(local(0), int(3)), int(1))])])), view(1, list(list(digit), [list(digit, [digit(at(local(1), int(0)), stride(local(1), int(0)))]), list(digit, [digit(at(local(1), int(1)), stride(local(1), int(1)))]), list(digit, [digit(at(local(1), int(2)), int(1))])]))]
+flow derived
+numerics recurrence
+body codebook
+
+definition core.weights/codebook_scaled@1
+element E: f32 bf16 f16: none
+element F: f64 f32: none
+operand E[M,J,K,D]
+operand u32[R,B,M]
+operand E[R]
+result F[R,C]
+rule table
+let shape(0)
+let shape(1)
+need equal(at(local(0), int(0)), at(local(1), int(2))) else ShapeMismatch
+need less(int(0), at(local(0), int(0))) else ShapeMismatch
+need equal(at(shape(2), int(0)), at(local(1), int(0))) else ShapeMismatch
+need or(equal(at(local(0), int(1)), int(1)), equal(at(local(0), int(1)), at(local(1), int(1)))) else ShapeMismatch
+need and(less(mul(sub(at(local(1), int(1)), int(1)), at(local(0), int(3))), at(declared, int(1))), not(less(mul(at(local(1), int(1)), at(local(0), int(3))), at(declared, int(1))))) else ShapeMismatch
+gives list(int, [at(local(1), int(0)), at(declared, int(1))])
+emit none [view(0, list(list(digit), [list(digit, [digit(at(local(1), int(1)), choose(equal(at(local(0), int(1)), int(1)), int(0), stride(local(0), int(1))))]), list(digit, [digit(at(local(0), int(0)), stride(local(0), int(0)))]), list(digit, [digit(at(local(0), int(2)), stride(local(0), int(2)))]), list(digit, [digit(at(local(0), int(3)), int(1))])])), view(1, list(list(digit), [list(digit, [digit(at(local(1), int(0)), stride(local(1), int(0)))]), list(digit, [digit(at(local(1), int(1)), stride(local(1), int(1)))]), list(digit, [digit(at(local(1), int(2)), int(1))])])), view(2, list(list(digit), [list(digit, [digit(at(shape(2), int(0)), int(1))])]))]
+flow derived
+numerics recurrence
+body codebook_scaled
+
 # Bodies. Capital letters in brackets are lengths. A capital letter in the place
 # of an element type is an element variable. Names are labels.
 
@@ -436,3 +523,158 @@ a2: u32[] = wrapping_add(a, u)
 b2: u32[] = wrapping_add(b, v)
 c: u32[] = cast(z1)
 b3: u32[] = wrapping_add(b2, c)
+
+region digits(w: W[R,P], B: i64[], m: i64[], high: i64[], twos: i64[]) -> y
+y: i64[R,C] = map[1, 0]{digits.row}(w, B, m, high, twos)
+region digits.row(w: W[P], B: i64[], m: i64[], high: i64[], twos: i64[]) -> y
+i: i64[C] = positions()
+y: i64[C] = map[1, 0]{digits.at}(i, w, B, m, high, twos)
+region digits.at(i: i64[], w: W[P], B: i64[], m: i64[], high: i64[], twos: i64[]) -> y
+q: i64[] = quot(i, m)
+r: i64[] = mod(i, m)
+n1: i64[] = const[i64 1]()
+h: bool[] = ge(high, n1)
+p: i64[] = cond{from.high, from.low}(h, r, m)
+u: W[] = index(w, q)
+v: u64[] = cast(u)
+b: u64[] = cast(B)
+k: i64[64] = positions()
+x: u64[] = scan[1, 1, 0, false]{digits.step}(v, k, p, b)
+d: u64[] = mod(x, b)
+e: i64[] = cast(d)
+t: bool[] = ge(twos, n1)
+y: i64[] = cond{signed, unsigned}(t, e, B)
+region from.high(r: i64[], m: i64[]) -> y
+n1: i64[] = const[i64 1]()
+a: i64[] = sub(m, n1)
+y: i64[] = sub(a, r)
+region from.low(r: i64[], m: i64[]) -> r
+region digits.step(v: u64[], k: i64[], p: i64[], b: u64[]) -> y
+c: bool[] = lt(k, p)
+y: u64[] = cond{divide, leave}(c, v, b)
+region divide(v: u64[], b: u64[]) -> y
+y: u64[] = quot(v, b)
+region leave(v: u64[], b: u64[]) -> v
+region signed(d: i64[], B: i64[]) -> y
+n2: i64[] = const[i64 2]()
+h: i64[] = quot(B, n2)
+n: i64[] = quot(d, h)
+s: i64[] = mul(n, B)
+y: i64[] = sub(d, s)
+region unsigned(d: i64[], B: i64[]) -> d
+
+region bits(b: u8[R,P], w: i64[], B: i64[], twos: i64[]) -> y
+y: i64[R,C] = map[1, 0]{bits.row}(b, w, B, twos)
+region bits.row(b: u8[P], w: i64[], B: i64[], twos: i64[]) -> y
+i: i64[C] = positions()
+y: i64[C] = map[1, 0]{bits.at}(i, b, w, B, twos)
+region bits.at(i: i64[], b: u8[P], w: i64[], B: i64[], twos: i64[]) -> y
+s: i64[] = mul(i, w)
+n0: i64[] = const[i64 0]()
+k: i64[32] = positions()
+d: i64[] = scan[1, 1, 0, true]{bits.step}(n0, k, b, s, w)
+n1: i64[] = const[i64 1]()
+t: bool[] = ge(twos, n1)
+y: i64[] = cond{signed, unsigned}(t, d, B)
+region bits.step(a: i64[], k: i64[], b: u8[P], s: i64[], w: i64[]) -> y
+c: bool[] = lt(k, w)
+y: i64[] = cond{bits.take, bits.skip}(c, a, k, b, s)
+region bits.skip(a: i64[], k: i64[], b: u8[P], s: i64[]) -> a
+region bits.take(a: i64[], k: i64[], b: u8[P], s: i64[]) -> y
+j: i64[] = add(s, k)
+n8: i64[] = const[i64 8]()
+q: i64[] = quot(j, n8)
+r: i64[] = mod(j, n8)
+u: u8[] = index(b, q)
+v: i64[] = cast(u)
+places: i64[8] = const[i64 1 2 4 8 16 32 64 128]()
+p: i64[] = index(places, r)
+x: i64[] = quot(v, p)
+n2: i64[] = const[i64 2]()
+z: i64[] = mod(x, n2)
+e: i64[] = mul(a, n2)
+y: i64[] = add(e, z)
+
+region dequantize(q: S[R,C], z: S[R,G], s: F[R,G], g: i64[]) -> y
+y: F[R,C] = map[3, 0]{dequantize.row}(q, z, s, g)
+region dequantize.row(q: S[C], z: S[G], s: F[G], g: i64[]) -> y
+c: i64[C] = positions()
+y: F[C] = map[2, 0]{dequantize.at}(q, c, z, s, g)
+region dequantize.at(q: S[], c: i64[], z: S[G], s: F[G], g: i64[]) -> y
+k: i64[] = quot(c, g)
+a: S[] = index(z, k)
+b: F[] = index(s, k)
+t: bool[] = ge(q, a)
+d: F[] = cond{decode.plus, decode.minus}(t, q, a, b)
+w: F[] = mul(d, b)
+y: F[] = cast(w)
+region decode.plus(q: S[], z: S[], s: F[]) -> y
+m: u64[] = call{distance}(q, z)
+y: F[] = cast(m)
+region decode.minus(q: S[], z: S[], s: F[]) -> y
+m: u64[] = call{distance}(z, q)
+a: F[] = cast(m)
+o: F[] = const[common minus_zero]()
+y: F[] = sub(o, a)
+region distance(a: S[], b: S[]) -> y
+o: S[] = const[common zero]()
+t: bool[] = lt(b, o)
+y: u64[] = cond{distance.low, distance.same}(t, a, b)
+region distance.same(a: S[], b: S[]) -> y
+d: S[] = sub(a, b)
+y: u64[] = cast(d)
+region distance.low(a: S[], b: S[]) -> y
+o: S[] = const[common zero]()
+t: bool[] = lt(a, o)
+y: u64[] = cond{distance.same, distance.across}(t, a, b)
+region distance.across(a: S[], b: S[]) -> y
+one: S[] = const[common one]()
+c: S[] = add(b, one)
+o: S[] = const[common zero]()
+n: S[] = sub(o, c)
+u: u64[] = cast(n)
+v: u64[] = cast(a)
+w: u64[] = add(u, v)
+i: u64[] = const[u64 1]()
+y: u64[] = add(w, i)
+
+region codebook(T: E[B,M,K,D], u: u32[R,B,M]) -> y
+y: F[R,C] = map[1, 0]{codebook.row}(u, T)
+region codebook.row(u: u32[B,M], T: E[B,M,K,D]) -> y
+c: i64[C] = positions()
+n: i64[] = extent[D]()
+y: F[C] = map[1, 0]{codebook.at}(c, u, T, n)
+region codebook.at(c: i64[], u: u32[B,M], T: E[B,M,K,D], n: i64[]) -> y
+j: i64[] = quot(c, n)
+i: i64[] = mod(c, n)
+v: u32[M] = index(u, j)
+t: E[M,K,D] = index(T, j)
+o: i64[] = const[i64 0]()
+a: u32[] = index(v, o)
+b: E[K,D] = index(t, o)
+s: F[] = call{codebook.read}(a, b, i)
+m: i64[M] = positions()
+y: F[] = scan[1, 3, 0, false]{codebook.step}(s, m, v, t, i)
+region codebook.read(a: u32[], t: E[K,D], i: i64[]) -> y
+k: i64[] = cast(a)
+w: E[D] = index(t, k)
+x: E[] = index(w, i)
+y: F[] = cast(x)
+region codebook.step(s: F[], m: i64[], a: u32[], t: E[K,D], i: i64[]) -> y
+o: i64[] = const[i64 0]()
+f: bool[] = lt(o, m)
+y: F[] = cond{codebook.add, codebook.first}(f, s, a, t, i)
+region codebook.first(s: F[], a: u32[], t: E[K,D], i: i64[]) -> s
+region codebook.add(s: F[], a: u32[], t: E[K,D], i: i64[]) -> y
+x: F[] = call{codebook.read}(a, t, i)
+w: F[] = add(s, x)
+y: F[] = cast(w)
+region codebook_scaled(T: E[B,M,K,D], u: u32[R,B,M], a: E[R]) -> y
+x: F[R,C] = map[1, 0]{codebook.row}(u, T)
+y: F[R,C] = map[2, 0]{codebook.scale}(x, a)
+region codebook.scale(x: F[C], a: E[]) -> y
+b: F[] = cast(a)
+y: F[C] = map[1, 0]{codebook.times}(x, b)
+region codebook.times(x: F[], b: F[]) -> y
+w: F[] = mul(x, b)
+y: F[] = cast(w)
