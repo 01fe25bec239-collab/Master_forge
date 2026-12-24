@@ -137,7 +137,7 @@ A length is written with the seven cases of `dim`. `length(k)` is length number 
 
 An expression is kept as the design has it. Nothing is folded, sorted or simplified: `add(N, M)` and `add(M, N)` are two lengths of which one is another spelling in the design, and they have two digests. There is one exception. An expression that holds no `length` is refused with `NotCanonical`, reason `spelling`. It must be a `literal`.
 
-A `product` whose two sides both hold a length is allowed only if every length in it has a range with an upper limit, or as one side of a `conditioned` constraint. Else `DefinitionInvalid` in a definition and `ShapeMismatch`, reason `shape`, in a region.
+A `product` whose two sides both hold a length is allowed only if every length in it has a range with an upper limit, or as one side of a `conditioned` constraint. Else `ShapeMismatch`, reason `shape`.
 
 The length of an axis is at least 0. A literal below 0 is `ShapeMismatch`. An expression with a length and a negative number is an open check of its row, with the fault `ShapeMismatch` (section 9.1).
 
@@ -544,7 +544,7 @@ Operands keep the order of the design. `add(a, b)` and `add(b, a)` are two nodes
 Every writer and every reader computes `can_stop` for each submitted row, before unused rows are dropped. It reads only the definitions, the types of operands and results, and the settings. It never reads a stored bit, a contract, a range or a proof. The answer is not a field of any record here. It decides where the strict token goes.
 
 1. Do all checks of section 13.1 for the row. If one of them is open (sections 5.7 and 6.5), `can_stop` is 1. Such checks are the shapes of the ports, `constraints`, each `need`, the shape of `gives`, the range of each `scalar`, the guard of a fresh length, an entry predicate of a child, and the sign of a length (section 4.4). `EmptyAxis` counts as open unless it is proven true.
-2. A `scalar` of the form `mod(a, b)` with b an open length above 0 fits i64 and sets nothing.
+2. A `scalar` is an open check if its value is open. In a repeated `emit` each round is looked at.
 3. If the definition has a `body_total` that is true for the element types of this row, and the right to it, the answer is 0.
 4. Else look at the operation. For a primitive use `stops` of `v1.toml`: `0` is no, `1` is yes, `integers` is yes for a whole-number element, `cast` is no for two equal types, for a bool operand and for float to float, else yes. `children` is yes if one child can stop, also in a lane or round that may not exist.
 5. For a definition with a body the answer is yes if one row of the body can stop, with the element types of this row in place of the variables. Lengths of the body stay open. The same holds for children of these rows.
@@ -599,7 +599,7 @@ Only a program root has entries here. A State that passes through a child has th
 
 ### 10.5 Nesting
 
-A region that the root runs has level 1. A child of its row has level 2. Level 64 passes, level 65 is `LimitExceeded`, reason `nesting`. The root itself has level 0. Bodies of definitions count in the same way from the row that uses them.
+A region that the root runs has level 1. A region that this one runs has level 2. Level 64 passes, level 65 is `LimitExceeded`, reason `nesting`. The body of a definition does not count for the design that uses it. It is counted by itself, as if it were a root.
 
 ## 11 View
 
