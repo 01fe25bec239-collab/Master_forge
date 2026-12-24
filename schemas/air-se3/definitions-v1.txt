@@ -1,0 +1,438 @@
+# The first registered definitions of air-se/3 that are not primitives.
+# README.md section 6.15 says how a block becomes a meaning record. The schema
+# digest does not cover this file: each record binds itself through its digest.
+#
+# definition DIALECT/NAME@VERSION
+#   element V: domain: unit class or none
+#   operand, result: one line for each port. results N: N comes from a setting.
+#   setting name: kind: presence
+#   rule match | elementwise | table, then the instructions
+#   flow, numerics, commutes, promise, body
+# region NAME(parameters) -> results, then one line for each row.
+
+definition core.tensor/add@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0
+operand E[*]
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+commutes 0 1
+body add
+
+definition core.tensor/sub@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0
+operand E[*]
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body sub
+
+definition core.tensor/mul@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none
+operand E[*]
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+commutes 0 1
+body mul
+
+definition core.tensor/div@1
+element E: f64 f32 bf16 f16: none
+operand E[*]
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body div
+
+definition core.tensor/neg@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body neg
+
+definition core.tensor/square@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body square
+
+definition core.tensor/lt@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none
+element T: f64 f32 bf16 f16 bool: none
+operand E[*]
+operand E[*]
+result T[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body lt
+
+definition core.tensor/ge@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none
+element T: f64 f32 bf16 f16 bool: none
+operand E[*]
+operand E[*]
+result T[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body ge
+
+definition core.tensor/where@1
+element C: f64 f32 bf16 f16 bool: none
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0
+operand C[*]
+operand E[*]
+operand E[*]
+result E[*]
+rule table
+need and(equal(shape(1), shape(2)), or(equal(shape(0), shape(1)), equal(count(shape(0)), int(0)))) else ShapeMismatch
+gives shape(1)
+emit none [view(0, list(list(digit), [list(digit, [digit(product(declared), choose(equal(shape(0), declared), int(1), int(0)))])])), view(1, list(list(digit), [list(digit, [digit(product(shape(1)), int(1))])])), view(2, list(list(digit), [list(digit, [digit(product(shape(2)), int(1))])]))]
+flow tokenwise
+numerics elementwise
+body where
+
+definition core.tensor/sqrt@1
+element E: f64 f32 bf16 f16: none
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body sqrt
+
+definition core.tensor/exp@1
+element E: f64 f32 bf16 f16: none
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body exp
+
+definition core.tensor/convert@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0
+element T: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0
+operand E[*]
+result T[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body convert
+
+definition core.tensor/stop_gradient@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0
+operand E[*]
+result E[*]
+rule elementwise
+flow tokenwise
+numerics elementwise
+body copy
+
+definition core.tensor/roll@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0
+operand E[*]
+result E[*]
+setting axis: number u8: required
+setting shift: number i32 -8388608 8388607: required
+rule table
+let setting(0)
+let setting(1)
+let shape(0)
+need less(local(0), count(local(2))) else AxisMissing
+need less(int(0), at(local(2), local(0))) else EmptyAxis
+gives local(2)
+let product(each(range(local(0)), at(local(2), local(3))))
+let at(local(2), local(0))
+let product(each(keep(range(count(local(2))), less(local(0), local(5))), at(local(2), local(5))))
+emit none [view(0, list(list(digit), [list(digit, [digit(local(3), mul(local(4), local(5)))]), list(digit, [digit(local(4), local(5))]), list(digit, [digit(local(5), int(1))])])), scalar(i64, mod(sub(int(0), local(1)), local(4)))]
+flow derived
+numerics elementwise
+promise all
+body roll
+
+definition core.tensor/matmul@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none
+operand E[M,K]
+operand E[K,N]
+operand E[M,N]
+result E[M,N]
+rule match
+flow derived
+numerics reduction(at(shape(0), int(1)))
+promise floats
+body matmul
+
+definition core.tensor/reduce_sum@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0
+operand E[*]
+operand E[*]
+result E[*]
+setting axes: axes: required
+rule table
+let shape(0)
+need equal(product(each(setting(0), choose(less(local(1), count(local(0))), int(1), int(0)))), int(1)) else AxisMissing
+let keep(range(count(local(0))), equal(product(each(setting(0), choose(equal(local(2), local(1)), int(0), int(1)))), int(1)))
+need equal(shape(1), each(local(1), at(local(0), local(2)))) else ShapeMismatch
+gives shape(1)
+emit none [view(0, list(list(digit), [each(local(1), digit(at(local(0), local(2)), stride(local(0), local(2)))), each(setting(0), digit(at(local(0), local(2)), stride(local(0), local(2))))])), view(1, list(list(digit), [list(digit, [digit(product(shape(1)), int(1))])]))]
+flow derived
+numerics reduction(product(each(setting(0), at(shape(0), local(0)))))
+body reduce_sum
+
+definition core.tensor/reduce_max@1
+element E: f64 f32 bf16 f16: 0
+operand E[*]
+result E[*]
+setting axes: axes: required
+rule table
+let shape(0)
+need equal(product(each(setting(0), choose(less(local(1), count(local(0))), int(1), int(0)))), int(1)) else AxisMissing
+need less(int(0), product(each(setting(0), at(local(0), local(1))))) else EmptyAxis
+let keep(range(count(local(0))), equal(product(each(setting(0), choose(equal(local(2), local(1)), int(0), int(1)))), int(1)))
+gives each(local(1), at(local(0), local(2)))
+emit none [view(0, list(list(digit), [each(local(1), digit(at(local(0), local(2)), stride(local(0), local(2)))), each(setting(0), digit(at(local(0), local(2)), stride(local(0), local(2))))]))]
+flow derived
+numerics elementwise
+promise all
+body reduce_max
+
+definition core.tensor/broadcast@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0
+operand E[*]
+result E[*]
+setting new: axes: required
+setting stretched: axes: required
+rule table
+need equal(product(each(setting(0), choose(less(local(0), count(declared)), int(1), int(0)))), int(1)) else SettingInvalid
+need equal(product(each(setting(1), choose(less(local(0), count(declared)), int(1), int(0)))), int(1)) else SettingInvalid
+need equal(product(each(setting(0), product(each(setting(1), choose(equal(local(0), local(1)), int(0), int(1)))))), int(1)) else SettingInvalid
+let keep(range(count(declared)), equal(product(each(setting(0), choose(equal(local(1), local(0)), int(0), int(1)))), int(1)))
+need equal(shape(0), each(local(0), choose(equal(product(each(setting(1), choose(equal(local(2), local(1)), int(0), int(1)))), int(1)), at(declared, local(1)), int(1)))) else ShapeMismatch
+gives declared
+emit none [view(0, each(range(count(declared)), list(digit, [digit(at(declared, local(1)), choose(and(equal(product(each(setting(0), choose(equal(local(2), local(1)), int(0), int(1)))), int(1)), equal(product(each(setting(1), choose(equal(local(2), local(1)), int(0), int(1)))), int(1))), stride(shape(0), find(local(0), local(1))), int(0)))])))]
+flow tokenwise
+numerics elementwise
+body copy_any
+
+definition core.tensor/reshape@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0
+operand E[*]
+result E[*]
+rule table
+need equal(product(shape(0)), product(declared)) else ElementCount
+gives declared
+emit none [view(0, list(list(digit), [list(digit, [digit(product(shape(0)), int(1))])]))]
+flow derived
+numerics elementwise
+body copy
+
+definition core.tensor/transpose@1
+element E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0
+operand E[*]
+result E[*]
+setting order: numbers u8: required
+rule table
+let setting(0)
+need and(equal(count(local(0)), count(shape(0))), permutation(local(0))) else NotPermutation
+gives each(local(0), at(shape(0), local(1)))
+emit none [view(0, list(list(digit), [each(local(0), digit(at(shape(0), local(1)), stride(shape(0), local(1))))]))]
+flow derived
+numerics elementwise
+body copy
+
+definition core.key/fold_in@1
+operand key
+operand u32[]
+result key
+rule match
+flow derived
+numerics elementwise
+promise all
+body fold_in
+
+definition core.key/rng_split@1
+operand key
+results key: setting(0)
+setting count: number u64 none 4294967296: required
+rule table
+need less(int(0), setting(0)) else SettingInvalid
+open 0
+gives list(int, [])
+emit some(setting(0)) [view(1, list(list(digit), [list(digit, [digit(int(2), int(1))])])), scalar(u32, local(0))]
+flow derived
+numerics elementwise
+promise all
+body child
+
+# Bodies. Capital letters in brackets are lengths. A capital letter in the place
+# of an element type is an element variable. Names are labels.
+
+region copy(x: E[N]) -> x
+
+region add(a: E[N], b: E[N]) -> y
+y: E[N] = map[2, 0]{add1}(a, b)
+region add1(a: E[], b: E[]) -> y
+y: E[] = add(a, b)
+region sub(a: E[N], b: E[N]) -> y
+y: E[N] = map[2, 0]{sub1}(a, b)
+region sub1(a: E[], b: E[]) -> y
+y: E[] = sub(a, b)
+region mul(a: E[N], b: E[N]) -> y
+y: E[N] = map[2, 0]{mul1}(a, b)
+region mul1(a: E[], b: E[]) -> y
+y: E[] = mul(a, b)
+region div(a: E[N], b: E[N]) -> y
+y: E[N] = map[2, 0]{div1}(a, b)
+region div1(a: E[], b: E[]) -> y
+y: E[] = div(a, b)
+region neg(a: E[N]) -> y
+y: E[N] = map[1, 0]{neg1}(a)
+region neg1(a: E[]) -> y
+z: E[] = const[common minus_zero]()
+y: E[] = sub(z, a)
+region square(a: E[N]) -> y
+y: E[N] = map[1, 0]{square1}(a)
+region square1(a: E[]) -> y
+y: E[] = mul(a, a)
+region sqrt(a: E[N]) -> y
+y: E[N] = map[1, 0]{sqrt1}(a)
+region sqrt1(a: E[]) -> y
+y: E[] = sqrt(a)
+region exp(a: E[N]) -> y
+y: E[N] = map[1, 0]{exp1}(a)
+region exp1(a: E[]) -> y
+y: E[] = exp(a)
+region lt(a: E[N], b: E[N]) -> y
+y: T[N] = map[2, 0]{lt1}(a, b)
+region lt1(a: E[], b: E[]) -> y
+c: bool[] = lt(a, b)
+y: T[] = cast(c)
+region ge(a: E[N], b: E[N]) -> y
+y: T[N] = map[2, 0]{ge1}(a, b)
+region ge1(a: E[], b: E[]) -> y
+c: bool[] = ge(a, b)
+y: T[] = cast(c)
+region convert(a: E[N]) -> y
+y: T[N] = map[1, 0]{convert1}(a)
+region convert1(a: E[]) -> y
+y: T[] = cast(a)
+
+region where(c: C[N], a: E[N], b: E[N]) -> y
+y: E[N] = map[3, 0]{where1}(c, a, b)
+region where1(c: C[], a: E[], b: E[]) -> y
+z: bool[] = nonzero(c)
+y: E[] = cond{first, second}(z, a, b)
+region first(a: E[], b: E[]) -> a
+region second(a: E[], b: E[]) -> b
+
+region roll(x: E[P,N,S], d: i64[]) -> y
+y: E[P,N,S] = map[1, 0]{roll.block}(x, d)
+region roll.block(x: E[N,S], d: i64[]) -> y
+p: i64[N] = positions()
+n: i64[] = extent[N]()
+y: E[N,S] = map[1, 0]{roll.at}(p, x, d, n)
+region roll.at(i: i64[], x: E[N,S], d: i64[], n: i64[]) -> y
+j: i64[] = sub(i, d)
+m: i64[] = mod(j, n)
+y: E[S] = index(x, m)
+
+region matmul(A: E[M,K], B: E[K,N], seed: E[M,N]) -> y
+j: i64[N] = positions()
+y: E[M,N] = map[2, 0]{matmul.row}(A, seed, B, j)
+region matmul.row(a: E[K], s: E[N], B: E[K,N], j: i64[N]) -> y
+y: E[N] = map[2, 0]{matmul.cell}(s, j, a, B)
+region matmul.cell(s: E[], j: i64[], a: E[K], B: E[K,N]) -> y
+y: E[] = scan[1, 2, 0, false]{matmul.step}(s, a, B, j)
+region matmul.step(r: E[], u: E[], b: E[N], j: i64[]) -> y
+v: E[] = index(b, j)
+w: E[] = mul(u, v)
+y: E[] = add(r, w)
+
+region reduce_sum(x: E[K,C], start: E[K]) -> y
+y: E[K] = map[2, 0]{sum.at}(start, x)
+region sum.at(start: E[], x: E[C]) -> y
+y: E[] = scan[1, 1, 0, false]{add1}(start, x)
+region reduce_max(x: E[K,C]) -> y
+y: E[K] = map[1, 0]{max.at}(x)
+region max.at(x: E[C]) -> y
+o: i64[] = const[i64 0]()
+start: E[] = index(x, o)
+y: E[] = scan[1, 1, 0, false]{larger}(start, x)
+region larger(a: E[], b: E[]) -> y
+p: bool[] = lt(a, b)
+y: E[] = cond{second, larger.2}(p, a, b)
+region larger.2(a: E[], b: E[]) -> y
+p: bool[] = lt(b, a)
+y: E[] = cond{first, larger.3}(p, a, b)
+region larger.3(a: E[], b: E[]) -> y
+p: bool[] = ge(a, b)
+y: E[] = cond{larger.4, add1}(p, a, b)
+region larger.4(a: E[], b: E[]) -> y
+p: bool[] = nonzero(a)
+y: E[] = cond{first, add1}(p, a, b)
+
+region fold_in(k: key, d: u32[]) -> y
+w: u32[2] = key_open(k)
+y: key = call{child}(w, d)
+region child(w: u32[2], d: u32[]) -> y
+v: u32[2] = call{block}(w, d)
+y: key = key_close(v)
+region block(k: u32[2], d: u32[]) -> y
+i0: i64[] = const[i64 0]()
+i1: i64[] = const[i64 1]()
+k0: u32[] = index(k, i0)
+k1: u32[] = index(k, i1)
+c: u32[] = const[u32 466688986]()
+x: u32[] = xor(c, k0)
+k2: u32[] = xor(x, k1)
+keys: u32[3] = stack(k0, k1, k2)
+b0: u32[] = wrapping_add(d, k1)
+q: i64[20] = positions()
+a: u32[], b: u32[] = scan[2, 1, 0, false]{round}(k0, b0, q, keys)
+y: u32[2] = stack(a, b)
+region round(a: u32[], b: u32[], q: i64[], keys: u32[3]) -> a2, b2
+s: u32[] = wrapping_add(a, b)
+turns: i64[8] = const[i64 13 15 26 6 17 29 16 24]()
+n8: i64[] = const[i64 8]()
+i: i64[] = mod(q, n8)
+t: i64[] = index(turns, i)
+u: u32[] = rotate_left(b, t)
+v: u32[] = xor(u, s)
+n4: i64[] = const[i64 4]()
+n3: i64[] = const[i64 3]()
+m: i64[] = mod(q, n4)
+p: bool[] = ge(m, n3)
+a2: u32[], b2: u32[] = cond{inject, keep}(p, s, v, q, keys)
+region keep(a: u32[], b: u32[], q: i64[], keys: u32[3]) -> a, b
+region inject(a: u32[], b: u32[], q: i64[], keys: u32[3]) -> a2, b3
+n1: i64[] = const[i64 1]()
+n2: i64[] = const[i64 2]()
+n3: i64[] = const[i64 3]()
+n4: i64[] = const[i64 4]()
+z: i64[] = quot(q, n4)
+z1: i64[] = add(z, n1)
+z2: i64[] = add(z, n2)
+i1: i64[] = mod(z1, n3)
+i2: i64[] = mod(z2, n3)
+u: u32[] = index(keys, i1)
+v: u32[] = index(keys, i2)
+a2: u32[] = wrapping_add(a, u)
+b2: u32[] = wrapping_add(b, v)
+c: u32[] = cast(z1)
+b3: u32[] = wrapping_add(b2, c)

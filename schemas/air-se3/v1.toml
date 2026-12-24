@@ -1,0 +1,2016 @@
+# air-se/3, the identity format of the model language, schema version 1.
+#
+# This file holds everything that is a number, a name or an order. README.md
+# holds the rules in words. The schema digest covers the exact bytes of both.
+#
+# Form: one key on each line. A value is a whole number, true, false, a text in
+# double quotes without any escape, or a list of such texts, one on each line.
+# A small reader of the standard library can read it.
+#
+# [type.X]    one type of value. kind = tuple, sum or enum.
+#             fields = "name: type", in byte order.
+#             cases  = "tag name" or "tag name: field: type, field: type".
+# Types of fields: a name of this file, or one of the basic forms
+#             bool u8 u32 u64 i64 digest text(limit) bytes(limit)
+#             list(type, limit) set(type, limit) option(type)
+#             A limit is a name of [limit].
+
+version = 1
+
+[format]
+profile = "air-se/3"
+core = "air-core/3"
+schema_context = "w1 air-se/3 schema"
+schema_files = [
+  "v1.toml",
+  "README.md",
+]
+writes = "off"
+
+[hash]
+algorithm = "BLAKE3-256, derive-key mode, 32 bytes of output"
+primal = "w1 air-se/3 "
+view = "w1 air-se/3 view "
+primal_tags = [
+  "meaning",
+  "parameter",
+  "node",
+  "region",
+]
+view_tags = [
+  "node",
+  "region",
+]
+view_algorithm = "nan-canonical/1"
+view_projection = "nan-as-a-fact/1"
+code = "BLAKE3-256, plain mode, over the exact bytes"
+
+[limit]
+text = 1024
+rule_text = 4096
+literal_bytes = 65536
+axes = 256
+type_depth = 64
+length_depth = 64
+expression_depth = 64
+region_depth = 64
+ports = 65536
+results = 65536
+children = 65536
+channels = 256
+settings = 256
+setting_items = 256
+elements = 4
+domain = 13
+lengths = 65536
+constraints = 65536
+constraint_only_lengths = 6
+sources_per_length = 2
+instructions = 256
+rule_items = 256
+faults = 16
+commuting_pairs = 256
+promises = 28561
+dependencies = 65536
+states = 65536
+rows = 16777216
+split = 4294967296
+preimage_bytes = 67108864
+exchange_bytes = 1073741824
+exchange_rows = 33554432
+
+[type.dtype]
+kind = "enum"
+cases = [
+  "0 f64",
+  "1 f32",
+  "2 bf16",
+  "3 f16",
+  "4 i64",
+  "5 i32",
+  "6 i16",
+  "7 i8",
+  "8 u64",
+  "9 u32",
+  "10 u16",
+  "11 u8",
+  "12 bool",
+  "13 f8e4m3",
+  "14 f8e5m2",
+]
+
+[type.element]
+kind = "sum"
+cases = [
+  "0 concrete: dtype: dtype",
+  "1 variable: number: u64",
+]
+
+[type.precision]
+kind = "tuple"
+fields = [
+  "element: element",
+  "floor: option(dtype)",
+  "unit: option(text(text))",
+]
+
+[type.dim]
+kind = "sum"
+cases = [
+  "0 length: number: u64",
+  "1 literal: value: i64",
+  "2 add: left: dim, right: dim",
+  "3 scale: factor: i64, of: dim",
+  "4 quotient: of: dim, divisor: i64",
+  "5 remainder: of: dim, divisor: i64",
+  "6 product: left: dim, right: dim",
+]
+
+[type.axis_role]
+kind = "enum"
+cases = [
+  "1 none",
+  "2 time",
+  "3 batch",
+]
+
+[type.axis]
+kind = "tuple"
+fields = [
+  "dim: dim",
+  "role: axis_role",
+]
+
+[type.channel]
+kind = "sum"
+cases = [
+  "0 strict",
+  "1 named: name: text(text)",
+]
+
+[type.type]
+kind = "sum"
+cases = [
+  "0 tensor: precision: precision, axes: list(axis, axes)",
+  "1 key: scheme: text(text), version: u32",
+  "2 token: channel: channel",
+  "3 state: of: type",
+  "4 tuple: parts: list(type, ports)",
+  "5 term: sort: text(text)",
+  "6 set: of: type",
+  "7 opaque: name: text(text), schema: digest",
+  "8 distribution: of: type",
+  "9 shaped: precision: precision",
+]
+
+[type.state_law]
+kind = "sum"
+cases = [
+  "0 recurrent",
+  "1 append: axis: u8",
+]
+
+[type.role]
+kind = "sum"
+cases = [
+  "0 value",
+  "1 input",
+  "2 output",
+  "3 parameter: slot: u64, instance: u64",
+  "4 buffer",
+  "5 state: law: state_law, delay: u64",
+  "6 decay",
+  "7 rule_state",
+  "8 objective",
+  "9 metric",
+]
+
+[type.port]
+kind = "tuple"
+fields = [
+  "type: type",
+  "role: role",
+  "name: option(text(text))",
+]
+
+[type.range]
+kind = "tuple"
+fields = [
+  "low: dim",
+  "high: option(dim)",
+]
+
+[type.length]
+kind = "sum"
+cases = [
+  "0 open: range: option(range)",
+  "1 fresh: range: range",
+]
+
+[type.constraint]
+kind = "sum"
+cases = [
+  "0 equal: left: dim, right: dim",
+  "1 divisible: of: dim, divisor: i64",
+  "2 within: of: dim, range: range",
+  "3 conditioned: left: dim, right: dim, premises: set(constraint, constraints)",
+]
+
+[type.scope]
+kind = "tuple"
+fields = [
+  "elements: u64",
+  "lengths: list(length, lengths)",
+  "constraints: set(constraint, constraints)",
+]
+
+[type.state_link]
+kind = "tuple"
+fields = [
+  "parameter: u64",
+  "yield: u64",
+]
+
+[type.start]
+kind = "sum"
+cases = [
+  "0 given",
+  "1 zeros",
+  "2 literal: bits: bytes(literal_bytes)",
+]
+
+[type.reset]
+kind = "sum"
+cases = [
+  "0 start",
+  "1 zeros",
+  "2 literal: bits: bytes(literal_bytes)",
+  "3 never",
+]
+
+[type.observation]
+kind = "enum"
+cases = [
+  "0 completion",
+  "1 event",
+  "2 checkpoint",
+]
+
+[type.interface]
+kind = "tuple"
+fields = [
+  "observations: list(observation, ports)",
+  "entry: set(constraint, constraints)",
+]
+
+[type.record_tag]
+kind = "enum"
+cases = [
+  "0 meaning",
+  "1 parameter",
+  "2 node",
+  "3 region",
+]
+
+[type.reference]
+kind = "tuple"
+fields = [
+  "tag: record_tag",
+  "digest: digest",
+  "port: u64",
+]
+
+[type.yield]
+kind = "tuple"
+fields = [
+  "port: port",
+  "from: reference",
+]
+
+[type.number]
+kind = "tuple"
+fields = [
+  "dtype: dtype",
+  "bits: bytes(literal_bytes)",
+]
+
+[type.common]
+kind = "enum"
+cases = [
+  "0 zero",
+  "1 minus_zero",
+  "2 one",
+]
+
+[type.setting]
+kind = "sum"
+cases = [
+  "0 number: value: number",
+  "1 numbers: dtype: dtype, bits: list(bytes(literal_bytes), setting_items)",
+  "2 axes: axes: list(u8, axes)",
+  "3 length: dim: dim",
+  "4 literal: bits: bytes(literal_bytes)",
+  "5 common: value: common",
+]
+
+[type.attributes]
+kind = "tuple"
+fields = [
+  "settings: list(option(setting), settings)",
+  "instance: option(u64)",
+]
+
+[type.expr_type]
+kind = "sum"
+cases = [
+  "0 int",
+  "1 bool",
+  "2 digit",
+  "3 list: of: expr_type",
+]
+
+[type.expr]
+kind = "sum"
+cases = [
+  "0 int: value: i64",
+  "1 local: slot: u64",
+  "2 setting: slot: u64",
+  "3 declared",
+  "4 shape: operand: u64",
+  "5 list: of: expr_type, items: list(expr, rule_items)",
+  "6 range: end: expr",
+  "7 each: list: expr, body: expr",
+  "8 keep: list: expr, test: expr",
+  "9 at: list: expr, index: expr",
+  "10 count: list: expr",
+  "11 product: list: expr",
+  "12 stride: list: expr, index: expr",
+  "13 find: list: expr, value: expr",
+  "14 permutation: list: expr",
+  "15 add: left: expr, right: expr",
+  "16 sub: left: expr, right: expr",
+  "17 mul: left: expr, right: expr",
+  "18 mod: left: expr, right: expr",
+  "19 power: base: expr, exponent: expr",
+  "20 equal: left: expr, right: expr",
+  "21 less: left: expr, right: expr",
+  "22 and: left: expr, right: expr",
+  "23 or: left: expr, right: expr",
+  "24 not: of: expr",
+  "25 choose: test: expr, yes: expr, no: expr",
+  "26 bits: of: expr, at: expr, count: expr",
+  "27 digit: extent: expr, step: expr",
+]
+
+[type.fault]
+kind = "enum"
+cases = [
+  "0 ShapeMismatch",
+  "1 AxisMissing",
+  "2 ElementCount",
+  "3 NotPermutation",
+  "4 SettingInvalid",
+  "5 EmptyAxis",
+  "6 IntegerOverflow",
+  "7 NotExact",
+  "8 IndexOutside",
+  "9 DivisorNotPositive",
+  "10 SwitchIndexOutside",
+  "11 LoopBoundExceeded",
+  "12 OpaqueFault",
+]
+
+[type.argument]
+kind = "sum"
+cases = [
+  "0 view: operand: u64, groups: expr",
+  "1 scalar: dtype: dtype, value: expr",
+]
+
+[type.instruction]
+kind = "sum"
+cases = [
+  "0 let: value: expr",
+  "1 need: test: expr, fault: fault",
+  "2 gives: shape: expr",
+  "3 open: operand: u64",
+  "4 emit: count: option(expr), arguments: list(argument, ports)",
+]
+
+[type.table]
+kind = "tuple"
+fields = [
+  "operands: u64",
+  "instructions: list(instruction, instructions)",
+]
+
+[type.type_rule]
+kind = "sum"
+cases = [
+  "0 builtin: name: text(text)",
+  "1 match",
+  "2 elementwise",
+  "3 table: table: table",
+  "4 worker: operation: digest",
+]
+
+[type.semantics]
+kind = "sum"
+cases = [
+  "0 none",
+  "1 builtin: name: text(text)",
+  "2 region: region: digest",
+  "3 worker: operation: digest",
+  "4 opaque: abi: digest, implementation: digest",
+]
+
+[type.element_variable]
+kind = "tuple"
+fields = [
+  "domain: list(dtype, domain)",
+  "unit_class: option(u64)",
+]
+
+[type.operand_rule]
+kind = "sum"
+cases = [
+  "0 one: port: port",
+  "1 group: minimum: u64",
+]
+
+[type.result_rule]
+kind = "sum"
+cases = [
+  "0 one: port: port",
+  "1 group: minimum: u64",
+  "2 repeat: port: port, count: expr",
+]
+
+[type.child_rule]
+kind = "sum"
+cases = [
+  "0 exactly: count: u64",
+  "1 at_least: count: u64",
+]
+
+[type.setting_type]
+kind = "sum"
+cases = [
+  "0 number: dtype: dtype, low: option(i64), high: option(i64)",
+  "1 numbers: dtype: dtype",
+  "2 axes",
+  "3 length: number: u64",
+  "4 literal",
+]
+
+[type.fresh]
+kind = "sum"
+cases = [
+  "0 builtin: computation: text(text), inputs: list(u64, ports), range: range, guard: guard, fault: fault, site: u64",
+  "1 row: row: u64, result: u64, path: list(u64, axes)",
+]
+
+[type.guard]
+kind = "enum"
+cases = [
+  "0 within_range",
+]
+
+[type.source]
+kind = "sum"
+cases = [
+  "0 operand: port: u64, path: list(u64, axes)",
+  "1 setting: slot: u64",
+  "2 result: port: u64, path: list(u64, axes)",
+  "3 fresh: producer: fresh",
+]
+
+[type.signature]
+kind = "tuple"
+fields = [
+  "elements: list(element_variable, elements)",
+  "operands: list(operand_rule, ports)",
+  "results: list(result_rule, ports)",
+  "settings: list(setting_type, settings)",
+  "lengths: list(list(source, sources_per_length), lengths)",
+  "constraints: set(constraint, constraints)",
+  "children: child_rule",
+]
+
+[type.presence]
+kind = "sum"
+cases = [
+  "0 required",
+  "1 default: value: setting",
+  "2 optional",
+]
+
+[type.flow]
+kind = "enum"
+cases = [
+  "0 tokenwise",
+  "1 causal_mix",
+  "2 scan_state",
+  "3 global",
+  "4 stochastic",
+  "5 opaque",
+  "6 derived",
+]
+
+[type.replay]
+kind = "enum"
+cases = [
+  "0 pure",
+  "1 idempotent",
+  "2 none",
+]
+
+[type.control]
+kind = "enum"
+cases = [
+  "0 none",
+  "1 call",
+  "2 map",
+  "3 scan",
+  "4 cond",
+  "5 switch",
+  "6 while",
+]
+
+[type.effects]
+kind = "tuple"
+fields = [
+  "channels: list(channel, channels)",
+  "total: bool",
+  "deterministic: bool",
+  "replay: replay",
+  "control: control",
+]
+
+[type.nan]
+kind = "enum"
+cases = [
+  "0 respects",
+  "1 observes",
+]
+
+[type.numerics]
+kind = "sum"
+cases = [
+  "0 elementwise",
+  "1 reduction: length: expr",
+  "2 recurrence",
+  "3 softmax_like",
+  "4 opaque",
+]
+
+[type.pair]
+kind = "tuple"
+fields = [
+  "first: u8",
+  "second: u8",
+]
+
+[type.numeric_rules]
+kind = "tuple"
+fields = [
+  "text: text(rule_text)",
+  "faults: list(fault, faults)",
+]
+
+[type.dependency_kind]
+kind = "enum"
+cases = [
+  "0 meaning",
+  "1 region",
+  "2 code",
+]
+
+[type.dependency]
+kind = "tuple"
+fields = [
+  "kind: dependency_kind",
+  "digest: digest",
+]
+
+# The four hashed records. The first field of each is the schema digest.
+
+[type.meaning]
+kind = "tuple"
+fields = [
+  "schema: digest",
+  "dialect: text(text)",
+  "name: text(text)",
+  "version: u32",
+  "signature: signature",
+  "defaults: list(presence, settings)",
+  "type_rule: type_rule",
+  "flow: flow",
+  "effects: effects",
+  "nan: nan",
+  "numerics: numerics",
+  "commutes: list(pair, commuting_pairs)",
+  "numeric_rules: numeric_rules",
+  "semantics: semantics",
+  "body_total: option(list(bool, promises))",
+  "formal: option(digest)",
+  "dependencies: list(dependency, dependencies)",
+]
+
+[type.parameter]
+kind = "tuple"
+fields = [
+  "schema: digest",
+  "position: u64",
+  "port: port",
+]
+
+[type.node]
+kind = "tuple"
+fields = [
+  "schema: digest",
+  "meaning: digest",
+  "results: list(port, results)",
+  "attributes: attributes",
+  "children: list(digest, children)",
+  "inputs: list(reference, ports)",
+]
+
+[type.region]
+kind = "tuple"
+fields = [
+  "schema: digest",
+  "parameters: list(port, ports)",
+  "scope: scope",
+  "states: list(state_link, states)",
+  "starts: list(start, states)",
+  "resets: list(reset, states)",
+  "interface: interface",
+  "yields: list(yield, ports)",
+]
+
+[type.view_node]
+kind = "tuple"
+fields = [
+  "schema: digest",
+  "algorithm: text(text)",
+  "projection: text(text)",
+  "meaning: digest",
+  "results: list(port, results)",
+  "attributes: attributes",
+  "children: list(digest, children)",
+  "inputs: list(reference, ports)",
+]
+
+[type.view_region]
+kind = "tuple"
+fields = [
+  "schema: digest",
+  "algorithm: text(text)",
+  "projection: text(text)",
+  "parameters: list(port, ports)",
+  "scope: scope",
+  "states: list(state_link, states)",
+  "starts: list(start, states)",
+  "resets: list(reset, states)",
+  "interface: interface",
+  "yields: list(yield, ports)",
+]
+
+# Exchange, boundary bytes and the storage profile.
+
+[type.entry]
+kind = "tuple"
+fields = [
+  "tag: record_tag",
+  "digest: digest",
+  "preimage: bytes(preimage_bytes)",
+]
+
+[type.exchange]
+kind = "tuple"
+fields = [
+  "profile: text(text)",
+  "schema: digest",
+  "root: digest",
+  "table: list(entry, exchange_rows)",
+]
+
+[type.boundary_kind]
+kind = "enum"
+cases = [
+  "0 signature",
+  "1 state",
+]
+
+[type.boundary_signature]
+kind = "tuple"
+fields = [
+  "profile: text(text)",
+  "schema: digest",
+  "kind: boundary_kind",
+  "scope: scope",
+  "inputs: list(port, ports)",
+  "results: list(port, ports)",
+]
+
+[type.region_boundary]
+kind = "tuple"
+fields = [
+  "scope: scope",
+  "states: list(state_link, states)",
+  "starts: list(start, states)",
+  "resets: list(reset, states)",
+  "interface: interface",
+  "exits: list(port, ports)",
+]
+
+[type.storage_profile]
+kind = "tuple"
+fields = [
+  "core: text(text)",
+  "profile: text(text)",
+  "schema: digest",
+]
+
+# The connection to learning/1. Its own schema is published separately.
+
+[learning]
+contexts = [
+  "w1 learning/1 derivative",
+  "w1 learning/1 training-site",
+  "w1 learning/1 training-root",
+]
+prefix = [
+  "learning_schema: digest",
+  "profile: text(text)",
+  "schema: digest",
+]
+source_tags = [
+  "0 parameter",
+  "1 local definition",
+]
+primal_subjects = [
+  "meaning, for the rule of one operation",
+  "region, for the rule of a region boundary",
+  "node, for one training site",
+  "region, for a training root",
+]
+writes = "off"
+
+# Named faults of a run. kind = check, arithmetic, primitive or control.
+# need = may stand in a `need` of a table. decided = what a decided failure is
+# at admission: refuse the record, or stop when the row is reached.
+
+[[fault]]
+name = "ShapeMismatch"
+need = true
+decided = "refuse"
+[[fault]]
+name = "AxisMissing"
+need = true
+decided = "refuse"
+[[fault]]
+name = "ElementCount"
+need = true
+decided = "refuse"
+[[fault]]
+name = "NotPermutation"
+need = true
+decided = "refuse"
+[[fault]]
+name = "SettingInvalid"
+need = true
+decided = "refuse"
+[[fault]]
+name = "EmptyAxis"
+need = true
+decided = "stop"
+[[fault]]
+name = "IntegerOverflow"
+need = false
+decided = "stop"
+[[fault]]
+name = "NotExact"
+need = false
+decided = "stop"
+[[fault]]
+name = "IndexOutside"
+need = false
+decided = "stop"
+[[fault]]
+name = "DivisorNotPositive"
+need = false
+decided = "stop"
+[[fault]]
+name = "SwitchIndexOutside"
+need = false
+decided = "refuse"
+[[fault]]
+name = "LoopBoundExceeded"
+need = false
+decided = "stop"
+[[fault]]
+name = "OpaqueFault"
+need = false
+decided = "stop"
+
+# Refusals of the strict reader. The order of this table is the order of the
+# checks. phase = 1 envelope, 2 bytes, 3 table, 4 definition, 5 region, 6 right,
+# 7 program. The first phase with a mistake answers. Inside a phase the first
+# place answers, and at one place the first line of this table.
+
+[[refusal]]
+phase = 1
+name = "LimitExceeded"
+reason = "exchange bytes"
+when = "The input is longer than exchange_bytes."
+[[refusal]]
+phase = 1
+name = "ProfileUnknown"
+reason = "profile"
+when = "The profile text is not the one of this file."
+[[refusal]]
+phase = 1
+name = "ProfileUnknown"
+reason = "schema"
+when = "The schema digest is not the one this reader was built for."
+[[refusal]]
+phase = 2
+name = "LimitExceeded"
+reason = "count or length"
+when = "A count, a length or a depth is over its limit."
+[[refusal]]
+phase = 2
+name = "Malformed"
+reason = "short"
+when = "A count or a length asks for more bytes than are left in its field."
+[[refusal]]
+phase = 2
+name = "Malformed"
+reason = "field count"
+when = "A tuple does not have the number of fields of its type."
+[[refusal]]
+phase = 2
+name = "Malformed"
+reason = "field length"
+when = "A fixed-size field has another length, or a field has bytes left over."
+[[refusal]]
+phase = 2
+name = "Malformed"
+reason = "tag"
+when = "An unknown tag."
+[[refusal]]
+phase = 2
+name = "Malformed"
+reason = "boolean"
+when = "A Boolean byte other than 0 and 1."
+[[refusal]]
+phase = 2
+name = "Malformed"
+reason = "text"
+when = "Bytes that are not valid UTF-8."
+[[refusal]]
+phase = 2
+name = "Duplicate"
+reason = "entry"
+when = "An entry of a set or of a table stands there twice."
+[[refusal]]
+phase = 2
+name = "NotCanonical"
+reason = "order"
+when = "The entries of a set or of a table are not in the order of their bytes."
+[[refusal]]
+phase = 2
+name = "NotCanonical"
+reason = "spelling"
+when = "A value has a second spelling, and this is not the one of README.md."
+[[refusal]]
+phase = 3
+name = "DigestMismatch"
+reason = "entry"
+when = "The digest of an entry is not the digest of its bytes."
+[[refusal]]
+phase = 3
+name = "Dangling"
+reason = "digest"
+when = "A digest that no entry of the needed tag has."
+[[refusal]]
+phase = 3
+name = "Cyclic"
+reason = "digest"
+when = "A record reaches itself."
+[[refusal]]
+phase = 3
+name = "Surplus"
+reason = "entry"
+when = "An entry that the root does not reach."
+[[refusal]]
+phase = 4
+name = "DefinitionInvalid"
+reason = "form"
+when = "Type rule and semantics are not one of the allowed pairs."
+[[refusal]]
+phase = 4
+name = "DefinitionInvalid"
+reason = "binders"
+when = "Element variables or lengths do not follow the order of first use, a domain is empty, repeated or unsorted, or no operand and no result names a variable."
+[[refusal]]
+phase = 4
+name = "DefinitionInvalid"
+reason = "rule"
+when = "A table is not typed, not complete or reads a slot that does not exist."
+[[refusal]]
+phase = 4
+name = "DefinitionInvalid"
+reason = "defaults"
+when = "A default does not have the type of its setting, or the two lists differ in length."
+[[refusal]]
+phase = 4
+name = "DefinitionInvalid"
+reason = "dependencies"
+when = "The list is not exactly the digests that the record names, in first use."
+[[refusal]]
+phase = 4
+name = "DefinitionInvalid"
+reason = "claim"
+when = "The whole-call claim is not the computed one, or a body promise has a wrong length, no true entry, or stands on a primitive."
+[[refusal]]
+phase = 4
+name = "ShapeMismatch"
+reason = "unbound length"
+when = "A length has no source, or its source is absent, circular or not available."
+[[refusal]]
+phase = 4
+name = "ShapeMismatch"
+reason = "multiple length sources"
+when = "A length has two sources, or a lane, a round or a branch exports its own fresh length."
+[[refusal]]
+phase = 4
+name = "ShapeMismatch"
+reason = "empty range"
+when = "A range holds no length."
+[[refusal]]
+phase = 5
+name = "Unsupported"
+reason = "operation"
+when = "An operation or a form this profile does not hold."
+[[refusal]]
+phase = 5
+name = "PortMismatch"
+reason = "count"
+when = "Another number of operands, results, children or settings than the signature gives."
+[[refusal]]
+phase = 5
+name = "SettingInvalid"
+reason = "type"
+when = "A setting of another type, outside its range, absent where it is required, or an instance where none is allowed."
+[[refusal]]
+phase = 5
+name = "AxisRepeated"
+reason = "axes"
+when = "One axis stands twice in a setting that names axes."
+[[refusal]]
+phase = 5
+name = "Dangling"
+reason = "port"
+when = "A result port, a parameter or a length number that does not exist."
+[[refusal]]
+phase = 5
+name = "Unsupported"
+reason = "element type"
+when = "An element type outside the domain of the operation."
+[[refusal]]
+phase = 5
+name = "UnitMismatch"
+reason = "unit"
+when = "A unit where none is allowed, or two units that must be equal and are not."
+[[refusal]]
+phase = 5
+name = "FloorMismatch"
+reason = "floor"
+when = "A floor on a type that has none, no floor where a role needs one, or two floors that must be equal and are not."
+[[refusal]]
+phase = 5
+name = "ShapeMismatch"
+reason = "shape"
+when = "Two lengths, two ranks or two types that must be equal and are proven different."
+[[refusal]]
+phase = 5
+name = "AxisMissing"
+reason = "axis"
+when = "A named axis is not there."
+[[refusal]]
+phase = 5
+name = "ElementCount"
+reason = "elements"
+when = "The number of elements is proven different."
+[[refusal]]
+phase = 5
+name = "NotPermutation"
+reason = "axes"
+when = "The list is no permutation of the axes."
+[[refusal]]
+phase = 5
+name = "SwitchIndexOutside"
+reason = "index"
+when = "The index of a switch is proven outside its branches."
+[[refusal]]
+phase = 5
+name = "ShapeMismatch"
+reason = "unbound length"
+when = "A row or a call leaves a length without a source."
+[[refusal]]
+phase = 5
+name = "ShapeMismatch"
+reason = "multiple length sources"
+when = "A row or a call gives one length two sources."
+[[refusal]]
+phase = 5
+name = "ShapeMismatch"
+reason = "empty range"
+when = "A use fixes a limit so that the range holds no length."
+[[refusal]]
+phase = 5
+name = "ProductTooLarge"
+reason = "i64"
+when = "A product of lengths leaves i64, also beside a length 0."
+[[refusal]]
+phase = 5
+name = "StateMisused"
+reason = "state"
+when = "A State used as a plain value, or a state link that does not fit."
+[[refusal]]
+phase = 5
+name = "KeyReused"
+reason = "key"
+when = "A Key used twice on one path, or in every lane or round."
+[[refusal]]
+phase = 5
+name = "TokenMisused"
+reason = "token"
+when = "A token lost, used twice, or in another chain."
+[[refusal]]
+phase = 5
+name = "OrderMismatch"
+reason = "strict"
+when = "A strict port where none belongs, or none where one belongs."
+[[refusal]]
+phase = 5
+name = "NotCanonical"
+reason = "numbering"
+when = "Lengths of a region do not follow the order of first use."
+[[refusal]]
+phase = 5
+name = "LimitExceeded"
+reason = "nesting"
+when = "More than region_depth levels of regions."
+[[refusal]]
+phase = 6
+name = "NotApproved"
+reason = "promise"
+when = "A used definition has a body promise without the approval of this exact record."
+[[refusal]]
+phase = 6
+name = "NotApproved"
+reason = "key"
+when = "A definition opens or makes a Key without the approval of this exact record."
+[[refusal]]
+phase = 7
+name = "ShapeMismatch"
+reason = "unbound length"
+when = "A free length of the program comes from no input and no fresh producer."
+[[refusal]]
+phase = 7
+name = "Unsupported"
+reason = "open program"
+when = "A program with an element variable, or one that opens or makes a Key itself."
+
+# The registered primitives. All are form 0. README.md section 7 says how a line
+# becomes the meaning record. `text` is the normative rule and enters the record.
+# elements = "variable: domain: unit class or none".
+# stops = the entry in the table of can_stop.
+
+[[primitive]]
+dialect = "core.ctrl"
+name = "call"
+version = 1
+elements = [
+]
+operands = [
+  "group 0",
+]
+results = [
+  "group 1",
+]
+settings = [
+]
+children = "exactly 1"
+flow = "derived"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "call"
+stops = "children"
+text = "Run the child once on the operands. The results are the results of the child."
+
+[[primitive]]
+dialect = "core.ctrl"
+name = "map"
+version = 1
+elements = [
+]
+operands = [
+  "group 1",
+]
+results = [
+  "group 1",
+]
+settings = [
+  "sliced: number u64: required",
+  "axis: number u8: required",
+]
+children = "exactly 1"
+flow = "derived"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+  "ShapeMismatch",
+]
+control = "map"
+stops = "children"
+text = "The first sliced operands are cut along the axis, the others go into every lane. Run the child once for each lane, in the order of the lane number. Result i of lane k stands at place k of a new axis of result i, at the same axis number. The first fault in lane order is the fault of the operation. No lane gives results of length 0."
+
+[[primitive]]
+dialect = "core.ctrl"
+name = "scan"
+version = 1
+elements = [
+]
+operands = [
+  "group 1",
+]
+results = [
+  "group 1",
+]
+settings = [
+  "carries: number u64: required",
+  "sequences: number u64: required",
+  "axis: number u8: required",
+  "reverse: number bool: required",
+]
+children = "exactly 1"
+flow = "scan_state"
+total = false
+nan = "respects"
+numerics = "recurrence"
+commutes = [
+]
+faults = [
+  "ShapeMismatch",
+]
+control = "scan"
+stops = "children"
+text = "The operands are the carries, then the sequences, then the constants. All sequences are cut along the axis and have one length T. Round t takes the carries, element t of each sequence and the constants, and gives the next carries and one element for each stacked output. The rounds run from t = 0 up to T-1, or from T-1 down to 0 if reverse is true. The results are the last carries, then the stacked outputs. Output t stands at place t of a new axis at the same axis number, in both directions. T = 0 gives the start carries and outputs of length 0."
+
+[[primitive]]
+dialect = "core.ctrl"
+name = "cond"
+version = 1
+elements = [
+]
+operands = [
+  "one bool[]",
+  "group 0",
+]
+results = [
+  "group 1",
+]
+settings = [
+]
+children = "exactly 2"
+flow = "derived"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "cond"
+stops = "children"
+text = "Run only the first child if the condition is true, else only the second child, on the other operands. The results are the results of that child."
+
+[[primitive]]
+dialect = "core.ctrl"
+name = "switch"
+version = 1
+elements = [
+  "I: i64 i32 u64 u32: none",
+]
+operands = [
+  "one I[]",
+  "group 0",
+]
+results = [
+  "group 1",
+]
+settings = [
+]
+children = "at_least 1"
+flow = "derived"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+  "SwitchIndexOutside",
+]
+control = "switch"
+stops = "1"
+text = "n is the number of children. Compare the index exactly with 0 and n. If it is not at least 0 and below n, stop with SwitchIndexOutside before any child runs. The index is never moved into the range. Else run only the child with that number on the other operands. The results are the results of that child."
+
+[[primitive]]
+dialect = "core.ctrl"
+name = "while"
+version = 1
+elements = [
+]
+operands = [
+  "group 1",
+]
+results = [
+  "group 1",
+]
+settings = [
+  "carries: number u64: required",
+  "maximum: number u64: optional",
+]
+children = "exactly 2"
+flow = "scan_state"
+total = false
+nan = "respects"
+numerics = "recurrence"
+commutes = [
+]
+faults = [
+  "LoopBoundExceeded",
+]
+control = "while"
+stops = "1"
+text = "The operands are the carries, then the constants. The first child is the test. It takes the carries and the constants and gives one Boolean. The second child is the body. It takes the same and gives the next carries. Run the test. If it is false, stop: the results are the carries. If it is true and the body has run maximum times, stop with LoopBoundExceeded before the body. Else run the body and begin again. Without a maximum there is no such stop."
+
+[[primitive]]
+dialect = "core.ctrl"
+name = "state_out"
+version = 1
+elements = [
+]
+operands = [
+  "group 2",
+]
+results = [
+  "group 1",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The operands are a State of a type and a value of that type. The result is the State after the step. It holds the value."
+
+[[primitive]]
+dialect = "core.tensor"
+name = "const"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0",
+]
+operands = [
+]
+results = [
+  "one E[*]",
+]
+settings = [
+  "value: literal: required",
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The result holds the stored elements in row-major order, bit for bit. Every axis of the result is a literal."
+
+[[primitive]]
+dialect = "core.tensor"
+name = "positions"
+version = 1
+elements = [
+]
+operands = [
+]
+results = [
+  "one i64[N]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "N comes from the declared result. Element i is i, for i from 0 to N-1."
+
+[[primitive]]
+dialect = "core.tensor"
+name = "extent"
+version = 1
+elements = [
+]
+operands = [
+]
+results = [
+  "one i64[]",
+]
+settings = [
+  "length: length N: required",
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The result is the length N."
+
+[[primitive]]
+dialect = "core.tensor"
+name = "index"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0",
+]
+operands = [
+  "one E[*]",
+  "one i64[]",
+]
+results = [
+  "one E[*]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "global"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+  "IndexOutside",
+]
+control = "none"
+stops = "1"
+text = "The first operand has at least one axis. The result has its other axes and holds the part at place i of axis 0. If i is below 0 or not below the length of axis 0, stop with IndexOutside."
+
+[[primitive]]
+dialect = "core.tensor"
+name = "stack"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0",
+]
+operands = [
+  "group 1",
+]
+results = [
+  "one E[*]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "All operands have one type E and one shape. The result has a new axis 0. Its length is the number of operands, and place k holds operand k."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "add"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0",
+]
+operands = [
+  "one E[]",
+  "one E[]",
+]
+results = [
+  "one E[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+  "0 1",
+]
+faults = [
+  "IntegerOverflow",
+]
+control = "none"
+stops = "integers"
+text = "a + b. Floats: the exact sum rounded once to nearest, ties to even, in the working float format. A NaN operand gives NaN. Integers: the exact sum, and IntegerOverflow if it does not fit the type."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "sub"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: 0",
+]
+operands = [
+  "one E[]",
+  "one E[]",
+]
+results = [
+  "one E[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+  "IntegerOverflow",
+]
+control = "none"
+stops = "integers"
+text = "a - b. Floats: the exact difference rounded once to nearest, ties to even, in the working float format. A NaN operand gives NaN. Integers: the exact difference, and IntegerOverflow if it does not fit the type."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "mul"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none",
+]
+operands = [
+  "one E[]",
+  "one E[]",
+]
+results = [
+  "one E[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+  "0 1",
+]
+faults = [
+  "IntegerOverflow",
+]
+control = "none"
+stops = "integers"
+text = "a * b. Floats: the exact product rounded once to nearest, ties to even, in the working float format. A NaN operand gives NaN. Integers: the exact product, and IntegerOverflow if it does not fit the type."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "div"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16: none",
+]
+operands = [
+  "one E[]",
+  "one E[]",
+]
+results = [
+  "one E[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "a / b, rounded once to nearest, ties to even, in the working float format. A NaN operand, 0 / 0 and infinity / infinity give NaN. Another number divided by zero gives infinity with the sign of the two signs."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "sqrt"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16: none",
+]
+operands = [
+  "one E[]",
+]
+results = [
+  "one E[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The square root, rounded once to nearest, ties to even, in the working float format. The root of -0 is -0. A number below zero and a NaN give NaN."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "exp"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16: none",
+]
+operands = [
+  "one E[]",
+]
+results = [
+  "one E[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The value of the working float format nearest to the true e^a, ties to even. exp(-infinity) is +0, exp(+infinity) is +infinity, a NaN gives NaN."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "lt"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none",
+]
+operands = [
+  "one E[]",
+  "one E[]",
+]
+results = [
+  "one bool[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "True if a is below b, else false. With a NaN the answer is false. +0 and -0 are equal."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "ge"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8: none",
+]
+operands = [
+  "one E[]",
+  "one E[]",
+]
+results = [
+  "one bool[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "True if a is above b or equal to b, else false. With a NaN the answer is false. +0 and -0 are equal."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "nonzero"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 bool: none",
+]
+operands = [
+  "one E[]",
+]
+results = [
+  "one bool[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "False for +0, -0 and false. True for every other value. A NaN is not zero, so it gives true."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "cast"
+version = 1
+elements = [
+  "E: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0",
+  "T: f64 f32 bf16 f16 i64 i32 i16 i8 u64 u32 u16 u8 bool: 0",
+]
+operands = [
+  "one E[]",
+]
+results = [
+  "one T[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+  "NotExact",
+]
+control = "none"
+stops = "cast"
+text = "The same number in type T. Float to float: rounded once to nearest, ties to even, in the format of T, infinities and NaN stay. True is 1 and false is 0. Every other pair: only if T holds the number exactly, else NotExact. The type bool holds 0 and 1. A NaN or an infinity to an integer is NotExact."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "cast"
+version = 2
+elements = [
+  "E: f64 f32 bf16 f16: none",
+]
+operands = [
+  "one E[]",
+]
+results = [
+  "one u64[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+  "NotExact",
+]
+control = "none"
+stops = "1"
+text = "Widen the operand exactly to f64. Take the nearest whole number, ties to the even one. -0 and a number that rounds to zero give 0. If the operand is a NaN or an infinity, or if the rounded whole number is below 0 or not below 2^64, stop with NotExact."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "mod"
+version = 1
+elements = [
+]
+operands = [
+  "one i64[]",
+  "one i64[]",
+]
+results = [
+  "one i64[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+  "DivisorNotPositive",
+]
+control = "none"
+stops = "1"
+text = "The remainder r of a by b with 0 <= r < b and a = q * b + r for a whole number q. If b is not above 0, stop with DivisorNotPositive."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "quot"
+version = 1
+elements = [
+]
+operands = [
+  "one i64[]",
+  "one i64[]",
+]
+results = [
+  "one i64[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = false
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+  "DivisorNotPositive",
+]
+control = "none"
+stops = "1"
+text = "The largest whole number q with q * b <= a. If b is not above 0, stop with DivisorNotPositive."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "wrapping_add"
+version = 1
+elements = [
+]
+operands = [
+  "one u32[]",
+  "one u32[]",
+]
+results = [
+  "one u32[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+  "0 1",
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The remainder of a + b by 2^32."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "xor"
+version = 1
+elements = [
+]
+operands = [
+  "one u32[]",
+  "one u32[]",
+]
+results = [
+  "one u32[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+  "0 1",
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "Bit k of the result is 1 if exactly one of bit k of a and bit k of b is 1."
+
+[[primitive]]
+dialect = "core.scalar"
+name = "rotate_left"
+version = 1
+elements = [
+]
+operands = [
+  "one u32[]",
+  "one i64[]",
+]
+results = [
+  "one u32[]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "Let s be the remainder of the distance by 32, from 0 to 31. Bit k of a goes to bit k + s, and to bit k + s - 32 if k + s is above 31."
+
+[[primitive]]
+dialect = "core.key"
+name = "key_open"
+version = 1
+elements = [
+]
+operands = [
+  "one key",
+]
+results = [
+  "one u32[2]",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The two words of the Key, word 0 first. Only an approved definition may use it."
+
+[[primitive]]
+dialect = "core.key"
+name = "key_close"
+version = 1
+elements = [
+]
+operands = [
+  "one u32[2]",
+]
+results = [
+  "one key",
+]
+settings = [
+]
+children = "exactly 0"
+flow = "tokenwise"
+total = true
+nan = "respects"
+numerics = "elementwise"
+commutes = [
+]
+faults = [
+]
+control = "none"
+stops = "0"
+text = "The Key with these two words, word 0 first. Only an approved definition may use it."
+
+# Uses without a rule. They are refused until a rule stands here.
+
+[[refused]]
+use = "state_read"
+name = "StateMisused"
+rule = "A State is read as a plain value."
+[[refused]]
+use = "comparison_unit"
+name = "UnitMismatch"
+rule = "An operand of lt or ge, or a condition of where, has a unit."
+[[refused]]
+use = "map_without_slices"
+name = "SettingInvalid"
+rule = "A map has no sliced operand."
+
+# How each operation of the inventory schemas/inventory/v1.toml is written.
+
+[inventory]
+map = [
+  "input: parameter of the region, role input",
+  "param: parameter of the region, any role",
+  "const: primitive core.tensor/const@1",
+  "weight: parameter of the program, role parameter(slot, instance)",
+  "tuple: no node, each part is its own port",
+  "proj: no node, the port number of the reference",
+  "add: definition core.tensor/add@1",
+  "sub: definition core.tensor/sub@1",
+  "mul: definition core.tensor/mul@1",
+  "div: definition core.tensor/div@1",
+  "neg: definition core.tensor/neg@1",
+  "square: definition core.tensor/square@1",
+  "lt: definition core.tensor/lt@1",
+  "ge: definition core.tensor/ge@1",
+  "where: definition core.tensor/where@1",
+  "call: primitive core.ctrl/call@1",
+  "cond: primitive core.ctrl/cond@1",
+  "while: primitive core.ctrl/while@1",
+  "scan: primitive core.ctrl/scan@1",
+  "state_in: parameter of the program, type State, role state(law, delay)",
+  "state_out: primitive core.ctrl/state_out@1",
+  "rng_split: definition core.key/rng_split@1",
+  "fold_in: definition core.key/fold_in@1",
+  "rng_bits: refused, Unsupported",
+  "bernoulli: refused, Unsupported",
+  "sample: refused, Unsupported",
+  "bitcast: refused, Unsupported",
+  "emit: refused, Unsupported",
+  "fault: refused, Unsupported",
+  "roll: definition core.tensor/roll@1",
+  "matmul: definition core.tensor/matmul@1",
+  "reduce_sum: definition core.tensor/reduce_sum@1",
+  "reduce_max: definition core.tensor/reduce_max@1",
+  "broadcast: definition core.tensor/broadcast@1",
+  "reshape: definition core.tensor/reshape@1",
+  "transpose: definition core.tensor/transpose@1",
+  "convert: definition core.tensor/convert@1",
+  "sqrt: definition core.tensor/sqrt@1",
+  "exp: definition core.tensor/exp@1",
+  "stop_gradient: definition core.tensor/stop_gradient@1",
+]
