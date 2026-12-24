@@ -213,7 +213,9 @@ message ExecReport {
   // Highest use of the worker in bytes.
   optional uint64 peak_rss = 7;
   optional uint64 peak_footprint = 8;
-  // Both or none. Never a local path, a user name or a host name.
+  // Both or none, each one line without a control character. A worker never
+  // writes a local path, a user name or a host name here. Nobody can check that
+  // from outside, because real device names hold a slash as well.
   optional string device = 9;
   optional string backend_version = 10;
 }

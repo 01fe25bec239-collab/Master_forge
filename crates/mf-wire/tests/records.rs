@@ -671,6 +671,34 @@ fn a_report_is_whole_and_never_holds_an_empty_value() {
     ] {
         refuse(sent(long), Reason::Size);
     }
+    // Each text is one line without a control character. A slash is allowed: it
+    // stands in real device names.
+    for bad in [
+        "a\nb",
+        "a\r",
+        "\ta",
+        "a\0",
+        "\u{1b}[31m",
+        "\u{7f}",
+        "a\u{85}",
+        "a\u{2028}b",
+        "\u{2029}b",
+    ] {
+        let with = |device: &str, version: &str| {
+            let mut r = measured();
+            (r.device, r.backend_version) = (Some(device.into()), Some(version.into()));
+            heartbeat(r)
+        };
+        refuse(with(bad, "1"), Reason::Malformed);
+        refuse(with("cpu", bad), Reason::Malformed);
+    }
+    let slash = frame(sent(|r| r.device = Some("GeForce/PCIe/SSE2 é".into())));
+    assert_eq!(
+        codec()
+            .decode(&codec().encode(slash.clone()).unwrap())
+            .unwrap(),
+        slash
+    );
 }
 
 /// An older reader knows no field 4 of a heartbeat. It skips the field and

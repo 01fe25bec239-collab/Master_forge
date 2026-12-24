@@ -547,13 +547,34 @@ fn a_report_sums_up_the_last_case_once() {
     }
     // A sum without a number gives no report instead of a wrong one.
     assert_eq!(reports(&run("m1", None, &[Load, Run, Report])), [None]);
-    // An empty text ends the work with its reason and never cuts the stream.
-    let messages = run("1", Some(("", "1")), &[Load, Run, Report]);
-    let Some(Message::Final(f)) = messages.last() else {
-        panic!("no final record");
-    };
-    assert_eq!(f.outcome(), Outcome::Refused);
-    assert_eq!(f.reason(), Reason::Missing.to_string());
+}
+/// A text that no report can hold ends the work and says which one it was.
+#[test]
+fn a_wrong_backend_text_is_named() {
+    use CallKind::*;
+    let long: &'static str = "a".repeat(mf_wire::MAX_TEXT + 1).leak();
+    for (bad, why) in [
+        ("", "is empty"),
+        (" ", "is empty"),
+        (long, "is longer than 4096 bytes"),
+        ("a\nb", "holds a control character or a line break"),
+        ("a\u{2028}b", "holds a control character or a line break"),
+    ] {
+        for (field, backend) in [("device", (bad, "1")), ("version", ("cpu", bad))] {
+            let mut worker = Timed("1", Some(backend));
+            let messages = exercise(&[Load, Run, Report], false, &mut worker, |c| {
+                if c.kind() == Run {
+                    c.repeats = Some(1);
+                }
+            });
+            let Some(Message::Final(f)) = messages.last() else {
+                panic!("no final record");
+            };
+            assert_eq!(f.outcome(), Outcome::Refused);
+            assert_eq!(f.reason(), format!("The backend {field} {why}"));
+            assert!(reports(&messages).is_empty());
+        }
+    }
 }
 #[test]
 fn median_and_nearest_rank() {

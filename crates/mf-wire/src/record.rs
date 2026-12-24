@@ -4,7 +4,6 @@
 //!
 //! Here stand the rules that hold between fields. They say nothing about rights:
 //! a record names a grant, and the receiver looks the grant up.
-use crate::Message;
 pub use crate::pb::{
     Admission, Assignment, Call, CallKind, Capture, Certainty, Charge, CheckClass, CheckState,
     Chunk, Closed, Context, Contract, Control, Definition, Dimension, DimensionKind, Direction,
@@ -13,6 +12,7 @@ pub use crate::pb::{
     Outcome, Part, PartGroup, Pin, Proposal, ProposalAnswer, Region, Reservation, Right, Role,
     RoleKind, Route, Scope, Setting, Signal, SignalKind, Update, Value, ValueKind, ValueType,
 };
+use crate::{MAX_TEXT, Message};
 use mf_types::Reason;
 
 impl ElementType {
@@ -76,18 +76,34 @@ fn only(present: bool, belongs: bool) -> Result<(), Reason> {
         _ => Ok(()),
     }
 }
+/// What is wrong with the text that names a device or a version in a report. It
+/// is one line that says something, short enough, without a control character.
+pub fn backend_fault(text: &str) -> Option<Reason> {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if text.trim().is_empty() {
+        Some(Reason::Missing)
+    } else if text.len() > MAX_TEXT {
+        Some(Reason::Size)
+    } else {
+        text.contains(breaks).then_some(Reason::Malformed)
+    }
+}
 /// A report is whole or refused. No value in it is empty, and its times agree.
 fn report(r: &ExecReport) -> Result<(), Reason> {
-    let empty = |text: &Option<String>| text.as_ref().is_some_and(|t| t.trim().is_empty());
     if r.p95_ns.is_some() != r.median_half_ns.is_some()
         || r.backend_version.is_some() != r.device.is_some()
         || r.repeats() == 0
         || r.peak_rss == Some(0)
         || r.peak_footprint == Some(0)
-        || empty(&r.device)
-        || empty(&r.backend_version)
     {
         return Err(Reason::Missing);
+    }
+    if let Some(fault) = [&r.device, &r.backend_version]
+        .into_iter()
+        .flatten()
+        .find_map(|text| backend_fault(text))
+    {
+        return Err(fault);
     }
     // One repeat takes no longer than all of them, and the time in the middle
     // is not above the one at rank 95.

@@ -11,7 +11,7 @@ use mf_wire::{
     Codec, Frame, Message, StreamError,
     record::{
         Assignment, CallKind, Capture, Charge, Chunk, ExecReport, Final, Heartbeat, NamedObject,
-        Outcome, Value,
+        Outcome, Value, backend_fault,
     },
 };
 use std::{
@@ -30,8 +30,10 @@ pub struct Answer {
     /// New staged objects, keyed by logical name.
     pub blobs: Vec<(String, Vec<u8>)>,
 }
-/// What ran the design. Neither text holds a local path, a user name or a host
-/// name, and neither is empty.
+/// What ran the design. Each text is one line of at most [`mf_wire::MAX_TEXT`]
+/// bytes without a control character, and the loop refuses any other. That
+/// neither one holds a local path, a user name or a host name is the duty of the
+/// worker. The loop cannot tell a path from a device name with a slash.
 pub struct Backend {
     pub device: String,
     pub version: String,
@@ -53,9 +55,24 @@ pub trait Worker {
     }
 }
 
+impl Backend {
+    /// Why no report can hold these texts, with the name of the wrong one.
+    fn fault(&self) -> Option<String> {
+        let texts = [("device", &self.device), ("version", &self.version)];
+        texts.into_iter().find_map(|(field, text)| {
+            let why = match backend_fault(text)? {
+                Reason::Missing => "is empty".into(),
+                Reason::Size => format!("is longer than {} bytes", mf_wire::MAX_TEXT),
+                _ => "holds a control character or a line break".into(),
+            };
+            Some(format!("The backend {field} {why}"))
+        })
+    }
+}
+
 /// The last finished case, until a report tells of it. The loop measures only
-/// what holds for every worker. Memory is missing: safe code of a worker has no
-/// way to read its own peak.
+/// what holds for every worker. The peak of memory is missing, because nothing
+/// here measures it.
 struct Case {
     case: u64,
     repeats: u32,
@@ -160,6 +177,9 @@ pub fn serve<W: Worker>(
             CallKind::Stop => break (Outcome::Stopped, Some("Stop requested".into())),
             CallKind::Report => {
                 let backend = worker.backend();
+                if let Some(why) = backend.as_ref().and_then(Backend::fault) {
+                    break refuse(&why);
+                }
                 match send(Message::Heartbeat(Heartbeat {
                     attempt: a.attempt,
                     sequence: Some(seq),
