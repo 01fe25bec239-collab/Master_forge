@@ -36,10 +36,15 @@ pub(crate) struct Domain<'a> {
 }
 impl<'a> Domain<'a> {
     pub fn new(graph: &'a AirBuilder) -> Self {
-        Self::of([graph.conditions()], &[])
+        Self::of([graph.conditions()], &[], graph.declared())
     }
-    /// From all conditions of each design and the sizes of two of them that are equal.
-    fn of(designs: impl IntoIterator<Item = Conditions<'a>>, links: &'a [[Dim; 2]]) -> Self {
+    /// From all conditions of each design, the sizes of two of them that are equal, and
+    /// the ranges of all.
+    fn of(
+        designs: impl IntoIterator<Item = Conditions<'a>>,
+        links: &'a [[Dim; 2]],
+        ranges: Ranges,
+    ) -> Self {
         let (mut dims, mut needs) = (vec![], BTreeSet::new());
         let links: BTreeSet<BTreeSet<_>> = links.iter().map(|pair| pair.iter().collect()).collect();
         let mut slots = Ok::<_, Error>(links);
@@ -51,8 +56,6 @@ impl<'a> Domain<'a> {
                 Ok(all)
             })
         }
-        let mut ranges = Ranges::new();
-        dims.iter().for_each(|d| d.declare(&mut ranges));
         let limits = dims.into_iter().filter(|d| !always(d, &ranges));
         let mut limits: BTreeSet<BTreeSet<_>> = limits.map(|d| [d].into()).collect();
         let empty = ranges.values().any(|(min, max)| min > max);
@@ -236,7 +239,7 @@ impl<'a> Declared<'a> {
     }
     pub fn domain(&self) -> &Domain<'a> {
         self.domain.get_or_init(|| {
-            let none = || Domain::of([], &[]);
+            let none = || Domain::of([], &[], Ranges::new());
             self.graph.map_or_else(none, Domain::new)
         })
     }
@@ -648,8 +651,9 @@ fn alike(sides: [(&Dim, &Ranges); 2], shared: &BTreeSet<&str>, fuel: &mut usize)
     let (mut ranges, mut sizes) = (Ranges::new(), vec![]);
     for (i, (d, own)) in sides.into_iter().enumerate() {
         let word = |name: &str| format!("{}:{name}", if shared.contains(name) { 2 } else { i });
+        let d = d.normal();
         let mut names = vec![];
-        symbols(d, &mut names);
+        symbols(&d, &mut names);
         for name in names {
             let range = if shared.contains(name) {
                 either(sides.map(|side| side.1), name)
@@ -662,7 +666,6 @@ fn alike(sides: [(&Dim, &Ranges); 2], shared: &BTreeSet<&str>, fuel: &mut usize)
         }
         sizes.push(d.renamed(&word))
     }
-    sizes.iter().for_each(|d| d.declare(&mut ranges));
     if ranges.values().any(|(min, max)| min > max) {
         return None;
     }
@@ -704,7 +707,7 @@ pub(crate) struct Links {
     proven: Shared,
     /// What has no answer within the limit of work.
     open: Shared,
-    /// The declared ranges of the two designs.
+    /// The declared ranges of the two designs. A length has no other one in any proof.
     ranges: [Ranges; 2],
     /// The ports so far.
     seen: HashSet<[Dim; 2]>,
@@ -720,13 +723,8 @@ struct Shared {
 }
 impl Links {
     pub fn new(first: &AirBuilder, own: &AirBuilder) -> Self {
-        let ranges = [first, own].map(|graph| {
-            let mut ranges = Ranges::new();
-            graph.dims().iter().for_each(|d| d.declare(&mut ranges));
-            ranges
-        });
         Self {
-            ranges,
+            ranges: [first, own].map(AirBuilder::declared),
             fuel: 1 << 23,
             ..Self::default()
         }
@@ -742,6 +740,7 @@ impl Links {
     /// in both if the size depends on it within the ranges of one of them. One that
     /// cancels out, or that changes nothing there, says nothing.
     pub fn row(&mut self, d: &Dim) {
+        let d = &d.normal();
         if let Dim::Var(name) = d {
             self.proven.names.insert(name.clone());
             return;
@@ -774,6 +773,7 @@ impl Links {
         first.dims(&mut a);
         own.dims(&mut b);
         for (a, b) in a.into_iter().zip(b) {
+            let (a, b) = (&a.normal(), &b.normal());
             match (a, b) {
                 (Dim::Lit(_), Dim::Lit(_)) => continue,
                 (Dim::Var(a), Dim::Var(b)) if a == b => {
@@ -860,6 +860,8 @@ pub(crate) struct Between<'a> {
     parts: Vec<Part<'a>>,
     /// The words for all sizes, without and with the links that have no answer.
     names: [OnceCell<Answer<Names>>; 2],
+    /// The lengths that each design allows for the names in its sizes.
+    ranges: OnceCell<Vec<Ranges>>,
 }
 pub(crate) struct Part<'a> {
     pub graph: &'a AirBuilder,
@@ -871,10 +873,13 @@ pub(crate) struct Part<'a> {
 struct Joined {
     graphs: Vec<AirBuilder>,
     links: Vec<[Dim; 2]>,
+    /// The one that each design declares. A name that two of them share has both.
+    ranges: Ranges,
 }
 impl Joined {
     fn domain(&self) -> Domain<'_> {
-        Domain::of(self.graphs.iter().map(AirBuilder::conditions), &self.links)
+        let conditions = self.graphs.iter().map(AirBuilder::conditions);
+        Domain::of(conditions, &self.links, self.ranges.clone())
     }
 }
 impl<'a> Between<'a> {
@@ -882,6 +887,7 @@ impl<'a> Between<'a> {
         Self {
             parts,
             names: Default::default(),
+            ranges: OnceCell::new(),
         }
     }
     /// Whether some link has no answer.
@@ -891,21 +897,30 @@ impl<'a> Between<'a> {
     /// This size with the names of its part. No two parts have such a name together,
     /// but for those that a link has.
     fn name(&self, part: usize, d: &Dim, open: bool) -> Dim {
-        let links = &self.parts[part].links;
-        d.renamed(&|name| {
-            let linked = links.shared(open).any(|shared| shared.names.contains(name));
-            format!("{}:{name}", if linked { 0 } else { part })
-        })
+        d.renamed(&|name| self.word(part, name, open))
+    }
+    fn word(&self, part: usize, name: &str, open: bool) -> String {
+        let mut shared = self.parts[part].links.shared(open);
+        let linked = shared.any(|shared| shared.names.contains(name));
+        format!("{}:{name}", if linked { 0 } else { part })
     }
     fn joined(&self, open: bool) -> Result<Joined, Error> {
-        let (mut graphs, mut links) = (vec![], vec![]);
+        let (mut graphs, mut links, mut ranges) = (vec![], vec![], Ranges::new());
         for (i, part) in self.parts.iter().enumerate() {
             let own = |d: &mut Dim| *d = self.name(i, d, open);
             graphs.push(part.graph.with_sizes(&own, None)?);
+            for (name, (min, max)) in part.graph.declared() {
+                let name = self.word(i, &name, open);
+                meet(&mut ranges, &BoundedDim { name, min, max });
+            }
             let sizes = part.links.shared(open).flat_map(|shared| &shared.sizes);
             links.extend(sizes.map(|[a, b]| [self.name(0, a, open), self.name(i, b, open)]))
         }
-        Ok(Joined { graphs, links })
+        Ok(Joined {
+            graphs,
+            links,
+            ranges,
+        })
     }
     /// Whether some lengths meet all conditions of all these designs, so that one run
     /// may have them.
@@ -958,13 +973,39 @@ impl<'a> Between<'a> {
         }
         ask(self, 1)
     }
+    /// Whether a size declares no smaller range for a length than its design has. One in
+    /// the design never does. The type of a signal or of a context may, and then the
+    /// design has lengths that this type does not allow.
+    fn holds(&self, part: usize, d: &Dim) -> bool {
+        let ranges = self.ranges.get_or_init(|| {
+            let all = self.parts.iter().map(|part| {
+                let mut names = vec![];
+                let dims = part.graph.dims();
+                dims.iter().for_each(|d| symbols(d, &mut names));
+                let free = names.into_iter().map(|name| (name.into(), (0, u32::MAX)));
+                let mut ranges: Ranges = free.collect();
+                ranges.extend(part.graph.declared());
+                ranges
+            });
+            all.collect()
+        });
+        let mut own = Ranges::new();
+        d.declare(&mut own);
+        own.iter().all(|(name, own)| {
+            let range = ranges[part].get(name);
+            range.is_none_or(|range| own.0 <= range.0 && range.1 <= own.1)
+        })
+    }
     /// Whether a type of one part is the same as a type of another one.
     pub fn same(&self, [i, j]: [usize; 2], a: &Type, b: &Type) -> Answer {
         a.compatible_by(b, &|a, b| {
+            if !self.holds(i, a) || !self.holds(j, b) {
+                return Answer::No;
+            }
             // A link says it, also if the designs together allow no lengths. That has its
             // own refusal.
             let links = &self.parts[j].links.proven.sizes;
-            if i == 0 && !links.is_empty() && links.contains(&[a.clone(), b.clone()]) {
+            if i == 0 && !links.is_empty() && links.contains(&[a.normal(), b.normal()]) {
                 return Answer::Yes(());
             }
             let ask = |open| {
@@ -1191,6 +1232,12 @@ impl AirBuilder {
         }
         dims
     }
+    /// The declared range of each symbol, wherever the design declares it.
+    fn declared(&self) -> Ranges {
+        let mut ranges = Ranges::new();
+        self.dims().iter().for_each(|d| d.declare(&mut ranges));
+        ranges
+    }
     /// The declared range of each symbol, after a check of every type.
     pub(crate) fn ranges(&self) -> Result<Ranges, Error> {
         self.checked_ranges(&Declared::new(self))
@@ -1351,20 +1398,107 @@ impl Type {
     }
 }
 impl Dim {
+    /// This size with other names. It is written as a sum without the terms that cancel or
+    /// that are zero, so they say nothing in a comparison. A product has no range of its
+    /// own there: the one of a length is what its design declares, wherever it is used.
     pub(crate) fn renamed(&self, name: &impl Fn(&str) -> String) -> Self {
-        let part = |d: &Self| Box::new(d.renamed(name));
-        let range = |v: &BoundedDim| BoundedDim {
-            name: name(&v.name),
-            ..v.clone()
+        Self::sum(self.terms(name))
+    }
+    fn sum(terms: BTreeMap<Self, i128>) -> Self {
+        let mut parts = BTreeSet::new();
+        for (part, n) in terms {
+            let part = match (part, n as i64) {
+                (part, 1) => part,
+                (Self::Lit(_), n) if u32::try_from(n).is_ok() => Self::Lit(n as u32),
+                (part, n) => Self::Scale(n, Box::new(part)),
+            };
+            parts.insert((part.depth(), part));
+        }
+        // The deepest parts are added last, so the sum is not deeper than it was.
+        while let Some((_, a)) = parts.pop_first() {
+            let Some((depth, b)) = parts.pop_first() else {
+                return a;
+            };
+            parts.insert((depth + 1, Self::Add(Box::new(a), Box::new(b))));
+        }
+        Self::Lit(0)
+    }
+    /// The same with the names it has.
+    pub(crate) fn normal(&self) -> Self {
+        self.renamed(&|name| name.into())
+    }
+    /// The parts of the sum, each with its factor. None is zero.
+    fn terms(&self, name: &impl Fn(&str) -> String) -> BTreeMap<Self, i128> {
+        let one = |d, n| BTreeMap::from([(d, n)]);
+        let whole = |terms| Box::new(Self::sum(terms));
+        // Choice. A larger factor stays outside of its sum, so no part of the sum becomes too
+        // large for the arithmetic.
+        let small = |n: Option<i128>| n.is_some_and(|n| n.unsigned_abs() <= 1 << 48);
+        let mut terms = match self {
+            Self::Lit(n) => one(Self::Lit(1), (*n).into()),
+            Self::Var(v) => one(Self::Var(name(v)), 1),
+            Self::Add(a, b) => {
+                let (mut sum, more) = (a.terms(name), b.terms(name));
+                let now = |d| sum.get(d).copied().unwrap_or(0);
+                if more.iter().all(|(d, &n)| small(now(d).checked_add(n))) {
+                    for (d, n) in more {
+                        *sum.entry(d).or_default() += n
+                    }
+                    sum
+                } else {
+                    one(Self::Add(whole(sum), whole(more)), 1)
+                }
+            }
+            Self::Scale(k, a) => {
+                let mut terms = a.terms(name);
+                let by = i128::from(*k);
+                if terms.values().all(|n| small(n.checked_mul(by))) {
+                    terms.values_mut().for_each(|n| *n *= by);
+                    terms
+                } else {
+                    one(Self::Scale(*k, whole(terms)), 1)
+                }
+            }
+            Self::FloorDiv(a, k) | Self::Mod(a, k) => {
+                let terms = a.terms(name);
+                let divided = matches!(self, Self::FloorDiv(..));
+                let number = match terms.first_key_value() {
+                    None => Some(0),
+                    Some((Self::Lit(1), &n)) if terms.len() == 1 => Some(n),
+                    _ => None,
+                };
+                let by = i128::from(k.get());
+                let number = number.map(|n| match divided {
+                    true => n.div_euclid(by),
+                    false => n.rem_euclid(by),
+                });
+                match number {
+                    Some(n) if small(Some(n)) => one(Self::Lit(1), n),
+                    _ if divided && by == 1 => terms,
+                    _ if by == 1 => BTreeMap::new(),
+                    _ if divided => one(Self::FloorDiv(whole(terms), *k), 1),
+                    _ => one(Self::Mod(whole(terms), *k), 1),
+                }
+            }
+            Self::Product(a, b) => {
+                let mut names = [a, b].map(|v| name(&v.name));
+                names.sort_unstable();
+                let [a, b] = names.map(|name| BoundedDim {
+                    name,
+                    min: 0,
+                    max: u32::MAX,
+                });
+                one(Self::Product(a, b), 1)
+            }
         };
-        match self {
-            Self::Lit(n) => Self::Lit(*n),
-            Self::Var(v) => Self::Var(name(v)),
-            Self::Add(a, b) => Self::Add(part(a), part(b)),
-            Self::Scale(n, a) => Self::Scale(*n, part(a)),
-            Self::FloorDiv(a, n) => Self::FloorDiv(part(a), *n),
-            Self::Mod(a, n) => Self::Mod(part(a), *n),
-            Self::Product(a, b) => Self::Product(range(a), range(b)),
+        terms.retain(|_, n| *n != 0);
+        terms
+    }
+    fn depth(&self) -> usize {
+        1 + match self {
+            Self::Add(a, b) => a.depth().max(b.depth()),
+            Self::Scale(_, a) | Self::FloorDiv(a, _) | Self::Mod(a, _) => a.depth(),
+            Self::Lit(_) | Self::Var(_) | Self::Product(..) => 0,
         }
     }
     fn declare(&self, ranges: &mut Ranges) {
@@ -1407,5 +1541,89 @@ impl Dim {
             Self::Scale(_, x) | Self::Mod(x, _) | Self::FloorDiv(x, _) => x.specialize(pins),
             _ => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    /// A sum without what cancels has the same value for all lengths, and one more pass
+    /// changes nothing.
+    #[test]
+    fn a_normal_size_has_the_same_value() {
+        let mut state = 7u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n
+        };
+        let (mut more, mut fewer) = (0, 0);
+        for round in 0..20_000 {
+            let mut parts: Vec<Dim> = vec![];
+            for _ in 0..2 + next(12) {
+                let name = ["T", "U", "V"][next(3) as usize];
+                let factor = |name: &str| BoundedDim {
+                    name: name.into(),
+                    min: 0,
+                    max: u32::MAX - 1,
+                };
+                let part = match next(4) {
+                    0 => Dim::Lit([0, 1, 7, u32::MAX][next(4) as usize]),
+                    1 => Dim::Product(factor(name), factor("T")),
+                    _ => Dim::Var(name.into()),
+                };
+                parts.push(part);
+            }
+            while parts.len() > 1 {
+                let a = parts.swap_remove(next(parts.len() as u64) as usize);
+                let k = [1, 2, 3, 1 << 40, u64::MAX][next(5) as usize];
+                let k = NonZeroU64::new(k).unwrap();
+                let n = [0, 1, -1, 2, -3, i64::MAX, i64::MIN][next(7) as usize];
+                let d = match next(6) {
+                    0 => Dim::FloorDiv(Box::new(a), k),
+                    1 => Dim::Mod(Box::new(a), k),
+                    2 => Dim::Scale(n, Box::new(a)),
+                    _ => {
+                        let b = parts.swap_remove(next(parts.len() as u64) as usize);
+                        Dim::Add(Box::new(a), Box::new(b))
+                    }
+                };
+                parts.push(d)
+            }
+            let (d, normal) = (&parts[0], parts[0].normal());
+            assert_eq!(normal.normal(), normal, "{round} {d:?}");
+            for _ in 0..4 {
+                let length = |i: u64| [0, 1, 5, 1000, u32::MAX - 1][i as usize];
+                let lengths = ["T", "U", "V"].map(|name| (name.into(), length(next(5))));
+                let lengths = lengths.into();
+                // A size may be too large for the arithmetic only until something cancels.
+                // Terms above 128 bits have no value, unless they cancel.
+                match [d, &normal].map(|d| d.extent(&lengths)) {
+                    [a, b] if a == b => (),
+                    [Err(Error::Limit), _] => more += 1,
+                    [Err(_), Err(Error::Limit)] => fewer += 1,
+                    [a, b] => panic!("{a:?} {b:?} {d:?}"),
+                }
+            }
+        }
+        assert!(more > 10 * fewer, "{more} {fewer}");
+    }
+
+    /// The deepest size that a design may have, with a sum on each level.
+    #[test]
+    fn a_deep_size_is_not_deeper_as_a_sum() {
+        let two = NonZeroU64::new(2).unwrap();
+        let mut d = Dim::Var("T".into());
+        while d.depth() + 2 < MAX_TYPE_DEPTH {
+            let sum = Dim::Add(Box::new(d), Box::new(Dim::Var("U".into())));
+            d = Dim::FloorDiv(Box::new(sum), two)
+        }
+        assert_eq!(d.normal().depth(), d.depth());
+        let more = (0..200u32).map(|i| Dim::Var(format!("n{i}")));
+        let sum = more.fold(Dim::Lit(1), |a, b| Dim::Add(Box::new(a), Box::new(b)));
+        assert!(sum.normal().depth() < 12);
     }
 }

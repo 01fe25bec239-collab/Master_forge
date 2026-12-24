@@ -1486,3 +1486,128 @@ fn a_very_large_number_of_elements_is_compared_exactly() {
         }
     }
 }
+
+/// A length has the range that its design declares. A product in a compared size gives it
+/// no other one, also not in a term that is zero, so each way to write a size has the same
+/// answer.
+#[test]
+fn a_length_keeps_the_range_of_its_design() {
+    let boundary = Error::Invalid("match the replacement port type and role");
+    let ports = Error::Invalid("match the ordered learning ports");
+    let t = |max: u32| range("T", 0, max);
+    let square = |max: u32| area(t(max), t(max));
+    // It declares the range and is zero.
+    let none = |max: u32| Dim::Scale(0, Box::new(area(t(max), range("one", 1, 1))));
+    let gone = |max: u32| {
+        let one = || area(range("one", 1, 1), t(max));
+        add(one(), Dim::Scale(-1, Box::new(one())))
+    };
+    let any = Says::Nothing;
+    for (a, small, b, large, same) in [
+        // T * T is T up to one, and not up to four.
+        (v("T"), 1, square(4), 4, false),
+        (square(1), 1, v("T"), 4, false),
+        (square(1), 1, v("T"), 1, true),
+        (v("T"), 1, v("T"), 4, true),
+        (square(1), 1, square(4), 4, true),
+        (add(square(1), v("U")), 1, add(v("U"), square(4)), 4, true),
+        // Zero up to one, and not up to four.
+        (v("T").floor_div(2).unwrap(), 1, lit(0), 4, true),
+        (square(4).floor_div(2).unwrap(), 4, lit(0), 1, false),
+        (square(1).floor_div(2).unwrap(), 1, square(4), 4, false),
+    ] {
+        let ways = |d: &Dim, max: u32| {
+            [
+                d.clone(),
+                add(d.clone(), none(max)),
+                add(none(max), d.clone()),
+                add(d.clone(), gone(max)),
+            ]
+        };
+        for a in ways(&a, small) {
+            for b in ways(&b, large) {
+                // The second size declares the range of each design in all ways.
+                let a = &f(&[a.clone(), add(lit(1), none(small))]);
+                let b = &f(&[b, add(lit(1), none(large))]);
+                let result = |refusal: &Error| if same { Ok(()) } else { Err(refusal.clone()) };
+                for (a, b) in [(a, b), (b, a)] {
+                    let edit = edited(&f(&[lit(3)]), (a, any), (b, any));
+                    assert_eq!(edit, result(&boundary), "{a:?} {b:?}");
+                    for parts in [[a, b, a], [a, a, b], [a, b, b]] {
+                        let record = recorded(parts.map(|ty| (ty, any)));
+                        assert_eq!(record, result(&ports), "{a:?} {b:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A signal and a context have a declared type of their own. It may allow more lengths than
+/// the design it belongs to, but not fewer, however the size is written.
+#[test]
+fn a_declared_type_allows_all_lengths_of_its_design() {
+    let sides = |t: u32, u: u32| area(range("T", 0, t), range("U", 0, u));
+    let none = |t: u32| Dim::Scale(0, Box::new(sides(t, 9)));
+    // The site and the signal, and the context and the port of the rule.
+    let checked = |[site, signal, context, port]: [&Dim; 4]| {
+        let [site, signal, context, port] =
+            [site, signal, context, port].map(|d| f(std::slice::from_ref(d)));
+        let mut g = AirBuilder::new();
+        let mut op = Op::builtin("weight", site.clone(), 1);
+        op.role = Role::Parameter {
+            slot: 1,
+            instance: 0,
+        };
+        let x = g.op(op, &[]);
+        let root = g.region(&[], &[x]);
+        let mut r = AirBuilder::new();
+        let next = r.op(Op::builtin("const", site.clone(), 0), &[]);
+        let mut state = Op::builtin("param", port.clone(), 2);
+        state.role = Role::RuleState;
+        let state = r.op(state, &[]);
+        let step = r.region(&[site.clone(), site, port], &[next, state]);
+        let record = Learning {
+            model: Body { graph: &g, root },
+            objective: None,
+            signals: vec![Signal {
+                mode: Mode::Local,
+                site: x,
+                port: 0,
+                ty: &signal,
+            }],
+            parts: vec![((1, 0), Group::Local)],
+            contexts: vec![Context {
+                name: "state",
+                scope: Scope::Rule,
+                ty: &context,
+            }],
+            updates: vec![Update {
+                body: Body {
+                    graph: &r,
+                    root: step,
+                },
+                signals: vec![0],
+                writes: vec![0],
+                contexts: vec![0],
+                after: None,
+            }],
+        };
+        record.check().map(drop)
+    };
+    let ports = Err(Error::Invalid("match the ordered learning ports"));
+    let three = &lit(3);
+    for (design, declared, expected) in [
+        (sides(9, 9), sides(9, 9), Ok(())),
+        (sides(3, 9), sides(9, 9), Ok(())),
+        (sides(3, 9), add(sides(9, 9), none(9)), Ok(())),
+        (sides(9, 9), sides(3, 9), ports.clone()),
+        (sides(9, 9), add(sides(9, 9), none(3)), ports.clone()),
+        (v("T"), sides(3, 1), ports),
+    ] {
+        let (d, own) = (&design, &declared);
+        let case = format!("{d:?} {own:?}");
+        assert_eq!(checked([d, own, three, three]), expected, "{case}");
+        assert_eq!(checked([three, three, own, d]), expected, "{case}");
+    }
+}
