@@ -912,7 +912,7 @@ when = "Type rule and semantics are not one of the allowed pairs."
 phase = 4
 name = "DefinitionInvalid"
 reason = "binders"
-when = "Element variables or lengths do not follow the order of first use, a domain is empty, repeated or unsorted, no operand and no result names a variable, the body does not allow a choice of the domains, or a strict bit of a body changes when its unused rows are gone."
+when = "Element variables, unit classes or lengths do not follow the order of first use, a domain is empty, repeated or unsorted, no operand and no result names a variable, the body does not allow a choice of the domains, or a strict bit of the body changes when its unused rows are gone."
 [[refusal]]
 phase = 4
 name = "DefinitionInvalid"
@@ -948,6 +948,18 @@ phase = 4
 name = "ShapeMismatch"
 reason = "empty range"
 when = "A range holds no length."
+
+[[refusal]]
+phase = 4
+name = "ShapeMismatch"
+reason = "shape"
+when = "In a signature a divisor below 1, an open product where none may stand, or a false constraint without a length."
+
+[[refusal]]
+phase = 4
+name = "NotCanonical"
+reason = "spelling"
+when = "In a signature a conditioned constraint without a premise where equal can stand."
 [[refusal]]
 phase = 5
 name = "Unsupported"
@@ -997,7 +1009,7 @@ when = "A floor on a type that has none, no floor where a role needs one, or two
 phase = 5
 name = "ShapeMismatch"
 reason = "shape"
-when = "Two lengths, two ranks or two types that must be equal and are proven different."
+when = "Two lengths, two ranks or two types that must be equal and are proven different, a divisor below 1, an open product where none may stand, a negative length, a false constraint without a length, or a declared range or an entry predicate of a child that is proven false."
 [[refusal]]
 phase = 5
 name = "AxisMissing"
@@ -1022,7 +1034,7 @@ when = "The index of a switch is proven outside its branches."
 phase = 5
 name = "ShapeMismatch"
 reason = "unbound length"
-when = "A row or a call leaves a length without a source."
+when = "A row or a call leaves a length without a source, or an entry predicate or an open range names a fresh length."
 [[refusal]]
 phase = 5
 name = "ShapeMismatch"
@@ -1042,7 +1054,7 @@ when = "A product of lengths leaves i64, also beside a length 0."
 phase = 5
 name = "StateMisused"
 reason = "state"
-when = "A State used as a plain value, or a state link that does not fit."
+when = "A State used as a plain value or as a constant of map, scan or while, or a state link that does not fit."
 [[refusal]]
 phase = 5
 name = "KeyReused"
@@ -1063,6 +1075,12 @@ phase = 5
 name = "NotCanonical"
 reason = "numbering"
 when = "Lengths of a region do not follow the order of first use."
+
+[[refusal]]
+phase = 5
+name = "NotCanonical"
+reason = "spelling"
+when = "In a scope or in entry a conditioned constraint without a premise where equal can stand."
 [[refusal]]
 phase = 5
 name = "LimitExceeded"

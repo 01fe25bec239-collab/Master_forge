@@ -141,7 +141,9 @@ A length is written with the seven cases of `dim`. `length(k)` is length number 
 
 An expression is kept as the design has it. Nothing is folded, sorted or simplified: `add(N, M)` and `add(M, N)` are two lengths of which one is another spelling in the design, and they have two digests. There is one exception. An expression that holds no `length` is refused with `NotCanonical`, reason `spelling`. It must be a `literal`.
 
-A `product` whose two sides both hold a length is allowed only if every length in it has a range with an upper limit, or as one side of a `conditioned` constraint. Else `ShapeMismatch`, reason `shape`.
+A length is **bounded** if its declaration has a range with an upper limit, and every length in this limit is bounded too. A limit that leads back to its own length bounds nothing. In a signature only a length with a fresh source can be bounded.
+
+A `product` is an **open product** if both its sides hold a length and one length in it is not bounded. It may stand in two places. One is a whole side of a `conditioned` constraint (section 5.2), also in `entry` or in a premise. The other is a port or a setting, if `constraints` of the same scope has a `conditioned` constraint, not one in a premise, of which the same product is a whole side. The products inside it are part of it. "The same" means here the same bytes, so `product(H, W)` does not allow `product(W, H)`. In a signature its own `constraints` count. In every other place it is `ShapeMismatch`, reason `shape`.
 
 The length of an axis is at least 0. A literal below 0 is `ShapeMismatch`. An expression with a length and a negative number is an open check of its row, with the fault `ShapeMismatch` (section 9.1). All this holds for a length in a setting too.
 
@@ -196,7 +198,7 @@ Only `rng_split` and `fold_in` make keys from keys. Two different keys are two d
 
 ### 4.10 State
 
-A value of type `state` goes from a parameter through `core.ctrl/state_out@1` to a yield. It may also be an operand and a result of `call`, `cond` and `switch`, and a carry of `scan` and `while`, with the same type each time. `state_out` takes the State and its new value and gives the State after the step.
+A value of type `state` goes from a parameter through `core.ctrl/state_out@1` to a yield. It may also be an operand and a result of `call`, `cond` and `switch`, and a carry of `scan` and `while`, with the same type each time. It is never a sliced operand, a sequence or a constant of `map`, `scan` or `while`, because a State flows only through `state_out`, a child or a carry. A State among the constants is `StateMisused`. A State among the sliced operands or sequences is no tensor, so `AxisMissing` answers at the row (section 13.1). `state_out` takes the State and its new value and gives the State after the step.
 
 The parts of a State are its tensors and its Keys, depth first and from left to right, also those of a tuple inside a tuple. `state_out` takes one operand for each part in this order. A tuple is no operand.
 
@@ -223,24 +225,31 @@ A reader never renumbers. Another order is `NotCanonical`, reason `numbering`.
 
 The scope holds one declaration for each length and one set of constraints.
 
-- `open(range)` is a length that comes from outside. Its range is optional and is then a promise of the caller, checked like an entry predicate.
-- `fresh(range)` is a length that a row makes from data. Its range is needed.
-- A range is `low` and an optional `high`, both included. It must hold at least one length. In a declaration, and in a fresh source of a signature, a literal `low` is at least 0. `open` with the range from 0 without `high` says nothing: write the absent range. `2..2` is right. `3..2` is refused with `ShapeMismatch`, reason `empty range`, also when only a use makes it so.
+- `open(range)` is a length that comes from outside. Its range is optional and is then a promise of the caller. It is checked when the region is entered, like an entry predicate. Below, **declared range** means only this range of an `open` length.
+- `fresh(range)` is a length that a row makes from data. Its range is needed. The row checks it (section 5.5).
+- A range is `low` and an optional `high`, both included. It must hold at least one length. `3..2` is refused with `ShapeMismatch`, reason `empty range`, also when only a use makes it so.
+- In a declaration, and in a fresh source of a signature, a literal `low` is at least 0. `open` with the range from 0 without `high` says nothing: write the absent range. An `open` range may have two equal sides only if they are a number, as in `2..2`. For a length or an expression k write `equal` with k in `entry` instead of `k..k`.
 
 Constraints:
 
 | Case | Says |
 |---|---|
-| `equal(a, b)` | a = b. The side with the smaller bytes stands first. `equal(a, a)` says nothing and is refused. A single length equal to a literal k is not written here but as the range `k..k` in its declaration |
-| `divisible(a, n)` | n divides a. n is at least 2: 1 says nothing, and below 1 is `ShapeMismatch`, reason `shape`. a is no literal |
-| `within(a, range)` | a lies in the range. Only for a compound expression. For a single length use its declaration. A range `k..k` is not written here but as `equal(a, k)` |
-| `conditioned(a, b, premises)` | a = b if the premises hold. The premises are not empty. The sides stand as in `equal` |
+| `equal(a, b)` | a = b. The side with the smaller bytes stands first. `equal(a, a)` says nothing and is refused |
+| `divisible(a, n)` | n divides a. n is at least 2: 1 says nothing, and below 1 is `ShapeMismatch`, reason `shape` |
+| `within(a, range)` | a lies in the range. If the two sides of the range are the same k, a number or any length, it is written `equal(a, k)` and not here. If a is a single length, a literal `low` is at least 0, and a range from 0 without `high` says nothing and is refused. If a is a literal and the range holds a length, it is refused: say it of the length in the range |
+| `conditioned(a, b, premises)` | a = b if all premises hold. The sides stand as in `equal`. The premises may be empty. Then it says a = b, and it stands only if one of its sides is an open product (section 4.4), which `equal` may not hold. If no side is one, write `equal` |
 
-Every other spelling of these is `NotCanonical`, reason `spelling`.
+A constraint in which no length stands is decided at once. A true one says nothing and is refused as a second spelling of nothing. A false one is `ShapeMismatch`, reason `shape`. For `conditioned` only the premises are looked at in this way.
 
-A constraint says what the region assumes. The set is part of R. A `conditioned` equality is used only to replace one side by the other, with its premises named. Constraints that are not linear, except a `product` as in section 4.4, are refused. An assumed or found range of a value is no constraint of this format.
+**Assumed and checked.** `constraints` of a scope says what the region assumes. No reader and no run checks it. A declared range and an entry predicate (section 10.4) are checked when the region is entered. So the assumption `equal(N, 2)` and the declaration `2..2` are two designs with two digests, and both may be written. A declared range and an entry predicate are checked at the same moment with the same fault. So between these two there is one spelling: `equal` of a single length and a literal, and `within` of a single length, do not stand in `entry`. They are written as the range in the declaration. This is said of the entries of `entry` themselves and not of their premises. In `constraints`, in premises and in a signature both forms may stand.
 
-An entry predicate (section 10.4) is a constraint that is checked when the region is entered. If it is false, the row that enters stops with `ShapeMismatch`, a program before its first row.
+Every other spelling of a range or a constraint is `NotCanonical`, reason `spelling`.
+
+The set of constraints is part of R. A `conditioned` equality of `constraints` is used only to replace one side by the other, with its premises named. Constraints that are not linear, except a `product` as in section 4.4, are refused. An assumed or found range of a value is no constraint of this format.
+
+A check of a declared range or an entry predicate has three answers. Each length has the value of section 5.7. "low is at most a" is true if both are equal by section 5.7, if both are numbers in this order, or if low is the number 0 and the record writes a as a single length, whatever its value here. It is false if both are numbers in the other order. Else it is unknown. "a is at most high" is the same without the case of 0. A range is true if both parts are true, and false if one is false. Else it is unknown. `equal` is the comparison of section 5.7. `divisible` is known only for a number. A `conditioned` predicate is true if one premise is false or a = b is true. It is false if all premises are true and a = b is false. Else it is unknown.
+
+If the check is false in a run, the row that enters stops with `ShapeMismatch`, a program before its first row: first the ranges in the order of the length numbers, then `entry` in the order of the set. A child is checked each time it is entered. A child that is not chosen, or that has no lane or round, is not checked in the run. The answers of a record do not depend on that (sections 9.1 and 13.1).
 
 ### 5.3 The source of each length in a signature
 
@@ -267,7 +276,7 @@ If several sources are possible, the definition says which one it has. The defin
 
 ### 5.5 Fresh lengths
 
-`builtin` names the registered computation, its input operands, its range, its guard, its fault and its site. The one guard is `within_range`: the number must lie in the range. `site` is the place of this guard among the guards of the operation, from 0. `row(row, result, path)` is for a definition with a body: the body row that makes the length, in canonical numbers.
+`builtin` names the registered computation, its input operands, its range, its guard, its fault and its site. The one guard is `within_range`: the number must be at least 0 and lie in the range. `site` is the place of this guard among the guards of the operation, from 0. `row(row, result, path)` is for a definition with a body: the body row that makes the length, in canonical numbers.
 
 The number is made once for each run of the row. The guard comes before any use. If it fails, the row stops with the named fault and gives no result. Each row and each visit has its own length, also with equal numbers. Two results of one row that name one length share it. A lane of `map`, a round of `scan` or a branch may not give out a result with its own fresh length: `multiple length sources`. Through `call` each fresh length of the child is one fresh length of the call.
 
@@ -281,7 +290,7 @@ A program root has no caller that declares its results. Each length must stand i
 
 ### 5.7 Comparing lengths
 
-Admission and `can_stop` use one evaluation. It knows nothing but the row: no constraint, no range, no solver. An answer is true, false or unknown.
+Admission and `can_stop` use one evaluation. It knows nothing but the row. It uses no constraint, no range and no solver to answer a comparison. An answer is true, false or unknown.
 
 1. Replace each length of a signature by the value of its source, and each local by its expression.
 2. Calculate closed parts exactly. Take the arm of a decided choice. Run a loop over a closed list.
@@ -297,13 +306,13 @@ A solver may later answer more questions with the constraints. Its answers are i
 
 | Row | Answer |
 |---|---|
-| `f32[D] + f32[H*W]` with the constraint `D = H*W` | accepted, the check stays |
+| `f32[D] + f32[H*W]` with `conditioned(D, H*W, [])` in `constraints` | accepted, the check stays |
 | `f32[T] + f32[U]` | accepted, the check stays |
 | `f32[2,3]` times `f32[4,5]` | refused |
 
 ### 5.8 Products
 
-For every shape of a port and every product in a rule: count each zero and each open factor as 1, multiply the absolute values. The result must fit i64. Else `ProductTooLarge`. So `f32[0, 65536, 65536, 65536, 65536]` is refused although it is empty. The same check runs again when open lengths get numbers.
+For every shape of a port, every product in a rule and every product in a scope or an entry predicate: count each zero and each open factor as 1, multiply the absolute values. The result must fit i64. Else `ProductTooLarge`. So `f32[0, 65536, 65536, 65536, 65536]` is refused although it is empty. The same check runs again when open lengths get numbers.
 
 ## 6 Definitions
 
@@ -321,7 +330,7 @@ A setting has one of five types.
 
 | Type | Value at the use |
 |---|---|
-| `number(dtype, low, high)` | `number`, with this dtype and inside the limits that are given |
+| `number(dtype, low, high)` | `number`, with this dtype and inside the limits that are given. A NaN is inside no limit. A limit that every number of the dtype keeps is absent, for example 0 and 255 for u8. Written out it is `NotCanonical`, reason `spelling`. A float dtype has no such limit |
 | `numbers(dtype)` | `numbers`, a list of elements of this dtype |
 | `axes` | `axes`, axis numbers in the order of the design. No number twice, else `AxisRepeated` |
 | `length(k)` | `length`, gives length k of the signature. It is checked like the length of an axis (section 4.4) |
@@ -335,11 +344,11 @@ A setting has one of five types.
 
 Only a definition and its bodies may have an element variable. `elements` lists its domain and its unit class. The domain is a list of concrete types, not empty, in the order of their tags, none twice. Variables are numbered by first use in the operands, then in the results. A variable that stands in no operand and no result is refused. All these are `DefinitionInvalid`, reason `binders`.
 
-A variable stands for the whole precision: element, floor and unit. So all places with one variable have the same floor. Beside a variable in a port the fields floor and unit are absent. `unit_class` absent: this variable takes no unit. Variables with one class number have one unit.
+A variable stands for the whole precision: element, floor and unit. So all places with one variable have the same floor. Beside a variable in a port the fields floor and unit are absent. `unit_class` absent: this variable takes no unit. Variables with one class number have one unit. Classes are numbered from 0 by first use in the order of the variables. Another number is `DefinitionInvalid`, reason `binders`.
 
-A region that is a body or a child of a body numbers its own variables by first use in its parameters, then in its canonical rows. It does not list domains. The combinations of types it admits are all those that every submitted row admits, also an unused one, an unselected branch and a child. A variable that no parameter and no yield names is refused (`Unsupported`, reason `element type`), because no signature could say what it is.
+A region that is a body or a child of a body numbers its own variables by first use in its parameters, then in its yields in order, inside a port as the type is written. It does not list domains. The combinations of types it admits are all those that every submitted row admits, also an unused one, an unselected branch and a child. A variable that no parameter and no yield names is refused (`Unsupported`, reason `element type`), because no signature could say what it is.
 
-A reader sees only the rows that stay. So the writer computes the admitted combinations and every `can_stop` once more from these rows alone, in the children too. If the strict bit of a row differs, the definition is refused with `DefinitionInvalid`, reason `binders`. An unused row that changes no strict bit changes nothing in the record. Every choice of the domains of a definition must be admitted by its body, else `DefinitionInvalid`, reason `binders`.
+A reader sees only the rows that stay. So the writer computes the admitted combinations and every `can_stop` once more from these rows alone, in the children too. If the strict bit of a row (section 9.2) differs, the definition is refused with `DefinitionInvalid`, reason `binders`. If only `can_stop` differs, and the row is strict for another reason, nothing is refused, and the answer from the rows that stay counts. An unused row that changes no strict bit changes nothing in the record. Every choice of the domains of a definition must be admitted by its body, else `DefinitionInvalid`, reason `binders`.
 
 For a body the type rule fixes which variable of the signature each of its variables is: form 1 and 2 by the ports in order, form 3 by the operand of each view and by the results.
 
@@ -557,13 +566,13 @@ Operands keep the order of the design. `add(a, b)` and `add(b, a)` are two nodes
 
 ### 9.1 Which rows can stop
 
-Every writer and every reader computes `can_stop` for each submitted row, before unused rows are dropped. It reads only the definitions, the types of operands and results, and the settings. It never reads a stored bit, a contract, a range or a proof. The answer is not a field of any record here. It decides where the strict token goes.
+Every writer and every reader computes `can_stop` for each submitted row, before unused rows are dropped. It reads only the definitions, the types of operands and results, and the settings. It never reads a stored bit, a contract, a found range or a proof. It reads the declared range of a child only as the check of step 1. The answer is not a field of any record here. It decides where the strict token goes.
 
-1. Do all checks of section 13.1 for the row. If one of them is open (sections 5.7 and 6.5), `can_stop` is 1. Such checks are the shapes of the ports, `constraints`, each `need`, the shape of `gives`, the range of each `scalar`, the guard of a fresh length, an entry predicate of a child, and the sign of a length in a port or a setting (section 4.4). `EmptyAxis` counts as open unless it is proven true.
+1. Do all checks of section 13.1 for the row. If one of them is open (sections 5.7 and 6.5), `can_stop` is 1. Such checks are the shapes of the ports, `constraints`, each `need`, the shape of `gives`, the range of each `scalar`, the guard of a fresh length, each declared range and each entry predicate of a child (section 5.2), and the sign of a length in a port or a setting (section 4.4). `EmptyAxis` counts as open unless it is proven true.
 2. A `scalar` is an open check if its value is open. In a repeated `emit` each round is looked at.
 3. If the definition has a `body_total` that is true for the element types of this row, and the right to it, the answer is 0.
 4. Else look at the operation with the element types of this row. For a primitive use `stops` of `v1.toml`: `0` is no, `1` is yes, `integers` is yes for a whole-number element, `cast` is no for two equal types, for a bool operand and for float to float, else yes. `children` is yes if one row of a child can stop with these types, also in a lane or round that may not exist. That a child takes the strict token (section 9.2) is no reason here. It is a reason of its own for the strict bit.
-5. For a definition with a body the answer is yes if one row of the body can stop, with the element types of this row in place of the variables. Lengths of the body stay open. The same holds for children of these rows.
+5. For a definition with a body the answer is yes if one row of the body can stop, with the element types of this row in place of the variables. Lengths of the body stay open. The same holds for children of these rows. It is also yes if the body itself has a declared range or an entry predicate, because it is checked in every run and refuses no use.
 6. In a region with element variables, the answer of a row is yes if it is yes for one of the combinations that the region admits (section 6.3).
 
 A later proof may drop a check from a compiled plan. It changes no record.
@@ -640,20 +649,22 @@ To hand a region to somebody else, write one `exchange`: profile, schema digest,
 A reader gives exactly one answer. It works in phases. The first phase that finds a mistake answers.
 
 1. **Envelope.** Size, then the outer count of fields and the bytes of the profile and schema fields, then the profile text, then the schema digest.
-2. **Bytes.** The rest of the exchange from the first byte to the last, then each entry in the order of the table against the type of its tag. Fields are read in order, depth first. At one value: first the count against its limit, then the count against the bytes left (each field needs at least 8 bytes), then the count against the type, then each field. For a sum the tag comes before the fields. For a set or a table all entries are read, then `Duplicate` is looked for, then the order. `NotCanonical`, reason `spelling`, is checked after a value is read whole.
+2. **Bytes.** The rest of the exchange from the first byte to the last, then each entry in the order of the table against the type of its tag. Fields are read in order, depth first. At one value: first the count against its limit, then the count against the bytes left (each field needs at least 8 bytes), then the count against the type, then each field. For a sum the tag comes before the fields. For a set or a table all entries are read, then `Duplicate` is looked for, then the order. `NotCanonical`, reason `spelling`, is checked after a value is read whole: a `dim`, a `constraint`, a `length`, a `fresh` source, a `setting_type`, a `start` or a `reset`, with the rule for its own case. What may not stand in `entry` is checked after the `interface` is read whole, and a reset that repeats its start after the `region` is read whole.
 3. **Table.** Order and doubles of the table were checked in phase 2. Then for each entry in order: its digest. Then for each entry in order and each digest in it in field order: that it is there with the right tag. Then cycles. Then surplus.
-4. **Definitions.** Each M, in the order of the table: `form`, `binders` (the variables, then the numbers of the lengths), `defaults`, the lengths (`unbound length`, `multiple length sources`, `empty range`), `rule`, `dependencies`, the numbers in the claims. The check of its body is phase 5 for that region, then the admitted types and the claims.
-5. **Regions.** From the leaves up: a region after the regions of its children and of the bodies its rows use, else in the order of the table. In one region: the parameters in order, the scope, `states`, `starts`, `resets`, `interface`, then each row in canonical order, then the yields. Then over the whole region, each step looking at the whole region before the next one begins: `StateMisused` for the state links, Keys, tokens, `Unsupported`, reason `element type`, if no combination of element types is left (section 6.3), the nesting, the strict chain, the numbers of the lengths. For Keys and for tokens look first at the sliced operands, sequences and constants of `map`, `scan` and `while`, then at the number of uses.
+4. **Definitions.** Each M, in the order of the table: `form`, `binders` (the variables, then the unit classes, then the numbers of the lengths), `defaults`, the lengths (`unbound length`, `multiple length sources`, `empty range`), the constraints as at a scope below, `rule`, `dependencies`, the numbers in the claims. The check of its body is phase 5 for that region, then the admitted types and the claims.
+5. **Regions.** From the leaves up: a region after the regions of its children and of the bodies its rows use, else in the order of the table. In one region: the parameters in order, the scope, `states`, `starts`, `resets`, `interface`, then each row in canonical order, then the yields. Then over the whole region, each step looking at the whole region before the next one begins: `StateMisused` for the state links, then a State among the constants of `map`, `scan` or `while`, Keys, tokens, `Unsupported`, reason `element type`, if no combination of element types is left (section 6.3), the nesting, the strict chain, the numbers of the lengths. For Keys and for tokens look first at the sliced operands, sequences and constants of `map`, `scan` and `while`, then at the number of uses.
 6. **Rights.** Section 6.13, in the order of the table.
 7. **Program.** Section 5.6, no element variable, no Key primitive, only if the root is used as a program.
 
-At one port: a type that may not stand there (`Unsupported`), then its role or name (`PortMismatch`), then a length number that does not exist (`Dangling`), then the floor, then a divisor below 1, then the product, then a negative length.
+At one port: a type that may not stand there (`Unsupported`), then its role or name (`PortMismatch`), then a length number that does not exist (`Dangling`), then the floor, then a divisor below 1, then an open product where none may stand (section 4.4), then `ProductTooLarge`, then a negative length.
+
+At the scope: each declaration in the order of the numbers, then each constraint in the order of the set. At `interface`: each entry predicate in the order of the set. At one of these, a premise before the constraint that holds it: a length number that does not exist (`Dangling`), a `fresh` length in an entry predicate or in the range of an `open` length (`ShapeMismatch`, reason `unbound length`, because it is not there yet), a divisor below 1, an open product where none may stand, `ProductTooLarge`, a range that holds no length (`empty range`), a false constraint without a length (`ShapeMismatch`, reason `shape`), a `conditioned` without a premise and without an open product (`NotCanonical`, reason `spelling`). As at a port, each of these looks at the whole declaration or constraint before the next one begins. In a `divisible` a number n below 1 is a divisor below 1.
 
 At one row, in this order. Each step looks at the whole row before the next one begins.
 
 1. The operation is one that may be used (`Unsupported`).
 2. The number of settings (`PortMismatch`).
-3. Each setting in slot order: its type and range (`SettingInvalid`), then for a `length` a number that does not exist (`Dangling`), a divisor below 1, the product and a negative length, as at a port. Then the instance (`SettingInvalid`).
+3. Each setting in slot order: its type and range (`SettingInvalid`), then for a `length` a number that does not exist (`Dangling`), a divisor below 1, an open product, `ProductTooLarge` and a negative length, as at a port. Then the instance (`SettingInvalid`).
 4. `AxisRepeated`, in slot order.
 5. The number of children, then of operands, then of results (`PortMismatch`).
 6. Each operand reference: it is a parameter of this region, or a node with this result port (`Dangling`, reason `port`).
@@ -678,9 +689,9 @@ Step 10 for form 0. Two types are compared as a whole: constructor, element with
 | `stack` | each operand against the first one, with the element of the result. The result has the new axis 0 with the number of operands as its length |
 | `const` | all axes are literals and a `literal` has the bytes of all elements (`SettingInvalid`, reason `type`) |
 
-At a child: the number of parameters and of yields without the strict token (`PortMismatch`, reason `count`), then each parameter against its operand, then each yield against its result. A length or an element variable of the child is bound at its first place and compared at every other one.
+At a child: the number of parameters and of yields without the strict token (`PortMismatch`, reason `count`), then each parameter against its operand, then each yield against its result. A length or an element variable of the child is bound at its first place and compared at every other one. Then the checks of section 5.2 with these lengths: each declared range of the child in the order of its lengths, `empty range` before the comparison, then each entry predicate in the order of the set. A false one is `ShapeMismatch`, reason `shape`, also in a child that is not chosen or has no round. An unknown one is an open check of the row. A length of the child that no parameter and no yield binds is found in step 12.
 
-A writer that builds a design makes the same checks on all submitted rows, before it drops an unused one. A mistake in an unused row, an unselected branch or a loop without rounds refuses the design. The answer follows the submitted design, also if its finished record would equal a clean one. A writer has no table and no canonical order yet. So it takes the rows of a region in the submitted order, and before a region all children of its rows in this order.
+A writer that builds a design makes the same checks on all submitted rows, before it drops an unused one. A mistake in an unused row, an unselected branch or a loop without rounds refuses the design. The answer follows the submitted design, also if its finished record would equal a clean one. A writer has no table and no canonical order yet. So it takes the rows of a region in the submitted order, and before a region all children of its rows in this order. Declarations, constraints and entry predicates it takes in the order in which the design gives them.
 
 A reader rebuilds every tuple and every digest and compares the bytes. Data that it does not know and that carries no meaning is kept as it is, or the original stays read-only. An unknown needed part blocks the use. A refusal, a stopped search or a limit proves nothing about the design.
 
@@ -690,7 +701,7 @@ A reader rebuilds every tuple and every digest and compares the bytes. Data that
 
 ### 13.3 Faults of a run
 
-`[[fault]]` lists the named stops of a run. They happen in this order: a row stops before a later row begins. Inside a row: the open checks in the order of steps 10 to 12, then for each round of `emit` its scalars from left to right, then the body. Inside a primitive: the faults in the order of its list. A `need` that is false at run time gives its own name at its row. Effects before a fault stay. A fault happens also if nobody reads the result.
+`[[fault]]` lists the named stops of a run. They happen in this order: a row stops before a later row begins. Inside a row: the open checks in the order of steps 10 to 12, but those of a child from section 5.2 when it is entered, then for each round of `emit` its scalars from left to right, then the body. Inside a primitive: the faults in the order of its list. A `need` that is false at run time gives its own name at its row. Effects before a fault stay. A fault happens also if nobody reads the result.
 
 A fault is part of the meaning. A stop by a budget, a missing device or a broken checker is not. It is reported in another way and never as a fault or a value. The tag of a fault never changes. A new fault needs a new schema.
 
