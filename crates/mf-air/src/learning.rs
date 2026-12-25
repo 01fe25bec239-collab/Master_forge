@@ -145,6 +145,9 @@ impl<'a> Body<'a> {
         Ok((table.0, bodies))
     }
 }
+fn types<'a>(contexts: &[&Context<'a>]) -> Vec<&'a Type> {
+    contexts.iter().map(|c| c.ty).collect()
+}
 fn floating(t: &Type) -> bool {
     matches!(t,Type::Scalar(p)|Type::Tensor(p,_) if p.requested.floating())
 }
@@ -257,6 +260,10 @@ impl Learning<'_> {
                 return Err(WIRING);
             }
         }
+        // As for each row of a graph, before anything walks through these types.
+        let declared = self.contexts.iter().map(|c| c.ty);
+        let mut declared = declared.chain(self.signals.iter().map(|s| s.ty));
+        declared.try_for_each(Type::depth_check)?;
         let contexts = |scope| {
             self.contexts
                 .iter()
@@ -277,28 +284,22 @@ impl Learning<'_> {
         }
         // Each part of a record has its own lengths. The ports that join the parts say
         // which of them are the same.
-        let named = |scope: Scope| {
-            let mut dims = vec![];
-            let contexts = self.contexts.iter().filter(|c| c.scope == scope);
-            contexts.for_each(|c| c.ty.dims(&mut dims));
-            if scope == Scope::Model {
-                self.signals.iter().for_each(|s| s.ty.dims(&mut dims))
-            }
-            dims
-        };
+        let mut model_types = types(&contexts(Scope::Model));
+        model_types.extend(self.signals.iter().map(|s| s.ty));
         let model_graph = self.model.graph.project(self.model.root)?;
         let model_part = || Part {
             graph: &model_graph,
-            dims: named(Scope::Model),
+            types: model_types.clone(),
             links: Links::default(),
         };
         let one = Between::new(vec![model_part()]);
         let inside = |a: &Type, b: &Type| one.same([0, 0], a, b);
+        let declares = |ty: &Type, port: &Type| one.declares(0, ty, port);
         // All parts, with what each has in common with the model.
         let mut all = vec![(alone, Links::default())];
         let primal = self.model.occurrences()?;
         self.model
-            .contexts(&primal, &contexts(Scope::Model), &inside)?;
+            .contexts(&primal, &contexts(Scope::Model), &declares)?;
         let primary = &primal.regions[&self.model.root];
         let yields = self.model.graph.rows()[self.model.root].links.len();
         let mut extended;
@@ -374,7 +375,7 @@ impl Learning<'_> {
         for s in &self.signals {
             let local = sites.get(&s.site).ok_or(WIRING)?;
             let ty = self.model.graph.value_type(s.site)?;
-            inside(outputs(ty).get(s.port).ok_or(WIRING)?, s.ty).or(WIRING)?;
+            declares(s.ty, outputs(ty).get(s.port).ok_or(WIRING)?).or(WIRING)?;
             if s.mode == Mode::Gradient {
                 if !floating(s.ty) {
                     return Err(DERIVATIVE);
@@ -404,11 +405,11 @@ impl Learning<'_> {
             ports.for_each(|(own, model)| links.port(model, own));
             let part = Part {
                 graph: &graph,
-                dims: named(Scope::Objective),
+                types: types(&objective_contexts),
                 links: links.clone(),
             };
             let between = Between::new(vec![model_part(), part]);
-            let own = |a: &Type, b: &Type| between.same([1, 1], a, b);
+            let own = |ty: &Type, port: &Type| between.declares(1, ty, port);
             o.contexts(&objective, &objective_contexts, &own)?;
             if params.len() - objective_contexts.len() < n {
                 return Err(WIRING);
@@ -527,12 +528,12 @@ impl Learning<'_> {
             }
             let part = Part {
                 graph: &graph,
-                dims: named(Scope::Rule),
+                types: types(&selected),
                 links: links.clone(),
             };
             let between = Between::new(vec![model_part(), part]);
             let same = |a: &Type, b: &Type| between.same([0, 1], a, b);
-            let own = |a: &Type, b: &Type| between.same([1, 1], a, b);
+            let own = |ty: &Type, port: &Type| between.declares(1, ty, port);
             u.body.contexts(assignments, &selected, &own)?;
             let writes = u.writes.len();
             if p.len() != args.len() || y.len() != writes + selected.len() {
@@ -573,7 +574,7 @@ impl Learning<'_> {
         if all.iter().filter(|part| says(part)).count() > 1 {
             let parts = all.iter().map(|(graph, links)| Part {
                 graph,
-                dims: vec![],
+                types: vec![],
                 links: links.clone(),
             });
             Between::new(parts.collect()).possible().or(WIRING)?

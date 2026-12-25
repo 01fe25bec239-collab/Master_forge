@@ -1543,61 +1543,67 @@ fn a_length_keeps_the_range_of_its_design() {
     }
 }
 
+/// A record with a type for the site and the signal, and for the context and its port. More
+/// signals of the same site are for no rule.
+fn declared([site, signal, context, port]: [&Type; 4], more: &[&Type]) -> Result<(), Error> {
+    let mut g = AirBuilder::new();
+    let mut op = Op::builtin("weight", site.clone(), 1);
+    op.role = Role::Parameter {
+        slot: 1,
+        instance: 0,
+    };
+    let x = g.op(op, &[]);
+    let root = g.region(&[], &[x]);
+    let mut r = AirBuilder::new();
+    let next = r.op(Op::builtin("const", site.clone(), 0), &[]);
+    let mut state = Op::builtin("param", port.clone(), 2);
+    state.role = Role::RuleState;
+    let state = r.op(state, &[]);
+    let step = r.region(&[site.clone(), site.clone(), port.clone()], &[next, state]);
+    let signals = [signal].into_iter().chain(more.iter().copied());
+    let signals = signals.map(|ty| Signal {
+        mode: Mode::Local,
+        site: x,
+        port: 0,
+        ty,
+    });
+    let record = Learning {
+        model: Body { graph: &g, root },
+        objective: None,
+        signals: signals.collect(),
+        parts: vec![((1, 0), Group::Local)],
+        contexts: vec![Context {
+            name: "state",
+            scope: Scope::Rule,
+            ty: context,
+        }],
+        updates: vec![Update {
+            body: Body {
+                graph: &r,
+                root: step,
+            },
+            signals: vec![0],
+            writes: vec![0],
+            contexts: vec![0],
+            after: None,
+        }],
+    };
+    record.check().map(drop)
+}
+
 /// A signal and a context have a declared type of their own. It may allow more lengths than
 /// the design it belongs to, but not fewer, however the size is written.
 #[test]
 fn a_declared_type_allows_all_lengths_of_its_design() {
     let sides = |t: u32, u: u32| area(range("T", 0, t), range("U", 0, u));
     let none = |t: u32| Dim::Scale(0, Box::new(sides(t, 9)));
-    // The site and the signal, and the context and the port of the rule.
-    let checked = |[site, signal, context, port]: [&Dim; 4]| {
-        let [site, signal, context, port] =
-            [site, signal, context, port].map(|d| f(std::slice::from_ref(d)));
-        let mut g = AirBuilder::new();
-        let mut op = Op::builtin("weight", site.clone(), 1);
-        op.role = Role::Parameter {
-            slot: 1,
-            instance: 0,
-        };
-        let x = g.op(op, &[]);
-        let root = g.region(&[], &[x]);
-        let mut r = AirBuilder::new();
-        let next = r.op(Op::builtin("const", site.clone(), 0), &[]);
-        let mut state = Op::builtin("param", port.clone(), 2);
-        state.role = Role::RuleState;
-        let state = r.op(state, &[]);
-        let step = r.region(&[site.clone(), site, port], &[next, state]);
-        let record = Learning {
-            model: Body { graph: &g, root },
-            objective: None,
-            signals: vec![Signal {
-                mode: Mode::Local,
-                site: x,
-                port: 0,
-                ty: &signal,
-            }],
-            parts: vec![((1, 0), Group::Local)],
-            contexts: vec![Context {
-                name: "state",
-                scope: Scope::Rule,
-                ty: &context,
-            }],
-            updates: vec![Update {
-                body: Body {
-                    graph: &r,
-                    root: step,
-                },
-                signals: vec![0],
-                writes: vec![0],
-                contexts: vec![0],
-                after: None,
-            }],
-        };
-        record.check().map(drop)
+    let checked = |dims: [&Dim; 4]| {
+        let types = dims.map(|d| f(std::slice::from_ref(d)));
+        declared(types.each_ref(), &[])
     };
     let ports = Err(Error::Invalid("match the ordered learning ports"));
     let three = &lit(3);
-    for (design, declared, expected) in [
+    for (design, own, expected) in [
         (sides(9, 9), sides(9, 9), Ok(())),
         (sides(3, 9), sides(9, 9), Ok(())),
         (sides(3, 9), add(sides(9, 9), none(9)), Ok(())),
@@ -1605,11 +1611,70 @@ fn a_declared_type_allows_all_lengths_of_its_design() {
         (sides(9, 9), add(sides(9, 9), none(3)), ports.clone()),
         (v("T"), sides(3, 1), ports),
     ] {
-        let (d, own) = (&design, &declared);
+        let (d, own) = (&design, &own);
         let case = format!("{d:?} {own:?}");
         assert_eq!(checked([d, own, three, three]), expected, "{case}");
         assert_eq!(checked([three, three, own, d]), expected, "{case}");
     }
+}
+
+/// The type of a signal or of a context is checked as it is written, like a type of the
+/// design, also where a term changes nothing in the size.
+#[test]
+fn a_declared_type_is_checked_before_its_sizes() {
+    let one = || range("one", 1, 1);
+    let zero = |d: Dim| add(lit(3), Dim::Scale(0, Box::new(d)));
+    let with = |b: BoundedDim| zero(area(b, one()));
+    let [v0, v1] = [0, 1].map(|n| with(range("V", n, n)));
+    let deep = |n| (0..n).fold(v("T"), |d, _| add(d, lit(1)));
+    let wrong = || Err(Error::Invalid("match the ordered learning ports"));
+    let site = f(&[lit(3), lit(3), area(range("T", 0, 9), one())]);
+    let typed = |[a, b]: [Dim; 2]| f(&[a, b, area(range("T", 0, 9), one())]);
+    for (sizes, expected) in [
+        // One name with two ranges that have no common value, in one size and in two.
+        (
+            [zero(area(range("V", 0, 0), range("V", 1, 1))), lit(3)],
+            wrong(),
+        ),
+        ([v0.clone(), v1.clone()], wrong()),
+        ([with(range("T", 10, 12)), lit(3)], wrong()),
+        ([with(range("", 0, 4)), lit(3)], wrong()),
+        ([zero(v("")), lit(3)], wrong()),
+        ([with(range("V", 4, 1)), lit(3)], wrong()),
+        ([with(range("T", 9, 0)), lit(3)], wrong()),
+        ([zero(deep(70)), lit(3)], Err(Error::Limit)),
+        ([zero(deep(40)), lit(3)], Ok(())),
+        ([with(range("T", 0, 9)), lit(3)], Ok(())),
+        // A name that no row has is a length of its own, as in a new row.
+        ([with(range("V", 0, 4)), lit(3)], Ok(())),
+        ([zero(v("V")), lit(3)], Ok(())),
+        ([v0.clone(), v0.clone()], Ok(())),
+    ] {
+        let ty = typed(sizes);
+        // The same type in one more row of the design.
+        let mut g = AirBuilder::new();
+        let ids = [(&site, 1), (&ty, 2)].map(|(ty, slot)| weight(&mut g, ty.clone(), slot));
+        let root = g.region(&[], &ids);
+        assert_eq!(g.validate(root).is_ok(), expected.is_ok(), "{ty:?}");
+        assert_eq!(
+            declared([&site, &ty, &site, &site], &[]),
+            expected,
+            "{ty:?}"
+        );
+        assert_eq!(
+            declared([&site, &site, &ty, &site], &[]),
+            expected,
+            "{ty:?}"
+        );
+        assert_eq!(declared([&site; 4], &[&ty]), expected, "{ty:?}");
+    }
+    // Two types of one design, each right alone.
+    let [a, b] = [v0, v1].map(|d| typed([d, lit(3)]));
+    for (first, second, expected) in [(&a, &a, Ok(())), (&a, &b, wrong()), (&b, &a, wrong())] {
+        assert_eq!(declared([&site, first, &site, &site], &[second]), expected);
+    }
+    // The context belongs to the rule, which has names of its own.
+    assert_eq!(declared([&site, &a, &b, &site], &[]), Ok(()));
 }
 
 /// The port is the same size on both sides, so the mistake is the slot with two sizes. The

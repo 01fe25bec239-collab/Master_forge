@@ -889,13 +889,14 @@ pub(crate) struct Between<'a> {
     parts: Vec<Part<'a>>,
     /// The words for all sizes, without and with the links that have no answer.
     names: [OnceCell<Answer<Names>>; 2],
-    /// The lengths that each design allows for the names in its sizes.
-    ranges: OnceCell<Vec<Ranges>>,
+    /// Whether the declared types of each part are right.
+    declared: Vec<OnceCell<Answer>>,
 }
 pub(crate) struct Part<'a> {
     pub graph: &'a AirBuilder,
-    /// More sizes to compare. They say nothing about the lengths.
-    pub dims: Vec<&'a Dim>,
+    /// The types of signals and contexts, which are in no row. They say nothing about the
+    /// lengths.
+    pub types: Vec<&'a Type>,
     pub links: Links,
 }
 /// The designs, each with its own names, and the sizes that are equal in two of them.
@@ -914,9 +915,9 @@ impl Joined {
 impl<'a> Between<'a> {
     pub fn new(parts: Vec<Part<'a>>) -> Self {
         Self {
+            declared: parts.iter().map(|_| OnceCell::new()).collect(),
             parts,
             names: Default::default(),
-            ranges: OnceCell::new(),
         }
     }
     /// Whether some link has no answer.
@@ -991,7 +992,7 @@ impl<'a> Between<'a> {
                     .extend(names.into_iter().map(String::from));
                 Part {
                     graph: part.graph,
-                    dims: vec![],
+                    types: vec![],
                     links,
                 }
             });
@@ -1002,35 +1003,52 @@ impl<'a> Between<'a> {
         }
         ask(self, 1)
     }
-    /// Whether a size declares no smaller range for a length than its design has. One in
-    /// the design never does. The type of a signal or of a context may, and then the
-    /// design has lengths that this type does not allow.
-    fn holds(&self, part: usize, d: &Dim) -> bool {
-        let ranges = self.ranges.get_or_init(|| {
-            let all = self.parts.iter().map(|part| {
-                let mut names = vec![];
-                let dims = part.graph.dims();
-                dims.iter().for_each(|d| symbols(d, &mut names));
-                let free = names.into_iter().map(|name| (name.into(), (0, u32::MAX)));
-                let mut ranges: Ranges = free.collect();
-                ranges.extend(part.graph.declared());
-                ranges
+    /// Lines 3351, 3382. Whether the types that a part declares beside its rows are right as
+    /// they are written, all together. The check is the one for the types of a design, and
+    /// comes before any size is compared, which would hide a term that changes nothing.
+    fn declared(&self, part: usize) -> &Answer {
+        self.declared[part].get_or_init(|| {
+            let Part { graph, types, .. } = &self.parts[part];
+            if types.is_empty() {
+                return Answer::Yes(());
+            }
+            let mut design = (*graph).clone();
+            let params: Vec<_> = types.iter().map(|&t| t.clone()).collect();
+            design.region(&params, &[]);
+            let facts = Declared::new(&design);
+            let mut names = vec![];
+            graph.dims().iter().for_each(|d| symbols(d, &mut names));
+            let free = names.into_iter().map(|name| (name.into(), (0, u32::MAX)));
+            let mut own: Ranges = free.collect();
+            own.extend(graph.declared());
+            let mut ranges = own.clone();
+            let checked = types.iter().map(|t| {
+                match t.check(false, &mut ranges, &facts) {
+                    Ok(()) => Answer::Yes(()),
+                    // Also without an answer whether an array may be empty.
+                    Err(Error::Limit) => Answer::Unknown,
+                    Err(_) => Answer::No,
+                }
             });
-            all.collect()
-        });
-        let mut own = Ranges::new();
-        d.declare(&mut own);
-        own.iter().all(|(name, own)| {
-            let range = ranges[part].get(name);
-            range.is_none_or(|range| own.0 <= range.0 && range.1 <= own.1)
+            let checked = Answer::all(checked);
+            // The rows of the design never declare a smaller range than it has. Such a type
+            // may, and then the design has lengths that the type does not allow.
+            let same = own.iter().all(|(name, range)| ranges[name] == *range);
+            Answer::all([checked, Answer::plain(same)])
         })
     }
-    /// Whether a type of one part is the same as a type of another one.
+    /// Whether a type that this part declares is right and is the same as one of its rows.
+    pub fn declares(&self, part: usize, ty: &Type, port: &Type) -> Answer {
+        match self.declared(part) {
+            Answer::No => Answer::No,
+            Answer::Yes(()) => self.same([part, part], ty, port),
+            Answer::Unknown => Answer::all([Answer::Unknown, self.same([part, part], ty, port)]),
+        }
+    }
+    /// Whether a type of one part is the same as a type of another one. Both are checked
+    /// before: the rows with their design, and the other types by `declares`.
     pub fn same(&self, [i, j]: [usize; 2], a: &Type, b: &Type) -> Answer {
         a.compatible_by(b, &|a, b| {
-            if !self.holds(i, a) || !self.holds(j, b) {
-                return Answer::No;
-            }
             // A link says it, also if the designs together allow no lengths. That has its
             // own refusal.
             let links = &self.parts[j].links.proven.sizes;
@@ -1063,9 +1081,15 @@ impl<'a> Between<'a> {
                 return Answer::Unknown;
             };
             let mut dims: BTreeSet<_> = joined.graphs.iter().flat_map(AirBuilder::dims).collect();
-            let parts = self.parts.iter().enumerate();
-            let more = parts.flat_map(|(i, p)| p.dims.iter().map(move |d| (i, d)));
-            let more: Vec<_> = more.map(|(i, d)| self.name(i, d, open)).collect();
+            let mut more = vec![];
+            for (i, part) in self.parts.iter().enumerate() {
+                // Wrong ones are the same as no other type.
+                if *self.declared(i) != Answer::No {
+                    let mut sizes = vec![];
+                    part.types.iter().for_each(|t| t.dims(&mut sizes));
+                    more.extend(sizes.into_iter().map(|d| self.name(i, d, open)))
+                }
+            }
             dims.extend(joined.links.iter().flatten().chain(&more));
             Answer::Yes(Declared::known(joined.domain()).names(dims))
         })
