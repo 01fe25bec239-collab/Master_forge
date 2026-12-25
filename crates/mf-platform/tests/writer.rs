@@ -4663,6 +4663,50 @@ fn work_freed_by_a_repeated_stop_is_admitted_but_not_given_out() {
         assert_eq!(fences(&b), (direct.last().unwrap().1.clone(), vec![]));
     }
 }
+/// A stop that was answered without the record of authority is another matter. No
+/// waiting work moves on before the catalog has it.
+#[test]
+fn work_freed_by_a_stop_waits_for_an_answered_stop() {
+    for answered in [false, true] {
+        let busy = busy();
+        let (d, c) = (&busy.d, call());
+        let mut b = d.open();
+        let none = [
+            (Meter::Money, 0),
+            (Meter::Fuel, 0),
+            (Meter::WallNanoseconds, 0),
+        ];
+        assert_eq!(b.delegate(c, 0, 2, none.into()), Ok(Answer::Opened));
+        let two = Request {
+            upper: [(Meter::Money, 2)].into(),
+            ..beside(43)
+        };
+        for work in [two, beside(44)] {
+            let answer = b.reserve(c, 0, work, Occupancy::default());
+            assert_eq!(answer, Ok(Answer::Waits));
+        }
+        let state = || -> String {
+            let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+            let status = "SELECT status FROM ledger_op WHERE attempt=44";
+            db.query_row(status, [], |r| r.get(0)).unwrap()
+        };
+        if answered {
+            stop_locally(d, &mut b, 1);
+            drop(b);
+            b = d.open();
+        }
+        let expected = if answered { "Waits" } else { "Admitted" };
+        // The report frees the way, and the stop of another node could use it.
+        b.ack_quiesced(c, stop_fact(43)).unwrap();
+        assert_eq!(state(), expected);
+        assert_eq!(b.stop(c, 2), Ok(Answer::Stopped));
+        assert_eq!(state(), expected);
+        // The stop itself brings its record, and after it work goes on.
+        assert_eq!(b.stop(c, 1), Ok(Answer::Stopped));
+        b.reserve(c, 0, beside(45), Occupancy::default()).unwrap();
+        assert_eq!(state(), "Admitted");
+    }
+}
 /// Every two of eight stops in both orders end as without the limit: with the same
 /// answers, the same rows and the same links of the chain.
 #[test]
