@@ -953,7 +953,7 @@ when = "A range holds no length."
 phase = 4
 name = "ShapeMismatch"
 reason = "shape"
-when = "In a signature a divisor below 1, an open product where none may stand, or a false constraint without a length."
+when = "In a signature a divisor below 1, an open product where none may stand, a literal limit below 0, or a false constraint without a length."
 
 [[refusal]]
 phase = 4
@@ -1009,7 +1009,7 @@ when = "A floor on a type that has none, no floor where a role needs one, or two
 phase = 5
 name = "ShapeMismatch"
 reason = "shape"
-when = "Two lengths, two ranks or two types that must be equal and are proven different, a divisor below 1, an open product where none may stand, a negative length, a false constraint without a length, or a declared range or an entry predicate of a child that is proven false."
+when = "Two lengths, two ranks or two types that must be equal and are proven different, a divisor below 1, an open product where none may stand, a negative length, a literal limit below 0, a false constraint without a length, or a declared range, an entry predicate or a constraint of a child that is proven false."
 [[refusal]]
 phase = 5
 name = "AxisMissing"
