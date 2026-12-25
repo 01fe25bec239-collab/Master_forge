@@ -1,7 +1,7 @@
 //! Structural learning checks. The normal form is diagnostic text, never a
 //! persisted training identity or evidence of derivative correctness.
 use crate::lengths::Answer;
-use crate::validate::{Between, Domain, Links, Part};
+use crate::validate::{Beside, Between, Domain, Links, Part};
 use crate::{AirBuilder, Error, Kind, Role, Type, control::outputs, registry};
 mod gradient;
 mod occurrence;
@@ -286,17 +286,18 @@ impl Learning<'_> {
         // which of them are the same.
         let mut model_types = types(&contexts(Scope::Model));
         model_types.extend(self.signals.iter().map(|s| s.ty));
-        let model_graph = self.model.graph.project(self.model.root)?;
+        // The rows that only a signal reads are part of this design.
+        let model_types = Beside::new(&alone, model_types);
         let model_part = || Part {
-            graph: &model_graph,
-            types: model_types.clone(),
+            graph: &alone,
+            beside: Some(&model_types),
             links: Links::default(),
         };
         let one = Between::new(vec![model_part()]);
         let inside = |a: &Type, b: &Type| one.same([0, 0], a, b);
         let declares = |ty: &Type, port: &Type| one.declares(0, ty, port);
-        // All parts, with what each has in common with the model.
-        let mut all = vec![(alone, Links::default())];
+        // All other parts, with what each has in common with the model.
+        let mut all = vec![];
         let primal = self.model.occurrences()?;
         self.model
             .contexts(&primal, &contexts(Scope::Model), &declares)?;
@@ -400,12 +401,13 @@ impl Learning<'_> {
             let (params, _) = o.signature()?;
             let (_, ys) = self.model.signature()?;
             let n = ys.len() - contexts(Scope::Model).len();
-            let mut links = Links::new(&model_graph, &graph);
+            let mut links = Links::new(&alone, &graph);
             let ports = params.iter().zip(&ys[..n]);
             ports.for_each(|(own, model)| links.port(model, own));
+            let beside = Beside::new(&graph, types(&objective_contexts));
             let part = Part {
                 graph: &graph,
-                types: types(&objective_contexts),
+                beside: Some(&beside),
                 links: links.clone(),
             };
             let between = Between::new(vec![model_part(), part]);
@@ -520,15 +522,16 @@ impl Learning<'_> {
             let given = u.writes.len() + u.signals.len();
             let ways = args;
             let args: Vec<_> = ways.iter().map(|types| types[0]).collect();
-            let mut links = Links::new(&model_graph, &graph);
+            let mut links = Links::new(&alone, &graph);
             let ports = p.iter().zip(&ways[..given]);
             let ports = ports.chain(y.iter().copied().zip(&ways[..u.writes.len()]));
             for (own, types) in ports {
                 types.iter().for_each(|model| links.port(model, own))
             }
+            let beside = Beside::new(&graph, types(&selected));
             let part = Part {
                 graph: &graph,
-                types: types(&selected),
+                beside: Some(&beside),
                 links: links.clone(),
             };
             let between = Between::new(vec![model_part(), part]);
@@ -570,11 +573,13 @@ impl Learning<'_> {
         // Lines 3471, 3674. One run of the record has to fit all of its parts. Each fits
         // alone, so this takes two that say something. The model stays the first one,
         // as the others are linked to it.
-        let says = |(graph, _): &(AirBuilder, _)| !Domain::new(graph).free();
-        if all.iter().filter(|part| says(part)).count() > 1 {
-            let parts = all.iter().map(|(graph, links)| Part {
+        let model = (alone, Links::default());
+        let all = || std::iter::once(&model).chain(&all);
+        let says = |(graph, _): &&(AirBuilder, _)| !Domain::new(graph).free();
+        if all().filter(says).count() > 1 {
+            let parts = all().map(|(graph, links)| Part {
                 graph,
-                types: vec![],
+                beside: None,
                 links: links.clone(),
             });
             Between::new(parts.collect()).possible().or(WIRING)?

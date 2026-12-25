@@ -6,6 +6,7 @@ use crate::slots::{Conditions, solve};
 use crate::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroU64;
 
 pub(crate) type Ranges = HashMap<String, (u32, u32)>;
 /// The range that a name gets from the ranges of two designs.
@@ -199,6 +200,14 @@ impl Names {
             _ => Answer::No,
         }
     }
+}
+/// Whether some of these lengths give two sizes different values, or only one of them a
+/// possible one. A value that is too large for the arithmetic says nothing.
+fn apart(samples: &[Lengths], a: &Dim, b: &Dim) -> bool {
+    let sizes = samples.iter().map(|s| [a.extent(s), b.extent(s)]);
+    let known = |size: &_| !matches!(size, Err(Error::Limit) | Ok(None));
+    let mut sizes = sizes.filter(|sizes| sizes.iter().all(known));
+    sizes.any(|[a, b]| a != b)
 }
 /// The lengths that a graph allows, read when a shape needs them. A check of the
 /// types goes on row by row, so the range that makes a size zero may come later.
@@ -437,8 +446,8 @@ impl<'a> Declared<'a> {
     }
     /// One name for all of these sizes that are the same, a number if they are one.
     /// The sizes of one slot are. Of the others, only those need a proof that have
-    /// the same value for the lengths in `samples`.
-    fn names(&self, dims: BTreeSet<&Dim>) -> Names {
+    /// the same value for the lengths in `samples`. The other sizes are in no row.
+    fn names(&self, dims: BTreeSet<&Dim>, others: &[Dim]) -> Names {
         let domain = self.domain();
         let mut fuel = self.fuel.get();
         let found = domain.allowed(&mut fuel);
@@ -450,6 +459,8 @@ impl<'a> Declared<'a> {
                 perhaps: None,
             };
         }
+        let others: BTreeSet<_> = others.iter().filter(|d| !dims.contains(d)).collect();
+        let others: Vec<_> = others.into_iter().collect();
         // The first one of a group gives the name. The order is always the same.
         let mut dims: Vec<_> = dims.into_iter().collect();
         dims.sort_by_key(|d| match d {
@@ -474,11 +485,12 @@ impl<'a> Declared<'a> {
             });
         }
         let (proven, open) = match found {
-            Answer::Yes(lengths) => self.proved(ones, lengths),
+            Answer::Yes(lengths) => self.proved(ones, &others, lengths),
             // No lengths tell any two sizes apart.
             _ => {
                 let any = Dim::Lit(1);
-                let open = ones.into_iter().map(|d| (d, any.clone())).collect();
+                let ones = ones.into_iter().chain(others.iter().copied());
+                let open = ones.map(|d| (d, any.clone())).collect();
                 (HashMap::new(), open)
             }
         };
@@ -493,6 +505,11 @@ impl<'a> Declared<'a> {
                     names.insert(d.clone(), name.clone());
                 }
             }
+            for d in &others {
+                if let Some(name) = open.get(d).filter(|_| perhaps).or(proven.get(d)) {
+                    names.insert((*d).clone(), name.clone());
+                }
+            }
             names
         };
         Names {
@@ -505,12 +522,16 @@ impl<'a> Declared<'a> {
     fn proved<'d>(
         &self,
         dims: Vec<&'d Dim>,
+        others: &[&'d Dim],
         lengths: Lengths,
     ) -> (HashMap<&'d Dim, Dim>, HashMap<&'d Dim, Dim>) {
         let (mut names, mut open) = (HashMap::new(), HashMap::new());
+        let rows = dims.clone();
         // No limit has to do with the other lengths, so they are free.
         let mut free = vec![];
-        dims.iter().for_each(|d| symbols(d, &mut free));
+        dims.iter()
+            .chain(others)
+            .for_each(|d| symbols(d, &mut free));
         let any = |least: bool| {
             let mut lengths = lengths.clone();
             for (&name, i) in free.iter().zip(0..) {
@@ -604,10 +625,88 @@ impl<'a> Declared<'a> {
                 *name = number.clone()
             }
         }
+        // Two sizes are compared where both have a possible value. A size in a row has one
+        // for all lengths that the facts allow. One of the others has to have it as well, or
+        // it is not the same as any size in a row. None gives a name to a size in a row, so
+        // nothing rests on it.
+        let mut ones = vec![];
+        let mut seen = HashSet::new();
+        for d in rows {
+            let name = names.get(d).unwrap_or(d);
+            if seen.insert(name.clone()) {
+                ones.push(name.clone())
+            }
+        }
+        // Choice. As much as for the rows.
+        let mut fuel = 1 << 22;
+        for d in others {
+            let possible = self.always_possible(d, &mut fuel);
+            if possible == Answer::No {
+                continue;
+            }
+            for name in &ones {
+                let same = match self.spend(1) {
+                    Some(()) if apart(&samples, d, name) => continue,
+                    Some(()) => Self::apart(|sign, most| match sign {
+                        1 => self.less(d, name, most),
+                        _ => self.less(name, d, most),
+                    }),
+                    None => Positive::Unknown,
+                };
+                match same {
+                    Positive::Never if possible == Answer::Yes(()) => {
+                        open.remove(d);
+                        names.insert(d, name.clone());
+                        break;
+                    }
+                    Positive::Yes(lengths) => {
+                        let mut sample = samples[0].clone();
+                        sample.extend(lengths);
+                        samples.push(sample)
+                    }
+                    // The first one without an answer, which may have such a name itself.
+                    _ if !open.contains_key(d) => {
+                        let name = open.get(name).unwrap_or(name).clone();
+                        open.insert(d, name);
+                    }
+                    _ => (),
+                }
+            }
+        }
         (names, open)
     }
     /// Choice. The fuel that each question about a pair of sizes gets first.
     const PART: usize = 1 << 19;
+    /// Whether this size, which is in no row and so limits nothing, has a possible value
+    /// (4345) for all lengths that the graph allows.
+    fn always_possible(&self, d: &Dim, fuel: &mut usize) -> Answer {
+        let domain = self.domain();
+        if always(d, &domain.ranges) || domain.broken {
+            return Answer::Yes(());
+        }
+        // How many times the size after the greatest one goes into it: zero for all
+        // possible values, and at least one, or minus one, for the others.
+        const HALF: NonZeroU64 = NonZeroU64::new(1 << 32).unwrap();
+        let whole = |d: Dim| Dim::FloorDiv(Box::new(d), HALF);
+        let above = whole(whole(d.clone()));
+        let below = Dim::Scale(-1, Box::new(above.clone()));
+        let mut names = vec![];
+        symbols(d, &mut names);
+        let Some(limits) = domain.around(names, fuel) else {
+            return Answer::Unknown;
+        };
+        let limits = limits.into_iter().map(|set| Sizes::from(0, set.clone()));
+        let limits: BTreeSet<_> = limits.collect();
+        Answer::all([&above, &below].map(|d| {
+            let mut sets = limits.clone();
+            sets.insert(Sizes::from(1, [d].into()));
+            match fit(&sets, None, &domain.ranges, fuel) {
+                Answer::Yes(_) => Answer::No,
+                Answer::No => Answer::Yes(()),
+                Answer::Unknown => Answer::Unknown,
+            }
+        }))
+    }
     /// Whether some lengths that the graph allows make an array one without elements.
     fn may_be_empty(&self, dims: &[Dim]) -> Answer {
         let domain = self.domain();
@@ -889,15 +988,50 @@ pub(crate) struct Between<'a> {
     parts: Vec<Part<'a>>,
     /// The words for all sizes, without and with the links that have no answer.
     names: [OnceCell<Answer<Names>>; 2],
-    /// Whether the declared types of each part are right.
-    declared: Vec<OnceCell<Answer>>,
 }
 pub(crate) struct Part<'a> {
     pub graph: &'a AirBuilder,
-    /// The types of signals and contexts, which are in no row. They say nothing about the
-    /// lengths.
-    pub types: Vec<&'a Type>,
+    pub beside: Option<&'a Beside<'a>>,
     pub links: Links,
+}
+/// The types of the signals and contexts of one design, which are in no row. They say
+/// nothing about its lengths.
+pub(crate) struct Beside<'a> {
+    graph: &'a AirBuilder,
+    types: Vec<&'a Type>,
+    right: OnceCell<Answer>,
+}
+impl<'a> Beside<'a> {
+    pub fn new(graph: &'a AirBuilder, types: Vec<&'a Type>) -> Self {
+        let right = OnceCell::new();
+        Self {
+            graph,
+            types,
+            right,
+        }
+    }
+    /// Lines 3351, 3382. Whether these types are right as they are written, all together.
+    /// The design is checked with one more row that has them, so the rules are the ones
+    /// for the type of any row. This comes before any size is compared, which would hide
+    /// a term that changes nothing.
+    fn right(&self) -> Answer {
+        *self.right.get_or_init(|| {
+            if self.types.is_empty() {
+                return Answer::Yes(());
+            }
+            let mut design = self.graph.clone();
+            let types: Vec<_> = self.types.iter().map(|&t| t.clone()).collect();
+            design.region(&types, &[]);
+            let checked = design.resolved_types().map(drop);
+            let checked = checked.and_then(|()| design.check_slots());
+            let checked = match checked.and_then(|()| design.check_lengths()) {
+                Ok(()) => Answer::Yes(()),
+                Err(Error::Limit) => Answer::Unknown,
+                Err(_) => Answer::No,
+            };
+            Answer::all([checked, Answer::plain(self.graph.allows(&design))])
+        })
+    }
 }
 /// The designs, each with its own names, and the sizes that are equal in two of them.
 struct Joined {
@@ -915,7 +1049,6 @@ impl Joined {
 impl<'a> Between<'a> {
     pub fn new(parts: Vec<Part<'a>>) -> Self {
         Self {
-            declared: parts.iter().map(|_| OnceCell::new()).collect(),
             parts,
             names: Default::default(),
         }
@@ -992,7 +1125,7 @@ impl<'a> Between<'a> {
                     .extend(names.into_iter().map(String::from));
                 Part {
                     graph: part.graph,
-                    types: vec![],
+                    beside: None,
                     links,
                 }
             });
@@ -1003,43 +1136,10 @@ impl<'a> Between<'a> {
         }
         ask(self, 1)
     }
-    /// Lines 3351, 3382. Whether the types that a part declares beside its rows are right as
-    /// they are written, all together. The check is the one for the types of a design, and
-    /// comes before any size is compared, which would hide a term that changes nothing.
-    fn declared(&self, part: usize) -> &Answer {
-        self.declared[part].get_or_init(|| {
-            let Part { graph, types, .. } = &self.parts[part];
-            if types.is_empty() {
-                return Answer::Yes(());
-            }
-            let mut design = (*graph).clone();
-            let params: Vec<_> = types.iter().map(|&t| t.clone()).collect();
-            design.region(&params, &[]);
-            let facts = Declared::new(&design);
-            let mut names = vec![];
-            graph.dims().iter().for_each(|d| symbols(d, &mut names));
-            let free = names.into_iter().map(|name| (name.into(), (0, u32::MAX)));
-            let mut own: Ranges = free.collect();
-            own.extend(graph.declared());
-            let mut ranges = own.clone();
-            let checked = types.iter().map(|t| {
-                match t.check(false, &mut ranges, &facts) {
-                    Ok(()) => Answer::Yes(()),
-                    // Also without an answer whether an array may be empty.
-                    Err(Error::Limit) => Answer::Unknown,
-                    Err(_) => Answer::No,
-                }
-            });
-            let checked = Answer::all(checked);
-            // The rows of the design never declare a smaller range than it has. Such a type
-            // may, and then the design has lengths that the type does not allow.
-            let same = own.iter().all(|(name, range)| ranges[name] == *range);
-            Answer::all([checked, Answer::plain(same)])
-        })
-    }
     /// Whether a type that this part declares is right and is the same as one of its rows.
     pub fn declares(&self, part: usize, ty: &Type, port: &Type) -> Answer {
-        match self.declared(part) {
+        let right = self.parts[part].beside.map_or(Answer::No, Beside::right);
+        match right {
             Answer::No => Answer::No,
             Answer::Yes(()) => self.same([part, part], ty, port),
             Answer::Unknown => Answer::all([Answer::Unknown, self.same([part, part], ty, port)]),
@@ -1084,14 +1184,14 @@ impl<'a> Between<'a> {
             let mut more = vec![];
             for (i, part) in self.parts.iter().enumerate() {
                 // Wrong ones are the same as no other type.
-                if *self.declared(i) != Answer::No {
+                if let Some(beside) = part.beside.filter(|b| b.right() != Answer::No) {
                     let mut sizes = vec![];
-                    part.types.iter().for_each(|t| t.dims(&mut sizes));
+                    beside.types.iter().for_each(|t| t.dims(&mut sizes));
                     more.extend(sizes.into_iter().map(|d| self.name(i, d, open)))
                 }
             }
-            dims.extend(joined.links.iter().flatten().chain(&more));
-            Answer::Yes(Declared::known(joined.domain()).names(dims))
+            dims.extend(joined.links.iter().flatten());
+            Answer::Yes(Declared::known(joined.domain()).names(dims, &more))
         })
     }
 }
@@ -1247,7 +1347,10 @@ impl AirBuilder {
             // Lines 3351, 3382. The types may still agree by what the ranges and the
             // slots say about their sizes. This is the only way that needs a proof.
             let equal = Declared::new(self);
-            let names = equal.names(self.dims().into_iter().chain(resolved.dims()).collect());
+            let names = equal.names(
+                self.dims().into_iter().chain(resolved.dims()).collect(),
+                &[],
+            );
             let check = |names: &HashMap<Dim, Dim>, refusal: &Error| {
                 if names.is_empty() {
                     return Err(refusal.clone());
@@ -1290,6 +1393,17 @@ impl AirBuilder {
         let mut ranges = Ranges::new();
         self.dims().iter().for_each(|d| d.declare(&mut ranges));
         ranges
+    }
+    /// Whether the other design, which has more types, allows all lengths that this one
+    /// declares for the symbols in its sizes.
+    fn allows(&self, more: &Self) -> bool {
+        let [own, all] = [self, more].map(Self::declared);
+        let range = |ranges: &Ranges, name| ranges.get(name).copied().unwrap_or((0, u32::MAX));
+        let mut names = vec![];
+        self.dims().iter().for_each(|d| symbols(d, &mut names));
+        names
+            .iter()
+            .all(|&name| range(&own, name) == range(&all, name))
     }
     /// The declared range of each symbol, after a check of every type.
     pub(crate) fn ranges(&self) -> Result<Ranges, Error> {

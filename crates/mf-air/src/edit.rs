@@ -395,12 +395,12 @@ impl AirBuilder {
         let between = Between::new(vec![
             Part {
                 graph: self,
-                types: vec![],
+                beside: None,
                 links: Links::default(),
             },
             Part {
                 graph: other,
-                types: vec![],
+                beside: None,
                 links: self.kept(path, other)?,
             },
         ]);

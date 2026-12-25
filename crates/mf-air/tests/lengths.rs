@@ -1714,6 +1714,202 @@ fn a_declared_type_has_the_answer_of_a_row() {
     }
 }
 
+/// A record with this declared type at one place: a signal, a signal on an input that only
+/// the signal reads, or a context of the model, the objective or the rule. Each part has a
+/// port of the one type, and one more row of the other.
+fn placed(at: &str, [port, row]: [&Type; 2], ty: &Type) -> Result<(), Error> {
+    let three = f(&[lit(3)]);
+    let tapped = at == "tap";
+    // Without the input that only the signal reads, no row of the model names its sizes.
+    let own = if tapped { &three } else { port };
+    let param = |g: &mut AirBuilder, at: u32, role: Role| {
+        let mut op = Op::builtin("param", own.clone(), at);
+        op.role = role;
+        g.op(op, &[])
+    };
+    let more = |g: &mut AirBuilder| g.op(Op::builtin("const", row.clone(), 0), &[]);
+    let mut g = AirBuilder::new();
+    let mut op = Op::builtin("weight", own.clone(), 1);
+    op.role = Role::Parameter {
+        slot: 1,
+        instance: 0,
+    };
+    let x = g.op(op, &[]);
+    let ids = [x, more(&mut g), param(&mut g, 0, Role::Value)];
+    let root = g.region(std::slice::from_ref(own), &ids);
+    let site = if tapped {
+        new(&mut g, "input", port.clone(), 2, &[])
+    } else {
+        x
+    };
+    let mut o = AirBuilder::new();
+    let mut loss = Op::builtin("const", f(&[]), 0);
+    loss.role = Role::Objective;
+    let ids = [o.op(loss, &[]), more(&mut o), param(&mut o, 2, Role::Value)];
+    let end = o.region(&[own.clone(), row.clone(), own.clone()], &ids);
+    let mut r = AirBuilder::new();
+    let next = r.op(Op::builtin("const", own.clone(), 0), &[]);
+    // Its row has to be read, and the results are all taken.
+    let ids = [next, more(&mut r)];
+    let both = Type::Tuple(vec![own.clone(), row.clone()]);
+    let both = new(&mut r, "tuple", both, 0, &ids);
+    let next = new(&mut r, "proj", own.clone(), 0, &[both]);
+    let state = param(&mut r, 2, Role::RuleState);
+    let step = r.region(&[own.clone(), port.clone(), own.clone()], &[next, state]);
+    let types = ["signal", "model", "objective", "rule"].map(|name| {
+        let here = name == at || name == "signal" && tapped;
+        let plain = if name == "signal" { port } else { own };
+        if here { ty } else { plain }
+    });
+    let scopes = [Scope::Model, Scope::Objective, Scope::Rule];
+    let contexts = scopes.into_iter().zip(&types[1..]);
+    let contexts = contexts.map(|(scope, ty)| Context {
+        name: "context",
+        scope,
+        ty,
+    });
+    let record = Learning {
+        model: Body { graph: &g, root },
+        objective: Some(Body {
+            graph: &o,
+            root: end,
+        }),
+        signals: vec![Signal {
+            mode: Mode::Local,
+            site,
+            port: 0,
+            ty: types[0],
+        }],
+        parts: vec![((1, 0), Group::Local)],
+        contexts: contexts.collect(),
+        updates: vec![Update {
+            body: Body {
+                graph: &r,
+                root: step,
+            },
+            signals: vec![0],
+            writes: vec![0],
+            contexts: vec![2],
+            after: None,
+        }],
+    };
+    record.check().map(drop)
+}
+
+/// The design that a declared type belongs to has all its rows, also those that only a
+/// signal reads, and a length that they fix is this number in the declared type too.
+#[test]
+fn a_declared_type_is_checked_with_all_rows_of_its_design() {
+    let huge = |d: Dim| (0..2).fold(d, |d, _| Dim::Scale(1 << 62, Box::new(d)));
+    let zero = |size: Dim, d: Dim| add(size, Dim::Scale(0, Box::new(d)));
+    let times = |min, max| area(range("T", min, max), range("one", 1, 1));
+    let ports = Err(Error::Invalid("match the ordered learning ports"));
+    let [t, two, eight] = [v("T"), lit(2), times(8, 8)];
+    for (port, row, size, expected) in [
+        (&t, &two, t.clone(), Ok(())),
+        (&t, &two, zero(t.clone(), times(0, u32::MAX)), Ok(())),
+        (&t, &two, zero(t.clone(), times(0, 0)), ports),
+        (&lit(3), &eight, zero(lit(3), v("T")), Ok(())),
+        (
+            &lit(3),
+            &eight,
+            zero(lit(3), huge(lit(8))),
+            Err(Error::Limit),
+        ),
+        // It has no number as it is written, but the length is eight.
+        (
+            &lit(3),
+            &eight,
+            zero(lit(3), huge(v("T"))),
+            Err(Error::Limit),
+        ),
+        (&lit(3), &two, zero(lit(3), huge(v("T"))), Ok(())),
+    ] {
+        let [port, row, ty] = [port, row, &size].map(|d| f(std::slice::from_ref(d)));
+        // Each row alone, and then all of them in one design.
+        let mut g = AirBuilder::new();
+        let ids = [(&port, 0), (&row, 1), (&ty, 2)];
+        let ids = ids.map(|(ty, slot)| weight(&mut g, ty.clone(), slot));
+        let root = g.region(&[], &ids);
+        let limit = g.validate(root) == Err(Error::Limit);
+        assert_eq!(limit, expected == Err(Error::Limit), "{size:?}");
+        for at in ["signal", "tap", "model", "objective", "rule"] {
+            assert_eq!(placed(at, [&port, &row], &ty), expected, "{at} {size:?}");
+        }
+    }
+}
+
+/// A declared type does not limit the lengths of its design. So it is not the size of the
+/// port if some of these lengths make it no possible size, also if all others make it equal.
+#[test]
+fn a_declared_size_has_a_value_for_all_lengths_of_its_design() {
+    let huge = |d: Dim| (0..2).fold(d, |d, _| Dim::Scale(1 << 51, Box::new(d)));
+    let times = |min, max| area(range("T", min, max), range("one", 1, 1));
+    let ports = || Err(Error::Invalid("match the ordered learning ports"));
+    let mut wrong = vec![];
+    let two = || lit(2);
+    // The length less one, and with a floor that is zero for each length that is not zero.
+    let sign = |d: Dim| add(d, lit(MOST)).floor_div(u32::MAX.into()).unwrap();
+    for (row, size, expected) in [
+        // Below zero, and above the greatest size.
+        (times(0, 9), less(2, times(0, 9)), ports()),
+        (
+            times(0, 9),
+            add(two(), Dim::Scale(-4, Box::new(v("T")))),
+            ports(),
+        ),
+        (times(0, 9), add(two(), huge(v("T"))), ports()),
+        (times(0, 1), add(two(), huge(v("T"))), ports()),
+        (times(0, u32::MAX), add(two(), huge(v("T"))), ports()),
+        // It is two for all lengths but the greatest one.
+        (
+            times(0, 9),
+            add(two(), huge(v("T").floor_div(9).unwrap())),
+            ports(),
+        ),
+        // The same without a length that makes it no possible size.
+        (times(0, 0), add(two(), huge(v("T"))), Ok(())),
+        (
+            times(0, 8),
+            add(two(), huge(v("T").floor_div(9).unwrap())),
+            Ok(()),
+        ),
+        (times(1, 9), add(lit(1), sign(v("T"))), Ok(())),
+    ] {
+        let [port, row, ty] = [two(), row, size].map(|d| f(&[d]));
+        for at in ["signal", "tap", "model", "objective", "rule"] {
+            let found = placed(at, [&port, &row], &ty);
+            if found != expected {
+                wrong.push(format!("{at} {ty:?}: {found:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A size that is too large for the arithmetic at some length has no known value there. This
+/// does not make it another size, so the proof decides, for a declared type and for a row.
+#[test]
+fn a_value_that_is_too_large_does_not_tell_two_sizes_apart() {
+    let huge = |d: Dim| (0..2).fold(d, |d, _| Dim::Scale(1 << 62, Box::new(d)));
+    let all = area(range("T", 0, u32::MAX), range("one", 1, 1));
+    let ports = Error::Invalid("match the ordered learning ports");
+    let operands = Error::Invalid("match operand types, arity and result ports");
+    for (n, declared, row) in [(3, Ok(()), Ok(())), (4, Err(ports), Err(operands))] {
+        let size = add(lit(n), huge(v("T")).modulo(2).unwrap());
+        let [three, more, ty] = [lit(3), all.clone(), size].map(|d| f(&[d]));
+        for at in ["signal", "tap", "model", "objective", "rule"] {
+            assert_eq!(placed(at, [&three, &more], &ty), declared, "{at}");
+        }
+        let mut g = AirBuilder::new();
+        let ids = [(&more, 0), (&three, 1), (&ty, 2)];
+        let [more, a, b] = ids.map(|(ty, slot)| weight(&mut g, ty.clone(), slot));
+        let sum = new(&mut g, "add", three.clone(), 0, &[a, b]);
+        let root = g.region(&[], &[more, sum]);
+        assert_eq!(g.validate(root), row);
+    }
+}
+
 /// The port is the same size on both sides, so the mistake is the slot with two sizes. The
 /// finished design has the same refusal alone.
 #[test]
