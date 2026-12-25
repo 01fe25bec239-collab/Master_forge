@@ -1942,6 +1942,38 @@ fn a_declared_size_has_a_value_for_all_lengths_of_the_record() {
     }
 }
 
+/// Each pair of sizes has an answer of its own. So a declared size that is not decided for the
+/// size of its port has the refusal of the limit, whatever the other rows of the design are.
+#[test]
+fn an_open_answer_does_not_depend_on_an_unrelated_row() {
+    let huge = |d: Dim| (0..2).fold(d, |d, _| Dim::Scale(1 << 62, Box::new(d)));
+    // Both numbers are too large for the arithmetic.
+    let rest = |n: u32| add(lit(n), huge(lit(8)).modulo(2).unwrap());
+    let times = |min, max| area(range("T", min, max), range("one", 1, 1));
+    let two = &f(&[lit(2)]);
+    let mut wrong = vec![];
+    for port in [lit(3), v("U")] {
+        for row in [lit(1), lit(2), lit(3), lit(4), v("T"), v("U"), times(2, 2)] {
+            let [port, row] = [&port, &row].map(|d| f(std::slice::from_ref(d)));
+            for at in ["signal", "tap", "model", "objective", "rule"] {
+                let found = placed(at, [&port, &row], &f(&[rest(3)]));
+                if found != Err(Error::Limit) {
+                    wrong.push(format!("{at} {port:?} {row:?}: {found:?}"))
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // A size that is told apart from its port stays a mismatch beside an open one.
+    let other = add(lit(3), v("T"));
+    for at in ["signal", "tap", "model", "objective", "rule"] {
+        assert_eq!(
+            placed(at, [&f(&[lit(3)]), two], &f(std::slice::from_ref(&other))),
+            Err(Error::Invalid("match the ordered learning ports")),
+        );
+    }
+}
+
 /// A size that is too large for the arithmetic at some length has no known value there. This
 /// does not make it another size, so the proof decides, for a declared type and for a row.
 #[test]

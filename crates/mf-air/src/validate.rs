@@ -178,8 +178,11 @@ enum Positive {
 struct Names {
     /// One name for all that are proven to be the same.
     proven: HashMap<Dim, Dim>,
-    /// The same if each pair without an answer was equal as well.
+    /// The same if each pair of rows without an answer was equal as well.
     perhaps: Option<HashMap<Dim, Dim>>,
+    /// For each size in no row without a proven name, the names it has no answer for. It
+    /// may be any of them, and they are not the same as each other for that.
+    open: HashMap<Dim, HashSet<Dim>>,
 }
 impl Names {
     /// Whether the facts make two sizes the same.
@@ -194,6 +197,13 @@ impl Names {
         // No lengths make two numbers equal.
         if let (Dim::Lit(_), Dim::Lit(_)) = (a, b) {
             return Answer::No;
+        }
+        let name = |d| self.proven.get(d).unwrap_or(d);
+        let open = |d, other| self.open.get(d).map(|names| names.contains(name(other)));
+        match (open(a, b), open(b, a)) {
+            // Two sizes that are in no row are not compared with each other.
+            (Some(true), _) | (_, Some(true)) | (Some(_), Some(_)) => return Answer::Unknown,
+            _ => (),
         }
         match &self.perhaps {
             Some(names) if same(names) => Answer::Unknown,
@@ -457,6 +467,7 @@ impl<'a> Declared<'a> {
             return Names {
                 proven: HashMap::new(),
                 perhaps: None,
+                open: HashMap::new(),
             };
         }
         let others: BTreeSet<_> = others.iter().filter(|d| !dims.contains(d)).collect();
@@ -484,8 +495,9 @@ impl<'a> Declared<'a> {
                 d
             });
         }
+        let mut others_open = HashMap::new();
         let (proven, open) = match found {
-            Answer::Yes(lengths) => self.proved(ones, &others, lengths),
+            Answer::Yes(lengths) => self.proved(ones, &others, lengths, &mut others_open),
             // No lengths tell any two sizes apart.
             _ => {
                 let any = Dim::Lit(1);
@@ -505,9 +517,11 @@ impl<'a> Declared<'a> {
                     names.insert(d.clone(), name.clone());
                 }
             }
-            for d in &others {
-                if let Some(name) = open.get(d).filter(|_| perhaps).or(proven.get(d)) {
-                    names.insert((*d).clone(), name.clone());
+            for &d in &others {
+                let name = proven.get(d);
+                let open = open.get(name.unwrap_or(d)).filter(|_| perhaps);
+                if let Some(name) = open.or(name) {
+                    names.insert(d.clone(), name.clone());
                 }
             }
             names
@@ -515,15 +529,17 @@ impl<'a> Declared<'a> {
         Names {
             proven: words(false),
             perhaps: (!open.is_empty()).then(|| words(true)),
+            open: others_open,
         }
     }
     /// The same for sizes that no slot has together, with a proof for each. The second
-    /// names are for those that have no answer.
+    /// names are for those that have no answer. Each of the others has all its open names.
     fn proved<'d>(
         &self,
         dims: Vec<&'d Dim>,
         others: &[&'d Dim],
         lengths: Lengths,
+        others_open: &mut HashMap<Dim, HashSet<Dim>>,
     ) -> (HashMap<&'d Dim, Dim>, HashMap<&'d Dim, Dim>) {
         let (mut names, mut open) = (HashMap::new(), HashMap::new());
         let rows = dims.clone();
@@ -639,11 +655,12 @@ impl<'a> Declared<'a> {
         }
         // Choice. As much as for the rows.
         let mut fuel = 1 << 22;
-        for d in others {
+        for &d in others {
             let possible = self.always_possible(d, &mut fuel);
             if possible == Answer::No {
                 continue;
             }
+            let mut left = HashSet::new();
             for name in &ones {
                 let same = match self.spend(1) {
                     Some(()) if apart(&samples, d, name) => continue,
@@ -655,7 +672,6 @@ impl<'a> Declared<'a> {
                 };
                 match same {
                     Positive::Never if possible == Answer::Yes(()) => {
-                        open.remove(d);
                         names.insert(d, name.clone());
                         break;
                     }
@@ -664,13 +680,12 @@ impl<'a> Declared<'a> {
                         sample.extend(lengths);
                         samples.push(sample)
                     }
-                    // The first one without an answer, which may have such a name itself.
-                    _ if !open.contains_key(d) => {
-                        let name = open.get(name).unwrap_or(name).clone();
-                        open.insert(d, name);
-                    }
-                    _ => (),
+                    // No answer for this name says nothing about the next one.
+                    _ => drop(left.insert(name.clone())),
                 }
+            }
+            if !names.contains_key(d) {
+                others_open.insert(d.clone(), left);
             }
         }
         (names, open)
