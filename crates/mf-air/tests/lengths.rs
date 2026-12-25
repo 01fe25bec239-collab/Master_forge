@@ -2340,3 +2340,40 @@ fn small_ranges_are_decided_in_every_spelling() {
         }
     }
 }
+
+#[test]
+fn a_wrong_unread_row_is_refused_by_at_least_one_design() {
+    let mut seed = 1_u64;
+    let mut below = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 33) as usize % n
+    };
+    for case in 0..4000 {
+        let mut g = AirBuilder::new();
+        let reads = [1, 2].map(|k| weight(&mut g, f(&[lit(3)]), k));
+        let mut rows = reads.to_vec();
+        rows.push(g.op(Op::builtin("const", f(&[lit(3)]), 0), &[]));
+        let count = 1 + below(7);
+        // One row in half of the cases says that its result has another size.
+        let wrong = (case % 2 == 0).then(|| below(count));
+        for i in 0..count {
+            // Few rows read a design directly.
+            let mut read = || match below(4) {
+                0 => rows[below(2)],
+                _ => rows[2 + below(rows.len() - 2)],
+            };
+            let from = [read(), read()];
+            let size = if wrong == Some(i) { 4 } else { 3 };
+            let row = g.op(Op::builtin("add", f(&[lit(size)]), 0), &from);
+            if wrong != Some(i) {
+                rows.push(row)
+            }
+        }
+        let roots = reads.map(|read| g.region(&[], &[read]));
+        let accepted = roots.map(|root| g.validate(root).is_ok());
+        match wrong {
+            Some(_) => assert_ne!(accepted, [true, true], "{case}"),
+            None => assert_eq!(accepted, [true, true], "{case}"),
+        }
+    }
+}
