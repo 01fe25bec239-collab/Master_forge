@@ -4707,6 +4707,70 @@ fn work_freed_by_a_stop_waits_for_an_answered_stop() {
         assert_eq!(state(), "Admitted");
     }
 }
+/// A second handle can only stop. It lets no waiting work move on.
+#[test]
+fn a_second_handle_holds_freed_work_back() {
+    let (d, mut first) = with_child();
+    let c = call();
+    let two = Request {
+        upper: [(Meter::Money, 2)].into(),
+        ..beside(43)
+    };
+    for work in [two, beside(44)] {
+        assert_eq!(
+            first.reserve(c, 0, work, Occupancy::default()),
+            Ok(Answer::Waits)
+        );
+    }
+    let state = || -> String {
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        db.query_row("SELECT status FROM ledger_op WHERE attempt=44", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let mut second = d.open();
+    assert_eq!(second.list(c), Err(Error::RecoveryOnly));
+    second.ack_quiesced(c, stop_fact(43)).unwrap();
+    assert_eq!(state(), "Waits");
+    assert_eq!(second.stop(c, 1), Ok(Answer::Stopped));
+    assert_eq!(state(), "Waits");
+    first
+        .reserve(c, 0, beside(45), Occupancy::default())
+        .unwrap();
+    assert_eq!(state(), "Admitted");
+}
+/// While pinned bytes are missing, a report of a stop lets no waiting work move on.
+#[test]
+fn lost_pins_hold_freed_work_back() {
+    let (d, mut b) = with_child();
+    let c = call();
+    let two = Request {
+        upper: [(Meter::Money, 2)].into(),
+        ..beside(43)
+    };
+    for work in [two, beside(44)] {
+        assert_eq!(
+            b.reserve(c, 0, work, Occupancy::default()),
+            Ok(Answer::Waits)
+        );
+    }
+    let path = pinned_path(&d, &mut b);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let state = || -> String {
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        db.query_row("SELECT status FROM ledger_op WHERE attempt=44", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    b.ack_quiesced(c, stop_fact(43)).unwrap();
+    assert_eq!(state(), "Waits");
+    fs::write(path, bytes).unwrap();
+    b.reserve(c, 0, beside(45), Occupancy::default()).unwrap();
+    assert_eq!(state(), "Admitted");
+}
 /// Every two of eight stops in both orders end as without the limit: with the same
 /// answers, the same rows and the same links of the chain.
 #[test]
