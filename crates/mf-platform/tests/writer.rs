@@ -4341,13 +4341,15 @@ fn beside(attempt: u32) -> Request {
 }
 /// A scope with everything open, whose catalog has used its whole limit.
 fn all_used() -> (Busy, u64) {
+    all_used_after(|b| {
+        let mut reserve = |attempt| b.reserve(call(), 0, beside(attempt), Occupancy::default());
+        assert_eq!(reserve(43), Ok(Answer::Admitted));
+        assert_eq!(reserve(44), Ok(Answer::Waits));
+    })
+}
+fn all_used_after(work: impl Fn(&mut Broker)) -> (Busy, u64) {
     let busy = busy();
-    let c = call();
-    let mut b = busy.d.open();
-    let mut reserve = |attempt| b.reserve(c, 0, beside(attempt), Occupancy::default());
-    assert_eq!(reserve(43), Ok(Answer::Admitted));
-    assert_eq!(reserve(44), Ok(Answer::Waits));
-    drop(b);
+    work(&mut busy.d.open());
     let ordinary = catalog_size(&busy.d).0 - SPACE;
     use_up(&busy.d, &mut busy.d.limited(ordinary, SPACE));
     (busy, ordinary)
@@ -4529,6 +4531,84 @@ fn a_stop_of_one_attempt_without_room_stops_only_that_attempt() {
     assert_eq!(b.submit(c, 6, beside(43).key), Ok(()));
     let next = b.reserve(c, 0, beside(45), Occupancy::default());
     assert_eq!(next, Ok(Answer::Waits));
+}
+/// A stop that changes nothing still has its answer, and that ends its fence: the
+/// stop of a closed node, and that of an attempt which never could begin.
+#[test]
+fn a_stop_with_nothing_to_stop_ends_its_fence_too() {
+    let far = |attempt| Request {
+        upper: [(Meter::Money, u64::MAX)].into(),
+        ..beside(attempt)
+    };
+    let (busy, ordinary) = all_used_after(|b| {
+        assert_eq!(b.close_budget(call(), 1, true), Ok(Answer::Closed));
+        let over = b.reserve(call(), 0, far(43), Occupancy::default());
+        assert_eq!(over, Ok(Answer::Overflow));
+    });
+    let stop: Close = |b, c| told(b.ack_quiesced(c, stop_fact(43)));
+    let stops = [
+        (STOP_CHILD, Ok("Refused".into()), (vec![1], vec![])),
+        (stop, Err(Error::Conflict), (vec![], vec![(43, 3)])),
+    ];
+    for (stop, answer, waits) in stops {
+        let (d, direct) = (copy(&busy.d), copy(&busy.d));
+        assert_eq!(stop(&mut direct.open(), call()), answer);
+        let mut b = d.limited(ordinary, SPACE);
+        assert_eq!(stop(&mut b, call()), Err(CLOSE));
+        assert_eq!(fences(&b), waits);
+        drop(b);
+        let mut b = d.open();
+        assert_eq!(stop(&mut b, call()), answer);
+        assert_eq!(fences(&b), (vec![], vec![]));
+        assert_eq!(dump(&d), dump(&direct));
+    }
+}
+/// Waiting work moves on with the last stop that waits, and not before.
+#[test]
+fn waiting_work_moves_on_with_the_last_refused_stop() {
+    let two = |attempt| Request {
+        upper: [(Meter::Money, 2)].into(),
+        ..beside(attempt)
+    };
+    let (busy, ordinary) = all_used_after(|b| {
+        // The first one needs what the child holds, and the next one stands behind.
+        for work in [two(43), beside(44)] {
+            let answer = b.reserve(call(), 0, work, Occupancy::default());
+            assert_eq!(answer, Ok(Answer::Waits));
+        }
+    });
+    let state = |d: &Dir, attempt: u32| -> String {
+        let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+        let status = "SELECT status FROM ledger_op WHERE attempt=?";
+        db.query_row(status, [attempt], |r| r.get(0)).unwrap()
+    };
+    let first: Close = |b, c| told(b.ack_quiesced(c, stop_fact(43)));
+    let all = [
+        vec![first],
+        vec![first, STOP_CHILD],
+        vec![STOP_CHILD, first],
+        // The first one frees the way, and the second must not use it yet.
+        vec![first, STOP_CHILD, STOP_ATTEMPT],
+    ];
+    for stops in all {
+        let d = copy(&busy.d);
+        let mut b = d.limited(ordinary, SPACE);
+        for stop in &stops {
+            assert_eq!(stop(&mut b, call()), Err(CLOSE));
+        }
+        drop(b);
+        let mut b = d.open();
+        for (n, stop) in stops.iter().enumerate() {
+            stop(&mut b, call()).unwrap();
+            if n + 1 < stops.len() {
+                assert_ne!(state(&d, 43), "Admitted");
+                assert_eq!(state(&d, 44), "Waits");
+            }
+        }
+        assert_ne!(state(&d, 43), "Admitted");
+        assert_eq!(state(&d, 44), "Admitted");
+        assert_eq!(fences(&b), (vec![], vec![]));
+    }
 }
 /// While a fence waits for room, only a stop and the right to stop get through.
 #[test]
