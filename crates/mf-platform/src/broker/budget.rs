@@ -155,10 +155,10 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
     })
 }
 impl Broker {
-    /// Settle the answered local stops of these nodes: a step of its own before the request
-    /// which brings it up. It records a stop that no record holds yet, moves the
-    /// ledger for that stop alone, and never decides an answer. A request below it
-    /// whose deadline has passed ends with its deadline. A stop with its
+    /// Settle the answered local stops of these nodes: a step of its own before the
+    /// request which brings it up. It records a stop that no record holds yet, moves
+    /// the ledger for that stop alone, and never decides an answer. A request below
+    /// it whose deadline has passed ends with its deadline. A stop with its
     /// confirmation leaves the process. One that waits for it keeps the fence.
     fn reconcile(&self, c: Call, local: &mut Fences, nodes: &[u64]) -> Result<()> {
         for &node in nodes {
@@ -211,18 +211,19 @@ impl Broker {
         answer
     }
     /// A stop for which the catalog has no room still holds in this process, until
-    /// the same stop has its answer. A stop of nothing that is known, or one that
-    /// the catalog already keeps, holds back nothing.
+    /// the same stop has its answer or the catalog keeps it. A stop of nothing that
+    /// is known holds back nothing.
     fn keep_refused<T>(&self, answer: &Result<T>, stop: Refused, local: &mut Fences) {
-        match answer {
-            // Whatever the answer is, the catalog had the room to give it.
-            Ok(_) | Err(Error::Conflict) => {
-                local.refused.remove(&stop);
-            }
-            Err(Error::CatalogFull(_)) if matches!(self.is_unwritten(stop), Ok(true)) => {
+        // Whatever these answers are, the catalog had the room to give them.
+        let answered = matches!(answer, Ok(_) | Err(Error::Conflict));
+        match self.is_unwritten(stop) {
+            Ok(true) if matches!(answer, Err(Error::CatalogFull(_))) => {
                 local.refused.insert(stop);
             }
-            Err(_) => (),
+            Ok(unwritten) if answered || !unwritten => {
+                local.refused.remove(&stop);
+            }
+            _ => (),
         }
     }
     fn is_unwritten(&self, stop: Refused) -> Result<bool> {

@@ -4715,3 +4715,45 @@ fn a_refused_stop_can_become_an_answered_one() {
     assert!(dump(d).contains(&stopped.into()));
     assert_eq!(b.cell(c, 1), Ok(busy.cell));
 }
+/// Another process with more room wrote the stop. The next request here ends the
+/// fence, also if its caller may not read the kept answer.
+#[test]
+fn a_fence_ends_once_the_catalog_has_its_stop() {
+    let stops = [STOP_CHILD, STOP_ATTEMPT];
+    let only = Call {
+        grant: 12,
+        ..call()
+    };
+    if let Ok(child) = std::env::var("MF_WRITES_THE_STOP") {
+        let [n, id, path] = child.splitn(3, ' ').collect::<Vec<_>>()[..] else {
+            panic!("{child}");
+        };
+        let d = std::mem::ManuallyDrop::new(Dir(path.into(), id.parse().unwrap()));
+        stops[n.parse::<usize>().unwrap()](&mut d.open(), only).unwrap();
+        return;
+    }
+    for (n, stop) in stops.into_iter().enumerate() {
+        let busy = busy();
+        let d = &busy.d;
+        d.open().grant(only, cancel_only(1, 100)).unwrap();
+        let ordinary = catalog_size(d).0 - SPACE;
+        let mut b = d.limited(ordinary, SPACE);
+        use_up(d, &mut b);
+        assert_eq!(stop(&mut b, only), Err(CLOSE));
+        drop(b);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_fence_ends_once_the_catalog_has_its_stop"])
+            .env(
+                "MF_WRITES_THE_STOP",
+                format!("{n} {} {}", d.1, d.0.display()),
+            )
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let mut b = d.open();
+        assert_ne!(fences(&b), (vec![], vec![]));
+        assert_eq!(stop(&mut b, only), Err(Error::NotFound));
+        assert_eq!(fences(&b), (vec![], vec![]));
+        assert_eq!(b.cell(call(), 1), Ok(busy.cell));
+    }
+}
