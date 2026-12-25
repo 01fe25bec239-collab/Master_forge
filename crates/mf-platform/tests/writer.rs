@@ -4454,49 +4454,103 @@ fn same_as_direct(test: &str, way: Way, rights: &[Right], closes: &[Close]) {
     );
     assert_eq!(detour, direct);
 }
-macro_rules! detours {
-    ($($name:ident: $rights:expr, [$($close:expr),+];)+) => {$(
-        mod $name {
-            use super::*;
-            #[test]
-            fn again() {
-                same_as_direct(module_path!(), Way::Again, &$rights, &[$($close),+]);
-            }
-            #[test]
-            fn after_its_grant_ended() {
-                same_as_direct(module_path!(), Way::Ended, &$rights, &[$($close),+]);
-            }
-            #[test]
-            fn after_a_restart() {
-                same_as_direct(module_path!(), Way::Restarted, &$rights, &[$($close),+]);
-            }
+macro_rules! detour {
+    ($rights:expr, $($close:expr),+) => {
+        #[test]
+        fn again() {
+            same_as_direct(module_path!(), Way::Again, &$rights, &[$($close),+]);
         }
-    )+};
+        #[test]
+        fn after_its_grant_ended() {
+            same_as_direct(module_path!(), Way::Ended, &$rights, &[$($close),+]);
+        }
+        #[test]
+        fn after_a_restart() {
+            same_as_direct(module_path!(), Way::Restarted, &$rights, &[$($close),+]);
+        }
+    };
 }
 const STOP_ROOT: Close = |b, c| told(b.stop(c, 0));
 const STOP_CHILD: Close = |b, c| told(b.stop(c, 1));
 const STOP_ATTEMPT: Close = |b, c| told(b.ack_quiesced(c, stop_fact(41)));
-detours! {
-    detour_stop_of_a_node_with_work: [Right::Cancel], [STOP_ROOT];
-    detour_stop_of_a_node_without_work: [Right::Cancel], [STOP_CHILD];
-    detour_stop_of_an_attempt: [Right::Cancel], [STOP_ATTEMPT];
-    detour_stop_of_a_waiting_attempt: [Right::Cancel], [|b, c| told(b.ack_quiesced(c, stop_fact(44)))];
-    detour_two_nodes: [Right::Cancel], [STOP_CHILD, STOP_ROOT];
-    detour_node_then_attempt: [Right::Cancel], [STOP_ROOT, STOP_ATTEMPT];
-    detour_attempt_then_node: [Right::Cancel], [STOP_ATTEMPT, STOP_ROOT];
-    detour_attempt_then_other_node: [Right::Cancel], [STOP_ATTEMPT, STOP_CHILD];
-    detour_report: [Right::Execute], [|b, c| told(b.ack_quiesced(c, fact(GONE)))];
-    detour_bill: [Right::Execute], [|b, c| told(b.ack_quiesced(c, fact(BILL)))];
-    detour_settle: [Right::Execute], [|b, c| told(b.settle(c, key(), packet(1, 2)))];
-    detour_close: [Right::Execute], [|b, c| told(b.close_budget(c, 1, true))];
-    detour_invalidate: [Right::Cancel], [|b, c| told(b.invalidate(c, 11))];
-    detour_evidence: [Right::Promote], [|b, c| told(b.advance_evidence(c, 2))];
-    detour_revoke: [Right::Cancel], [|b, _| told(b.revoke(8))];
-    detour_grant: [Right::Cancel], [|b, c| told(b.grant(Call { grant: 12, ..c }, cancel_only(1, 100)))];
-    detour_policy: [Right::PolicyAdmin], [|b, c| {
+mod detour_stop_of_a_node_with_work {
+    use super::*;
+    detour!([Right::Cancel], STOP_ROOT);
+}
+mod detour_stop_of_a_node_without_work {
+    use super::*;
+    detour!([Right::Cancel], STOP_CHILD);
+}
+mod detour_stop_of_an_attempt {
+    use super::*;
+    detour!([Right::Cancel], STOP_ATTEMPT);
+}
+mod detour_stop_of_a_waiting_attempt {
+    use super::*;
+    detour!([Right::Cancel], |b, c| told(
+        b.ack_quiesced(c, stop_fact(44))
+    ));
+}
+mod detour_two_nodes {
+    use super::*;
+    detour!([Right::Cancel], STOP_CHILD, STOP_ROOT);
+}
+mod detour_node_then_attempt {
+    use super::*;
+    detour!([Right::Cancel], STOP_ROOT, STOP_ATTEMPT);
+}
+mod detour_attempt_then_node {
+    use super::*;
+    detour!([Right::Cancel], STOP_ATTEMPT, STOP_ROOT);
+}
+mod detour_attempt_then_other_node {
+    use super::*;
+    detour!([Right::Cancel], STOP_ATTEMPT, STOP_CHILD);
+}
+mod detour_report {
+    use super::*;
+    detour!([Right::Execute], |b, c| told(b.ack_quiesced(c, fact(GONE))));
+}
+mod detour_bill {
+    use super::*;
+    detour!([Right::Execute], |b, c| told(b.ack_quiesced(c, fact(BILL))));
+}
+mod detour_settle {
+    use super::*;
+    detour!([Right::Execute], |b, c| told(b.settle(
+        c,
+        key(),
+        packet(1, 2)
+    )));
+}
+mod detour_close {
+    use super::*;
+    detour!([Right::Execute], |b, c| told(b.close_budget(c, 1, true)));
+}
+mod detour_invalidate {
+    use super::*;
+    detour!([Right::Cancel], |b, c| told(b.invalidate(c, 11)));
+}
+mod detour_evidence {
+    use super::*;
+    detour!([Right::Promote], |b, c| told(b.advance_evidence(c, 2)));
+}
+mod detour_revoke {
+    use super::*;
+    detour!([Right::Cancel], |b, _| told(b.revoke(8)));
+}
+mod detour_grant {
+    use super::*;
+    detour!([Right::Cancel], |b, c| told(
+        b.grant(Call { grant: 12, ..c }, cancel_only(1, 100))
+    ));
+}
+mod detour_policy {
+    use super::*;
+    detour!([Right::PolicyAdmin], |b, c| {
         let grant = if c.now == 100 { c.grant } else { 10 };
         told(b.advance_policy(Call { grant, ..c }, 2))
-    }];
+    });
 }
 /// The same for a release, which needs the whole broker.
 #[test]
