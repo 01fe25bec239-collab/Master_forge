@@ -19,11 +19,18 @@ fn shape(ty: &Type) -> &[Dim] {
 }
 
 impl Entry {
-    pub(crate) fn can_fail(&self, op: &Op, source: Option<&Type>) -> bool {
+    /// Whether the operation may have an error that it names. An axis or an array is not
+    /// empty only if `some` says so.
+    pub(crate) fn can_fail(
+        &self,
+        op: &Op,
+        source: Option<&Type>,
+        some: &dyn Fn(&Dim) -> bool,
+    ) -> bool {
         let errors = self.errors;
         let word = op.words[0];
         let target = number(&op.ty);
-        let open = |d: &Dim| !matches!(d.extent(&Default::default()), Ok(Some(1..)));
+        let open = |d: &Dim| !some(d);
         let input = source.map_or(&[][..], shape);
         let output = shape(&op.ty);
         let name = self.definition.name.as_str();

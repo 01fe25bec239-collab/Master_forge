@@ -8,7 +8,7 @@
 //! put in once more. What needs more work than the limit has no answer and is
 //! refused too.
 use crate::lengths::{Answer, Need, Sizes, fit};
-use crate::validate::Ranges;
+use crate::validate::{Declared, Plain, Ranges};
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
@@ -415,7 +415,8 @@ impl AirBuilder {
     /// operation needs. All of it together, as one run has one set of lengths. All
     /// rules on the slots hold.
     pub(crate) fn check_lengths(&self) -> Result<(), Error> {
-        let declared = crate::validate::Declared::new(self);
+        let plain = Plain::new(self);
+        let declared = Declared::new(&plain);
         let domain = declared.domain();
         // The equal sizes have passed alone.
         if domain.needs.is_empty() && domain.limits.iter().all(|set| set.len() > 1) {
@@ -500,9 +501,11 @@ impl AirBuilder {
         let (live, _) = self.reachable(design.clone())?;
         let (unread_rows, _) = self.reachable(unread.clone())?;
         let (all, _) = self.reachable([design, unread].concat())?;
-        let sizes = all.slot_sizes()?;
+        let all = Plain::new(&all);
+        let sizes = all.graph().slot_sizes()?;
         let mut ranges = live.ranges()?;
-        let declared = crate::validate::Declared::new(&unread_rows);
+        let plain = Plain::new(&unread_rows);
+        let declared = Declared::new(&plain);
         for (_, ty) in unread_rows.rows.iter().filter_map(slot) {
             ty.check(false, &mut ranges, &declared)?
         }

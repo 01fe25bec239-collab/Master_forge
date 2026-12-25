@@ -1,7 +1,7 @@
 //! Structural learning checks. The normal form is diagnostic text, never a
 //! persisted training identity or evidence of derivative correctness.
 use crate::lengths::Answer;
-use crate::validate::{Beside, Between, Domain, Links, Part};
+use crate::validate::{Beside, Between, Domain, Links, Part, Plain};
 use crate::{AirBuilder, Error, Kind, Role, Type, control::outputs, registry};
 mod gradient;
 mod occurrence;
@@ -575,7 +575,7 @@ impl Learning<'_> {
         // as the others are linked to it.
         let model = (alone, Links::default());
         let all = || std::iter::once(&model).chain(&all);
-        let says = |(graph, _): &&(AirBuilder, _)| !Domain::new(graph).free();
+        let says = |(graph, _): &&(AirBuilder, _)| !Domain::new(&Plain::new(graph)).free();
         if all().filter(says).count() > 1 {
             let parts = all().map(|(graph, links)| Part {
                 graph,

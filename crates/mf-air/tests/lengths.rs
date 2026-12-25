@@ -1545,7 +1545,16 @@ fn a_length_keeps_the_range_of_its_design() {
 
 /// A record with a type for the site and the signal, and for the context and its port. More
 /// signals of the same site are for no rule.
-fn declared([site, signal, context, port]: [&Type; 4], more: &[&Type]) -> Result<(), Error> {
+fn declared(types: [&Type; 4], more: &[&Type]) -> Result<(), Error> {
+    declared_with(types, more, &[], &[])
+}
+/// The same with slots in the model that say more about its lengths.
+fn declared_with(
+    [site, signal, context, port]: [&Type; 4],
+    more: &[&Type],
+    slots: &[Vec<Dim>],
+    ranges: &[BoundedDim],
+) -> Result<(), Error> {
     let mut g = AirBuilder::new();
     let mut op = Op::builtin("weight", site.clone(), 1);
     op.role = Role::Parameter {
@@ -1553,7 +1562,17 @@ fn declared([site, signal, context, port]: [&Type; 4], more: &[&Type]) -> Result
         instance: 0,
     };
     let x = g.op(op, &[]);
-    let root = g.region(&[], &[x]);
+    let mut said = AirBuilder::new();
+    known(&mut said, slots, ranges);
+    let mut rows = vec![];
+    for row in said.rows() {
+        let Kind::Op(op) = &row.kind else { continue };
+        let mut op = op.as_ref().clone();
+        let [slot, instance] = op.words;
+        op.role = Role::Parameter { slot, instance };
+        rows.push(g.op(op, &[]))
+    }
+    let root = g.region(&[], &[vec![x], rows].concat());
     let mut r = AirBuilder::new();
     let next = r.op(Op::builtin("const", site.clone(), 0), &[]);
     let mut state = Op::builtin("param", port.clone(), 2);
@@ -1567,11 +1586,22 @@ fn declared([site, signal, context, port]: [&Type; 4], more: &[&Type]) -> Result
         port: 0,
         ty,
     });
+    let mut parts = vec![((1, 0), Group::Local)];
+    parts.extend(
+        (1000..)
+            .zip(slots)
+            .map(|(slot, _)| ((slot, 0), Group::Frozen)),
+    );
+    parts.extend(
+        (2000..)
+            .zip(ranges)
+            .map(|(slot, _)| ((slot, 0), Group::Frozen)),
+    );
     let record = Learning {
         model: Body { graph: &g, root },
         objective: None,
         signals: signals.collect(),
-        parts: vec![((1, 0), Group::Local)],
+        parts,
         contexts: vec![Context {
             name: "state",
             scope: Scope::Rule,
@@ -2105,6 +2135,170 @@ fn a_port_has_one_answer_in_all_its_spellings() {
                     assert_eq!(record, result(&ports), "{a:?} {b:?}");
                 }
             }
+        }
+    }
+}
+
+/// The same size with a term that changes nothing. Its name is in no other size.
+fn spellings(d: &Dim, name: &str) -> Vec<Dim> {
+    let scale = |n: i64, d: Dim| Dim::Scale(n, Box::new(d));
+    let sum = |a: Dim, b: Dim, c: Dim| add(add(a, b), c);
+    let half = |d: Dim| d.floor_div(2).unwrap();
+    vec![
+        d.clone(),
+        add(d.clone(), scale(0, v(name))),
+        sum(d.clone(), v(name), scale(-1, v(name))),
+        add(d.clone(), v(name).modulo(1).unwrap()),
+        add(d.clone(), scale(2, v(name)).modulo(2).unwrap()),
+        add(d.clone(), scale(0, v(name))).floor_div(1).unwrap(),
+        sum(d.clone(), half(scale(2, v(name))), scale(-1, v(name))),
+        add(
+            half(add(scale(2, d.clone()), scale(2, v(name)))),
+            scale(-1, v(name)),
+        ),
+        // Three times this name, less one of it, and twice its half without the rest.
+        sum(
+            half(add(scale(2, d.clone()), scale(3, v(name)))),
+            scale(-1, v(name)),
+            scale(-1, half(v(name))),
+        ),
+        sum(
+            add(d.clone(), v(name)),
+            scale(-2, half(v(name))),
+            scale(-1, v(name).modulo(2).unwrap()),
+        ),
+    ]
+}
+
+/// Line 3409. An unread row that needs an axis with an element is a possible fault only if
+/// some lengths of the design leave the axis empty, however its size is written.
+#[test]
+fn an_unread_row_that_cannot_fail_may_be_dropped() {
+    let unread = Error::Invalid("return the terminal dependency of each mandatory effect");
+    let one = || range("one", 1, 1);
+    let sized = |least| area(range("T", least, 4), one());
+    let within = |least| [range("T", least, 4)];
+    let mut cases = vec![];
+    for d in spellings(&lit(3), "T") {
+        cases.push((d, vec![], vec![], true))
+    }
+    for (least, right) in [(1, true), (0, false)] {
+        for d in spellings(&sized(least), "U") {
+            cases.push((d, vec![], vec![], right))
+        }
+        // Another row declares the range, also in a term that changes nothing.
+        cases.push((v("T"), vec![], within(least).to_vec(), right));
+        cases.push((add(lit(1), v("T")), vec![], vec![], true));
+        // This needs the range of the other row and the one that it has itself.
+        let both = add(v("T"), area(range("V", 1, 4), one()));
+        let both = add(both, Dim::Scale(-1, Box::new(lit(1))));
+        cases.push((both, vec![], within(least).to_vec(), right));
+    }
+    // The slots of the design say it.
+    cases.push((v("T"), vec![vec![v("T"), lit(2)]], vec![], true));
+    cases.push((v("T"), vec![vec![v("T"), v("U")]], vec![], false));
+    cases.push((v("T"), vec![], vec![], false));
+    // It is one or two.
+    let odd = |d: Dim| add(lit(1), d.modulo(2).unwrap());
+    cases.push((odd(v("T")), vec![], vec![], true));
+    for (d, slots, ranges, right) in cases {
+        for name in ["reduce_max", "roll", "reshape", "exp"] {
+            for loose in [false, true] {
+                let mut g = AirBuilder::new();
+                let mut reads = known(&mut g, &slots, &ranges);
+                let x = weight(&mut g, f(&[d.clone(), lit(2)]), 1);
+                match name {
+                    "reduce_max" => new(&mut g, name, f(&[lit(2)]), 1, &[x]),
+                    "reshape" => new(&mut g, name, f(&[lit(2), d.clone()]), 0, &[x]),
+                    _ => new(&mut g, name, f(&[d.clone(), lit(2)]), 0, &[x]),
+                };
+                reads.push(match loose {
+                    false => x,
+                    // No row of the design reads the same one.
+                    true => weight(&mut g, f(&[lit(1)]), 2),
+                });
+                let root = g.region(&[], &reads);
+                let expected = if right || name == "exp" {
+                    Ok(())
+                } else {
+                    Err(unread.clone())
+                };
+                assert_eq!(g.validate(root), expected, "{name} {loose} {d:?}");
+            }
+        }
+    }
+    // Rows that no design reads and that read none say nothing about the lengths of one, also
+    // where there are two designs.
+    for (known, designs) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+        let mut g = AirBuilder::new();
+        let x = weight(&mut g, f(&[v("T")]), 1);
+        new(&mut g, "reduce_max", f(&[]), 1, &[x]);
+        let least = weight(&mut g, f(&[sized(1)]), 2);
+        if designs == 2 {
+            let other = weight(&mut g, f(&[lit(1)]), 3);
+            g.region(&[], &[other]);
+        }
+        let root = g.region(&[], &[x, least][..1 + usize::from(known)]);
+        let expected = if known { Ok(()) } else { Err(unread.clone()) };
+        assert_eq!(g.validate(root), expected, "{known} {designs}");
+    }
+}
+
+/// Lines 3351, 3352. A length that a size does not depend on is no length of this size, so
+/// it does not need a range where the size is multiplied with another one.
+#[test]
+fn a_length_that_cancels_needs_no_range() {
+    let small = || area(range("U", 0, 1), range("one", 1, 1));
+    // What is always zero, but not by the words alone: the names are W and W.
+    let rest = |n: i64| v("W").modulo(n).unwrap();
+    let hidden = [
+        add(
+            rest(6).modulo(3).unwrap(),
+            Dim::Scale(-1, Box::new(rest(3))),
+        ),
+        add(rest(4), v("W")).modulo(2).unwrap(),
+    ];
+    let mut ways = spellings(&small(), "W");
+    ways.extend(hidden.map(|zero| add(small(), zero)));
+    let reshape = |from: &[&Dim], to: &[&Dim]| {
+        let [from, to] = [from, to].map(|dims| dims.iter().map(|&d| d.clone()).collect::<Vec<_>>());
+        let mut g = AirBuilder::new();
+        let x = weight(&mut g, f(&from), 1);
+        let y = new(&mut g, "reshape", f(&to), 0, &[x]);
+        let root = g.region(&[], &[y]);
+        g.validate(root)
+    };
+    for a in &ways {
+        for b in &ways {
+            // Zero and one are their own squares.
+            assert_eq!(reshape(&[a], &[a, b]), Ok(()), "{a:?} {b:?}");
+            assert_eq!(reshape(&[a, b], &[b]), Ok(()), "{a:?} {b:?}");
+        }
+        // A size that depends on the length still has no such question.
+        let wide = add(a.clone(), v("W"));
+        assert_eq!(reshape(&[&wide], &[&wide, a]), Err(COUNT), "{a:?}");
+    }
+}
+
+/// Line 3352. Small ranges are decided, and the same in every spelling: a record where the
+/// slots of the model say more about its lengths.
+#[test]
+fn small_ranges_are_decided_in_every_spelling() {
+    let scale = |n: i64, d: Dim| Dim::Scale(n, Box::new(d));
+    let one = || range("one", 1, 1);
+    let (t, u) = (|| range("T", 2, 4), || range("U", 1, 6));
+    let slots = [
+        vec![v("V"), scale(4, v("U").modulo(2).unwrap())],
+        vec![area(t(), t()), v("U")],
+    ];
+    let site = f(&[scale(3, add(v("V"), v("T"))), area(t(), u())]);
+    let inside = |d: &Dim| f(&[lit(1), add(d.clone(), scale(0, area(u(), one())))]);
+    for a in spellings(&v("U"), "U") {
+        for b in spellings(&v("U"), "W") {
+            let [a, b] = [&a, &b].map(inside);
+            let types = [&site, &site, &a, &b];
+            let found = declared_with(types, &[], &slots, &[t(), u()]);
+            assert_eq!(found, Ok(()), "{a:?} {b:?}");
         }
     }
 }
