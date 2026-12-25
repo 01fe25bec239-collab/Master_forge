@@ -591,6 +591,14 @@ impl<'a> Declared<'a> {
         // one that needs much of it does not take it from the others.
         let mut groups = vec![(dims.to_vec(), 0, Self::PART)];
         let mut late = vec![];
+        let split = |group: Vec<&'d Dim>, sample: &Lengths| {
+            let mut parts = BTreeMap::<_, Vec<_>>::new();
+            for d in group {
+                let size = d.extent(sample).ok().flatten();
+                parts.entry(size).or_default().push(d)
+            }
+            parts.into_values()
+        };
         while let Some((group, at, part)) = groups.pop().or_else(|| late.pop()) {
             if let Some(sample) = samples.get(at) {
                 // Without fuel for this the sizes are not told apart.
@@ -598,12 +606,7 @@ impl<'a> Declared<'a> {
                     open.extend(group.iter().map(|&d| (d, group[0].clone())));
                     continue;
                 }
-                let mut parts = BTreeMap::<_, Vec<_>>::new();
-                for d in group {
-                    let size = d.extent(sample).ok().flatten();
-                    parts.entry(size).or_default().push(d)
-                }
-                groups.extend(parts.into_values().map(|group| (group, at + 1, part)));
+                groups.extend(split(group, sample).map(|group| (group, at + 1, part)));
                 continue;
             }
             let size = |sample| group[0].extent(sample).ok().flatten();
@@ -642,9 +645,16 @@ impl<'a> Declared<'a> {
                 }
             }
             if let Some(lengths) = found {
-                // The limit is also one for what is kept.
+                // The limit is also one for what is kept. Without fuel for that, these
+                // lengths still tell the sizes apart, and each part stays open.
                 if self.spend(samples[0].len()).is_none() {
-                    open.extend(group.iter().map(|&d| (d, group[0].clone())));
+                    let sample = &mut samples[0];
+                    let put = |(name, n): (String, _)| (name.clone(), sample.insert(name, n));
+                    let old: Vec<_> = lengths.into_iter().map(put).collect();
+                    for part in split(group, sample) {
+                        open.extend(part.iter().map(|&d| (d, part[0].clone())))
+                    }
+                    sample.extend(old.into_iter().filter_map(|(name, n)| Some((name, n?))));
                     continue;
                 }
                 let mut sample = samples[0].clone();
@@ -1849,6 +1859,30 @@ mod tests {
             assert_eq!(names.same(last, &others[299]), Answer::Unknown);
             let first = if open { Answer::Unknown } else { Answer::No };
             assert_eq!(names.same(&others[0], last), first);
+            // The size that the limit cuts has its answers before it, and none after it.
+            let all: BTreeMap<_, _> = names.open.iter().collect();
+            let mut all = all.into_iter().map(|(d, open)| (d, open.rest));
+            let (d, rest) = all.find(|&(_, rest)| rest < rows.len()).unwrap();
+            assert!(rest > 0, "the limit cuts between two sizes");
+            assert_eq!(names.same(d, &rows[rest - 1]), first);
+            assert_eq!(names.same(d, &rows[rest]), Answer::Unknown);
+        }
+    }
+
+    /// Lengths that tell two sizes apart do so also when there is no fuel to keep them.
+    #[test]
+    fn sizes_told_apart_at_the_limit_stay_apart() {
+        let var = |name: &str| Dim::Var(name.into());
+        // The first samples give one here, and only the greatest length gives two.
+        let rest = Dim::Mod(Box::new(var("T")), 4_294_967_293.try_into().unwrap());
+        let rows = [Dim::Lit(1), var("A"), rest];
+        let others = ["X", "Y", "Z"].map(var);
+        for fuel in [16, 1 << 22] {
+            let facts = Declared::known(Domain::of([], &[], Ranges::new()));
+            facts.fuel.set(fuel);
+            let names = facts.names(rows.iter().collect(), &others);
+            assert_eq!(names.same(&rows[0], &rows[2]), Answer::No, "{fuel}");
+            assert_eq!(names.same(&rows[2], &rows[0]), Answer::No, "{fuel}");
         }
     }
 
