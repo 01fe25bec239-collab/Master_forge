@@ -242,9 +242,8 @@ impl Broker {
     }
     fn stop_in_order(&self, c: Call, node: u64, local: &mut Fences) -> Result<Answer> {
         self.reconcile(c, local, &[node])?;
-        let recovery = self.store.stop_only
-            || self.store.verify_pins().is_err()
-            || local.has_others(Refused::Node(node));
+        let recovery =
+            self.store.stop_only || self.store.verify_pins().is_err() || !local.answered.is_empty();
         let entry = Entry::new(Operation::Stop, Some(c), &node.to_le_bytes());
         self.authorized_update(c, Right::Cancel, &entry, |db| {
             if let Some(kept) = repeated(db, c, &entry, "Stopped")? {
@@ -517,12 +516,10 @@ impl Broker {
                 Err(e) => return Err(e),
             }
         }
-        let waits = attempt.is_ok_and(|attempt| {
-            let epoch = f.epoch();
-            local.has_others(Refused::Attempt { attempt, epoch })
-        });
-        let recovery =
-            stopping && (self.store.stop_only || waits || self.store.verify_pins().is_err());
+        let recovery = stopping
+            && (self.store.stop_only
+                || !local.answered.is_empty()
+                || self.store.verify_pins().is_err());
         let mut resolved = Vec::new();
         let mut id = f.attempt().to_le_bytes().to_vec();
         id.extend(f.epoch().to_le_bytes());

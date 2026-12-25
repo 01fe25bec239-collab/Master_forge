@@ -21,8 +21,8 @@ pub(super) struct Fences {
     /// next request for such a node or for one below it writes the stop first.
     pub(super) answered: BTreeSet<u64>,
     /// Stops that were refused, because the catalog had no room for them. Nothing
-    /// was stopped there, so nobody but the caller writes one. Sent again, it goes
-    /// the way of any other stop.
+    /// was stopped there, so nobody but the caller writes one. They hold back the
+    /// use of this process and change nothing in how a stop or a report is written.
     pub(super) refused: BTreeSet<Refused>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,10 +33,6 @@ pub(super) enum Refused {
 impl Fences {
     pub(super) fn is_empty(&self) -> bool {
         self.answered.is_empty() && self.refused.is_empty()
-    }
-    /// Whether anything but this one request waits.
-    pub(super) fn has_others(&self, own: Refused) -> bool {
-        !self.answered.is_empty() || self.refused.iter().any(|stop| *stop != own)
     }
     pub(super) fn nodes(&self) -> BTreeSet<u64> {
         let refused = self.refused.iter().filter_map(|stop| match stop {
@@ -503,7 +499,9 @@ impl Control {
         entry: &Entry,
         effect: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        self.settle(db, entry, effect, Answered::update)
+        self.settle(db, entry, effect, |result| {
+            Answered::update(result, entry.operation)
+        })
     }
     /// Run one request. Its position is reserved durably before the first
     /// effect, and nothing is answered before that position is settled. A
@@ -548,7 +546,7 @@ impl Control {
         // Refuse a full catalog while nothing is reserved. A request which begins
         // can always be settled, for the row of its longest abort fits.
         let before = Pages::of(&tx)?;
-        let abort = Answered::update::<()>(&Err(Error::RecoveryOnly));
+        let abort = Answered::update::<()>(&Err(Error::RecoveryOnly), entry.operation);
         if !entry.operation.closes() && !self.room.is_open(before)
             || !self.fits(&tx, before, sequence, entry, &abort)?
         {

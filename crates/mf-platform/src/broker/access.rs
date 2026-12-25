@@ -65,7 +65,7 @@ impl Broker {
         self.control()?
             .settle(&self.store.db, entry, run, |logged| match logged {
                 Ok(result) => record(result),
-                Err(e) => Answered::update::<()>(&Err(*e)),
+                Err(e) => Answered::update::<()>(&Err(*e), op),
             })
     }
     /// An access of the broker. A caller learns only that there is nothing to see.

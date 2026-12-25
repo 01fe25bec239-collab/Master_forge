@@ -22,11 +22,20 @@ impl Answered {
             result,
         }
     }
-    pub(super) fn update<T: Outcome>(result: &Result<T>) -> Self {
-        match result {
-            Ok(value) => Self::of(value.name(), value),
-            Err(e) => Self::of(&format!("Aborted.{}", e.name()), &()),
+    pub(super) fn update<T: Outcome>(result: &Result<T>, operation: Operation) -> Self {
+        let e = match result {
+            Ok(value) => return Self::of(value.name(), value),
+            Err(e) => e,
+        };
+        let mut abort = Self::of(&format!("Aborted.{}", e.name()), &());
+        // Two operations can share a stored name. The purpose stands beside it
+        // if the name alone would read as another one.
+        if let Error::CatalogFull(purpose) = e
+            && Operation::named(operation.name()).map(Operation::purpose) != Some(*purpose)
+        {
+            abort.result.push(purpose.code());
         }
+        abort
     }
     pub(super) fn access<T: Outcome>(result: &Result<T>) -> Self {
         match result {
@@ -78,10 +87,10 @@ impl Answered {
         let &(_, route) = T::OPERATIONS.iter().find(|(name, _)| *name == operation)?;
         let mut input = self.result.as_slice();
         let answer = if let Some(kind) = self.outcome.strip_prefix("Aborted.") {
-            Err(Refusal::Broker(Error::named(kind, operation)?))
+            Err(Refusal::Broker(Error::named(kind, operation, &mut input)?))
         } else if let Some(kind) = self.outcome.strip_prefix("Refused.") {
             Err(match route {
-                Route::Access => Refusal::Broker(Error::named(kind, operation)?),
+                Route::Access => Refusal::Broker(Error::named(kind, operation, &mut input)?),
                 Route::Segment => Refusal::Segment(segment_error(kind, &mut input)?),
                 Route::Update => return None,
             })
@@ -157,13 +166,32 @@ impl Error {
         }
         ERRORS.iter().find(|(e, _)| *e == self).unwrap().1
     }
-    /// The chain keeps no purpose beside a full catalog. The operation tells it.
-    /// One name stands for two there: any grant reads as new work.
-    fn named(name: &str, operation: &str) -> Option<Self> {
+    /// The stored name of the operation tells the purpose of a full catalog, unless
+    /// the result keeps one. A row from before purposes were kept has none there.
+    fn named(name: &str, operation: &str, result: &mut &[u8]) -> Option<Self> {
         if name == FULL {
-            return Operation::named(operation).map(|o| Self::CatalogFull(o.purpose()));
+            let purpose = match take::<1>(result) {
+                Some([code]) => Purpose::coded(code)?,
+                None => Operation::named(operation)?.purpose(),
+            };
+            return Some(Self::CatalogFull(purpose));
         }
         ERRORS.iter().find(|(_, n)| *n == name).map(|&(e, _)| e)
+    }
+}
+// The place in this list is the stored code. Append only.
+const PURPOSES: [Purpose; 3] = [Purpose::New, Purpose::Read, Purpose::Closing];
+impl Purpose {
+    fn code(self) -> u8 {
+        // The number of bytes is not kept. Such a refusal comes before any row.
+        let kept = match self {
+            Self::NewUpTo(_) => Self::New,
+            other => other,
+        };
+        PURPOSES.iter().position(|p| *p == kept).unwrap() as u8
+    }
+    fn coded(code: u8) -> Option<Self> {
+        PURPOSES.get(usize::from(code)).copied()
     }
 }
 // The place in this list is the stored code. Append only.
@@ -530,4 +558,42 @@ fn an_answer_is_read_only_as_its_operation_gives_it() {
             Some(Err(Refusal::Segment(refused)))
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_catalog_reads_back_with_the_purpose_that_was_told() {
+    let full = |purpose| Err::<(), _>(Error::CatalogFull(purpose));
+    let back = |row: &Answered, name| row.recover::<()>(name);
+    let told = |purpose| Some(Err(Refusal::Broker(Error::CatalogFull(purpose))));
+    // Written out, for the code of a kept purpose never changes.
+    let rows: [(_, _, &[u8]); 5] = [
+        (Operation::Grant, Purpose::New, &[]),
+        (Operation::GrantCancel, Purpose::Closing, &[2]),
+        (Operation::Revoke, Purpose::Closing, &[]),
+        (Operation::Release, Purpose::Closing, &[]),
+        (Operation::RefusedRelease, Purpose::Read, &[1]),
+    ];
+    for (operation, purpose, kept) in rows {
+        let mut row = Answered::update(&full(purpose), operation);
+        assert_eq!(row.outcome, "Aborted.CatalogFull");
+        assert_eq!(row.result, kept, "{operation:?}");
+        // It takes no more room than the abort which is counted before.
+        let counted = Answered::update::<()>(&Err(Error::RecoveryOnly), operation);
+        let bytes = |row: &Answered| row.outcome.len() + row.result.len();
+        assert!(bytes(&row) <= bytes(&counted));
+        assert_eq!(back(&row, operation.name()), told(purpose));
+        // A row from before has nothing there, and its name tells the purpose.
+        row.result.clear();
+        let by_name = Operation::named(operation.name()).unwrap().purpose();
+        assert_eq!(back(&row, operation.name()), told(by_name));
+        // An unknown purpose or one byte more is no answer.
+        for wrong in [&[3][..], &[2, 0]] {
+            row.result = wrong.into();
+            assert_eq!(back(&row, operation.name()), None);
+        }
+    }
+    // No other refusal keeps a purpose.
+    let row = Answered::update::<()>(&Err(Error::Conflict), Operation::GrantCancel);
+    assert!(row.result.is_empty());
 }
