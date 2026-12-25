@@ -1887,6 +1887,61 @@ fn a_declared_size_has_a_value_for_all_lengths_of_its_design() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The parts of a record run with one set of lengths. So a declared size needs a possible
+/// value for the lengths that they allow together, and a length that the model fixes counts
+/// for the objective only if a port proves that both have the same one.
+#[test]
+fn a_declared_size_has_a_value_for_all_lengths_of_the_record() {
+    let times = |max| area(range("T", 0, max), range("one", 1, 1));
+    let ports = || Err(Error::Invalid("match the ordered learning ports"));
+    // The model fixes the length by a range or by a slot, or it does not.
+    let fixed = [vec![times(0)], vec![v("T"), lit(0)]];
+    let free = [vec![times(9)], vec![v("T"), times(9)]];
+    let cases = fixed.iter().map(|rows| (rows, Ok(())));
+    for (rows, linked) in cases.chain(free.iter().map(|rows| (rows, ports()))) {
+        // The port has this length in both designs, or it says nothing about it.
+        for (port, expected) in [(v("T"), linked), (lit(5), ports())] {
+            let port = f(&[port]);
+            let mut types = vec![port.clone()];
+            types.extend(rows.iter().map(|d| f(std::slice::from_ref(d))));
+            // The other rows are read, but the port is the only result.
+            let mut g = AirBuilder::new();
+            let slots = [0].into_iter().chain(std::iter::repeat(1));
+            let ids = types.iter().zip(slots);
+            let ids: Vec<_> = ids
+                .map(|(ty, slot)| new(&mut g, "input", ty.clone(), slot, &[]))
+                .collect();
+            let all = new(&mut g, "tuple", Type::Tuple(types), 0, &ids);
+            let result = new(&mut g, "proj", port.clone(), 0, &[all]);
+            let root = g.region(&[], &[result]);
+            let mut o = AirBuilder::new();
+            let mut loss = Op::builtin("const", f(&[]), 0);
+            loss.role = Role::Objective;
+            let loss = o.op(loss, &[]);
+            let own = o.op(Op::builtin("const", f(&[v("T")]), 0), &[]);
+            let context = o.op(Op::builtin("param", f(&[lit(2)]), 1), &[]);
+            let end = o.region(&[port.clone(), f(&[lit(2)])], &[loss, own, context]);
+            let ty = f(&[add(lit(2), Dim::Scale(-4, Box::new(v("T"))))]);
+            let record = Learning {
+                model: Body { graph: &g, root },
+                objective: Some(Body {
+                    graph: &o,
+                    root: end,
+                }),
+                signals: vec![],
+                parts: vec![],
+                contexts: vec![Context {
+                    name: "context",
+                    scope: Scope::Objective,
+                    ty: &ty,
+                }],
+                updates: vec![],
+            };
+            assert_eq!(record.check().map(drop), expected, "{rows:?} {port:?}");
+        }
+    }
+}
+
 /// A size that is too large for the arithmetic at some length has no known value there. This
 /// does not make it another size, so the proof decides, for a declared type and for a row.
 #[test]
