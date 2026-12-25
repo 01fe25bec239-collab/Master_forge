@@ -4099,17 +4099,16 @@ fn a_repeated_stop_without_room_adds_no_second_fence() {
 /// The least closing space holds a stop, at any level of a page.
 #[test]
 fn the_least_closing_space_holds_a_stop() {
-    let (d, _) = with_child();
+    let (filled, _) = with_child();
     let c = call();
     for level in 0..60 {
-        let d = copy(&d);
-        for n in 0..level {
-            let _ = d.open().cell(c, n);
-        }
+        let d = copy(&filled);
         let used = catalog_size(&d).1;
         let mut b = d.limited(used, SPACE);
         assert_eq!(b.stop(c, 1), Ok(Answer::Stopped), "{level}");
         assert!(catalog_size(&d).1 <= used + SPACE);
+        // The next level has one row more, for an empty cell also leaves one.
+        assert_eq!(filled.open().cell(c, level).map(drop), Ok(()));
     }
 }
 #[test]
