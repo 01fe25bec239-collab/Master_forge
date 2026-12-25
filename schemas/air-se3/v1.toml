@@ -957,6 +957,12 @@ when = "In a signature a divisor below 1, an open product where none may stand, 
 
 [[refusal]]
 phase = 4
+name = "ProductTooLarge"
+reason = "i64"
+when = "In a signature the product of a port or a product in a range or a constraint does not fit in i64."
+
+[[refusal]]
+phase = 4
 name = "NotCanonical"
 reason = "spelling"
 when = "In a signature a conditioned constraint without a premise where equal can stand."
