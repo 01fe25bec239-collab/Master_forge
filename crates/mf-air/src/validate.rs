@@ -180,9 +180,18 @@ struct Names {
     proven: HashMap<Dim, Dim>,
     /// The same if each pair of rows without an answer was equal as well.
     perhaps: Option<HashMap<Dim, Dim>>,
-    /// For each size in no row without a proven name, the names it has no answer for. It
-    /// may be any of them, and they are not the same as each other for that.
-    open: HashMap<Dim, HashSet<Dim>>,
+    /// The place of each name of the rows.
+    places: HashMap<Dim, usize>,
+    /// Each size in no row that has a possible value and no proven name.
+    open: HashMap<Dim, Open>,
+}
+/// The names that a size has no answer for. It may be any of them, and they are not the
+/// same as each other for that.
+struct Open {
+    /// Their places, in order.
+    names: Vec<usize>,
+    /// No name from this place on was compared, as there was too little fuel.
+    rest: usize,
 }
 impl Names {
     /// Whether the facts make two sizes the same.
@@ -199,11 +208,15 @@ impl Names {
             return Answer::No;
         }
         let name = |d| self.proven.get(d).unwrap_or(d);
-        let open = |d, other| self.open.get(d).map(|names| names.contains(name(other)));
-        match (open(a, b), open(b, a)) {
-            // Two sizes that are in no row are not compared with each other.
-            (Some(true), _) | (_, Some(true)) | (Some(_), Some(_)) => return Answer::Unknown,
-            _ => (),
+        let open = |d, other| {
+            let Open { names, rest } = self.open.get(d)?;
+            let place = self.places.get(name(other))?;
+            Some(place >= rest || names.binary_search(place).is_ok())
+        };
+        // Two sizes that are in no row are not compared with each other.
+        let both = [a, b].iter().all(|&d| self.open.contains_key(d));
+        if both || open(a, b) == Some(true) || open(b, a) == Some(true) {
+            return Answer::Unknown;
         }
         match &self.perhaps {
             Some(names) if same(names) => Answer::Unknown,
@@ -467,6 +480,7 @@ impl<'a> Declared<'a> {
             return Names {
                 proven: HashMap::new(),
                 perhaps: None,
+                places: HashMap::new(),
                 open: HashMap::new(),
             };
         }
@@ -495,9 +509,22 @@ impl<'a> Declared<'a> {
                 d
             });
         }
-        let mut others_open = HashMap::new();
+        let (mut places, mut others_open) = (HashMap::new(), HashMap::new());
         let (proven, open) = match found {
-            Answer::Yes(lengths) => self.proved(ones, &others, lengths, &mut others_open),
+            Answer::Yes(lengths) => {
+                let (mut proven, open, mut samples) = self.proved(&ones, &others, lengths);
+                for d in &ones {
+                    let (name, place) = (proven.get(d).unwrap_or(d), places.len());
+                    places.entry(name.clone()).or_insert(place);
+                }
+                for (d, found) in self.compared(&others, &places, &mut samples) {
+                    match found {
+                        Ok(name) => drop(proven.insert(d, name.clone())),
+                        Err(open) => drop(others_open.insert(d.clone(), open)),
+                    }
+                }
+                (proven, open)
+            }
             // No lengths tell any two sizes apart.
             _ => {
                 let any = Dim::Lit(1);
@@ -529,20 +556,20 @@ impl<'a> Declared<'a> {
         Names {
             proven: words(false),
             perhaps: (!open.is_empty()).then(|| words(true)),
+            places,
             open: others_open,
         }
     }
     /// The same for sizes that no slot has together, with a proof for each. The second
-    /// names are for those that have no answer. Each of the others has all its open names.
+    /// names are for those that have no answer. With the lengths that tell them apart, and
+    /// a length for each symbol in the others.
     fn proved<'d>(
         &self,
-        dims: Vec<&'d Dim>,
+        dims: &[&'d Dim],
         others: &[&'d Dim],
         lengths: Lengths,
-        others_open: &mut HashMap<Dim, HashSet<Dim>>,
-    ) -> (HashMap<&'d Dim, Dim>, HashMap<&'d Dim, Dim>) {
+    ) -> (HashMap<&'d Dim, Dim>, HashMap<&'d Dim, Dim>, Vec<Lengths>) {
         let (mut names, mut open) = (HashMap::new(), HashMap::new());
-        let rows = dims.clone();
         // No limit has to do with the other lengths, so they are free.
         let mut free = vec![];
         dims.iter()
@@ -562,7 +589,7 @@ impl<'a> Declared<'a> {
         let mut samples = vec![any(false), any(true)];
         // A question first gets a part of the fuel, and at the end all that is left. So
         // one that needs much of it does not take it from the others.
-        let mut groups = vec![(dims, 0, Self::PART)];
+        let mut groups = vec![(dims.to_vec(), 0, Self::PART)];
         let mut late = vec![];
         while let Some((group, at, part)) = groups.pop().or_else(|| late.pop()) {
             if let Some(sample) = samples.get(at) {
@@ -615,6 +642,11 @@ impl<'a> Declared<'a> {
                 }
             }
             if let Some(lengths) = found {
+                // The limit is also one for what is kept.
+                if self.spend(samples[0].len()).is_none() {
+                    open.extend(group.iter().map(|&d| (d, group[0].clone())));
+                    continue;
+                }
                 let mut sample = samples[0].clone();
                 sample.extend(lengths);
                 samples.push(sample);
@@ -641,57 +673,96 @@ impl<'a> Declared<'a> {
                 *name = number.clone()
             }
         }
-        // Two sizes are compared where both have a possible value. A size in a row has one
-        // for all lengths that the facts allow. One of the others has to have it as well, or
-        // it is not the same as any size in a row. None gives a name to a size in a row, so
-        // nothing rests on it.
-        let mut ones = vec![];
-        let mut seen = HashSet::new();
-        for d in rows {
-            let name = names.get(d).unwrap_or(d);
-            if seen.insert(name.clone()) {
-                ones.push(name.clone())
-            }
-        }
+        (names, open, samples)
+    }
+    /// The names of the rows that these other sizes have, or have no answer for. A size that
+    /// has no possible value for some lengths is left out: it is none of them. A size in a
+    /// row has one for all lengths that the facts allow, and two sizes are compared where
+    /// both have one. No size here gives a name to a row, so nothing rests on it.
+    fn compared<'d, 'n>(
+        &self,
+        others: &[&'d Dim],
+        places: &'n HashMap<Dim, usize>,
+        samples: &mut Vec<Lengths>,
+    ) -> Vec<(&'d Dim, Result<&'n Dim, Open>)> {
+        let mut ones: Vec<_> = places.iter().map(|(name, &place)| (place, name)).collect();
+        ones.sort_unstable_by_key(|one| one.0);
         // Choice. As much as for the rows.
         let mut fuel = 1 << 22;
+        let mut all = vec![];
+        // First what the samples say about each pair, which needs little. A name that is
+        // open has taken fuel. All names after the last fuel are one number, so what is kept
+        // has the same limit as the work.
         for &d in others {
             let possible = self.always_possible(d, &mut fuel);
             if possible == Answer::No {
                 continue;
             }
-            let mut left = HashSet::new();
-            for name in &ones {
-                let same = match self.spend(1) {
-                    Some(()) if apart(&samples, d, name) => continue,
-                    Some(()) => Self::apart(|sign, most| match sign {
-                        1 => self.less(d, name, most),
-                        _ => self.less(name, d, most),
-                    }),
-                    None => Positive::Unknown,
-                };
-                match same {
-                    Positive::Never if possible == Answer::Yes(()) => {
-                        names.insert(d, name.clone());
-                        break;
-                    }
-                    Positive::Yes(lengths) => {
-                        let mut sample = samples[0].clone();
-                        sample.extend(lengths);
-                        samples.push(sample)
-                    }
-                    // No answer for this name says nothing about the next one.
-                    _ => drop(left.insert(name.clone())),
+            let (mut names, mut rest) = (vec![], ones.len());
+            for &(place, name) in &ones {
+                if self.spend(samples.len() - 1).is_none() {
+                    rest = place;
+                    break;
+                }
+                if !apart(samples, d, name) {
+                    names.push(place)
                 }
             }
-            if !names.contains_key(d) {
-                others_open.insert(d.clone(), left);
+            all.push((d, possible, names, rest, None));
+        }
+        let known = samples.len();
+        // Then the proofs, each with a part of the fuel, and at the end with all that is left.
+        for part in [Self::PART, usize::MAX] {
+            for (d, possible, names, _, found) in &mut all {
+                let mut left = vec![];
+                for place in std::mem::take(names) {
+                    let name = ones[place].1;
+                    let more = &samples[known..];
+                    if found.is_some() {
+                        continue;
+                    }
+                    // Without fuel it stays open.
+                    if self.spend(Self::ASK + more.len()).is_none() {
+                        left.push(place);
+                        continue;
+                    }
+                    if apart(more, d, name) {
+                        continue;
+                    }
+                    let mut same = Answer::Yes(());
+                    for (a, b) in [(&**d, name), (name, &**d)] {
+                        match self.less(a, b, part) {
+                            Positive::Never => (),
+                            Positive::Yes(lengths) => {
+                                same = Answer::No;
+                                // It may tell others apart as well.
+                                if self.spend(samples[0].len()).is_some() {
+                                    let mut sample = samples[0].clone();
+                                    sample.extend(lengths);
+                                    samples.push(sample)
+                                }
+                                break;
+                            }
+                            Positive::NoLengths | Positive::Unknown => same = Answer::Unknown,
+                        }
+                    }
+                    match Answer::all([same, *possible]) {
+                        Answer::Yes(()) => *found = Some(name),
+                        Answer::No => (),
+                        Answer::Unknown => left.push(place),
+                    }
+                }
+                *names = left
             }
         }
-        (names, open)
+        let all = all.into_iter();
+        all.map(|(d, _, names, rest, found)| (d, found.ok_or(Open { names, rest })))
+            .collect()
     }
     /// Choice. The fuel that each question about a pair of sizes gets first.
     const PART: usize = 1 << 19;
+    /// Choice. The fuel for a question itself, also if it has no answer at once.
+    const ASK: usize = 1 << 6;
     /// Whether this size, which is in no row and so limits nothing, has a possible value
     /// (4345) for all lengths that the graph allows.
     fn always_possible(&self, d: &Dim, fuel: &mut usize) -> Answer {
@@ -832,6 +903,8 @@ pub(crate) struct Links {
     open: Shared,
     /// The declared ranges of the two designs. A length has no other one in any proof.
     ranges: [Ranges; 2],
+    /// Whether there are more pairs of ports without an answer than those in `open`.
+    rest: bool,
     /// The ports so far.
     seen: HashSet<[Dim; 2]>,
     /// Choice of fuel, for all proofs.
@@ -853,7 +926,7 @@ impl Links {
         }
     }
     fn open(&self) -> bool {
-        !self.open.names.is_empty() || !self.open.sizes.is_empty()
+        self.rest || !self.open.names.is_empty() || !self.open.sizes.is_empty()
     }
     /// What is proven, and with it all that has no answer.
     fn shared(&self, open: bool) -> impl Iterator<Item = &Shared> {
@@ -906,14 +979,26 @@ impl Links {
                 _ => (),
             }
             let pair = [a.clone(), b.clone()];
-            if !self.seen.insert(pair.clone()) {
+            if self.seen.contains(&pair) {
                 continue;
             }
-            match self.written_the_same(a, b) {
-                Answer::Yes(()) => drop(self.proven.sizes.insert(pair)),
-                Answer::No => (),
-                Answer::Unknown => drop(self.open.sizes.insert(pair)),
+            // The limit is also one for what is kept, so each question has a price. Without
+            // fuel for it, only the same words on both sides are equal.
+            if a == b {
+                self.proven.sizes.insert(pair);
+                continue;
             }
+            let Some(fuel) = self.fuel.checked_sub(Declared::ASK) else {
+                self.rest = true;
+                continue;
+            };
+            self.fuel = fuel;
+            match self.written_the_same(a, b) {
+                Answer::Yes(()) => drop(self.proven.sizes.insert(pair.clone())),
+                Answer::No => (),
+                Answer::Unknown => drop(self.open.sizes.insert(pair.clone())),
+            }
+            self.seen.insert(pair);
         }
     }
     /// Whether two designs write one size here: it is equal for all lengths, if those that
@@ -1107,6 +1192,7 @@ impl<'a> Between<'a> {
         let mut fuel = self.parts.len() << 22;
         match self.possible_with(false, &mut fuel) {
             // A link without an answer could take these lengths away.
+            Answer::Yes(()) if self.parts.iter().any(|part| part.links.rest) => Answer::Unknown,
             Answer::Yes(()) if self.open() => match self.possible_with(true, &mut fuel) {
                 Answer::Yes(()) => Answer::Yes(()),
                 Answer::No | Answer::Unknown => Answer::Unknown,
@@ -1181,6 +1267,7 @@ impl<'a> Between<'a> {
                 }
             };
             match ask(false) {
+                Answer::No if self.parts.iter().any(|part| part.links.rest) => Answer::Unknown,
                 // A link without an answer could make them equal.
                 Answer::No if self.open() => match ask(true) {
                     Answer::No => Answer::No,
@@ -1729,7 +1816,84 @@ impl Dim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZeroU64;
+
+    /// The length with this number added.
+    fn more(name: &str, n: u32) -> Dim {
+        Dim::Add(Box::new(Dim::Var(name.into())), Box::new(Dim::Lit(n)))
+    }
+
+    /// What is kept has the same limit as the work. The pairs before it have their answer,
+    /// and all pairs after it have none.
+    #[test]
+    fn declared_sizes_after_the_limit_are_one_number() {
+        const COUNT: u32 = 300;
+        // No sample has a value of these, so each pair is open.
+        let large = |n| {
+            let huge = |d| Dim::Scale(1 << 62, Box::new(d));
+            Dim::Add(
+                Box::new(huge(huge(Dim::Lit(8)))),
+                Box::new(Dim::Lit(n + 1000)),
+            )
+        };
+        let rows: Vec<_> = (0..COUNT).map(Dim::Lit).collect();
+        for open in [true, false] {
+            let others = (0..COUNT).map(|n| if open { large(n) } else { more("T", n) });
+            let others: Vec<_> = others.collect();
+            let facts = Declared::known(Domain::of([], &[], Ranges::new()));
+            facts.fuel.set(10_000);
+            let names = facts.names(rows.iter().collect(), &others);
+            let kept: usize = names.open.values().map(|open| open.names.len()).sum();
+            assert!(kept <= 10_000, "{kept}");
+            let last = &rows[COUNT as usize - 1];
+            assert_eq!(names.same(&others[299], last), Answer::Unknown);
+            assert_eq!(names.same(last, &others[299]), Answer::Unknown);
+            let first = if open { Answer::Unknown } else { Answer::No };
+            assert_eq!(names.same(&others[0], last), first);
+        }
+    }
+
+    /// The same for the pairs of ports. The same words on both sides need no fuel, and no
+    /// other size is told apart when some pairs were not compared.
+    #[test]
+    fn ports_after_the_limit_are_one_answer() {
+        const COUNT: u32 = 300;
+        let ty = |d: &Dim| Type::f32([d.clone()]);
+        let [one, two] = ["T", "U"].map(|name| {
+            let mut graph = AirBuilder::new();
+            graph.op(Op::builtin("weight", ty(&Dim::Var(name.into())), 0), &[]);
+            graph
+        });
+        let compare = |fuel| {
+            let mut links = Links::new(&one, &two);
+            links.fuel = fuel;
+            for n in 1..=COUNT {
+                links.port(&ty(&more("T", n)), &ty(&more("T", n)));
+                (1..=COUNT).for_each(|k| links.port(&ty(&more("T", n)), &ty(&more("U", k))));
+            }
+            links
+        };
+        let links = compare(10_000);
+        assert!(links.seen.len() + links.open.sizes.len() <= 10_000 / Declared::ASK);
+        assert_eq!(links.proven.sizes.len(), COUNT as usize);
+        assert!(links.open());
+        for (fuel, same, possible) in [
+            (0, Answer::Unknown, Answer::Unknown),
+            (1 << 23, Answer::No, Answer::Yes(())),
+        ] {
+            let mut links = Links::new(&one, &two);
+            links.fuel = fuel;
+            links.port(&ty(&more("T", 1)), &ty(&more("U", 2)));
+            let part = |graph, links| Part {
+                graph,
+                beside: None,
+                links,
+            };
+            let between = Between::new(vec![part(&one, Links::default()), part(&two, links)]);
+            let [a, b] = ["T", "U"].map(|name| ty(&Dim::Var(name.into())));
+            assert_eq!(between.same([0, 1], &a, &b), same);
+            assert_eq!(between.possible(), possible);
+        }
+    }
 
     /// A sum without what cancels has the same value for all lengths, and one more pass
     /// changes nothing.

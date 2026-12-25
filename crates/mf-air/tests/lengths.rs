@@ -1950,7 +1950,6 @@ fn an_open_answer_does_not_depend_on_an_unrelated_row() {
     // Both numbers are too large for the arithmetic.
     let rest = |n: u32| add(lit(n), huge(lit(8)).modulo(2).unwrap());
     let times = |min, max| area(range("T", min, max), range("one", 1, 1));
-    let two = &f(&[lit(2)]);
     let mut wrong = vec![];
     for port in [lit(3), v("U")] {
         for row in [lit(1), lit(2), lit(3), lit(4), v("T"), v("U"), times(2, 2)] {
@@ -1964,14 +1963,34 @@ fn an_open_answer_does_not_depend_on_an_unrelated_row() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    // A size that is told apart from its port stays a mismatch beside an open one.
-    let other = add(lit(3), v("T"));
-    for at in ["signal", "tap", "model", "objective", "rule"] {
-        assert_eq!(
-            placed(at, [&f(&[lit(3)]), two], &f(std::slice::from_ref(&other))),
-            Err(Error::Invalid("match the ordered learning ports")),
-        );
-    }
+}
+
+/// One declared size may have no answer for one size and be told apart from another one in the
+/// same design. The port decides which of the two answers counts, whatever the other row is.
+#[test]
+fn an_open_pair_and_a_mismatch_of_one_size_are_two_answers() {
+    // Half of a square is an even number, but no rule for sums says so.
+    let square = area(range("V", 0, u32::MAX), range("V", 0, u32::MAX));
+    let half = square.floor_div(2).unwrap().modulo(2).unwrap();
+    let ty = &f(&[add(lit(3), half)]);
+    let ports = Err(Error::Invalid("match the ordered learning ports"));
+    let cases = [(3, 2, Err(Error::Limit)), (2, 3, ports.clone())];
+    let cases = cases
+        .into_iter()
+        .chain([(3, 4, Err(Error::Limit)), (4, 3, ports)]);
+    // Each question goes on up to the limit, so they run side by side.
+    std::thread::scope(|scope| {
+        for (port, row, expected) in cases {
+            for at in ["signal", "tap", "model", "objective", "rule"] {
+                let expected = expected.clone();
+                scope.spawn(move || {
+                    let [port, row] = [port, row].map(|n| f(&[lit(n)]));
+                    let found = placed(at, [&port, &row], ty);
+                    assert_eq!(found, expected, "{at} {port:?} {row:?}");
+                });
+            }
+        }
+    });
 }
 
 /// A size that is too large for the arithmetic at some length has no known value there. This
