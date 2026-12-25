@@ -104,24 +104,33 @@ impl Room {
 pub enum Purpose {
     /// New records, rights and work.
     New,
+    /// The same, for a request that may need up to this many bytes. That is more
+    /// than the room for new work.
+    NewUpTo(u64),
     /// A read or a check. It adds one line to the log.
     Read,
     /// Stop, settle or release work, or take back a right.
     Closing,
 }
 pub(crate) fn catalog_full(purpose: Purpose) -> Diagnostic {
-    error(
-        17,
-        match purpose {
-            Purpose::New => {
-                "The catalog has no room for new work. This request had no effect, and nothing is ever deleted to make room. The rest of the limit is kept for stopping and closing open work. To add new work, open the store again with a larger catalog limit."
-            }
-            Purpose::Read => {
-                "The catalog has no room for this read or check. Each one adds a line to the log in the catalog, so nothing was given out. The rest of the limit is kept for stopping and closing open work. Open the store again with a larger catalog limit and ask again."
-            }
-            Purpose::Closing => {
-                "The catalog has used its whole limit. This request to stop or close work was not carried out in the catalog. Open the store again with a larger catalog limit and send it again."
-            }
-        },
-    )
+    let message = match purpose {
+        Purpose::New => {
+            "The catalog has no room for new work. This request had no effect, and nothing is ever deleted to make room. The rest of the limit is kept for stopping and closing open work. To add new work, open the store again with a larger catalog limit."
+        }
+        Purpose::NewUpTo(bytes) => {
+            return error(
+                17,
+                format!(
+                    "This request may need up to {bytes} bytes in the catalog, and less is free for new work. It had no effect, and nothing is ever deleted to make room. The rest of the limit is kept for stopping and closing open work. Send a smaller request, or open the store again with a larger catalog limit."
+                ),
+            );
+        }
+        Purpose::Read => {
+            "The catalog has no room for this read or check. Each one adds a line to the log in the catalog, so nothing was given out. The rest of the limit is kept for stopping and closing open work. Open the store again with a larger catalog limit and ask again."
+        }
+        Purpose::Closing => {
+            "The catalog has used its whole limit. This request to stop or close work was not carried out in the catalog. Open the store again with a larger catalog limit and send it again."
+        }
+    };
+    error(17, message)
 }

@@ -5,13 +5,54 @@ use crate::store::Room;
 use rusqlite::{Transaction, types::ValueRef};
 use std::{
     cell::Cell as Slot,
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 type Digest = [u8; 32];
-pub(super) type LocalStops = Arc<Mutex<std::collections::BTreeSet<u64>>>;
+pub(super) type LocalStops = Arc<Mutex<Fences>>;
+/// The stops that hold in this process alone, and hold back all other use of it.
+/// There are two kinds, and they end in different ways.
+#[derive(Default)]
+pub(super) struct Fences {
+    /// Stops of a node that were answered without the record of authority. The
+    /// next request for such a node or for one below it writes the stop first.
+    pub(super) answered: BTreeSet<u64>,
+    /// Stops that were refused, because the catalog had no room for them. Nothing
+    /// was stopped there, so nobody but the caller writes one. Sent again, it goes
+    /// the way of any other stop.
+    pub(super) refused: BTreeSet<Refused>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Refused {
+    Node(u64),
+    Attempt { attempt: u32, epoch: u64 },
+}
+impl Fences {
+    pub(super) fn is_empty(&self) -> bool {
+        self.answered.is_empty() && self.refused.is_empty()
+    }
+    /// Whether anything but this one request waits.
+    pub(super) fn has_others(&self, own: Refused) -> bool {
+        !self.answered.is_empty() || self.refused.iter().any(|stop| *stop != own)
+    }
+    pub(super) fn nodes(&self) -> BTreeSet<u64> {
+        let refused = self.refused.iter().filter_map(|stop| match stop {
+            Refused::Node(node) => Some(*node),
+            Refused::Attempt { .. } => None,
+        });
+        self.answered.iter().copied().chain(refused).collect()
+    }
+    pub(super) fn attempts(&self) -> impl Iterator<Item = (u32, u64)> + use<> {
+        let all: Vec<_> = self.refused.iter().copied().collect();
+        all.into_iter().filter_map(|stop| match stop {
+            Refused::Attempt { attempt, epoch } => Some((attempt, epoch)),
+            Refused::Node(_) => None,
+        })
+    }
+}
 #[derive(Clone)]
 pub struct Local {
     pub control: PathBuf,
@@ -90,6 +131,19 @@ impl Entry {
     }
     pub(crate) fn with(mut self, value: impl AsRef<[u8]>) -> Self {
         field(&mut self.body, value.as_ref());
+        self
+    }
+    /// Whether this request may use the space for closing work.
+    pub(crate) fn closes(&self) -> bool {
+        self.operation.closes()
+    }
+    /// A grant of only the right to cancel. It closes work if its row is no longer
+    /// than the space for one stop allows, and else it is new work.
+    pub(crate) fn for_a_stop(mut self) -> Self {
+        let row = self.row(&Answered::of("Done", &()));
+        if row <= crate::store::CLOSING_ROW {
+            self.operation = Operation::GrantCancel;
+        }
         self
     }
     /// The bytes of the row which keeps this request with this answer. A row of

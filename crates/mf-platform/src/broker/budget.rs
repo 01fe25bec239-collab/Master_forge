@@ -1,10 +1,10 @@
+use super::control::{Fences, Refused};
 use super::*;
 use crate::ledger::{Amounts, Answer, Key, Ledger, Phase, Posting, Request, State};
 use mf_wire::{
     Codec, Frame, Message,
     record::{Certainty, Fact, FactKind, Meter},
 };
-use std::collections::BTreeSet;
 pub(super) fn key_bytes(k: Key) -> Vec<u8> {
     let mut out = Vec::new();
     for n in [k.lease, k.generation, k.operation, k.attempt.into()] {
@@ -155,14 +155,14 @@ pub(super) fn holds(db: &Connection, l: &Ledger, k: Key) -> Result<Holds> {
     })
 }
 impl Broker {
-    /// Settle the local stops of these nodes: a step of its own before the request
+    /// Settle the answered local stops of these nodes: a step of its own before the request
     /// which brings it up. It records a stop that no record holds yet, moves the
     /// ledger for that stop alone, and never decides an answer. A request below it
     /// whose deadline has passed ends with its deadline. A stop with its
     /// confirmation leaves the process. One that waits for it keeps the fence.
-    fn reconcile(&self, c: Call, local: &mut BTreeSet<u64>, nodes: &[u64]) -> Result<()> {
+    fn reconcile(&self, c: Call, local: &mut Fences, nodes: &[u64]) -> Result<()> {
         for &node in nodes {
-            if !local.contains(&node) {
+            if !local.answered.contains(&node) {
                 continue;
             }
             let entry = Entry::new(Operation::RecordStop, Some(c), &node.to_le_bytes());
@@ -184,7 +184,7 @@ impl Broker {
                 })?,
             }
             if done {
-                local.remove(&node);
+                local.answered.remove(&node);
             }
         }
         Ok(())
@@ -203,37 +203,45 @@ impl Broker {
             if Ledger::load(db)?.state(node).is_none() {
                 return Ok(Answer::Refused);
             }
-            local.insert(node);
+            local.answered.insert(node);
             return Ok(Answer::Stopped);
         }
         let answer = self.stop_in_order(c, node, &mut local);
-        self.fence_unwritten(&answer, || Ok(node), &mut local);
+        self.keep_refused(&answer, Refused::Node(node), &mut local);
         answer
     }
-    /// A stop for which the catalog has no room still holds in this process: its
-    /// known node becomes a local stop until a request can write it. A stop that
-    /// the catalog already keeps needs no second fence.
-    fn fence_unwritten<T>(
-        &self,
-        answer: &Result<T>,
-        node: impl FnOnce() -> Result<u64>,
-        local: &mut BTreeSet<u64>,
-    ) {
-        if !matches!(answer, Err(Error::CatalogFull(_))) {
-            return;
-        }
-        let db = &self.store.db;
-        if let Ok(node) = node()
-            && Ledger::load(db).is_ok_and(|ledger| ledger.state(node).is_some())
-            && !matches!(delivery(db, node), Ok(Some(_)))
-        {
-            local.insert(node);
+    /// A stop for which the catalog has no room still holds in this process, until
+    /// the same stop has its answer. A stop of nothing that is known, or one that
+    /// the catalog already keeps, holds back nothing.
+    fn keep_refused<T>(&self, answer: &Result<T>, stop: Refused, local: &mut Fences) {
+        match answer {
+            // Whatever the answer is, the catalog had the room to give it.
+            Ok(_) | Err(Error::Conflict) => {
+                local.refused.remove(&stop);
+            }
+            Err(Error::CatalogFull(_)) if matches!(self.is_unwritten(stop), Ok(true)) => {
+                local.refused.insert(stop);
+            }
+            Err(_) => (),
         }
     }
-    fn stop_in_order(&self, c: Call, node: u64, local: &mut BTreeSet<u64>) -> Result<Answer> {
+    fn is_unwritten(&self, stop: Refused) -> Result<bool> {
+        let db = &self.store.db;
+        Ok(match stop {
+            Refused::Node(node) => {
+                Ledger::load(db)?.state(node).is_some() && delivery(db, node)?.is_none()
+            }
+            Refused::Attempt { attempt, epoch } => {
+                let (_, key, ..) = assignment(db, attempt, epoch)?;
+                !has(db, key, FactKind::StopAsked)?
+            }
+        })
+    }
+    fn stop_in_order(&self, c: Call, node: u64, local: &mut Fences) -> Result<Answer> {
         self.reconcile(c, local, &[node])?;
-        let recovery =
-            self.store.stop_only || self.store.verify_pins().is_err() || !local.is_empty();
+        let recovery = self.store.stop_only
+            || self.store.verify_pins().is_err()
+            || local.has_others(Refused::Node(node));
         let entry = Entry::new(Operation::Stop, Some(c), &node.to_le_bytes());
         self.authorized_update(c, Right::Cancel, &entry, |db| {
             if let Some(kept) = repeated(db, c, &entry, "Stopped")? {
@@ -453,8 +461,8 @@ impl Broker {
     }
     /// JOIN: the trusted supervisor supplies a validated report, never a release command.
     /// A repeat gives back the first holds. `resolve` gives those of now. If the
-    /// catalog has no room for a report of a stop, the node of that attempt is
-    /// fenced in this process, as in [`Broker::stop`].
+    /// catalog has no room for a report of a stop, that attempt is fenced in this
+    /// process, as a node is in [`Broker::stop`]. Its node goes on afterwards.
     pub fn ack_quiesced(&mut self, c: Call, f: Fact) -> Result<Holds> {
         let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL)
             .map_err(|_| Error::Unavailable)?;
@@ -477,17 +485,9 @@ impl Broker {
             return Err(Error::RecoveryOnly);
         }
         let result = self.report_in_order(c, right, &f, &body, &codec, &mut local);
-        if stopping {
-            let node = || {
-                let db = &self.store.db;
-                let (node, key, ..) = assignment(db, attempt?, f.epoch())?;
-                // The catalog already holds the stop of this attempt.
-                if has(db, key, FactKind::StopAsked)? {
-                    return Err(Error::Conflict);
-                }
-                Ok(node)
-            };
-            self.fence_unwritten(&result, node, &mut local);
+        if stopping && let Ok(attempt) = attempt {
+            let epoch = f.epoch();
+            self.keep_refused(&result, Refused::Attempt { attempt, epoch }, &mut local);
         }
         result
     }
@@ -498,11 +498,11 @@ impl Broker {
         f: &Fact,
         body: &[u8],
         codec: &Codec,
-        local: &mut BTreeSet<u64>,
+        local: &mut Fences,
     ) -> Result<Holds> {
         let attempt = u32::try_from(f.attempt()).map_err(|_| Error::NotFound);
         let stopping = right == Right::Cancel;
-        if !local.is_empty() {
+        if !local.answered.is_empty() {
             let db = &self.store.db;
             // The request below refuses an unknown assignment and records that.
             match attempt.and_then(|attempt| assignment(db, attempt, f.epoch())) {
@@ -514,8 +514,12 @@ impl Broker {
                 Err(e) => return Err(e),
             }
         }
-        let recovery = stopping
-            && (self.store.stop_only || !local.is_empty() || self.store.verify_pins().is_err());
+        let waits = attempt.is_ok_and(|attempt| {
+            let epoch = f.epoch();
+            local.has_others(Refused::Attempt { attempt, epoch })
+        });
+        let recovery =
+            stopping && (self.store.stop_only || waits || self.store.verify_pins().is_err());
         let mut resolved = Vec::new();
         let mut id = f.attempt().to_le_bytes().to_vec();
         id.extend(f.epoch().to_le_bytes());
@@ -617,7 +621,7 @@ impl Broker {
         })?;
         // Unverified or failed commits must leave the process fence intact.
         for node in resolved {
-            local.remove(&node);
+            local.answered.remove(&node);
         }
         Ok(result)
     }

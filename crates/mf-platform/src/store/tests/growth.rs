@@ -395,6 +395,127 @@ fn each_request_counts_all_of_its_rows() {
             // A publication writes the whole ledger again.
             let again = way == "publish" && table.starts_with("ledger_");
             assert!(!again || expected.is_some(), "{table}");
+            // It marks its run as won, which is one entry more in an index.
+            let won = way == "publish" && table == "issued";
+            assert!(!won || expected >= Some(1), "{table}");
         }
+    }
+}
+
+/// One new row at every single level of a small table, each table alone. The page
+/// at the first GiB plays no part here, so it is not allowed to hide a missing one.
+#[test]
+fn one_row_at_every_level_of_each_table() {
+    require_local_store!();
+    let mut full = 0;
+    for table in [
+        "object",
+        "identity_decision",
+        "pin",
+        "proposal",
+        "issued",
+        "publication",
+    ] {
+        let root = Fixture::new();
+        let db = loose(&root);
+        for n in 0..260 {
+            let (bound, real) = compare(
+                &db,
+                |growth| growth.rows(table, 1),
+                || add(&db, table, Order::Rising, n),
+            );
+            assert!(real < bound, "{table} {n}: {real} pages, {bound} counted");
+            full += usize::from(real + 1 == bound);
+            add(&db, table, Order::Rising, n);
+        }
+    }
+    assert!(full > 0);
+}
+/// Full pages, and each new row goes to another one of them.
+#[test]
+fn each_row_splits_another_full_page() {
+    require_local_store!();
+    let root = Fixture::new();
+    let db = loose(&root);
+    let row = |id: u64| {
+        db.execute(
+            "INSERT INTO proposal VALUES(?,?,zeroblob(16),zeroblob(8),'Pending')",
+            params![id as i64, Order::Rising.digest(id)],
+        )
+        .unwrap();
+    };
+    (0..25_000).for_each(|n| row(n << 20));
+    let (bound, real) = compare(
+        &db,
+        |growth| growth.rows("proposal", 100),
+        || (0..100).for_each(|n| row(((n * 250) << 20) + 1)),
+    );
+    assert!(real >= 100, "{real}");
+    assert!(real < bound, "{real} pages, {bound} counted");
+}
+/// Many rows in a large catalog count little more than a page for each entry.
+#[test]
+fn many_rows_are_not_counted_far_too_high() {
+    require_local_store!();
+    const TABLES: [&str; 4] = ["object", "identity_decision", "pin", "dependency"];
+    let root = Fixture::new();
+    let db = loose(&root);
+    for n in 0..20_000 {
+        TABLES.iter().for_each(|t| add(&db, t, Order::Mixed, n));
+    }
+    for count in [30, 200, 1_000] {
+        let (bound, real) = compare(
+            &db,
+            |growth| TABLES.iter().try_for_each(|t| growth.rows(t, count)),
+            || {
+                for n in 20_000..20_000 + count {
+                    TABLES.iter().for_each(|t| add(&db, t, Order::Mixed, n));
+                }
+            },
+        );
+        let trees = 9;
+        assert!(real <= bound, "{count}: {real} > {bound}");
+        assert!(bound <= trees * (count * 5 / 4 + 60), "{count}: {bound}");
+    }
+}
+/// The entries above the leaves are short enough for the count by level.
+#[test]
+fn every_counted_index_has_short_entries() {
+    require_local_store!();
+    const TABLES: [&str; 9] = [
+        "object",
+        "identity_decision",
+        "pin",
+        "segment_request",
+        "proposal",
+        "dependency",
+        "issued",
+        "publication",
+        "access_log",
+    ];
+    let root = Fixture::new();
+    let db = loose(&root);
+    for n in 0..300 {
+        TABLES.iter().for_each(|t| add(&db, t, Order::Mixed, n));
+    }
+    let mut query = db
+        .prepare(
+            "SELECT m.tbl_name, max(mx_payload) FROM sqlite_schema m CROSS JOIN dbstat s
+            ON s.name=m.name WHERE m.type='index' GROUP BY m.name HAVING max(mx_payload)>0",
+        )
+        .unwrap();
+    let longest: Vec<(String, u64)> = query
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .filter(|(table, _)| TABLES.contains(&table.as_str()))
+        .collect();
+    assert_eq!(longest.len(), 13, "{longest:?}");
+    for (table, bytes) in longest {
+        // Beside it stand a pointer, two lengths and a place. A domain can have
+        // a number of eight bytes, and here it has one byte at most.
+        assert!((bytes + 4 + 2 + 2 + 8) * 36 <= 4096, "{table}: {bytes}");
     }
 }

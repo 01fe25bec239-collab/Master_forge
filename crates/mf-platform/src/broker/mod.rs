@@ -276,19 +276,25 @@ impl Broker {
             cache: None,
         })
     }
-    fn local_stops(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u64>> {
+    fn local_stops(&self) -> std::sync::MutexGuard<'_, control::Fences> {
         self.stops.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// JOIN: pending supervisor requests. Without verified authority, only
     /// process-local fences are available and ordinary use remains blocked.
     pub fn recovery_stops(&self) -> impl Iterator<Item = (Scope, u64)> + '_ {
-        let mut pending = self.local_stops().clone();
+        let mut pending = self.local_stops().nodes();
         if let Some(control) = &self.store.control
             && let Ok(nodes) = control.deliveries(&self.store.db)
         {
             pending.extend(nodes);
         }
         pending.into_iter().map(|n| (self.scope, n))
+    }
+    /// The attempts, each with its epoch, whose stop found no room in the catalog.
+    /// Each one holds back this process until its report is sent again.
+    pub fn recovery_attempts(&self) -> impl Iterator<Item = (Scope, u32, u64)> + '_ {
+        let attempts = self.local_stops().attempts();
+        attempts.map(|(attempt, epoch)| (self.scope, attempt, epoch))
     }
     fn control(&self) -> Result<&control::Control> {
         self.store.control.as_ref().ok_or(Error::RecoveryOnly)
@@ -299,7 +305,14 @@ impl Broker {
     }
     // Everything but the chain, for a use which verifies the chain itself.
     fn available(&self) -> Result<()> {
-        if self.store.stop_only || !self.local_stops().is_empty() {
+        if !self.local_stops().is_empty() {
+            return Err(Error::RecoveryOnly);
+        }
+        self.writable()
+    }
+    // The same without the local stops, for a request that helps to end them.
+    fn writable(&self) -> Result<()> {
+        if self.store.stop_only {
             return Err(Error::RecoveryOnly);
         }
         self.store.verify_pins().map_err(|_| Error::RecoveryOnly)
@@ -314,10 +327,17 @@ impl Broker {
         self.control()?.recorded(&self.store.db, sequence)
     }
     /// Issue one grant. A retry changes nothing, and succeeds only while the
-    /// grant still stands.
+    /// grant still stands. A short grant of only the right to cancel passes a
+    /// local stop, for every old grant can have ended, and somebody must still be
+    /// able to send that stop again.
     pub fn grant(&mut self, c: Call, permit: Permit) -> Result<()> {
-        self.ready()?;
         let entry = permit.entry(c);
+        if entry.closes() {
+            self.writable()?;
+            self.control()?.verify(&self.store.db)?;
+        } else {
+            self.ready()?;
+        }
         self.control()?.update(&self.store.db, &entry, |db| {
             if entry.receipt::<()>(db, "Done")?.is_some() {
                 return standing(db, c);
@@ -373,11 +393,12 @@ impl Broker {
             let cells = p.cells.values().map(|(_, data)| data.as_slice());
             let parts = std::iter::once(p.evidence.as_slice()).chain(cells);
             let row = entry.row(&Answered::of("Done", &review));
-            objects = self.store.stage_all(parts, |growth| {
+            let staged = self.store.stage_all(parts, |growth| {
                 growth.rows("proposal", 1)?;
                 growth.rows("dependency", p.cells.len() as u64)?;
                 growth.long_row("chain", row)
             })?;
+            objects = staged.map_err(Error::CatalogFull)?;
         }
         let result = self.control()?.update(&self.store.db, &entry, |tx| {
             check(tx, c, Right::WriteNew)?;

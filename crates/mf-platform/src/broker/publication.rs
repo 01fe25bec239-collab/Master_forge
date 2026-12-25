@@ -126,7 +126,7 @@ impl Broker {
                     }
                     growth.long_row("chain", row)
                 });
-                staged?.pop()
+                staged?.map_err(Error::CatalogFull)?.pop()
             }
             _ => None,
         };

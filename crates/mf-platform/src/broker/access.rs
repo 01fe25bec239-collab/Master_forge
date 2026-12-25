@@ -217,8 +217,8 @@ impl SegmentStore for Segments {
             })
         });
         // Nothing is staged, and so nothing is reserved either.
-        if let Ok(Staged::Full) = staged {
-            let full = Error::CatalogFull(Purpose::New);
+        if let Ok(Staged::Full(full)) = staged {
+            let full = Error::CatalogFull(full);
             return Err(SegmentError::Unavailable(full.to_string()));
         }
         let entry = entry(op);

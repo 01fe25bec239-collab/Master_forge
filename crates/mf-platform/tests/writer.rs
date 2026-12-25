@@ -1467,6 +1467,11 @@ fn pending(b: &Broker) -> Vec<u64> {
     b.recovery_stops().map(|(_, n)| n).collect()
 }
 
+/// The nodes and the attempts whose stop holds in this process.
+fn fences(b: &Broker) -> (Vec<u64>, Vec<(u32, u64)>) {
+    let attempts = b.recovery_attempts().map(|(_, n, epoch)| (n, epoch));
+    (pending(b), attempts.collect())
+}
 fn with_active_child() -> (Dir, Broker) {
     let (d, mut first) = with_child();
     let k = Key {
@@ -3907,7 +3912,8 @@ fn a_request_that_may_not_fit_stages_nothing() {
                         accepted += 1;
                     }
                     Err(why) => {
-                        assert_eq!(why, NEW.to_string(), "{level} {way}");
+                        let words = "This request may need up to ";
+                        assert!(why.contains(words), "{level} {way}: {why}");
                         assert_eq!(at_rest(&d), kept, "{level} {way}: {room} of {growth}");
                         refused += 1;
                         // Nothing stands in the way of the same request.
@@ -3974,20 +3980,21 @@ fn a_long_request_cannot_use_up_the_closing_space() {
 fn use_up(d: &Dir, b: &mut Broker) {
     let (file, _) = catalog_size(d);
     // Long closing rows first, then short ones.
-    let (mut objects, mut grant) = (1_024u64, 5_000);
-    while objects > 0 {
+    let mut grant = 5_000;
+    loop {
         let mut long = cancel_only(1, 100);
-        let ids = (0..objects).map(|n| (ObjectType::BLOB.id_of(&n.to_le_bytes()), 0..1));
-        long.objects = Some(ids.collect());
+        long.policy
+            .factors
+            .insert(Factor::Imports, Constraint::Inapplicable("x".repeat(400)));
         match b.grant(Call { grant, ..call() }, long) {
             Ok(()) => (),
             refused => {
                 assert_eq!(refused, Err(CLOSE));
-                objects /= 4;
+                break;
             }
         }
         grant += 1;
-        assert!(grant < 5_100, "the limit does not hold");
+        assert!(grant < 6_000, "the limit does not hold");
     }
     for n in 0..3_000 {
         let kept = at_rest(d);
@@ -4049,32 +4056,33 @@ fn a_stop_without_room_holds_in_the_running_program() {
         let foreign = b.ack_quiesced(stranger, stop_fact(41));
         assert_eq!(foreign, Err(Error::NotFound));
         assert_eq!(b.ack_quiesced(c, stop_fact(99)), Err(CLOSE));
-        assert_eq!(pending(&b), []);
+        assert_eq!(fences(&b), (vec![], vec![]));
         assert_eq!(b.cell(c, 1), Err(READ));
-        // Attempt 41 belongs to node 0.
-        let node = if reported {
-            assert_eq!(b.ack_quiesced(c, stop_fact(41)), Err(CLOSE));
-            0
-        } else {
-            assert_eq!(b.stop(c, 1), Err(CLOSE));
-            1
+        let stop = |b: &mut Broker| match reported {
+            true => told(b.ack_quiesced(c, stop_fact(41))),
+            false => told(b.stop(c, 1)),
         };
-        assert_eq!(pending(&b), [node]);
+        assert_eq!(stop(&mut b), Err(CLOSE));
+        // The stop of an attempt never names its node.
+        let waits = match reported {
+            true => (vec![], vec![(41, 3)]),
+            false => (vec![1], vec![]),
+        };
+        assert_eq!(fences(&b), waits);
         // Nothing new begins in this process, whichever handle it uses.
         assert_eq!(b.submit(c, 6, key()), Err(Error::RecoveryOnly));
         assert_eq!(d.open().cell(c, 1), Err(Error::RecoveryOnly));
-        // A repeat stays the same answer.
-        assert_eq!(b.stop(c, node), Err(CLOSE));
-        assert_eq!(pending(&b), [node]);
+        // A repeat stays the same answer, and so does a caller without a right.
+        assert_eq!(stop(&mut b), Err(CLOSE));
+        assert_eq!(b.stop(stranger, 1), Err(Error::NotFound));
+        assert_eq!(fences(&b), waits);
         assert_eq!(at_rest(d), kept);
         drop(b);
         // With more room the same request is written and the fence ends.
         let mut b = d.open();
-        assert_eq!(b.stop(c, node), Ok(Answer::Stopped));
-        if node == 0 {
-            b.ack_quiesced(c, stop_fact(41)).unwrap();
-        }
-        assert_eq!(pending(&b), []);
+        assert_eq!(fences(&b), waits);
+        stop(&mut b).unwrap();
+        assert_eq!(fences(&b), (vec![], vec![]));
         assert_eq!(b.cell(c, 1), Ok(busy.cell));
     }
 }
@@ -4139,6 +4147,9 @@ fn a_report_that_would_grow_the_file_past_its_limit_is_one_abort() {
         if now > rows {
             assert_eq!(now, rows + 1);
             assert_eq!(entries(&d)[rows].2, "Aborted.CatalogFull");
+            // It reads back as what it was, a closing request.
+            let kept = d.open().recorded::<Holds>(rows as i64);
+            assert_eq!(kept, Ok(Err(Refusal::Broker(CLOSE))));
             return;
         }
     }
@@ -4279,4 +4290,428 @@ fn bytes_read_before_are_not_given_out_by_a_full_catalog() {
     assert_eq!(at_rest(d), kept);
     let names: Vec<_> = entries(d).iter().map(operation).collect();
     assert!(names.contains(&"cache".into()));
+}
+/// The state after a request, however it got there: every row of every table, and
+/// the answers to the next requests.
+fn dump(d: &Dir) -> Vec<String> {
+    rows_of(d, true)
+}
+/// Without `links` a row of the chain is only its request and its answer.
+fn rows_of(d: &Dir, links: bool) -> Vec<String> {
+    let db = rusqlite::Connection::open(d.0.join("catalog/catalog.sqlite")).unwrap();
+    let mut names = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+        .unwrap();
+    let names = names.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    let mut all = vec![];
+    for name in names.map(|name| name.unwrap()) {
+        let columns = match name.as_str() {
+            "chain" if !links => "seq,request,body,outcome,result",
+            _ => "*",
+        };
+        let query = format!("SELECT {columns} FROM {name}");
+        let mut rows = db.prepare(&query).unwrap();
+        let columns = rows.column_count();
+        let mut rows = rows.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let row: Vec<rusqlite::types::Value> =
+                (0..columns).map(|i| row.get(i).unwrap()).collect();
+            all.push(format!("{name} {row:?}"));
+        }
+    }
+    all.sort();
+    all
+}
+type Close = fn(&mut Broker, Call) -> Result<String>;
+fn told<T: std::fmt::Debug>(answer: Result<T>) -> Result<String> {
+    answer.map(|answer| format!("{answer:?}"))
+}
+/// Work of the node which nobody asks to stop. One more request waits there.
+fn beside(attempt: u32) -> Request {
+    Request {
+        key: Key {
+            attempt,
+            lease: 900 + u64::from(attempt),
+            ..key()
+        },
+        upper: [(Meter::Money, 1)].into(),
+        deadline: 90,
+        covered_by: None,
+    }
+}
+/// A scope with everything open, whose catalog has used its whole limit.
+fn all_used() -> (Busy, u64) {
+    let busy = busy();
+    let c = call();
+    let mut b = busy.d.open();
+    let mut reserve = |attempt| b.reserve(c, 0, beside(attempt), Occupancy::default());
+    assert_eq!(reserve(43), Ok(Answer::Admitted));
+    assert_eq!(reserve(44), Ok(Answer::Waits));
+    drop(b);
+    let ordinary = catalog_size(&busy.d).0 - SPACE;
+    use_up(&busy.d, &mut busy.d.limited(ordinary, SPACE));
+    (busy, ordinary)
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// The same grant sends the same requests again.
+    Again,
+    /// The grants ended in between, and a new one sends them.
+    Ended,
+    /// Another process sends them.
+    Restarted,
+}
+/// Send these requests with room. `right` is what a new grant needs for them.
+fn with_room(d: &Dir, way: Way, rights: &[Right], closes: &[Close]) -> Vec<String> {
+    let mut seen = vec![];
+    let mut b = d.open();
+    let mut c = call();
+    if way == Way::Ended {
+        c.now = 100;
+        let ended = closes[0](&mut b, c);
+        c.grant = 20;
+        let mut new = permit(rights);
+        new.expires = 200;
+        seen.push(format!("{ended:?} {:?}", b.grant(c, new)));
+    }
+    for close in closes {
+        seen.push(format!("{:?}", close(&mut b, c)));
+    }
+    seen.push(format!("fences {:?}", fences(&b)));
+    // What goes on afterwards, for a grant with every right.
+    if way == Way::Ended {
+        c.grant = 21;
+        let mut new = permit(&[Right::Read, Right::Execute]);
+        new.expires = 200;
+        seen.push(format!("{:?}", b.grant(c, new)));
+    }
+    seen.push(format!("{:?}", b.submit(c, 6, beside(43).key)));
+    for (attempt, node) in [(45, 0), (46, 1)] {
+        let next = b.reserve(c, node, beside(attempt), Occupancy::default());
+        seen.push(format!("{next:?}"));
+    }
+    // While another stop waits, a written one lets no waiting work move on. So the
+    // steps to the same end can differ, and with them the links of the chain.
+    seen.extend(rows_of(d, closes.len() == 1));
+    seen.push(format!("{:?}", b.cell(c, 1)));
+    seen
+}
+/// The whole limit is used, so each of these requests is refused.
+fn meet_the_limit(d: &Dir, ordinary: u64, closes: &[Close]) {
+    let mut b = d.limited(ordinary, SPACE);
+    for close in closes {
+        let refused = close(&mut b, call());
+        // A fence of this process also holds back other closing work.
+        assert!(
+            matches!(refused, Err(CLOSE | Error::RecoveryOnly)),
+            "{refused:?}"
+        );
+    }
+}
+/// The requests meet the whole limit and are sent again with room. The end must
+/// be the one of the same requests which never met it.
+fn same_as_direct(test: &str, way: Way, rights: &[Right], closes: &[Close]) {
+    if let Ok(child) = std::env::var("MF_FULL_LIMIT") {
+        // This process only meets the limit, and its fences end with it.
+        let (ordinary, path) = child.split_once(' ').unwrap();
+        let (id, path) = path.split_once(' ').unwrap();
+        let d = std::mem::ManuallyDrop::new(Dir(path.into(), id.parse().unwrap()));
+        return meet_the_limit(&d, ordinary.parse().unwrap(), closes);
+    }
+    let (busy, ordinary) = all_used();
+    let kept = dump(&busy.d);
+    let direct = with_room(&copy(&busy.d), way, rights, closes);
+    let d = copy(&busy.d);
+    if way == Way::Restarted {
+        let name = test.split_once("::").unwrap().1;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{name}::after_a_restart")])
+            .env(
+                "MF_FULL_LIMIT",
+                format!("{ordinary} {} {}", d.1, d.0.display()),
+            )
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+    } else {
+        meet_the_limit(&d, ordinary, closes);
+    }
+    assert_eq!(dump(&d), kept);
+    let detour = with_room(&d, way, rights, closes);
+    let only = |a: &[String], b: &[String]| -> Vec<String> {
+        a.iter().filter(|row| !b.contains(row)).cloned().collect()
+    };
+    let (more, less) = (only(&detour, &direct), only(&direct, &detour));
+    assert!(
+        more.is_empty() && less.is_empty(),
+        "{way:?}\nonly after the full limit: {more:#?}\nonly without it: {less:#?}"
+    );
+    assert_eq!(detour, direct);
+}
+macro_rules! detours {
+    ($($name:ident: $rights:expr, [$($close:expr),+];)+) => {$(
+        mod $name {
+            use super::*;
+            #[test]
+            fn again() {
+                same_as_direct(module_path!(), Way::Again, &$rights, &[$($close),+]);
+            }
+            #[test]
+            fn after_its_grant_ended() {
+                same_as_direct(module_path!(), Way::Ended, &$rights, &[$($close),+]);
+            }
+            #[test]
+            fn after_a_restart() {
+                same_as_direct(module_path!(), Way::Restarted, &$rights, &[$($close),+]);
+            }
+        }
+    )+};
+}
+const STOP_ROOT: Close = |b, c| told(b.stop(c, 0));
+const STOP_CHILD: Close = |b, c| told(b.stop(c, 1));
+const STOP_ATTEMPT: Close = |b, c| told(b.ack_quiesced(c, stop_fact(41)));
+detours! {
+    detour_stop_of_a_node_with_work: [Right::Cancel], [STOP_ROOT];
+    detour_stop_of_a_node_without_work: [Right::Cancel], [STOP_CHILD];
+    detour_stop_of_an_attempt: [Right::Cancel], [STOP_ATTEMPT];
+    detour_stop_of_a_waiting_attempt: [Right::Cancel], [|b, c| told(b.ack_quiesced(c, stop_fact(44)))];
+    detour_two_nodes: [Right::Cancel], [STOP_CHILD, STOP_ROOT];
+    detour_node_then_attempt: [Right::Cancel], [STOP_ROOT, STOP_ATTEMPT];
+    detour_attempt_then_node: [Right::Cancel], [STOP_ATTEMPT, STOP_ROOT];
+    detour_attempt_then_other_node: [Right::Cancel], [STOP_ATTEMPT, STOP_CHILD];
+    detour_report: [Right::Execute], [|b, c| told(b.ack_quiesced(c, fact(GONE)))];
+    detour_bill: [Right::Execute], [|b, c| told(b.ack_quiesced(c, fact(BILL)))];
+    detour_settle: [Right::Execute], [|b, c| told(b.settle(c, key(), packet(1, 2)))];
+    detour_close: [Right::Execute], [|b, c| told(b.close_budget(c, 1, true))];
+    detour_invalidate: [Right::Cancel], [|b, c| told(b.invalidate(c, 11))];
+    detour_evidence: [Right::Promote], [|b, c| told(b.advance_evidence(c, 2))];
+    detour_revoke: [Right::Cancel], [|b, _| told(b.revoke(8))];
+    detour_grant: [Right::Cancel], [|b, c| told(b.grant(Call { grant: 12, ..c }, cancel_only(1, 100)))];
+    detour_policy: [Right::PolicyAdmin], [|b, c| {
+        let grant = if c.now == 100 { c.grant } else { 10 };
+        told(b.advance_policy(Call { grant, ..c }, 2))
+    }];
+}
+/// The same for a release, which needs the whole broker.
+#[test]
+fn a_release_after_the_full_limit_is_the_direct_one() {
+    use mf_types::segment::{SegmentError, SegmentStore};
+    let (busy, ordinary) = all_used();
+    let direct = copy(&busy.d);
+    let release = |b: Broker| b.segments(call()).release(busy.handle);
+    let refused = Err(SegmentError::Unavailable(CLOSE.to_string()));
+    assert_eq!(release(busy.d.limited(ordinary, SPACE)), refused);
+    for d in [&busy.d, &direct] {
+        release(d.open()).unwrap();
+    }
+    assert_eq!(dump(&busy.d), dump(&direct));
+}
+/// The stop of one attempt never ends the other work of its node.
+#[test]
+fn a_stop_of_one_attempt_without_room_stops_only_that_attempt() {
+    let (busy, ordinary) = all_used();
+    let (d, c) = (&busy.d, call());
+    let mut b = d.limited(ordinary, SPACE);
+    assert_eq!(b.ack_quiesced(c, stop_fact(41)), Err(CLOSE));
+    // It holds back everything in this process until the catalog has it.
+    assert_eq!(b.submit(c, 6, beside(43).key), Err(Error::RecoveryOnly));
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.submit(c, 6, beside(43).key), Err(Error::RecoveryOnly));
+    assert!(b.ack_quiesced(c, stop_fact(41)).unwrap().stopped);
+    assert_eq!(fences(&b), (vec![], vec![]));
+    assert!(!dump(d).iter().any(|row| row.starts_with("stop_delivery")));
+    assert!(!b.resolve(c, beside(43).key).unwrap().stopped);
+    assert_eq!(b.submit(c, 6, beside(43).key), Ok(()));
+    let next = b.reserve(c, 0, beside(45), Occupancy::default());
+    assert_eq!(next, Ok(Answer::Waits));
+}
+/// While a fence waits for room, only a stop and the right to stop get through.
+#[test]
+fn a_fence_leaves_the_way_to_stop_open() {
+    use mf_types::segment::{SegmentError, SegmentStore};
+    for fenced in [STOP_CHILD, STOP_ATTEMPT] {
+        let (busy, ordinary) = all_used();
+        let (d, c) = (&busy.d, call());
+        assert_eq!(fenced(&mut d.limited(ordinary, SPACE), c), Err(CLOSE));
+        let kept = dump(d);
+        let mut b = d.open();
+        let new = Call { grant: 12, ..c };
+        let mut listed = cancel_only(1, 100);
+        listed.objects = Some([(busy.cell.object.unwrap(), 0..1)].into());
+        let others = [
+            b.ack_quiesced(c, fact(GONE)).map(drop),
+            b.settle(c, key(), packet(1, 2)).map(drop),
+            b.close_budget(c, 1, true).map(drop),
+            b.invalidate(c, 11),
+            b.advance_evidence(c, 2),
+            b.advance_policy(Call { grant: 10, ..c }, 2),
+            b.revoke(8),
+            b.grant(new, permit(&[Right::Cancel, Right::Read])),
+            b.grant(new, listed),
+            b.authorize(c, Right::Cancel),
+            b.budget_state(c, 0).map(drop),
+            b.resolve(c, key()).map(drop),
+            b.cell(c, 1).map(drop),
+        ];
+        assert_eq!(others, [Err(Error::RecoveryOnly); 13]);
+        let release = b.segments(c).release(busy.handle);
+        assert_eq!(release, Err(SegmentError::UnknownHandle));
+        assert_eq!(dump(d), kept);
+        // All old grants end here, and somebody else gets the right to stop.
+        let late = Call { now: 100, ..new };
+        let mut b = d.open();
+        b.grant(late, cancel_only(1, 200)).unwrap();
+        fenced(&mut b, late).unwrap();
+        assert_eq!(fences(&b), (vec![], vec![]));
+        // The scope takes work again.
+        b.grant(Call { grant: 13, ..late }, {
+            let mut read = permit(&[Right::Read]);
+            read.expires = 200;
+            read
+        })
+        .unwrap();
+        assert_eq!(b.cell(Call { grant: 13, ..late }, 1), Ok(busy.cell));
+    }
+}
+/// The right to stop is given out past a fence, and past nothing else.
+#[test]
+fn a_right_to_stop_still_needs_a_checked_catalog() {
+    let c = call();
+    let new = Call { grant: 12, ..c };
+    let refused = Err(Error::RecoveryOnly);
+    // The record of authority is gone.
+    let (d, mut b) = running();
+    let path = control_file(&d);
+    let record = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(b.grant(new, cancel_only(1, 100)), refused);
+    fs::write(&path, record).unwrap();
+    drop(b);
+    // It is back, and another handle can only stop.
+    let mut b = d.open();
+    assert_eq!(d.open().grant(new, cancel_only(1, 100)), refused);
+    b.grant(new, cancel_only(1, 100)).unwrap();
+    // Pinned bytes are damaged.
+    let (d, mut b) = running();
+    let path = pinned_path(&d, &mut b);
+    let mut mode = fs::metadata(&path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o600);
+    fs::set_permissions(&path, mode).unwrap();
+    fs::write(&path, b"damaged").unwrap();
+    assert_eq!(b.grant(new, cancel_only(1, 100)), refused);
+    assert_eq!(b.stop(c, 0), Ok(Answer::Stopped));
+}
+/// A grant that can stop nothing, or that is longer than the space for one stop,
+/// is new work.
+#[test]
+fn only_a_short_right_to_stop_uses_the_closing_space() {
+    let busy = busy();
+    let (d, c) = (&busy.d, call());
+    let used = catalog_size(d).1;
+    let kept = at_rest(d);
+    let mut b = d.limited(used, SPACE);
+    let reason = |bytes: usize| {
+        let mut long = cancel_only(1, 100);
+        let why = Constraint::Inapplicable("x".repeat(bytes));
+        long.policy.factors.insert(Factor::Imports, why);
+        long
+    };
+    let mut listed = cancel_only(1, 100);
+    listed.objects = Some([(busy.cell.object.unwrap(), 0..1)].into());
+    let mut empty = cancel_only(1, 100);
+    empty.objects = Some([].into());
+    for (n, grant) in [listed, empty, reason(1_024), reason(230_000)]
+        .into_iter()
+        .enumerate()
+    {
+        let new = Call {
+            grant: 30 + n as u128,
+            ..c
+        };
+        assert_eq!(b.grant(new, grant), Err(NEW), "{n}");
+        assert_eq!(at_rest(d), kept, "{n}");
+    }
+    // The longest row counts its request, its answer and 160 bytes beside them.
+    let row = |d: &Dir| last(d).0.len() + last(d).1.len() + 160;
+    let first = copy(d);
+    let new = Call { grant: 39, ..c };
+    first.limited(used, SPACE).grant(new, reason(1)).unwrap();
+    let longest = 1 + 1_024 - row(&first);
+    let over = b.grant(new, reason(longest + 1));
+    assert_eq!(over, Err(NEW));
+    assert_eq!(at_rest(d), kept);
+    let new = Call { grant: 40, ..c };
+    b.grant(new, reason(longest)).unwrap();
+    assert_eq!(row(d), 1_024);
+    assert_eq!(b.stop(new, 1), Ok(Answer::Stopped));
+}
+/// The user learns how much the request may need, and what helps.
+#[test]
+fn a_request_that_may_not_fit_says_how_much_it_needs() {
+    let (d, b) = setup();
+    drop(b);
+    let used = catalog_size(&d).1;
+    let refused = d
+        .limited(used + 4096, SPACE)
+        .review(call(), &proposal(1, Cell::default(), 42))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("a smaller request"), "{refused}");
+    assert!(refused.contains("a larger catalog limit"), "{refused}");
+    let words = refused.split(' ');
+    let need = words.filter_map(|word| word.parse::<u64>().ok()).next();
+    // With that much room it fits.
+    let need = need.expect("a number of bytes");
+    let mut b = d.limited(used + need, SPACE);
+    b.review(call(), &proposal(1, Cell::default(), 42)).unwrap();
+}
+/// A read that crosses the line leaves a row, and that row reads back as a read.
+#[test]
+fn a_recorded_refusal_of_a_read_reads_back_as_one() {
+    let (d, _) = running();
+    for pages in 1..40 {
+        let d = copy(&d);
+        let b = d.limited(catalog_size(&d).1 + pages * 4096 + 1, SPACE);
+        let at = loop {
+            let before = b.position();
+            if let Err(refused) = b.cell(call(), 1) {
+                assert_eq!(refused, READ);
+                break b.position().filter(|now| Some(*now) != before);
+            }
+        };
+        if let Some(at) = at {
+            let kept = b.recorded::<Cell>(at.sequence);
+            assert_eq!(kept, Ok(Err(Refusal::Broker(READ))));
+            return;
+        }
+    }
+    panic!("no read crossed the line");
+}
+/// A stop finds no room, and then the record of authority is lost. The same stop
+/// is answered now, so the next request writes it, and nothing is left behind.
+#[test]
+fn a_refused_stop_can_become_an_answered_one() {
+    let (busy, ordinary) = all_used();
+    let (d, c) = (&busy.d, call());
+    let mut b = d.limited(ordinary, SPACE);
+    assert_eq!(b.stop(c, 1), Err(CLOSE));
+    stop_locally(d, &mut b, 1);
+    assert_eq!(fences(&b), (vec![1], vec![]));
+    // There is still no room to write it.
+    drop(b);
+    let mut b = d.limited(ordinary, SPACE);
+    assert_eq!(b.stop(c, 1), Err(CLOSE));
+    assert_eq!(fences(&b), (vec![1], vec![]));
+    drop(b);
+    let mut b = d.open();
+    assert_eq!(b.stop(c, 1), Ok(Answer::Stopped));
+    assert_eq!(fences(&b), (vec![], vec![]));
+    let stopped = "stop_delivery [Integer(1), Text(\"NoWork\")]";
+    assert!(dump(d).contains(&stopped.into()));
+    assert_eq!(b.cell(c, 1), Ok(busy.cell));
 }

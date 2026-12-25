@@ -16,7 +16,7 @@ fn unavailable(e: Diagnostic) -> SegmentError {
 /// What a seal has ready before its transaction.
 pub(crate) enum Staged {
     /// The catalog may have no room for the request. No byte is staged.
-    Full,
+    Full(Purpose),
     /// The request already has this handle.
     Known(SegmentHandle),
     /// Durable bytes without a pin. `existed` tells whether they were there before.
@@ -129,13 +129,10 @@ impl Store {
             growth.rows("segment_request", 1)?;
             rest(growth)
         });
-        if let Err(e) = room {
-            if e.code != catalog_full(Purpose::New).code {
-                return Err(unavailable(e));
-            }
+        if let Some(full) = room.map_err(unavailable)? {
             // A full catalog also keeps nothing of a killed seal.
             self.drop_object(actual).map_err(unavailable)?;
-            return Ok(Staged::Full);
+            return Ok(Staged::Full(full));
         }
         match self.put_bytes(spec, request.bytes, limit) {
             Ok(object) => {
@@ -158,7 +155,7 @@ impl Store {
         staged: &Staged,
     ) -> SegmentResult<SegmentHandle> {
         let object = match staged {
-            Staged::Full => return Err(unavailable(catalog_full(Purpose::New))),
+            Staged::Full(full) => return Err(unavailable(catalog_full(*full))),
             Staged::Known(handle) => return self.active(handle).map(|()| *handle),
             Staged::Bytes { object, .. } => *object,
         };

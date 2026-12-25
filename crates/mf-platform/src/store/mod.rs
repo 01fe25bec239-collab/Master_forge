@@ -13,7 +13,7 @@ pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};
 use files::Files;
 pub(crate) use files::{is_upload, upload_uuid};
-pub(crate) use growth::Growth;
+pub(crate) use growth::{CLOSING_ROW, Growth};
 pub use handles::Pin;
 use mf_types::ProjectId;
 use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};
@@ -148,39 +148,36 @@ impl Store {
     /// Stage every part of one request. `rest` counts the rows of the request
     /// which do not register or pin a part. If the catalog may have no room for
     /// all of its rows, no part is staged, and none stays which a killed request
-    /// left.
+    /// left. The inner answer then says why.
     pub(crate) fn stage_all<'a>(
         &mut self,
         parts: impl Iterator<Item = &'a [u8]> + Clone,
         rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
-    ) -> Result<Vec<VerifiedObject>> {
+    ) -> Result<std::result::Result<Vec<VerifiedObject>, Purpose>> {
         let count = parts.clone().count() as u64;
-        if let Err(e) = self.admit(count, rest) {
-            if e.code == catalog_full(Purpose::New).code {
-                for part in parts {
-                    self.drop_object(ObjectType::BLOB.id_of(part))?;
-                }
+        if let Some(full) = self.admit(count, rest)? {
+            for part in parts {
+                self.drop_object(ObjectType::BLOB.id_of(part))?;
             }
-            return Err(e);
+            return Ok(Err(full));
         }
-        parts.map(|part| self.stage(part)).collect()
+        let staged: Result<_> = parts.map(|part| self.stage(part)).collect();
+        staged.map(Ok)
     }
-    /// Refuse a request before it stages a byte, unless all of its rows surely
-    /// fit below the closing space: those for this many objects and the rest.
     pub(super) fn admit(
         &self,
         objects: u64,
         rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
-    ) -> Result<()> {
-        let now = self.config.room.begin(&self.db)?;
+    ) -> Result<Option<Purpose>> {
+        let now = Pages::of(&self.db).map_err(catalog::sql)?;
+        if !self.config.room.is_open(now) {
+            return Ok(Some(Purpose::New));
+        }
         let mut growth = Growth::new(&self.db)?;
         growth.objects(objects)?;
         rest(&mut growth)?;
-        if self.config.room.takes(now, growth.bytes()) {
-            Ok(())
-        } else {
-            Err(catalog_full(Purpose::New))
-        }
+        let fits = self.config.room.takes(now, growth.bytes());
+        Ok((!fits).then(|| Purpose::NewUpTo(growth.bytes())))
     }
     /// Take back staged bytes which no transaction registered.
     pub(crate) fn unstage(&mut self, objects: &[VerifiedObject]) -> Result<()> {

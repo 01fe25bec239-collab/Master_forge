@@ -366,7 +366,11 @@ fn a_refusal_before_staging_takes_back_what_a_kill_left() {
     assert_eq!(staged(&catalog).len(), files.len() + 2);
     let mut b = broker(&root.0, size(&catalog).1 + 4096 + CLOSING);
     let at = b.position();
-    assert_eq!(b.review(caller(), &wide(1, 7)), Err(FULL));
+    let refused = b.review(caller(), &wide(1, 7));
+    assert!(matches!(
+        refused,
+        Err(Error::CatalogFull(Purpose::NewUpTo(_)))
+    ));
     assert_eq!((staged(&catalog), b.position()), (files, at));
     drop(b);
     broker(&root.0, 1 << 30)

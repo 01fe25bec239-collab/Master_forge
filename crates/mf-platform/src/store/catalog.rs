@@ -28,6 +28,11 @@ impl Config {
     /// So the space must grow with the work that can be open at one time. The
     /// least one is enough for a single stop in a small scope.
     ///
+    /// A request that stores objects is refused before its first byte if the most
+    /// that it can add does not fit. That is far more than it usually adds: up to
+    /// one page for each object in every index that names it, and little beside.
+    /// The refusal says how many bytes that is.
+    ///
     /// The catalog file does not keep these two numbers. They bind each handle by
     /// itself, so the caller gives all handles of one file the same ones. A handle
     /// with a smaller limit never lets the file grow, whatever another one did,
@@ -366,7 +371,9 @@ impl Store {
         limit: Bytes,
     ) -> Result<VerifiedObject> {
         // Bytes which the catalog may not be able to register are never staged.
-        self.admit(1, |_| Ok(()))?;
+        if let Some(full) = self.admit(1, |_| Ok(()))? {
+            return Err(catalog_full(full));
+        }
         self.put_bytes(spec, input, limit)
     }
     /// Stage bytes for which the catalog has room.
