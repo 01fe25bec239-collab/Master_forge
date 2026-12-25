@@ -1677,6 +1677,43 @@ fn a_declared_type_is_checked_before_its_sizes() {
     assert_eq!(declared([&site, &a, &b, &site], &[]), Ok(()));
 }
 
+/// A declared type has the answer that it has as a row, also with a length that no row
+/// names. None of these sizes can be sealed, so nothing that opens a sealed design ever has
+/// to answer.
+#[test]
+fn a_declared_type_has_the_answer_of_a_row() {
+    let zero = |d: Dim| add(lit(3), Dim::Scale(0, Box::new(d)));
+    let three = f(&[lit(3)]);
+    let ports = Err(Error::Invalid("match the ordered learning ports"));
+    for (size, row, record) in [
+        (area(range("V", 0, 4), range("one", 1, 1)), Ok(()), Ok(())),
+        (v("V"), Ok(()), Ok(())),
+        (
+            v(""),
+            Err(Error::Invalid("name the symbolic dimension")),
+            ports,
+        ),
+    ] {
+        let ty = f(&[zero(size)]);
+        let mut g = AirBuilder::new();
+        let ids = [(&three, 0), (&ty, 1)].map(|(ty, slot)| weight(&mut g, ty.clone(), slot));
+        let sum = new(&mut g, "add", three.clone(), 0, &ids);
+        let root = g.region(&[], &[sum]);
+        assert_eq!(g.validate(root), row, "{ty:?}");
+        assert!(g.encode_segment(root).is_err(), "{ty:?}");
+        assert_eq!(
+            declared([&three, &ty, &three, &three], &[]),
+            record,
+            "{ty:?}"
+        );
+        assert_eq!(
+            declared([&three, &three, &ty, &three], &[]),
+            record,
+            "{ty:?}"
+        );
+    }
+}
+
 /// The port is the same size on both sides, so the mistake is the slot with two sizes. The
 /// finished design has the same refusal alone.
 #[test]
