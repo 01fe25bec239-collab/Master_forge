@@ -1612,6 +1612,38 @@ fn a_declared_type_allows_all_lengths_of_its_design() {
     }
 }
 
+/// The port is the same size on both sides, so the mistake is the slot with two sizes. The
+/// finished design has the same refusal alone.
+#[test]
+fn a_slot_with_two_sizes_is_the_mistake_and_not_the_port() {
+    let slot = Error::Invalid(
+        "an input or weight slot holds one value, read it with one type or use another slot",
+    );
+    let [t, two] = [f(&[v("T")]), f(&[lit(2)])];
+    let three = f(&[area(range("T", 3, 3), range("one", 1, 1))]);
+    let mut g = AirBuilder::new();
+    let ids = [weight(&mut g, t.clone(), 9), weight(&mut g, two.clone(), 1)];
+    let root = g.region(&[], &ids);
+    let mut arena = Arena::default();
+    let id = arena.intern(&g, root).unwrap();
+    // The new part fixes T with the second type, and its slot has the size two in a row
+    // that stays.
+    for (second, other, expected) in [
+        (&three, 1, Err(slot.clone())),
+        (&t, 1, Ok(())),
+        (&three, 2, Ok(())),
+    ] {
+        let mut g = AirBuilder::new();
+        let x = weight(&mut g, t.clone(), other);
+        let y = new(&mut g, "input", second.clone(), 1, &[]);
+        let at = new(&mut g, "add", t.clone(), 0, &[x, y]);
+        let row = weight(&mut g, two.clone(), 1);
+        let root = g.region(&[], &[at, row]);
+        assert_eq!(g.validate(root), expected);
+        assert_eq!(arena.replace(id, &[0], (&g, at)).map(drop), expected);
+    }
+}
+
 /// A name counts in a port only if the size depends on it. A design that fixes a length may
 /// leave it out, also where the other one writes it in a term that changes nothing.
 #[test]
