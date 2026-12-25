@@ -4715,6 +4715,28 @@ fn a_refused_stop_can_become_an_answered_one() {
     assert!(dump(d).contains(&stopped.into()));
     assert_eq!(b.cell(c, 1), Ok(busy.cell));
 }
+/// The same, and then only the reports of the stopped attempts arrive. The caller
+/// of the stop has its answer and does not send it again.
+#[test]
+fn a_report_ends_the_fence_of_a_stop_that_was_answered_in_the_end() {
+    for refused_first in [false, true] {
+        let (busy, ordinary) = all_used();
+        let (d, c) = (&busy.d, call());
+        let mut b = d.limited(ordinary, SPACE);
+        if refused_first {
+            assert_eq!(b.stop(c, 0), Err(CLOSE));
+        }
+        stop_locally(d, &mut b, 0);
+        drop(b);
+        let mut b = d.open();
+        for attempt in [41, 43, 44] {
+            assert_eq!(fences(&b), (vec![0], vec![]));
+            b.ack_quiesced(c, stop_fact(attempt)).unwrap();
+        }
+        assert_eq!(fences(&b), (vec![], vec![]), "{refused_first}");
+        assert_eq!(b.cell(c, 1), Ok(busy.cell));
+    }
+}
 /// Another process with more room wrote the stop. The next request here ends the
 /// fence, also if its caller may not read the kept answer.
 #[test]

@@ -183,6 +183,8 @@ impl Broker {
                     Ok(())
                 })?,
             }
+            // The catalog keeps the stop now, also if it was refused before.
+            local.refused.remove(&Refused::Node(node));
             if done {
                 local.answered.remove(&node);
             }
