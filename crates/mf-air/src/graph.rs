@@ -306,8 +306,28 @@ impl AirBuilder {
         let others = all(&|i| other[i], &links);
         let reads = all(&|i| live[i], &readers);
         let theirs = all(&|i| others[i], &readers);
+        // The unread rows with links between them belong to the designs that one of them
+        // reads.
+        let unread = |i: &usize| !(live[*i] || others[*i]);
+        let unread: Vec<_> = (0..rows.len()).filter(unread).collect();
+        let mut group: Vec<_> = (0..rows.len()).collect();
+        for &i in &unread {
+            let links = links[i].iter().filter(|&&j| !(live[j] || others[j]));
+            links.for_each(|&j| join(&mut group, i, j))
+        }
+        let (mut near, mut far) = (reads.clone(), theirs.clone());
+        for &i in &unread {
+            let first = first(&mut group, i);
+            near[first] |= reads[i];
+            far[first] |= theirs[i]
+        }
+        let mut away = vec![false; rows.len()];
+        for &i in &unread {
+            let first = first(&mut group, i);
+            away[i] = far[first] && !near[first]
+        }
         // An unread row of another design, and what it reads.
-        let theirs = all(&|i| theirs[i] && !reads[i], &links);
+        let theirs = all(&|i| away[i] || theirs[i] && !reads[i], &links);
         let counts = all(&|i| live[i] || !(theirs[i] || others[i]), &links);
         let op = |&i: &usize| matches!(rows[i].kind, Kind::Op(_));
         let unread = |&i: &usize| counts[i] && !live[i];
@@ -388,25 +408,17 @@ impl AirBuilder {
         // their sizes are checked as those of an output. A part that reads no design
         // is a graph alone. It gives nothing to a design or to another part.
         let own = own.concat();
-        if let Some(fault) = fault {
-            // Lines 3351, 3409. The lengths that this design allows may say that no size is
-            // zero where a number does not. A part that reads no design still says nothing
-            // about the lengths of the other rows.
-            let design = self.with_unread(root, &own)?;
-            let design = Plain::new(&design);
-            let known = Declared::new(&design);
-            self.droppable(&own, &|d| known.never_zero(d))?;
-            // Choice. So many rows in all may stand beside such a part.
-            let mut most = 1usize << 20;
+        if fault.is_some() {
+            // Lines 3351, 3409. The lengths that each of these graphs allows may say that no
+            // size is zero where a number does not.
+            let droppable = |rows: &[usize], graph: Self| {
+                let graph = Plain::new(&graph);
+                let lengths = Declared::new(&graph);
+                self.droppable(rows, &|d| lengths.never_zero(d))
+            };
+            droppable(&own, self.with_unread(root, &own)?)?;
             for part in &loose {
-                if self.droppable(part, &|d| known.never_zero(d)).is_ok() {
-                    continue;
-                }
-                let all = self.with_unread(root, &[&own[..], part].concat())?;
-                most = most.checked_sub(all.rows.len()).ok_or(fault.clone())?;
-                let all = Plain::new(&all);
-                let known = Declared::new(&all);
-                self.droppable(part, &|d| known.never_zero(d))?
+                droppable(part, self.unread_rows(part)?)?
             }
         }
         // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused

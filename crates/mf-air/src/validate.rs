@@ -1863,7 +1863,10 @@ fn unsummed(d: &Dim) -> Terms {
                 continue;
             }
             Dim::Lit(n) => (Dim::Lit(1), (*n).into()),
-            Dim::Scale(n, d) => ((**d).clone(), (*n).into()),
+            Dim::Scale(n, d) => match **d {
+                Dim::Lit(m) => (Dim::Lit(1), i128::from(*n) * i128::from(m)),
+                _ => ((**d).clone(), (*n).into()),
+            },
             d => (d.clone(), 1),
         };
         plus(&mut out, [(d, n)].into(), 1)
@@ -1898,7 +1901,8 @@ fn settled(sum: Terms) -> Terms {
                 inner.values_mut().for_each(|m| *m *= n);
                 plus(&mut inner, [(quotient, -n * by)].into(), 1);
                 if may_stand(&inner, &Terms::new()) {
-                    out.remove(d);
+                    // One before it may have added more of it.
+                    plus(&mut inner, [(d.clone(), -n)].into(), 1);
                     plus(&mut out, inner, 1)
                 }
             }
@@ -1911,6 +1915,9 @@ fn settled(sum: Terms) -> Terms {
         {
             let times = -n / i128::from(k.get());
             let inner = unsummed(a);
+            if !inner.values().all(|m| small(m.checked_mul(times))) {
+                continue;
+            }
             let there = inner.iter().filter(|(d, _)| !matches!(d, Dim::Lit(_)));
             let mut there = there.map(|(d, m)| (out.get(d).copied().unwrap_or(0), m * times));
             if there.all(|(n, m)| n.signum() == m.signum() && n.abs() >= m.abs()) {
@@ -2017,7 +2024,7 @@ impl Dim {
         }
         // Choice. What was too large the first time may be small after it, so the same size
         // comes from the result again.
-        for _ in 0..4 {
+        for _ in 0..16 {
             let next = Self::sum(d.terms(&|name| name.into()));
             if next == d {
                 break;
@@ -2048,7 +2055,7 @@ impl Dim {
         for (part, n) in terms {
             let part = match (part, n as i64) {
                 (part, 1) => part,
-                (Self::Lit(_), n) if u32::try_from(n).is_ok() => Self::Lit(n as u32),
+                (Self::Lit(1), n) if u32::try_from(n).is_ok() => Self::Lit(n as u32),
                 (part, n) => Self::Scale(n, Box::new(part)),
             };
             parts.insert((part.depth(), part));
@@ -2091,13 +2098,18 @@ impl Dim {
                 }
             }
             Self::Scale(k, a) => {
-                let mut terms = a.terms(name);
+                let terms = a.terms(name);
                 let by = i128::from(*k);
-                if terms.values().all(|n| small(n.checked_mul(by))) {
-                    terms.values_mut().for_each(|n| *n *= by);
-                    terms
-                } else {
-                    one(Self::Scale(*k, whole(terms)), 1)
+                let more = |(d, n): (&Self, &i128)| {
+                    let n = n.checked_mul(by).filter(|&n| small(Some(n)))?;
+                    Some((d.clone(), n))
+                };
+                let more: Option<Terms> = terms.iter().map(more).collect();
+                // What is too large already may still cancel.
+                let large = || !may_stand(&terms, &Terms::new());
+                match more.filter(|more| by == 0 || may_stand(more, &terms) || large()) {
+                    Some(more) => more,
+                    None => one(Self::Scale(*k, whole(terms)), 1),
                 }
             }
             Self::FloorDiv(a, k) | Self::Mod(a, k) => {
@@ -2286,6 +2298,8 @@ mod tests {
         };
         let (mut more, mut fewer) = (0, 0);
         for round in 0..20_000 {
+            // Every second one has small numbers only, where much more cancels.
+            let kinds = [[8, 9], [6, 5]][round % 2];
             let mut parts: Vec<Dim> = vec![];
             for _ in 0..2 + next(12) {
                 let name = ["T", "U", "V"][next(3) as usize];
@@ -2295,7 +2309,7 @@ mod tests {
                     max: u32::MAX - 1,
                 };
                 let part = match next(4) {
-                    0 => Dim::Lit([0, 1, 7, u32::MAX][next(4) as usize]),
+                    0 => Dim::Lit([0, 1, 5, 7, 1000, u32::MAX - 1, u32::MAX][next(7) as usize]),
                     1 => Dim::Product(factor(name), factor("T")),
                     _ => Dim::Var(name.into()),
                 };
@@ -2303,9 +2317,10 @@ mod tests {
             }
             while parts.len() > 1 {
                 let a = parts.swap_remove(next(parts.len() as u64) as usize);
-                let k = [1, 2, 3, 1 << 40, u64::MAX][next(5) as usize];
+                let k = [1, 2, 3, 4, 6, 12, 1 << 40, u64::MAX][next(kinds[0]) as usize];
                 let k = NonZeroU64::new(k).unwrap();
-                let n = [0, 1, -1, 2, -3, i64::MAX, i64::MIN][next(7) as usize];
+                let n = [0, 1, -1, 2, -3, 1 << 31, -5 << 32, i64::MAX, i64::MIN];
+                let n = n[next(kinds[1]) as usize];
                 let d = match next(6) {
                     0 => Dim::FloorDiv(Box::new(a), k),
                     1 => Dim::Mod(Box::new(a), k),
@@ -2320,8 +2335,8 @@ mod tests {
             let (d, normal) = (&parts[0], parts[0].normal());
             assert_eq!(normal.normal(), normal, "{round} {d:?}");
             for _ in 0..4 {
-                let length = |i: u64| [0, 1, 5, 1000, u32::MAX - 1][i as usize];
-                let lengths = ["T", "U", "V"].map(|name| (name.into(), length(next(5))));
+                let length = |i: u64| [0, 1, 5, 7, 10, 23, 1000, u32::MAX - 1][i as usize];
+                let lengths = ["T", "U", "V"].map(|name| (name.into(), length(next(8))));
                 let lengths = lengths.into();
                 // A size may be too large for the arithmetic only until something cancels.
                 // Terms above 128 bits have no value, unless they cancel.

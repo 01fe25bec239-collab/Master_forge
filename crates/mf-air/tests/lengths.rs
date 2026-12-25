@@ -2214,10 +2214,12 @@ fn an_unread_row_that_cannot_fail_may_be_dropped() {
                 };
                 reads.push(match loose {
                     false => x,
-                    // No row of the design reads the same one.
+                    // No row of the design reads the same one, so the lengths of the design
+                    // say nothing about it.
                     true => weight(&mut g, f(&[lit(1)]), 2),
                 });
                 let root = g.region(&[], &reads);
+                let right = right && !(loose && slots.len() + ranges.len() > 0);
                 let expected = if right || name == "exp" {
                     Ok(())
                 } else {
@@ -2241,6 +2243,42 @@ fn an_unread_row_that_cannot_fail_may_be_dropped() {
         let root = g.region(&[], &[x, least][..1 + usize::from(known)]);
         let expected = if known { Ok(()) } else { Err(unread.clone()) };
         assert_eq!(g.validate(root), expected, "{known} {designs}");
+    }
+}
+
+/// Lines 3401, 3409. Unread rows that have links between them belong together. If one of them
+/// reads a design, all of them are rows of this design and say nothing about another one.
+#[test]
+fn unread_rows_belong_to_the_design_that_one_of_them_reads() {
+    for swapped in [false, true] {
+        for linked in [false, true] {
+            let mut g = AirBuilder::new();
+            // Its two reads of one slot make T the number three.
+            let sizes = [v("T"), lit(3)];
+            let first = sizes.map(|d| weight(&mut g, f(&[d]), 1));
+            let second = weight(&mut g, f(&[lit(5)]), 2);
+            // These two have the same type only in the first design.
+            let a = g.op(Op::builtin("const", f(&[v("T")]), 0), &[]);
+            let b = g.op(Op::builtin("const", f(&[lit(3)]), 0), &[]);
+            new(&mut g, "add", f(&[lit(3)]), 0, &[a, b]);
+            // The link between them and the first design.
+            let read = if linked { first[0] } else { b };
+            new(&mut g, "add", f(&[v("T")]), 0, &[a, read]);
+            let mut roots = [&first[..], &[second]];
+            if swapped {
+                roots.reverse()
+            }
+            let roots = roots.map(|reads| g.region(&[], reads));
+            for root in roots {
+                let expected = match linked {
+                    true => Ok(()),
+                    false => Err(Error::Invalid(
+                        "match operand types, arity and result ports",
+                    )),
+                };
+                assert_eq!(g.validate(root), expected, "{swapped} {linked}");
+            }
+        }
     }
 }
 
