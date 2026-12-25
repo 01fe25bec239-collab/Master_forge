@@ -189,7 +189,36 @@ message Value {
   repeated uint32 shape = 3;
   optional bytes words = 4;
 }
-message Heartbeat { optional uint64 attempt = 1; optional uint64 sequence = 2; repeated Charge used = 3; }
+message Heartbeat {
+  optional uint64 attempt = 1;
+  optional uint64 sequence = 2;
+  repeated Charge used = 3;
+  ExecReport report = 4;          // may be missing
+}
+// What a worker says about the last RUN that ended before this REPORT, once. A
+// value that was not measured is missing and never 0. The times are read from
+// the clock around each repeat. They are no timing result: nothing here says
+// that the worker warmed up or waited for its device.
+message ExecReport {
+  optional uint64 case = 1;       // as in Capture
+  optional uint32 repeats = 2;    // of this case, at least 1
+  optional uint64 nonfinite = 3;  // sum over the captures of this case
+  optional uint64 wall_ns = 4;    // start of the first repeat to end of the last
+  // Over the times of all repeats, both or none. None if a repeat was refused.
+  // The median of an even count is the mean of the two middle times. It can
+  // end in a half, so it is counted in half nanoseconds.
+  optional uint64 median_half_ns = 5;
+  // Nearest rank: of n ordered times the one at 95 n / 100, rounded up, from 1.
+  optional uint64 p95_ns = 6;
+  // Highest use of the worker in bytes.
+  optional uint64 peak_rss = 7;
+  optional uint64 peak_footprint = 8;
+  // Both or none, each one line without a control character. A worker never
+  // writes a local path, a user name or a host name here. Nobody can check that
+  // from outside, because real device names hold a slash as well.
+  optional string device = 9;
+  optional string backend_version = 10;
+}
 message Chunk {
   optional uint64 attempt = 1;
   optional uint64 sequence = 2;

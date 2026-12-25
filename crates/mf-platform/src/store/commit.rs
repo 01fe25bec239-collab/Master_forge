@@ -117,6 +117,24 @@ pub(super) fn write(
     Ok(n)
 }
 
+/// One statement that begins new work, in its own transaction.
+pub(super) fn write_new(
+    db: &Connection,
+    room: Room,
+    name: &str,
+    statement: &str,
+    args: impl Params,
+) -> Result<()> {
+    let tx = db.unchecked_transaction().map_err(sql)?;
+    let before = room.begin(&tx)?;
+    cut(&format!("before {name}"));
+    tx.execute(statement, args).map_err(sql)?;
+    room.end(&tx, before)?;
+    tx.commit().map_err(sql)?;
+    cut(&format!("after {name}"));
+    Ok(())
+}
+
 pub(super) fn register(
     db: &Connection,
     object: VerifiedObject,
@@ -276,6 +294,7 @@ impl Store {
             ));
         }
         cut("after guard");
+        let before = self.config.room.begin(&tx)?;
         let next = prior
             .generation
             .checked_add(1)
@@ -367,6 +386,7 @@ impl Store {
             "INSERT INTO receipt VALUES(?1,?2,?3,?3)",
             params![key, request, next],
         )?;
+        self.config.room.end(&tx, before)?;
         finish(tx)?;
         cut("before reply");
         Ok(Head::at(next as u64))

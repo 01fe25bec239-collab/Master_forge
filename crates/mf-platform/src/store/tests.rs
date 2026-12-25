@@ -15,6 +15,8 @@ macro_rules! require_local_store {
     };
 }
 mod crash;
+pub(super) mod growth;
+pub(super) mod room;
 use super::*;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -144,6 +146,10 @@ fn killed_file() {
                 .unwrap();
             panic!("commit missed cut");
         }
+        if action == "grant" {
+            room::child(&root);
+            panic!("broker missed cut");
+        }
         if action != "file" {
             crash::child(&root, &action);
             panic!("writer missed cut");
@@ -236,7 +242,14 @@ fn publication_boundaries() {
 /// Room for a few uploads on a volume with units of some kilobytes.
 const QUOTA: u64 = 1 << 20;
 fn config() -> Config {
-    Config::new(Some(2.0), Bytes::new(64), Bytes::new(QUOTA)).unwrap()
+    Config::new(
+        Some(2.0),
+        Bytes::new(64),
+        Bytes::new(QUOTA),
+        Bytes::new(1 << 30),
+        Bytes::new(1 << 20),
+    )
+    .unwrap()
 }
 
 fn open(root: &Fixture) -> Store {
@@ -287,7 +300,16 @@ fn reader_age_is_required_and_enforced() {
         Some(f64::INFINITY),
         Some(f64::NAN),
     ] {
-        assert!(Config::new(age, Bytes::new(64), Bytes::new(4096)).is_err());
+        assert!(
+            Config::new(
+                age,
+                Bytes::new(64),
+                Bytes::new(4096),
+                Bytes::new(1 << 30),
+                Bytes::new(1 << 20)
+            )
+            .is_err()
+        );
     }
     let root = Fixture::new();
     let mut store = open(&root);

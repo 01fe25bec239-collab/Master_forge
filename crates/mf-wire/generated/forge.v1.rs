@@ -312,6 +312,31 @@ pub struct Heartbeat {
     pub sequence: ::core::option::Option<u64>,
     #[prost(message, repeated, tag = "3")]
     pub used: ::prost::alloc::vec::Vec<Charge>,
+    #[prost(message, optional, tag = "4")]
+    pub report: ::core::option::Option<ExecReport>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExecReport {
+    #[prost(uint64, optional, tag = "1")]
+    pub case: ::core::option::Option<u64>,
+    #[prost(uint32, optional, tag = "2")]
+    pub repeats: ::core::option::Option<u32>,
+    #[prost(uint64, optional, tag = "3")]
+    pub nonfinite: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    pub wall_ns: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "5")]
+    pub median_half_ns: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "6")]
+    pub p95_ns: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "7")]
+    pub peak_rss: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "8")]
+    pub peak_footprint: ::core::option::Option<u64>,
+    #[prost(string, optional, tag = "9")]
+    pub device: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "10")]
+    pub backend_version: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Chunk {

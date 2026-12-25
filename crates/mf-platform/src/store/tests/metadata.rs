@@ -349,7 +349,14 @@ fn quota_changes_on_reopen() {
     let root = Fixture::new();
     drop(open(&root));
     for quota in [512, 8192] {
-        let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(quota)).unwrap();
+        let cfg = Config::new(
+            Some(2.),
+            Bytes::new(64),
+            Bytes::new(quota),
+            Bytes::new(1 << 30),
+            Bytes::new(1 << 20),
+        )
+        .unwrap();
         let store = Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap();
         assert_eq!(
             store

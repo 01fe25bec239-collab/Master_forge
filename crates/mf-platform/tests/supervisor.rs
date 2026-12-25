@@ -195,6 +195,7 @@ fn exact_replies() {
                     attempt: Some(41),
                     sequence: Some(seq),
                     used: vec![],
+                    report: None,
                 }))
             }
             seq += 1;
@@ -284,4 +285,117 @@ fn refused_repeat_then_success() {
     let mut out = Output::default();
     out.append(&bytes);
     assert!(out.matches_calls(41, &calls));
+}
+
+/// Two runs with two repeats each. The second one has nonfinite values.
+#[test]
+fn a_report_must_repeat_the_captures_of_its_case() {
+    use mf_wire::record::{Call, CallKind, Capture, ExecReport, Heartbeat};
+    let whole = ExecReport {
+        case: Some(1),
+        repeats: Some(2),
+        nonfinite: Some(5),
+        wall_ns: Some(100),
+        median_half_ns: Some(80),
+        p95_ns: Some(50),
+        ..Default::default()
+    };
+    // One heartbeat after both runs, or before them, with a second one behind.
+    let check = |early: bool, refused: bool, reports: [Option<&ExecReport>; 2]| {
+        let mut kinds = vec![CallKind::Load, CallKind::Run, CallKind::Run];
+        kinds.insert(if early { 1 } else { 3 }, CallKind::Report);
+        kinds.push(CallKind::Report);
+        let mut calls = vec![];
+        let mut bytes = vec![];
+        let (mut seq, mut case, mut beat) = (0, 0, reports.into_iter());
+        let codec = Codec::new(mf_wire::MAX_BYTES, mf_wire::MAX_DEPTH, mf_wire::ALL).unwrap();
+        let send = |bytes: &mut Vec<u8>, body| {
+            let request = RequestId::from_raw(1);
+            codec.send(bytes, Frame { request, body }).unwrap()
+        };
+        let mut next = || {
+            seq += 1;
+            Some(seq)
+        };
+        for (i, &kind) in kinds.iter().enumerate() {
+            let run = kind == CallKind::Run;
+            calls.push(Call {
+                attempt: Some(41),
+                sequence: Some(i as u64 + 1),
+                kind: Some(kind as i32),
+                artifact: (kind == CallKind::Load).then(|| vec![1; 32]),
+                seed: run.then_some(9),
+                repeats: run.then_some(2),
+                ..Default::default()
+            });
+            if run {
+                for repeat in 0..2 {
+                    let refused = refused && case == 1 && repeat == 0;
+                    let capture = Capture {
+                        attempt: Some(41),
+                        sequence: next(),
+                        design: Some(vec![1; 32]),
+                        case: Some(case),
+                        repeat: Some(repeat),
+                        seed: Some(9),
+                        nonfinite: Some(case * (2 + u64::from(repeat))),
+                        refusal: refused.then(|| "OperationError".into()),
+                        ..Default::default()
+                    };
+                    send(&mut bytes, Message::Capture(capture));
+                }
+                case += 1;
+            } else if kind == CallKind::Report {
+                let heartbeat = Heartbeat {
+                    attempt: Some(41),
+                    sequence: next(),
+                    used: vec![],
+                    report: beat.next().unwrap().cloned(),
+                };
+                send(&mut bytes, Message::Heartbeat(heartbeat));
+            }
+        }
+        let end = Final {
+            attempt: Some(41),
+            sequence: next(),
+            outcome: Some(Outcome::Complete as i32),
+            ..Default::default()
+        };
+        send(&mut bytes, Message::Final(end));
+        let mut out = Output::default();
+        out.append(&bytes);
+        let good = out.matches_calls(41, &calls);
+        assert_eq!(good, out.accepted(41));
+        good
+    };
+    assert!(check(false, false, [None, None]));
+    assert!(check(false, false, [Some(&whole), None]));
+    assert!(check(false, false, [None, Some(&whole)]));
+    assert!(check(true, false, [None, Some(&whole)]));
+    // Told twice, or told before any run.
+    assert!(!check(false, false, [Some(&whole), Some(&whole)]));
+    assert!(!check(true, false, [Some(&whole), None]));
+    for change in [
+        (|r| r.case = Some(2)) as fn(&mut ExecReport),
+        // An earlier case, with its own right sum.
+        |r| (r.case, r.nonfinite) = (Some(0), Some(0)),
+        |r| r.nonfinite = Some(4),
+        |r| r.nonfinite = Some(0),
+        |r| r.repeats = Some(1),
+        |r| r.repeats = Some(3),
+        // No repeat was refused, so the times cannot be missing.
+        |r| (r.median_half_ns, r.p95_ns) = (None, None),
+    ] {
+        let mut bad = whole.clone();
+        change(&mut bad);
+        assert!(!check(false, false, [Some(&bad), None]), "{bad:?}");
+    }
+    // With a refused repeat no time speaks for all of them.
+    let untimed = ExecReport {
+        median_half_ns: None,
+        p95_ns: None,
+        ..whole.clone()
+    };
+    assert!(check(false, true, [Some(&untimed), None]));
+    assert!(!check(false, true, [Some(&whole), None]));
 }

@@ -132,6 +132,7 @@ pub(super) fn upgrade(
     quotas: &std::collections::BTreeMap<DomainId, Bytes>,
     conflict: bool,
     managed: bool,
+    room: Room,
 ) -> Result<()> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -168,6 +169,7 @@ pub(super) fn upgrade(
         .map_err(sql)?;
     let tx = db.transaction().map_err(sql)?;
     cut("migration begin");
+    let before = Pages::of(&tx).map_err(sql)?;
     for (i, script) in STEPS
         .iter()
         .chain(WRITER)
@@ -240,6 +242,12 @@ pub(super) fn upgrade(
     cut("before validation");
     validate(&tx, latest)?;
     check_data(&tx)?;
+    // A new catalog must fit its limit. The steps for one that exists may make it
+    // grow past the limit, for a catalog that does not open can stop nothing. No
+    // later write of any handle does so.
+    if version == 0 {
+        room.end(&tx, before)?;
+    }
     cut("after validation");
     tx.commit().map_err(sql)?;
     cut("migration published");

@@ -24,7 +24,14 @@ impl Drop for Fixture {
 }
 
 pub fn open(path: &Path, limit: Bytes) -> Segments {
-    let config = Config::new(Some(30.), limit, Bytes::new(1 << 20)).unwrap();
+    let config = Config::new(
+        Some(30.),
+        limit,
+        Bytes::new(1 << 20),
+        Bytes::new(1 << 30),
+        Bytes::new(1 << 20),
+    )
+    .unwrap();
     let scope = Scope {
         domain: DomainId::from_raw(1),
         project: ProjectId::from_raw(1),

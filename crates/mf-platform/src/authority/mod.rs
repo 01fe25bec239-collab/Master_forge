@@ -1,5 +1,5 @@
 //! Who may do what: the effective right, grants and their withdrawal.
-use crate::broker::{Error, Result, control::Entry};
+use crate::broker::{Error, Operation, Result, control::Entry};
 use mf_types::{DomainId, ProjectId};
 pub use mf_wire::record::Right;
 use rusqlite::{Connection, params};
@@ -110,7 +110,7 @@ pub struct Permit {
 impl Permit {
     /// Every field in a fixed order, for the control chain.
     pub(crate) fn entry(&self, c: Call) -> Entry {
-        let mut entry = Entry::new("grant", Some(c), &c.grant.to_le_bytes());
+        let mut entry = Entry::new(Operation::Grant, Some(c), &c.grant.to_le_bytes());
         for (&factor, constraint) in &self.policy.factors {
             entry = entry.with([factor as u8]);
             entry = match constraint {
@@ -133,7 +133,12 @@ impl Permit {
                 .with(range.start.to_le_bytes())
                 .with(range.end.to_le_bytes());
         }
-        entry
+        // Whatever a parent leaves of it, this grant holds no other right. With a
+        // list of objects it can stop nothing.
+        match self.policy.intersection() {
+            Ok(mask) if mask == bit(Right::Cancel) && self.objects.is_none() => entry.for_a_stop(),
+            _ => entry,
+        }
     }
     pub(crate) fn issue(self, db: &Connection, c: Call) -> Result<()> {
         let mut rights = self.policy.intersection()?;

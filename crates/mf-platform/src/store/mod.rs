@@ -2,7 +2,9 @@
 mod catalog;
 mod commit;
 mod files;
+mod growth;
 mod queries;
+mod room;
 pub use queries::{Discovery, Filter};
 mod handles;
 mod migration;
@@ -11,10 +13,14 @@ pub use catalog::{Config, Snapshot, Store};
 pub use commit::{AirIdentity, Change, Head, RevisionType};
 use files::Files;
 pub(crate) use files::{is_upload, upload_uuid};
+pub(crate) use growth::{CLOSING_ROW, Growth};
 pub use handles::Pin;
 use mf_types::ProjectId;
 use mf_types::{Area, Bytes, Diagnostic, DomainId, ErrorCode, ObjectId, ObjectType};
 use mf_types::{BackingId, RequestId, RevisionId, SemDigest};
+pub use room::Purpose;
+pub(crate) use room::{Pages, Room, catalog_full};
+pub(crate) use segment::Staged;
 use std::io;
 
 #[cfg(test)]
@@ -93,9 +99,11 @@ impl VerifiedObject {
 }
 
 #[inline]
-fn cut(_name: &str) {
+pub(crate) fn cut(_name: &str) {
     #[cfg(test)]
     tests::publication::record(std::path::Path::new(_name));
+    #[cfg(test)]
+    tests::room::pass(_name);
     #[cfg(test)]
     if std::env::var("MF_TEST_CUT").as_deref() == Ok(_name)
         && std::env::var_os("MF_TEST_ACTION").is_some()
@@ -128,17 +136,52 @@ impl Store {
     pub(crate) fn stage(&mut self, data: &[u8]) -> Result<VerifiedObject> {
         let kind = ObjectType::BLOB;
         let length = Bytes::new(data.len() as u64);
-        let object = self.put(
-            ObjectSpec {
-                kind,
-                length,
-                expected: kind.id_of(data),
-            },
-            data,
-            self.config.segment_limit,
-        )?;
+        let spec = ObjectSpec {
+            kind,
+            length,
+            expected: kind.id_of(data),
+        };
+        let object = self.put_bytes(spec, data, self.config.segment_limit)?;
         self.files.durable(object)?;
         Ok(object)
+    }
+    /// Stage every part of one request. `rest` counts the rows of the request
+    /// which do not register or pin a part. If the catalog may have no room for
+    /// all of its rows, no part is staged, and none stays which a killed request
+    /// left. The inner answer then says why.
+    pub(crate) fn stage_all<'a>(
+        &mut self,
+        parts: impl Iterator<Item = &'a [u8]> + Clone,
+        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
+    ) -> Result<std::result::Result<Vec<VerifiedObject>, Purpose>> {
+        let count = parts.clone().count() as u64;
+        if let Some(full) = self.admit(count, rest)? {
+            for part in parts {
+                self.drop_object(ObjectType::BLOB.id_of(part))?;
+            }
+            return Ok(Err(full));
+        }
+        let staged: Result<_> = parts.map(|part| self.stage(part)).collect();
+        staged.map(Ok)
+    }
+    pub(super) fn admit(
+        &self,
+        objects: u64,
+        rest: impl FnOnce(&mut Growth<'_>) -> Result<()>,
+    ) -> Result<Option<Purpose>> {
+        let now = Pages::of(&self.db).map_err(catalog::sql)?;
+        if !self.config.room.is_open(now) {
+            return Ok(Some(Purpose::New));
+        }
+        let mut growth = Growth::new(&self.db)?;
+        growth.objects(objects)?;
+        rest(&mut growth)?;
+        let fits = self.config.room.takes(now, growth.bytes());
+        Ok((!fits).then(|| Purpose::NewUpTo(growth.bytes())))
+    }
+    /// Take back staged bytes which no transaction registered.
+    pub(crate) fn unstage(&mut self, objects: &[VerifiedObject]) -> Result<()> {
+        objects.iter().try_for_each(|o| self.drop_object(o.id()))
     }
     pub(crate) fn retain(db: &rusqlite::Connection, object: VerifiedObject) -> Result<()> {
         handles::add_pin(db, object).map(drop)

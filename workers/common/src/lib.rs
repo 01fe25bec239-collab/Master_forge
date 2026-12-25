@@ -10,7 +10,8 @@ pub use mf_wire::record::Call;
 use mf_wire::{
     Codec, Frame, Message, StreamError,
     record::{
-        Assignment, CallKind, Capture, Charge, Chunk, Final, Heartbeat, NamedObject, Outcome, Value,
+        Assignment, CallKind, Capture, Charge, Chunk, ExecReport, Final, Heartbeat, NamedObject,
+        Outcome, Value, backend_fault,
     },
 };
 use std::{
@@ -18,6 +19,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -27,6 +29,14 @@ pub struct Answer {
     pub nonfinite: u64,
     /// New staged objects, keyed by logical name.
     pub blobs: Vec<(String, Vec<u8>)>,
+}
+/// What ran the design. Each text is one line of at most [`mf_wire::MAX_TEXT`]
+/// bytes without a control character, and the loop refuses any other. That
+/// neither one holds a local path, a user name or a host name is the duty of the
+/// worker. The loop cannot tell a path from a device name with a slash.
+pub struct Backend {
+    pub device: String,
+    pub version: String,
 }
 /// Load returns the exact input names for the design. Run receives one
 /// repeat at a time. An operation error belongs to that capture.
@@ -39,6 +49,73 @@ pub trait Worker {
     fn used(&self) -> Vec<Charge> {
         vec![]
     }
+    /// Only a worker that knows both names them. Otherwise the report has none.
+    fn backend(&self) -> Option<Backend> {
+        None
+    }
+}
+
+impl Backend {
+    /// Why no report can hold these texts, with the name of the wrong one.
+    fn fault(&self) -> Option<String> {
+        let texts = [("device", &self.device), ("version", &self.version)];
+        texts.into_iter().find_map(|(field, text)| {
+            let why = match backend_fault(text)? {
+                Reason::Missing => "is empty".into(),
+                Reason::Size => format!("is longer than {} bytes", mf_wire::MAX_TEXT),
+                _ => "holds a control character or a line break".into(),
+            };
+            Some(format!("The backend {field} {why}"))
+        })
+    }
+}
+
+/// The last finished case, until a report tells of it. The loop measures only
+/// what holds for every worker. The peak of memory is missing, because nothing
+/// here measures it.
+struct Case {
+    case: u64,
+    repeats: u32,
+    /// Sum over the captures as they were sent. `None` if it has no such number.
+    nonfinite: Option<u64>,
+    wall: Duration,
+    /// The time of each repeat. `None` if one of them was refused.
+    times: Option<Vec<Duration>>,
+}
+impl Case {
+    /// A time that fits no field is not reported, and the report is whole or
+    /// missing.
+    fn report(self, backend: Option<Backend>) -> Option<ExecReport> {
+        let (device, backend_version) = backend.map(|b| (b.device, b.version)).unzip();
+        let (median_half_ns, p95_ns) = match self.times {
+            Some(times) => Some(middle_and_p95(times)?).unzip(),
+            None => (None, None),
+        };
+        Some(ExecReport {
+            case: Some(self.case),
+            repeats: Some(self.repeats),
+            nonfinite: Some(self.nonfinite?),
+            wall_ns: Some(nanoseconds(self.wall)?),
+            median_half_ns,
+            p95_ns,
+            device,
+            backend_version,
+            ..Default::default()
+        })
+    }
+}
+fn nanoseconds(time: Duration) -> Option<u64> {
+    time.as_nanos().try_into().ok()
+}
+/// Twice the median, and the time at the nearest rank of 95 in 100. The median
+/// of an even count is the mean of the two middle times.
+fn middle_and_p95(mut times: Vec<Duration>) -> Option<(u64, u64)> {
+    times.sort_unstable();
+    let n = times.len();
+    let low = nanoseconds(*times.get(n.checked_sub(1)? / 2)?)?;
+    let high = nanoseconds(times[n / 2])?;
+    let rank = n.checked_mul(95)?.div_ceil(100);
+    Some((low.checked_add(high)?, nanoseconds(times[rank - 1])?))
 }
 
 fn object(dir: &Path, a: &Assignment, kind: ObjectType, id: &[u8]) -> io::Result<Vec<u8>> {
@@ -80,6 +157,7 @@ pub fn serve<W: Worker>(
     let mut case = 0;
     let mut outputs: Vec<NamedObject> = vec![];
     let mut loaded = None;
+    let mut last: Option<Case> = None;
     let mut send = |body| codec.send(out, Frame { request, body });
     let (outcome, reason) = 'calls: loop {
         let c = match codec.receive(input) {
@@ -98,11 +176,20 @@ pub fn serve<W: Worker>(
         match c.kind() {
             CallKind::Stop => break (Outcome::Stopped, Some("Stop requested".into())),
             CallKind::Report => {
-                send(Message::Heartbeat(Heartbeat {
+                let backend = worker.backend();
+                if let Some(why) = backend.as_ref().and_then(Backend::fault) {
+                    break refuse(&why);
+                }
+                match send(Message::Heartbeat(Heartbeat {
                     attempt: a.attempt,
                     sequence: Some(seq),
                     used: worker.used(),
-                }))?;
+                    report: last.take().and_then(|case| case.report(backend)),
+                })) {
+                    // Nothing of a refused record was written.
+                    Err(StreamError::Refused(reason)) => break refuse(&reason.to_string()),
+                    other => other?,
+                }
                 seq += 1;
             }
             CallKind::Unload => {
@@ -141,6 +228,10 @@ pub fn serve<W: Worker>(
                 {
                     break refuse("Invalid inputs");
                 }
+                let begin = Instant::now();
+                let mut wall = Duration::ZERO;
+                let mut nonfinite = Some(0u64);
+                let mut times = Some(vec![]);
                 for repeat in 0..c.repeats() {
                     let empty = || Capture {
                         attempt: a.attempt,
@@ -154,7 +245,11 @@ pub fn serve<W: Worker>(
                     };
                     let mut capture = empty();
                     let mut blobs = vec![];
-                    match worker.run(&c, repeat) {
+                    let start = Instant::now();
+                    let result = worker.run(&c, repeat);
+                    let end = Instant::now();
+                    wall = end - begin;
+                    match result {
                         Err(s) if s == "WrongArithmetic" => {
                             break 'calls (Outcome::Failed, Some(s));
                         }
@@ -166,7 +261,10 @@ pub fn serve<W: Worker>(
                         {
                             break 'calls refuse(&s);
                         }
-                        Err(s) => capture.refusal = Some(s),
+                        Err(s) => {
+                            capture.refusal = Some(s);
+                            times = None;
+                        }
                         Ok(answer) => {
                             capture.outputs = answer.outputs;
                             capture.state = answer.state;
@@ -187,6 +285,7 @@ pub fn serve<W: Worker>(
                     {
                         break 'calls refuse("Invalid output or state name");
                     }
+                    let count = capture.nonfinite();
                     // Count also covers nested fields such as a value's shape.
                     let too_many_values = capture.outputs.len() > mf_wire::MAX_OBJECTS
                         || capture.state.len() > mf_wire::MAX_OBJECTS;
@@ -197,6 +296,7 @@ pub fn serve<W: Worker>(
                         {
                             // The codec checks the full record before writing any bytes.
                             blobs.clear();
+                            times = None;
                             send(Message::Capture(Capture {
                                 refusal: Some("OutputTooLarge".into()),
                                 ..empty()
@@ -205,7 +305,13 @@ pub fn serve<W: Worker>(
                         Err(StreamError::Refused(reason)) => {
                             break 'calls refuse(&reason.to_string());
                         }
-                        other => other?,
+                        other => {
+                            other?;
+                            nonfinite = nonfinite.and_then(|sum| sum.checked_add(count));
+                        }
+                    }
+                    if let Some(times) = &mut times {
+                        times.push(end - start);
                     }
                     seq += 1;
                     for (name, bytes) in blobs {
@@ -240,6 +346,13 @@ pub fn serve<W: Worker>(
                         });
                     }
                 }
+                last = Some(Case {
+                    case,
+                    repeats: c.repeats(),
+                    nonfinite,
+                    wall,
+                    times,
+                });
                 case += 1;
             }
             CallKind::Unspecified => break refuse("Unknown call"),

@@ -13,13 +13,36 @@ pub struct Config {
     /// active domain already has the quota passed to Config::new.
     pub migration_quotas: std::collections::BTreeMap<DomainId, Bytes>,
     pub(super) segment_limit: Bytes,
+    pub(crate) room: Room,
 }
 
 impl Config {
+    /// The least `closing_space` in bytes. It holds one stop with its row.
+    pub const LEAST_CLOSING_SPACE: u64 = growth::LEAST_CLOSING;
+
+    /// `catalog_limit` counts the whole catalog file, for all domains together.
+    /// The last `closing_space` bytes of it are only for writes which stop,
+    /// settle or release work or take back a right. Neither has a default.
+    ///
+    /// Each closing request adds a row, and a stop writes the whole ledger again.
+    /// So the space must grow with the work that can be open at one time. The
+    /// least one is enough for a single stop in a small scope.
+    ///
+    /// A request that stores objects is refused before its first byte if the most
+    /// that it can add does not fit. That is far more than it usually adds: up to
+    /// one page for each object in every index that names it, and little beside.
+    /// The refusal says how many bytes that is.
+    ///
+    /// The catalog file does not keep these two numbers. They bind each handle by
+    /// itself, so the caller gives all handles of one file the same ones. A handle
+    /// with a smaller limit never lets the file grow, whatever another one did,
+    /// and still closes work in its free pages.
     pub fn new(
         max_age_seconds: Option<f64>,
         segment_limit: Bytes,
         domain_quota: Bytes,
+        catalog_limit: Bytes,
+        closing_space: Bytes,
     ) -> Result<Self> {
         let reader_age = max_age_seconds
             .and_then(|v| Duration::try_from_secs_f64(v).ok())
@@ -40,11 +63,15 @@ impl Config {
             })?,
             migration_quotas: Default::default(),
             segment_limit,
+            room: Room::new(catalog_limit, closing_space)?,
         })
     }
 }
 
-pub(super) fn sql(_: rusqlite::Error) -> Diagnostic {
+pub(super) fn sql(e: rusqlite::Error) -> Diagnostic {
+    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        return files::volume_full();
+    }
     error(
         11,
         "Catalog operation failed. Check the local disk and catalog integrity before retrying.",
@@ -251,7 +278,7 @@ impl Store {
         let conflict = quotas
             .insert(files.domain, local)
             .is_some_and(|q| q != local);
-        migration::upgrade(&mut db, &path, &quotas, conflict, managed)?;
+        migration::upgrade(&mut db, &path, &quotas, conflict, managed, config.room)?;
         if !managed
             || !db
                 .query_row("SELECT EXISTS(SELECT 1 FROM writer_scope)", [], |r| {
@@ -259,12 +286,29 @@ impl Store {
                 })
                 .map_err(sql)?
         {
-            commit::write(
-                &db,
-                "domain",
-                "INSERT INTO domain(id,scope,owner,quota_bytes) VALUES(?,'private','local',?) ON CONFLICT(id) DO UPDATE SET quota_bytes=excluded.quota_bytes WHERE quota_bytes<>excluded.quota_bytes",
-                [files.domain.raw() as i64, config.quota],
-            )?;
+            let id = files.domain.raw() as i64;
+            let known: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM domain WHERE id=?)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(sql)?;
+            if known {
+                db.execute(
+                    "UPDATE domain SET quota_bytes=?2 WHERE id=?1 AND quota_bytes<>?2",
+                    [id, config.quota],
+                )
+                .map_err(sql)?;
+            } else {
+                commit::write_new(
+                    &db,
+                    config.room,
+                    "domain",
+                    "INSERT INTO domain(id,scope,owner,quota_bytes) VALUES(?,'private','local',?)",
+                    [id, config.quota],
+                )?;
+            }
         }
         Ok(Self {
             db,
@@ -311,16 +355,29 @@ impl Store {
 
     pub fn create_project(&mut self, project: ProjectId) -> Result<()> {
         self.reap();
-        commit::write(
+        commit::write_new(
             &self.db,
+            self.config.room,
             "project",
             "INSERT INTO project(domain,external,label,manifest_version) VALUES(?,?,'',1)",
             params![self.domain(), project.raw() as i64],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn put(
+        &mut self,
+        spec: ObjectSpec,
+        input: impl io::Read,
+        limit: Bytes,
+    ) -> Result<VerifiedObject> {
+        // Bytes which the catalog may not be able to register are never staged.
+        if let Some(full) = self.admit(1, |_| Ok(()))? {
+            return Err(catalog_full(full));
+        }
+        self.put_bytes(spec, input, limit)
+    }
+    /// Stage bytes for which the catalog has room.
+    pub(super) fn put_bytes(
         &mut self,
         spec: ObjectSpec,
         input: impl io::Read,

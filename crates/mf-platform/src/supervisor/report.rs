@@ -1,7 +1,7 @@
 use mf_types::{ObjectType, RequestId};
 use mf_wire::{
     Codec, Frame, Message,
-    record::{Call, CallKind, Certainty, Fact, FactKind, Outcome},
+    record::{Call, CallKind, Capture, Certainty, ExecReport, Fact, FactKind, Outcome},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -69,6 +69,41 @@ impl Facts {
         Ok(())
     }
 }
+/// The last case, summed up from its captures. A report may only repeat this
+/// sum, once. It is no second measurement.
+struct Case {
+    case: u64,
+    repeats: u32,
+    nonfinite: Option<u64>,
+    refused: bool,
+    reported: bool,
+}
+impl Case {
+    fn add(last: &mut Option<Self>, c: &Capture) {
+        if last.as_ref().is_none_or(|l| l.case != c.case()) {
+            *last = Some(Self {
+                case: c.case(),
+                repeats: 0,
+                nonfinite: Some(0),
+                refused: false,
+                reported: false,
+            });
+        }
+        let Some(l) = last else { return };
+        l.repeats += 1;
+        l.nonfinite = l.nonfinite.and_then(|n| n.checked_add(c.nonfinite()));
+        l.refused |= c.refusal.is_some();
+    }
+    fn agrees(last: &mut Option<Self>, r: &ExecReport) -> bool {
+        last.as_mut().is_some_and(|l| {
+            !std::mem::replace(&mut l.reported, true)
+                && l.case == r.case()
+                && l.repeats == r.repeats()
+                && l.nonfinite == Some(r.nonfinite())
+                && l.refused == r.p95_ns.is_none()
+        })
+    }
+}
 /// Retained bytes are always available for diagnosis, including after stop.
 #[derive(Default, Debug)]
 pub struct Output {
@@ -124,10 +159,13 @@ impl Output {
         let mut stream = self.raw();
         let mut seq = 1;
         let mut chunks: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut last = None;
         while let Ok(Some(frame)) = codec.receive(&mut stream) {
             match frame.body {
                 Message::Heartbeat(h) if h.attempt() == attempt && h.sequence() == seq => {
-                    if calls.is_some() && expected.next() != Some(None) {
+                    if calls.is_some() && expected.next() != Some(None)
+                        || h.report.is_some_and(|r| !Case::agrees(&mut last, &r))
+                    {
                         return false;
                     }
                 }
@@ -150,6 +188,7 @@ impl Output {
                     {
                         return false;
                     }
+                    Case::add(&mut last, &c);
                 }
                 Message::Chunk(c) if c.attempt() == attempt && c.sequence() == seq => {
                     let bytes = chunks.entry(c.name().to_owned()).or_default();

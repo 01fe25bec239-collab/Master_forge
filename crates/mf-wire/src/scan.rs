@@ -69,11 +69,13 @@ fn may_miss(name: &str, field: &str) -> bool {
         "Dimension" | "ValueType" | "Role" | "Flow" => field != "kind",
         "Node" => !matches!(field, "type" | "setting"),
         "Call" => matches!(field, "artifact" | "seed" | "repeats"),
+        "ExecReport" => !matches!(field, "case" | "repeats" | "nonfinite" | "wall_ns"),
         _ => matches!(
             (name, field),
             ("Grant", "parent")
                 | ("Reservation" | "Final" | "Obligation", "reason")
                 | ("Capture", "refusal")
+                | ("Heartbeat", "report")
                 | ("Fact", "object")
                 | ("Definition", "length")
                 | ("Update", "after")

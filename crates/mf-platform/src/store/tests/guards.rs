@@ -157,7 +157,14 @@ fn reopen_reaps_before_quota_write() {
     drop(store);
     *now.lock().unwrap() += Duration::from_secs(3);
     for quota in [5000, 6000] {
-        let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(quota)).unwrap();
+        let cfg = Config::new(
+            Some(2.),
+            Bytes::new(64),
+            Bytes::new(quota),
+            Bytes::new(1 << 30),
+            Bytes::new(1 << 20),
+        )
+        .unwrap();
         let writer = Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap();
         writer.db.busy_timeout(Duration::ZERO).unwrap();
         assert_eq!(truncate(&writer.db), (0, 0, 0));
@@ -188,7 +195,14 @@ fn idle_reader_releases_for_other_process() {
         return;
     }
     let root = Fixture::new();
-    let cfg = Config::new(Some(0.5), Bytes::new(64), Bytes::new(4096)).unwrap();
+    let cfg = Config::new(
+        Some(0.5),
+        Bytes::new(64),
+        Bytes::new(4096),
+        Bytes::new(1 << 30),
+        Bytes::new(1 << 20),
+    )
+    .unwrap();
     let mut store = Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap();
     let untouched = store.snapshot().unwrap();
     store.create_project(ProjectId::from_raw(2)).unwrap();
@@ -243,7 +257,14 @@ fn stalled_query_does_not_hold_other_catalogs() {
     require_local_store!();
     let a = Fixture::new();
     let b = Fixture::new();
-    let cfg = Config::new(Some(0.2), Bytes::new(64), Bytes::new(4096)).unwrap();
+    let cfg = Config::new(
+        Some(0.2),
+        Bytes::new(64),
+        Bytes::new(4096),
+        Bytes::new(1 << 30),
+        Bytes::new(1 << 20),
+    )
+    .unwrap();
     let mut first = Store::open(&a.0, Grant::fixed(DOMAIN), cfg.clone()).unwrap();
     let mut second = Store::open(&b.0, Grant::fixed(DOMAIN), cfg).unwrap();
     let now = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
@@ -319,7 +340,14 @@ fn upload(store: &mut Store, data: &[u8]) -> Result<VerifiedObject> {
     store.put(spec, data, spec.length)
 }
 fn quota(root: &Fixture, bytes: u64) -> Store {
-    let cfg = Config::new(Some(2.), Bytes::new(64), Bytes::new(bytes)).unwrap();
+    let cfg = Config::new(
+        Some(2.),
+        Bytes::new(64),
+        Bytes::new(bytes),
+        Bytes::new(1 << 30),
+        Bytes::new(1 << 20),
+    )
+    .unwrap();
     Store::open(&root.0, Grant::fixed(DOMAIN), cfg).unwrap()
 }
 
