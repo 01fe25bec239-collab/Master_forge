@@ -180,7 +180,8 @@ fn payload(k: &Kind) -> usize {
 }
 impl AirBuilder {
     pub(crate) fn footprint(&self) -> usize {
-        self.rows.iter().fold(size_of::<Reader>() * 4, |sum, r| {
+        let rows = self.rows.iter().chain(&self.deep);
+        rows.fold(size_of::<Reader>() * 4, |sum, r| {
             sum.saturating_add(size_of::<Row>() * 4)
                 .saturating_add(payload(&r.kind))
                 .saturating_add(r.links.len().saturating_mul(size_of::<usize>() * 4))

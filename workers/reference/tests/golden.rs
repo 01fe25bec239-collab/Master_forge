@@ -1829,8 +1829,8 @@ fn a_type_that_never_runs_has_a_possible_size() {
         // The bytes or the elements have more than 64 bits.
         ("f32[4294967295,4294967295]", Err(Error::Budget)),
         ("bool[4294967295,4294967295,4294967295]", Err(Error::Budget)),
-        // Also before a later zero.
-        ("f32[4294967295,4294967295,2,0]", Err(Error::Budget)),
+        // One zero is enough, wherever it stands.
+        ("f32[4294967295,4294967295,2,0]", Ok(())),
         // The registry has no such size.
         ("bool[4294967296]", Err(Error::Budget)),
     ] {
@@ -1844,6 +1844,235 @@ fn a_type_that_never_runs_has_a_possible_size() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The item of a scan has a type that no row has to name. The registry has it as
+/// a parameter. A sum of narrow floats is kept in f32, so it needs more bytes.
+#[test]
+fn a_type_that_no_row_names_has_a_possible_size() {
+    let mut wrong = vec![];
+    for (item, expected) in [
+        ("8", Ok(())),
+        ("4294967295,1", Ok(())),
+        ("2147483647,2147483647", Ok(())),
+        ("4294967295,4294967295,0", Ok(())),
+        ("4294967295", Ok(())),
+        ("4294967295,4294967295", Err(Error::Budget)),
+    ] {
+        let step = "node d,ys scan 0 c xs -> f64[] f64[0] @item";
+        let region = "region item
+node c param 0 -> f64[]
+return c c";
+        let main = format!(
+            "in f64[] 3ff0000000000000
+in f32[0,{item}]
+{region}
+region main
+node c input 0 -> f64[]
+node xs input 1 -> f32[0,{item}]
+{step}
+return d ys"
+        );
+        let mut actual = vec![("main", outcome(&main))];
+        for place in PLACES {
+            let results = if place == "scan" { "c x" } else { "c" };
+            let body = format!("node xs const 0 -> f32[0,{item}]\n{step}");
+            let program = unrun(place, &body, results) + "\n" + region;
+            actual.push((place, outcome(&program)));
+        }
+        for (place, actual) in actual {
+            if actual != expected {
+                wrong.push(format!("{item} in {place}: {actual:?}, not {expected:?}"))
+            }
+        }
+    }
+    for (e, n, expected) in [
+        ("f16", "2147483648", Err(Error::Budget)),
+        ("bf16", "2147483648", Err(Error::Budget)),
+        ("f16", "2147483647", Ok(())),
+        ("f16", "0", Ok(())),
+        ("f32", "2147483647", Ok(())),
+    ] {
+        let sum = format!("{e}[{n},2147483648]");
+        let node = format!(
+            "node a const 0 -> {e}[1,{n},2147483648]
+node s const 0 -> {sum}
+node r reduce_sum 1 a s -> {sum}
+node m reduce_max 1 a -> {sum}"
+        );
+        for place in PLACES {
+            let results = if place == "scan" { "c x" } else { "c" };
+            let actual = outcome(&unrun(place, &node, results));
+            if actual != expected {
+                wrong.push(format!("{sum} in {place}: {actual:?}, not {expected:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The carry of a scan, a state and a running sum are kept in f32, and so is all
+/// that has to have the same type. The registry counts these bytes.
+#[test]
+fn a_kept_float_has_a_possible_size_in_f32() {
+    let large = "[2147483648,2147483648]";
+    let regions = "region step
+node c param 0 -> f16SIZE
+node x param 1 -> f16[]
+return c x
+region pair
+node c param 0 -> tuple
+node x param 1 -> f16[]
+return c x
+region same
+node x param 0 -> f16[1]
+return x";
+    let scan = "node a const 0 -> f16SIZE
+node q const 0 -> f16[0]
+node d,e scan 0 a q -> f16SIZE f16[0] @step";
+    let start = "node a const 0 -> f16[1]
+node s const 0 -> f16[1]
+node n const 0 -> f16[1,1]
+node r reduce_sum 1 n s -> f16[1]";
+    let refused = Err(Error::Budget);
+    let mut wrong = vec![];
+    for (size, body, expected) in [
+        (large, scan.to_string(), refused.clone()),
+        ("[2147483648,2147483647]", scan.into(), Ok(())),
+        ("[2147483648,2147483648,0]", scan.into(), Ok(())),
+        (
+            large,
+            "node a const 0 -> f16SIZE
+node b const 0 -> f32[]
+node t tuple 0 b a -> tuple
+node q const 0 -> f16[0]
+node d,e scan 0 t q -> tuple f16[0] @pair"
+                .into(),
+            refused.clone(),
+        ),
+        // The operands of a sum have the type of the sum.
+        (
+            large,
+            "node a const 0 -> f16SIZE
+node s const 0 -> f16[2147483648]
+node r reduce_sum 2 a s -> f16[2147483648]"
+                .into(),
+            refused.clone(),
+        ),
+        // So has what is made of the result.
+        (
+            large,
+            format!("{start}\nnode h broadcast 131073 r -> f16SIZE"),
+            refused.clone(),
+        ),
+        // A conversion and a comparison choose their own type.
+        (
+            large,
+            format!(
+                "{start}\nnode h broadcast 131073 a -> f16SIZE\nnode i convert 0 h -> bf16SIZE"
+            ),
+            Ok(()),
+        ),
+        (
+            large,
+            format!("{start}\nnode h broadcast 131073 a -> f16SIZE\nnode i lt 0 h h -> boolSIZE"),
+            Ok(()),
+        ),
+        // Two calls of one region are two uses with their own types.
+        (
+            large,
+            format!(
+                "{start}
+node u call 0 a -> f16[1] @same
+node v call 0 r -> f16[1] @same
+node h broadcast 131073 u -> f16SIZE"
+            ),
+            Ok(()),
+        ),
+        (
+            large,
+            format!(
+                "{start}
+node u call 0 a -> f16[1] @same
+node v call 0 r -> f16[1] @same
+node h broadcast 131073 v -> f16SIZE"
+            ),
+            refused,
+        ),
+    ] {
+        for place in PLACES {
+            let results = if place == "scan" { "c x" } else { "c" };
+            let program = unrun(place, &body, results) + "\n" + regions;
+            let actual = outcome(&program.replace("SIZE", size));
+            if actual != expected {
+                wrong.push(format!("{size} in {place}: {body}: {actual:?}"))
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The pass that finds the kept floats draws from the fuel of the run.
+#[test]
+fn the_floors_and_the_run_have_one_fuel() {
+    let run = |floors: bool, elements: u32| {
+        let ty = if floors { "f16" } else { "f32" };
+        let large = format!(
+            "{ty}[2147483648,{}]",
+            if floors { 2147483648u32 } else { 1 }
+        );
+        let many: String = (0..15)
+            .map(|i| format!("node a{i} const 0 -> f32[1048576]\n"))
+            .collect();
+        outcome(&format!(
+            "in f32[] 3ff0000000000000
+region main
+node x input 0 -> f32[]
+node b const 0 -> bool[]
+{many}node last const 0 -> f32[{elements}]
+node y cond 0 b x -> f32[] @never @plain
+return y
+region never
+node p param 0 -> f32[]
+node l const 0 -> {large}
+return p
+region plain
+node q param 0 -> f32[]
+return q"
+        ))
+    };
+    // The nodes, the scalars and the arrays before the last one.
+    let rest = 16 * 1048576 - 15 * 1048576 - (15 + 5) - 4;
+    assert_eq!(run(false, rest), Ok(()));
+    assert_eq!(run(false, rest + 1), Err(Error::Budget));
+    assert_eq!(run(true, rest), Err(Error::Budget));
+    assert_eq!(run(true, rest - 1000), Ok(()));
+}
+
+/// An array with a zero in its shape has no elements, so it is never too large.
+#[test]
+fn an_empty_array_runs() {
+    for shape in [
+        "2097152,0",
+        "0,2097152",
+        "4294967295,4294967295,4294967295,0",
+        "4294967295,0,4294967295,4294967295",
+    ] {
+        let program = format!(
+            "in f32[{shape}]
+region main
+node x input 0 -> f32[{shape}]
+node y square 0 x -> f32[{shape}]
+node z reshape 0 y -> f32[0,3]
+return x y z"
+        );
+        assert_eq!(outcome(&program), Ok(()), "{shape}");
+    }
+    let large = "in f32[]
+region main
+node x const 0 -> f32[2097152,1]
+return x";
+    assert_eq!(outcome(large), Err(Error::Budget));
 }
 
 /// A slot of the program holds one given value, and an input is a key for all

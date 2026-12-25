@@ -1,6 +1,7 @@
 //! The closed signature table for builders and segment decoding. Operations
 //! outside this table require an explicit external definition.
 use crate::control::outputs;
+use crate::lengths::Answer;
 use crate::*;
 
 /// Information flow from the closed signature table. It is derived metadata,
@@ -41,20 +42,27 @@ pub(crate) fn same<'a, 'b>(
     a: impl IntoIterator<Item = &'a Type>,
     b: impl IntoIterator<Item = &'b Type>,
 ) -> bool {
-    let mut b = b.into_iter();
-    a.into_iter()
-        .all(|x| b.next().is_some_and(|y| x.compatible(y)))
-        && b.next().is_none()
+    same_by(a, b, &|a, b| Answer::plain(a.compatible(b))) == Answer::Yes(())
+}
+pub(crate) fn same_by<'a, 'b>(
+    a: impl IntoIterator<Item = &'a Type>,
+    b: impl IntoIterator<Item = &'b Type>,
+    same: &impl Fn(&Type, &Type) -> Answer,
+) -> Answer {
+    let (a, b): (Vec<_>, Vec<_>) = (a.into_iter().collect(), b.into_iter().collect());
+    if a.len() != b.len() {
+        return Answer::No;
+    }
+    Answer::all(a.into_iter().zip(b).map(|(a, b)| same(a, b)))
 }
 pub(crate) fn marker(ty: &Type) -> bool {
     matches!(ty, Type::Tensor(_,dims) if dims==&[Dim::Lit(u32::MAX)] && *ty==Type::f32([Dim::Lit(u32::MAX)]))
 }
+pub(crate) const MARKER: Error = Error::Invalid("use the legacy marker only at aggregate ports");
 /// A legacy aggregate has no scalar value or independently typed fields.
 pub(crate) fn unreserved(ty: &Type) -> Result<(), Error> {
     if marker(ty) {
-        return Err(Error::Invalid(
-            "use the legacy marker only at aggregate ports",
-        ));
+        return Err(MARKER);
     }
     Ok(())
 }
@@ -176,6 +184,7 @@ impl AirBuilder {
         op: &Op,
         args: &[&Type],
         ranges: &mut crate::validate::Ranges,
+        declared: &crate::validate::Declared,
     ) -> Result<(), Error> {
         let (children, inputs) = row.links.split_at(row.regions);
         let d = &op.def;
@@ -230,7 +239,7 @@ impl AirBuilder {
             if !simple || op.external || op.opaque.is_some() {
                 return Err(Error::Binding);
             }
-            return e.check_tensor(op, args);
+            return e.check_tensor(op, args, declared);
         }
         let valid = match name {
             "input" => simple && pure && args.is_empty() && !ty.contains_state(),
@@ -318,7 +327,7 @@ impl AirBuilder {
                     && self.projection(inputs[0], op.words[0] as usize, ty)?
             }
             "call" | "cond" | "while" | "scan" => {
-                pure && self.region_ports(op, children, args, results, ranges)?
+                pure && self.region_ports(op, children, args, results, ranges, declared)?
             }
             "emit" => {
                 simple
@@ -377,6 +386,7 @@ impl AirBuilder {
         args: &[&Type],
         results: &[Type],
         ranges: &mut crate::validate::Ranges,
+        declared: &crate::validate::Declared,
     ) -> Result<bool, Error> {
         let fixed = |params: &[Type]| same(params, args.iter().copied());
         let yielded = |ys: &[&Type]| same(ys.iter().copied(), results);
@@ -448,7 +458,7 @@ impl AirBuilder {
                             return Ok(false);
                         }
                         for t in &p[..n] {
-                            t.check(true, ranges)?
+                            t.check(true, ranges, declared)?
                         }
                         let slice = |tensor: &Type, item: &Type| {
                             if let (Type::Tensor(a, dims), Type::Tensor(b, part)) = (tensor, item) {

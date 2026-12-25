@@ -1,5 +1,7 @@
 //! Shape rules for inventory operations. Packed settings are checked before
 //! operand arity or compatibility. Never infer a broadcast from equal volumes.
+use crate::lengths::Answer;
+use crate::validate::Declared;
 use crate::{DType, Dim, Error, Op, Precision, Type, registry::Entry};
 use Error::Invalid;
 
@@ -20,20 +22,37 @@ fn tensor(t: &Type) -> Result<(&Precision, &[Dim]), Error> {
         _ => Err(SHAPE),
     }
 }
-fn volume(dims: &[Dim]) -> Result<(u64, Vec<&Dim>), Error> {
-    let mut n = 1u64;
-    let mut symbolic = vec![];
+/// A number of elements: a number, and the sizes that depend on a length, without the
+/// numbers that divide them. Without an answer whether it is empty the sizes stay, and
+/// `open` is set.
+fn volume(dims: &[Dim], declared: &Declared, open: &mut bool) -> Result<(i128, Vec<Dim>), Error> {
+    let zero = declared.zero(dims);
+    *open |= zero == Answer::Unknown;
+    let empty = match zero {
+        Answer::Yes(()) => true,
+        Answer::No | Answer::Unknown => false,
+    };
+    let (mut known, mut symbolic) = (vec![], vec![]);
     for d in dims {
-        if let Some(k) = d.extent(&Default::default())? {
-            n = n.checked_mul(k).ok_or(Error::Limit)?;
-        } else {
-            symbolic.push(d)
+        match d.extent(&Default::default())? {
+            Some(k) => known.push(i128::from(k)),
+            None => symbolic.push(d),
         }
     }
-    if n == 0 {
-        symbolic.clear()
+    if empty {
+        return Ok((0, vec![]));
     }
-    Ok((n, symbolic))
+    let Some(n) = known.iter().try_fold(1i128, |n, &k| n.checked_mul(k)) else {
+        // Above 128 bits the numbers stay sizes too.
+        return Ok((1, dims.to_vec()));
+    };
+    let (numbers, parts): (Vec<_>, Vec<_>) = symbolic.iter().map(|d| d.apart()).unzip();
+    // All or none of them, so that the order of the sizes does not matter.
+    let all = numbers.iter().try_fold(n, |n, &k| n.checked_mul(k.into()));
+    Ok(match all {
+        Some(n) => (n, parts),
+        None => (n, symbolic.into_iter().cloned().collect()),
+    })
 }
 fn equal(a: &[Dim], b: &[Dim]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(i, j)| i.equivalent(j))
@@ -72,12 +91,42 @@ pub(crate) fn selection(ty: &Type, args: &[&Type]) -> Result<(), Error> {
         Err(SHAPE)
     }
 }
+fn filled(op: &Op, from: &Type, declared: &Declared) -> Result<(), Error> {
+    for axis in occupied(op, from) {
+        match declared.zero([axis]) {
+            Answer::Yes(()) => return Err(Invalid("EmptyAxis")),
+            Answer::No => (),
+            Answer::Unknown => return Err(Error::Limit),
+        }
+    }
+    Ok(())
+}
+/// The axes of the first operand that this operation needs to have an element.
+pub(crate) fn occupied<'a>(op: &Op, from: &'a Type) -> Vec<&'a Dim> {
+    let entry = crate::registry::entry(&op.def.name, op.def.version.into());
+    let (Some(entry), Ok((_, dims))) = (entry, tensor(from)) else {
+        return vec![];
+    };
+    let word = op.words[0] as usize;
+    let needed = |axis: &usize| match entry.check {
+        "shift" => *axis == word & 255,
+        "reduce" => *axis < 32 && word >> axis & 1 == 1,
+        _ => false,
+    };
+    let axes = dims.iter().enumerate().filter(|(axis, _)| needed(axis));
+    axes.map(|(_, d)| d).collect()
+}
 fn fits(word: u32, bits: usize) -> bool {
     bits >= 32 || word >> bits == 0
 }
 
 impl Entry {
-    pub(crate) fn check_tensor(&self, op: &Op, args: &[&Type]) -> Result<(), Error> {
+    pub(crate) fn check_tensor(
+        &self,
+        op: &Op,
+        args: &[&Type],
+        declared: &Declared,
+    ) -> Result<(), Error> {
         self.definition.check_registration(&op.def)?;
         let w = op.words[0];
         let (_, out) = tensor(&op.ty)?;
@@ -117,10 +166,8 @@ impl Entry {
                     && equal(x, out)
             }
             "shift" => {
-                let axis = x.get((w & 255) as usize).ok_or(Invalid("AxisMissing"))?;
-                if axis.equivalent(&Dim::Lit(0)) {
-                    return Err(Invalid("EmptyAxis"));
-                }
+                x.get((w & 255) as usize).ok_or(Invalid("AxisMissing"))?;
+                filled(op, args[0], declared)?;
                 equal(x, out)
             }
             "contract" => {
@@ -137,14 +184,9 @@ impl Entry {
                 if !fits(w, x.len()) {
                     return Err(Invalid("AxisMissing"));
                 }
-                let mut kept = vec![];
-                for (i, d) in x.iter().enumerate() {
-                    if w & (1 << i) == 0 {
-                        kept.push(d.clone())
-                    } else if arity == 1 && d.equivalent(&Dim::Lit(0)) {
-                        return Err(Invalid("EmptyAxis"));
-                    }
-                }
+                let kept = x.iter().enumerate().filter(|(i, _)| w & (1 << i) == 0);
+                let kept: Vec<_> = kept.map(|(_, d)| d.clone()).collect();
+                filled(op, args[0], declared)?;
                 if !p.requested.floating() {
                     return Err(FLOATS);
                 }
@@ -164,17 +206,40 @@ impl Entry {
                 }) && src.next().is_none()
             }
             "reshape" => {
-                let (n, mut a) = volume(x)?;
-                let (m, b) = volume(out)?;
-                if n != m || a.len() != b.len() {
-                    return Err(Invalid("ElementCount"));
-                }
-                for dim in b {
-                    let i = a
-                        .iter()
-                        .position(|d| d.equivalent(dim))
-                        .ok_or(Invalid("ElementCount"))?;
-                    a.swap_remove(i);
+                let mut open = false;
+                let (n, mut a) = volume(x, declared, &mut open)?;
+                let (m, mut b) = volume(out, declared, &mut open)?;
+                let same = |a: &[Dim], b: &[Dim]| declared.same((n, a), (m, b));
+                let (whole, other) = (a.clone(), b.clone());
+                // A size on both sides is left out, whatever its value is.
+                let mut left_out = |a: &mut Vec<Dim>, same: &dyn Fn(&Dim, &Dim) -> bool| {
+                    b.retain(|dim| {
+                        let i = a.iter().position(|d| same(d, dim));
+                        i.map(|i| a.swap_remove(i)).is_none()
+                    });
+                    b.is_empty() && a.is_empty() && n == m
+                };
+                if !left_out(&mut a, &Dim::equivalent) {
+                    let one = std::slice::from_ref::<Dim>;
+                    let count = Invalid("ElementCount");
+                    match same(&whole, &other) {
+                        Some(Answer::Yes(())) => (),
+                        Some(Answer::No) => return Err(count),
+                        // Only what is proven is left out. If the rest is not the same,
+                        // the whole may still be, where a size that is left out is zero.
+                        whole @ (None | Some(Answer::Unknown)) => {
+                            left_out(&mut a, &|x, y| {
+                                declared.same((1, one(x)), (1, one(y))) == Some(Answer::Yes(()))
+                            });
+                            match same(&a, &b) {
+                                Some(Answer::Yes(())) => (),
+                                None | Some(Answer::No) if whole.is_none() && !open => {
+                                    return Err(count);
+                                }
+                                _ => return Err(Error::Limit),
+                            }
+                        }
+                    }
                 }
                 true
             }

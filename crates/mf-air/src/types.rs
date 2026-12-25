@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::lengths::Answer;
 use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -240,17 +241,36 @@ impl Type {
         Ok(())
     }
     pub(crate) fn compatible(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Tensor(a, x), Self::Tensor(b, y)) => {
-                a == b && x.len() == y.len() && x.iter().zip(y).all(|(l, r)| l.equivalent(r))
+        self.compatible_by(other, &|a, b| Answer::plain(a.equivalent(b))) == Answer::Yes(())
+    }
+    /// Whether they agree as they are written. If not, the facts about their lengths may
+    /// still say so.
+    pub(crate) fn written(&self, other: &Self) -> Answer {
+        self.compatible_by(other, &|a, b| {
+            if a.equivalent(b) {
+                Answer::Yes(())
+            } else {
+                Answer::Unknown
             }
-            (Self::Tuple(x), Self::Tuple(y)) => {
-                x.len() == y.len() && x.iter().zip(y).all(|(l, r)| l.compatible(r))
+        })
+    }
+    /// The same with another rule for the sizes.
+    pub(crate) fn compatible_by(
+        &self,
+        other: &Self,
+        size: &impl Fn(&Dim, &Dim) -> Answer,
+    ) -> Answer {
+        match (self, other) {
+            (Self::Tensor(a, x), Self::Tensor(b, y)) if a == b && x.len() == y.len() => {
+                Answer::all(x.iter().zip(y).map(|(l, r)| size(l, r)))
+            }
+            (Self::Tuple(x), Self::Tuple(y)) if x.len() == y.len() => {
+                Answer::all(x.iter().zip(y).map(|(l, r)| l.compatible_by(r, size)))
             }
             (Self::State(x), Self::State(y))
             | (Self::Set(x), Self::Set(y))
-            | (Self::Dist(x), Self::Dist(y)) => x.compatible(y),
-            _ => self == other,
+            | (Self::Dist(x), Self::Dist(y)) => x.compatible_by(y, size),
+            _ => Answer::plain(self == other),
         }
     }
 }
@@ -335,6 +355,45 @@ impl<'a> Affine<'a> {
     }
 }
 impl Dim {
+    /// This size as a positive number and the size to multiply it with.
+    pub(crate) fn apart(&self) -> (u64, Self) {
+        let mut form = Affine::default();
+        if form.add(self, 1, &Default::default()) != Ok(true) {
+            let part = |k: i64, x: &Self| {
+                let (n, rest) = x.apart();
+                Some((n.checked_mul(k.try_into().ok()?)?, rest)).filter(|x| x.0 > 0)
+            };
+            let parts = match self {
+                Self::Scale(k, x) => part(*k, x),
+                _ => None,
+            };
+            return parts.unwrap_or_else(|| (1, self.clone()));
+        }
+        let terms = form.coefficients.iter();
+        let mut terms: Vec<_> = terms.map(|(&v, &n)| (n, Self::Var(v.into()))).collect();
+        terms.push((form.constant, Self::Lit(1)));
+        let divisor = terms.iter().fold(0, |mut a, (n, _)| {
+            let mut b = n.unsigned_abs();
+            while b != 0 {
+                (a, b) = (b, a % b)
+            }
+            a
+        });
+        if divisor < 2 {
+            return (1, self.clone());
+        }
+        let term = |(n, d): (i128, Self)| {
+            let n = n / i128::try_from(divisor).ok()?;
+            Some(match i64::try_from(n).ok()? {
+                1 => d,
+                n => Self::Scale(n, Box::new(d)),
+            })
+        };
+        let terms = terms.into_iter().filter(|(n, _)| *n != 0).map(term);
+        let rest = terms.reduce(|a, b| Some(Self::Add(Box::new(a?), Box::new(b?))));
+        let parts = u64::try_from(divisor).ok().zip(rest.flatten());
+        parts.unwrap_or_else(|| (1, self.clone()))
+    }
     pub(crate) fn equivalent(&self, other: &Self) -> bool {
         if self == other {
             return true;

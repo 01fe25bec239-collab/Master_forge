@@ -1,6 +1,8 @@
 //! Substitution contracts for validated, projected graphs. Only explicit
 //! identities bind across an edit. Each holds a set of compatible schemas,
 //! independent of operand order, sharing and invocation counts.
+use crate::lengths::{Answer, Need};
+use crate::validate::{Between, Domain, Links, Part};
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +17,7 @@ impl InfoFlow {
     }
 }
 
+const BOUNDARY: Error = Error::Invalid("match the replacement port type and role");
 const FLOW: Error = Error::Invalid("keep information flow within the site's class");
 const CHANNELS: Error = Error::Invalid("use only effect channels available at the site");
 
@@ -106,23 +109,39 @@ struct Schema<'a> {
     state: Option<&'a Control>,
 }
 
-impl Schema<'_> {
-    fn same(&self, other: &Self) -> bool {
-        self.result.compatible(other.result)
-            && self.roles == other.roles
-            && self.state == other.state
-            && ports::same(self.inputs.iter().copied(), other.inputs.iter().copied())
-            && self.regions.len() == other.regions.len()
-            && self
-                .regions
-                .iter()
-                .zip(&other.regions)
-                .all(|((p, r), (q, s))| {
-                    ports::same(*p, *q) && ports::same(r.iter().copied(), s.iter().copied())
-                })
+impl<'a> Schema<'a> {
+    /// All types of the port, in one order.
+    fn types(&self) -> Vec<&'a Type> {
+        let regions = self.regions.iter();
+        let regions = regions.flat_map(|(p, r)| p.iter().chain(r.iter().copied()));
+        let inputs = self.inputs.iter().copied();
+        [self.result]
+            .into_iter()
+            .chain(inputs)
+            .chain(regions)
+            .collect()
+    }
+    fn same(&self, other: &Self, same: &Same) -> Answer {
+        if self.roles != other.roles
+            || self.state != other.state
+            || self.regions.len() != other.regions.len()
+        {
+            return Answer::No;
+        }
+        let result = same(self.result, other.result);
+        let (a, b) = (self.inputs.iter().copied(), other.inputs.iter().copied());
+        let inputs = ports::same_by(a, b, &same);
+        let regions = self.regions.iter().zip(&other.regions);
+        let regions = regions.flat_map(|((p, r), (q, s))| {
+            let results = ports::same_by(r.iter().copied(), s.iter().copied(), &same);
+            [ports::same_by(*p, *q, &same), results]
+        });
+        Answer::all([result, inputs].into_iter().chain(regions))
     }
 }
 
+/// How the types on the two sides of an edit are compared.
+type Same<'s> = dyn Fn(&Type, &Type) -> Answer + 's;
 type Bindings<'a> = HashMap<Port<'a>, Vec<usize>>;
 
 #[derive(Default)]
@@ -291,13 +310,116 @@ impl AirBuilder {
         }
     }
 
-    fn same_region(&self, at: usize, other: &Self, target: usize) -> Result<bool, Error> {
+    fn same_region(
+        &self,
+        at: usize,
+        other: &Self,
+        target: usize,
+        same: &Same,
+    ) -> Result<Answer, Error> {
         let (inputs, outputs) = self.signature(at)?;
         let (args, results) = other.signature(target)?;
-        Ok(ports::same(inputs, args) && ports::same(outputs, results))
+        Ok(Answer::all([
+            ports::same_by(inputs, args, &same),
+            ports::same_by(outputs, results, &same),
+        ]))
     }
 
+    /// What the design before an edit and the one after it have in common: the rows that
+    /// stay, and the ports that both have.
+    fn kept(&self, path: &[usize], other: &Self) -> Result<Links, Error> {
+        let (mut site, mut target) = (self.rows.len() - 1, other.rows.len() - 1);
+        let mut links = Links::new(self, other);
+        let (mut todo, mut seen) = (vec![], HashSet::new());
+        let mut rows = vec![];
+        for &edge in path {
+            let row = &self.rows[site];
+            rows.push(row);
+            let links = row.links.iter().enumerate();
+            todo.extend(links.filter(|&(at, _)| at != edge).map(|(_, &l)| l));
+            site = row.links[edge];
+            target = other.rows[target].links[edge];
+        }
+        while let Some(i) = todo.pop() {
+            if seen.insert(i) {
+                rows.push(&self.rows[i]);
+                todo.extend(&self.rows[i].links)
+            }
+        }
+        let mut dims = vec![];
+        for row in rows {
+            row.types().for_each(|t| t.dims(&mut dims));
+            dims.extend(row.steps())
+        }
+        let dims: HashSet<_> = dims.into_iter().collect();
+        dims.into_iter().for_each(|d| links.row(d));
+        // The port of the edit, then the ones that have a name of their own.
+        match (&self.rows[site].kind, &other.rows[target].kind) {
+            (Kind::Op(a), Kind::Op(b)) => links.port(&a.ty, &b.ty),
+            (Kind::Region(_), Kind::Region(_)) => {
+                let (inputs, outputs) = self.signature(site)?;
+                let (args, results) = other.signature(target)?;
+                let old = inputs.iter().zip(args);
+                let new = outputs.into_iter().zip(results);
+                old.chain(new).for_each(|(a, b)| links.port(a, b));
+            }
+            _ => (),
+        }
+        let old = self.site(vec![self.rows.len() - 1], &self.facts()?).ports;
+        let new = other
+            .site(vec![other.rows.len() - 1], &other.facts()?)
+            .ports;
+        for (key, uses) in &old {
+            let Some(next) = new.get(key) else { continue };
+            let left = uses.iter().map(|&i| Ok(self.schema(*key, i)?.types()));
+            let left = left.collect::<Result<HashSet<_>, Error>>()?;
+            let right = next.iter().map(|&i| Ok(other.schema(*key, i)?.types()));
+            let right = right.collect::<Result<HashSet<_>, Error>>()?;
+            for a in &left {
+                for b in right.iter().filter(|b| b.len() == a.len()) {
+                    a.iter().zip(b).for_each(|(a, b)| links.port(a, b))
+                }
+            }
+        }
+        Ok(links)
+    }
+
+    /// The boundary of an edit. The types may only agree by what the ranges and the
+    /// slots of the two designs say, but most agree as they are written.
     pub(crate) fn check_edit(&self, path: &[usize], other: &Self) -> Result<(), Error> {
+        let (old, new) = (self.resolved_types()?, other.resolved_types()?);
+        let written = old.check_boundary(path, &new, &Type::written);
+        if written.is_ok() && [self, other].iter().any(|g| Domain::new(g).free()) {
+            return Ok(());
+        }
+        let between = Between::new(vec![
+            Part {
+                graph: self,
+                beside: None,
+                links: Links::default(),
+            },
+            Part {
+                graph: other,
+                beside: None,
+                links: self.kept(path, other)?,
+            },
+        ]);
+        if written.is_err() {
+            // The facts have each fixed length, so the sizes stay as the links know them.
+            self.check_boundary(path, other, &|a, b| between.same([0, 1], a, b))?
+        }
+        match Domain::new(other).possible(Need::ALL, &mut (1 << 22)) {
+            Answer::Yes(()) => between.possible().or(BOUNDARY),
+            // A finished design without any lengths has its own refusal.
+            Answer::No => Ok(()),
+            // Joint lengths are also lengths of the finished design.
+            Answer::Unknown => match between.possible() {
+                Answer::Yes(()) => Ok(()),
+                Answer::No | Answer::Unknown => Err(Error::Limit),
+            },
+        }
+    }
+    fn check_boundary(&self, path: &[usize], other: &Self, same: &Same) -> Result<(), Error> {
         let before = self.facts()?;
         let after = other.facts()?;
         let (mut site, mut target) = (self.rows.len() - 1, other.rows.len() - 1);
@@ -313,11 +435,13 @@ impl AirBuilder {
             target = other.rows[target].links[edge];
         }
         match (&self.rows[site].kind, &other.rows[target].kind) {
-            (Kind::Op(a), Kind::Op(b))
-                if a.ty.compatible(&b.ty) && a.boundary_role() == b.boundary_role() => {}
-            (Kind::Region(_), Kind::Region(_)) if self.same_region(site, other, target)? => (),
-            _ => return Err(Error::Invalid("match the replacement port type and role")),
+            (Kind::Op(a), Kind::Op(b)) if a.boundary_role() == b.boundary_role() => {
+                same(&a.ty, &b.ty)
+            }
+            (Kind::Region(_), Kind::Region(_)) => self.same_region(site, other, target, same)?,
+            _ => Answer::No,
         }
+        .or(BOUNDARY)?;
         let mismatch = Error::Invalid("match each instance's typed ports and state specification");
         // The fresh validator has already checked each declared class
         // on the composed graph. Ordinary calls impose no flow ceiling.
@@ -342,20 +466,17 @@ impl AirBuilder {
                 }
                 return Err(mismatch);
             };
-            if !self.same_schemas(*key, old, other, new)? {
-                return Err(mismatch);
-            }
+            self.same_schemas(*key, old, other, new, same)?
+                .or(mismatch.clone())?;
             if matches!(key, Port::Call(_) | Port::Slot(..)) {
                 let a = self.bodies(old, &before);
                 let b = other.bodies(new, &after);
                 if !b.channels.is_subset(&a.channels) {
                     return Err(CHANNELS);
                 }
-                if !self
-                    .keep_bindings(&a.ports, other, &b.ports, |id| matches!(id, Port::Slot(..)))?
-                {
-                    return Err(mismatch);
-                }
+                let slot = |id: &Port| matches!(id, Port::Slot(..));
+                self.keep_bindings(&a.ports, other, &b.ports, slot, same)?
+                    .or(mismatch.clone())?
             }
             if matches!(key, Port::Slot(..)) {
                 let arms = old.iter().map(|&i| self.rows[i].regions).max().unwrap_or(0);
@@ -363,9 +484,9 @@ impl AirBuilder {
                     for index in 0..arms {
                         let a = self.arm(old, index, &before);
                         let b = other.arm(new, index, &after);
-                        if !self.keep_bindings(&a, other, &b, |id| right.ports.contains_key(id))? {
-                            return Err(mismatch);
-                        }
+                        let kept = |id: &Port| right.ports.contains_key(id);
+                        self.keep_bindings(&a, other, &b, kept, same)?
+                            .or(mismatch.clone())?
                     }
                 }
             }
@@ -379,19 +500,19 @@ impl AirBuilder {
         other: &Self,
         new: &Bindings<'_>,
         required: impl Fn(&Port<'a>) -> bool,
-    ) -> Result<bool, Error> {
+        same: &Same,
+    ) -> Result<Answer, Error> {
+        let mut all = vec![];
         for (key, uses) in old {
             if !required(key) {
                 continue;
             }
             let Some(next) = new.get(key) else {
-                return Ok(false);
+                return Ok(Answer::No);
             };
-            if !self.same_schemas(*key, uses, other, next)? {
-                return Ok(false);
-            }
+            all.push(self.same_schemas(*key, uses, other, next, same)?)
         }
-        Ok(true)
+        Ok(Answer::all(all))
     }
 
     fn same_schemas(
@@ -400,7 +521,8 @@ impl AirBuilder {
         old: &[usize],
         other: &Self,
         new: &[usize],
-    ) -> Result<bool, Error> {
+        same: &Same,
+    ) -> Result<Answer, Error> {
         let left = old
             .iter()
             .map(|&i| self.schema(key, i))
@@ -411,8 +533,13 @@ impl AirBuilder {
             .collect::<Result<Vec<_>, _>>()?;
         // Membership in both directions ignores multiplicity. Use type
         // compatibility rather than hashing raw symbolic dimensions.
-        Ok(left.iter().all(|a| right.iter().any(|b| a.same(b)))
-            && right.iter().all(|b| left.iter().any(|a| a.same(b))))
+        let old = left
+            .iter()
+            .map(|a| Answer::any(right.iter().map(|b| a.same(b, same))));
+        let new = right
+            .iter()
+            .map(|b| Answer::any(left.iter().map(|a| a.same(b, same))));
+        Ok(Answer::all(old.chain(new)))
     }
 }
 

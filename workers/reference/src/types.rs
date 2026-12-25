@@ -21,6 +21,9 @@ use std::{
     rc::Rc,
 };
 
+mod floors;
+use floors::Floors;
+
 /// Where a key or a state comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Source {
@@ -53,13 +56,20 @@ struct Row {
     depth: usize,
     state: bool,
     key: bool,
+    /// It holds narrow floats.
+    narrow: bool,
+    /// Some of them have no possible size if they are kept in f32.
+    wide: bool,
 }
 #[derive(Default)]
 struct Table {
     rows: Vec<Row>,
     index: HashMap<Full, usize>,
-    /// A type has one level too many, unless the array inside is a key.
-    deep: bool,
+    /// The registry has no such type: it has one level too many, unless the array
+    /// inside is a key, or no possible size. Any other mistake is named first.
+    beyond: bool,
+    /// The size of a type depends on its floor.
+    wide: bool,
 }
 fn pair() -> &'static Type {
     static PAIR: std::sync::LazyLock<Type> =
@@ -82,6 +92,8 @@ impl Table {
             },
             state: matches!(full, Full::State { .. }),
             key: matches!(full, Full::Key(_)),
+            narrow: false,
+            wide: false,
             full,
         };
         if let Full::Tuple(parts) = &row.full {
@@ -89,16 +101,29 @@ impl Table {
                 row.depth = row.depth.max(part.depth);
                 row.state |= part.state;
                 row.key |= part.key;
+                row.narrow |= part.narrow;
+                row.wide |= part.wide;
             }
             row.depth += 1;
         }
         self.level(row.depth)?;
+        // Every type comes here, also the item of a scan, which no row declares.
+        if let Full::Array(ty) | Full::State { ty, .. } = &row.full
+            && let Type::Array(e, d) = ty
+            && let Ok(e) = dtype(*e)
+        {
+            let kept = inspection::floored(e);
+            self.beyond |= inspection::size(e, d).is_err();
+            row.narrow = kept != e;
+            row.wide = row.narrow && inspection::size(kept, d).is_err();
+            self.wide |= row.wide
+        }
         self.index.insert(row.full.clone(), self.rows.len());
         self.rows.push(row);
         Ok(self.rows.len() - 1)
     }
     fn level(&mut self, depth: usize) -> Result<()> {
-        self.deep |= depth > MAX_TYPE_DEPTH;
+        self.beyond |= depth > MAX_TYPE_DEPTH;
         if depth > MAX_TYPE_DEPTH + 1 {
             return Err(Budget);
         }
@@ -142,6 +167,8 @@ impl Table {
 /// What a region says to the operation that names it.
 struct Summary {
     results: Vec<usize>,
+    /// The parameters and the results of one use, with what ties them.
+    ties: [Vec<usize>; 2],
     /// It holds a loop that can run past its bound.
     loops: bool,
     /// It holds an occurrence that can fail or writes the state.
@@ -155,6 +182,8 @@ struct Info<'a> {
     /// The node and the result that each operand names.
     args: Vec<(usize, usize)>,
     results: Vec<usize>,
+    /// The results in the pass on the floors.
+    ties: Vec<usize>,
     loops: bool,
     faults: bool,
     height: usize,
@@ -171,6 +200,7 @@ type Done<'a> = HashMap<(&'a str, Place, Vec<usize>), Rc<Summary>>;
 struct Check<'a> {
     program: &'a Program,
     table: Table,
+    floors: Floors,
     done: Done<'a>,
     /// The input slots that a random operation uses.
     keys: BTreeSet<u32>,
@@ -180,12 +210,14 @@ struct Check<'a> {
     again: bool,
     fuel: usize,
 }
-pub(super) fn check(program: &Program) -> Result<()> {
+/// Check all types. The floors draw from the fuel of the run.
+pub(super) fn check(program: &Program, run: &mut usize) -> Result<()> {
     // Choice of fuel, in nodes and operands.
     const FUEL: usize = 16 * mf_wire::MAX_NODES;
     let mut check = Check {
         program,
         table: Table::default(),
+        floors: Floors::new(false),
         done: HashMap::new(),
         keys: BTreeSet::new(),
         slots: HashMap::new(),
@@ -194,16 +226,26 @@ pub(super) fn check(program: &Program) -> Result<()> {
     };
     loop {
         let result = check.region("main", Place::Main, &[], 0);
+        let mut floors = check.floors.on;
         if !std::mem::take(&mut check.again) {
             result?;
-            return if check.table.deep {
-                Err(Budget)
-            } else {
-                Ok(())
-            };
+            if check.table.beyond || check.floors.beyond {
+                return Err(Budget);
+            }
+            if floors {
+                *run = check.fuel;
+                return Ok(());
+            }
+            if !check.table.wide {
+                return Ok(());
+            }
+            // Only the floors are open. They need a pass of their own.
+            floors = true;
+            check.fuel = *run
         }
         check.done.clear();
         check.table = Table::default();
+        check.floors = Floors::new(floors)
     }
 }
 fn same(b: bool) -> Result<()> {
@@ -377,8 +419,8 @@ impl<'a> Check<'a> {
         inner: &mut Inner,
         name: &'a str,
         (place, depth): (Place, usize),
-        args: &[usize],
-    ) -> Result<Vec<usize>> {
+        (args, ties): (&[usize], &[usize]),
+    ) -> Result<(Vec<usize>, Vec<usize>)> {
         let (mut params, mut actual) = (vec![], vec![]);
         for (i, &at) in args.iter().enumerate() {
             let mut found = vec![];
@@ -398,7 +440,16 @@ impl<'a> Check<'a> {
                 source => source,
             })
         });
-        results.collect()
+        let results = results.collect::<Result<_>>()?;
+        let mut copies = HashMap::new();
+        let [given, gives] = &summary.ties;
+        for (&formal, &actual) in given.iter().zip(ties) {
+            let formal = self.floors.again(&mut copies, formal);
+            self.floors.tie(actual, formal)
+        }
+        let gives = gives.iter().map(|&at| self.floors.again(&mut copies, at));
+        let gives = gives.collect();
+        Ok((results, gives))
     }
     fn region(
         &mut self,
@@ -420,6 +471,8 @@ impl<'a> Check<'a> {
             Place::Main => cell_linked(region, &live),
             _ => None,
         };
+        let formals = params.iter().map(|&ty| self.floors.value(&self.table, ty));
+        let formals: Vec<_> = formals.collect();
         let mut env = BTreeMap::<&str, (usize, usize)>::new();
         let mut infos: Vec<Info> = vec![];
         for (at, n) in region.nodes.iter().enumerate() {
@@ -431,9 +484,12 @@ impl<'a> Check<'a> {
                 .map(|s| env.get(s.as_str()).copied().ok_or(InvalidProgram))
                 .collect::<Result<Vec<_>>>()?;
             let types: Vec<_> = args.iter().map(|&(i, k)| infos[i].results[k]).collect();
+            let ties: Vec<_> = args.iter().map(|&(i, k)| infos[i].ties[k]).collect();
             let place = (place, linked == Some(at));
-            let mut info = self.node(n, place, &types, params, depth + 1)?;
+            let mut info = self.node(n, place, (&types, &ties), (params, &formals), depth + 1)?;
             info.args = args;
+            let work = std::mem::take(&mut self.floors.work);
+            self.spend(work)?;
             let count = info.results.len();
             same(count == n.results.len() && count == n.types.len())?;
             for (k, (name, ty)) in n.results.iter().zip(&n.types).enumerate() {
@@ -468,6 +524,10 @@ impl<'a> Check<'a> {
         let loops = self.flow(&infos, &live, &returns, params, place)?;
         let summary = Rc::new(Summary {
             results: returns.iter().map(|&(i, k)| infos[i].results[k]).collect(),
+            ties: [
+                formals,
+                returns.iter().map(|&(i, k)| infos[i].ties[k]).collect(),
+            ],
             loops,
             faults: infos.iter().any(|i| i.faults),
             height: infos.iter().map(|i| i.height).max().unwrap_or(0),
@@ -568,8 +628,8 @@ impl<'a> Check<'a> {
         &mut self,
         n: &'a Node,
         (place, reads_state): (Place, bool),
-        args: &[usize],
-        params: &[usize],
+        (args, ties): (&[usize], &[usize]),
+        (params, formals): (&[usize], &[usize]),
         depth: usize,
     ) -> Result<Info<'a>> {
         let i = n.word as usize;
@@ -582,6 +642,7 @@ impl<'a> Check<'a> {
             node: n,
             args: vec![],
             results: vec![],
+            ties: vec![],
             loops: false,
             faults: false,
             height: 0,
@@ -633,15 +694,21 @@ impl<'a> Check<'a> {
             }
             ("call", _, [body]) => {
                 self.closed(args, false)?;
-                info.results = self.enter(&mut inner, body, (Place::Inner, depth), args)?;
+                (info.results, info.ties) =
+                    self.enter(&mut inner, body, (Place::Inner, depth), (args, ties))?;
                 return Ok(inner.finish(info));
             }
             ("cond", [c, rest @ ..], [yes, no]) => {
                 same(self.table.read(*c)?.array()? == (Element::Bool, &[]))?;
                 self.closed(rest, false)?;
-                let yes = self.enter(&mut inner, yes, (Place::Inner, depth), rest)?;
-                let no = self.enter(&mut inner, no, (Place::Inner, depth), rest)?;
+                let rest = (rest, &ties[1..]);
+                let (yes, ties) = self.enter(&mut inner, yes, (Place::Inner, depth), rest)?;
+                let (no, others) = self.enter(&mut inner, no, (Place::Inner, depth), rest)?;
                 same(yes.len() == no.len())?;
+                for (&a, b) in ties.iter().zip(others) {
+                    self.floors.tie(a, b)
+                }
+                info.ties = ties;
                 let pairs = yes.into_iter().zip(no);
                 let ys = pairs.map(|(a, b)| self.join(a, b, false));
                 info.results = ys.collect::<Result<_>>()?;
@@ -651,15 +718,19 @@ impl<'a> Check<'a> {
                 n.bound.ok_or(SettingInvalid)?;
                 self.closed(&[carry], false)?;
                 self.closed(rest, true)?;
-                let flag = self.enter(&mut inner, test, (Place::Predicate, depth), args)?;
+                let place = (Place::Predicate, depth);
+                let (flag, _) = self.enter(&mut inner, test, place, (args, ties))?;
                 let [flag] = flag[..] else {
                     return Err(ShapeMismatch);
                 };
                 same(self.table.read(flag)?.array()? == (Element::Bool, &[]))?;
-                let next = self.enter(&mut inner, body, (Place::Inner, depth), args)?;
+                let (next, last) =
+                    self.enter(&mut inner, body, (Place::Inner, depth), (args, ties))?;
                 let [next] = next[..] else {
                     return Err(ShapeMismatch);
                 };
+                self.floors.tie(ties[0], last[0]);
+                info.ties = vec![ties[0]];
                 if !never(&self.program.regions[test]) {
                     (inner.loops, inner.faults) = (true, true)
                 }
@@ -684,13 +755,22 @@ impl<'a> Check<'a> {
                     frame[0] = self.table.add(Full::Array(ty))?;
                     info.reads_state = true;
                 }
-                let ys = self.enter(&mut inner, body, (Place::Inner, depth), &frame)?;
+                let mut inside = ties.to_vec();
+                inside[1] = self.floors.value(&self.table, frame[1]);
+                self.floors.tie(ties[1], inside[1]);
+                self.floors.keep(ties[0]);
+                let (ys, last) =
+                    self.enter(&mut inner, body, (Place::Inner, depth), (&frame, &inside))?;
                 let [next, part] = ys[..] else {
                     return Err(ShapeMismatch);
                 };
                 same(*self.table.read(part)? == y)?;
                 let carry = self.join(frame[0], next, true)?;
                 info.results = vec![carry, self.table.add(Full::Array(yt.clone()))?];
+                let all = self.floors.value(&self.table, info.results[1]);
+                self.floors.tie(ties[0], last[0]);
+                self.floors.tie(all, last[1]);
+                info.ties = vec![ties[0], all];
                 return Ok(inner.finish(info));
             }
             ("rng_split" | "fold_in", &[key, ref rest @ ..], []) => {
@@ -703,6 +783,7 @@ impl<'a> Check<'a> {
                     ("rng_split", []) => {
                         same(i == n.types.len())?;
                         info.results = vec![key; i];
+                        info.ties = vec![self.floors.value(&self.table, key); i];
                         return Ok(info);
                     }
                     ("fold_in", &[d]) => {
@@ -722,7 +803,35 @@ impl<'a> Check<'a> {
             _ => return Err(InvalidProgram),
         };
         info.results = vec![y];
+        if info.ties.is_empty() {
+            info.ties = vec![self.ties(n, y, ties, formals)]
+        }
         Ok(inner.finish(info))
+    }
+    /// The result of an operation without regions, tied to its operands as in the
+    /// registry. Only a comparison and a conversion choose another element.
+    fn ties(&mut self, n: &Node, ty: usize, args: &[usize], formals: &[usize]) -> usize {
+        let (floors, table) = (&mut self.floors, &self.table);
+        let i = n.word as usize;
+        let tied = match (n.op.as_str(), args) {
+            ("param", _) => return formals[i],
+            ("tuple", _) => return floors.tuple(table, ty, args),
+            ("proj", &[t]) => return floors.part(table, t, i),
+            ("convert", _) => &[],
+            ("lt" | "ge", &[a, b]) => {
+                floors.tie(a, b);
+                &[]
+            }
+            // The condition has its own element.
+            ("where", [_, values @ ..]) => values,
+            _ => args,
+        };
+        let y = floors.value(table, ty);
+        tied.iter().for_each(|&x| floors.tie(y, x));
+        if n.op == "state_in" || inspection::accumulates(&n.op) {
+            floors.keep(y)
+        }
+        y
     }
     /// The state enters a region only as the carry of a scan. A value that stays
     /// the same in every step is not a key either, since each step would use it.

@@ -104,6 +104,9 @@ fn count(d: &[usize]) -> Result<usize> {
     if d.len() > mf_wire::MAX_LINKS {
         return Err(Error::Budget);
     }
+    if d.contains(&0) {
+        return Ok(0);
+    }
     d.iter().try_fold(1usize, |a, &b| {
         a.checked_mul(b)
             .filter(|n| *n <= MAX_ELEMENTS)
