@@ -462,6 +462,12 @@ impl<'a> Declared<'a> {
             return (Answer::Yes(()), d);
         }
         let domain = self.domain();
+        // All sizes of a slot are the same, so another one of them may say it.
+        let sets = domain.limits.iter().filter(|set| set.contains(&d));
+        let same = sets.flatten().find(|other| self.finite(other));
+        if let Some(&other) = same {
+            return (Answer::Yes(()), other.clone());
+        }
         let open = |d: &Dim| -> BTreeSet<String> {
             let mut names = vec![];
             symbols(d, &mut names);
@@ -615,7 +621,8 @@ impl<'a> Declared<'a> {
             Dim::Lit(_) => 0,
             Dim::Var(name) if domain.ranges.contains_key(name) => 1,
             Dim::Var(_) => 2,
-            _ => 3,
+            // The simple one is the easier one in each question.
+            d => 2 + d.depth(),
         });
         let place: HashMap<_, _> = dims.iter().zip(0..).map(|(&d, i)| (d, i)).collect();
         let mut group: Vec<_> = (0..dims.len()).collect();
@@ -1603,6 +1610,17 @@ impl AirBuilder {
             let equal = Declared::new(plain);
             let dims = plain.graph().dims().into_iter().chain(resolved.dims());
             let names = equal.names(dims.collect(), &[]);
+            // A length that is the same as another one is so in every size that names it.
+            let other = |name: &str| match names.proven.get(&Dim::Var(name.into())) {
+                Some(Dim::Var(other)) => Some(other.clone()),
+                _ => None,
+            };
+            let inside = |d: &Dim| {
+                let mut parts = vec![];
+                symbols(d, &mut parts);
+                let some = parts.iter().any(|name| other(name).is_some());
+                some.then(|| d.renamed(&|name| other(name).unwrap_or(name.into())))
+            };
             let check = |names: &HashMap<Dim, Dim>, refusal: &Error| {
                 if names.is_empty() {
                     return Err(refusal.clone());
@@ -1611,8 +1629,15 @@ impl AirBuilder {
                     if let Some(name) = names.get(d) {
                         *d = name.clone()
                     }
+                    // Such a name may be a sum with that length too.
+                    if let Some(named) = inside(d) {
+                        *d = named
+                    }
                 };
                 let named = resolved.with_sizes(&size, Some(&declared));
+                // Choice. The first way may have taken all the work, also for a size that has
+                // a better name now.
+                let declared = Declared::new(plain);
                 named
                     .map_err(|_| refusal.clone())?
                     .check_resolved_ports(&declared)

@@ -1013,6 +1013,7 @@ fn fit_groups(
         for (part, share, way) in [
             (PART, 1, &plain as &dyn Fn(_, &_, &mut _) -> _),
             (PART, 1, &try_few),
+            (PART, 1, &try_narrow),
             (PART, 1, &rests),
             (PART, 1, &every),
             (usize::MAX, 1, &every),
@@ -1177,6 +1178,62 @@ fn try_all(
             Ok(true) => return Ok(Some(lengths)),
             Ok(false) => (),
             Err(_) => open = true,
+        }
+    }
+    if open { Err(Error::Limit) } else { Ok(None) }
+}
+/// Line 3352. A few lengths with a small range are a finite question each, and what is left
+/// is often an easy one: no product has two unknowns then. The narrow ranges come first.
+fn try_narrow(
+    question: Question,
+    ranges: &Ranges,
+    search: &mut Search,
+) -> Result<Option<Lengths>, Error> {
+    /// Choice. So many ways to choose them are few.
+    const FEW: u64 = 1 << 8;
+    let (sets, number) = question;
+    let mut names: BTreeSet<_> = sets.iter().flat_map(|set| set.symbols()).collect();
+    names.extend(number.into_iter().flat_map(Number::symbols));
+    let widths = names.into_iter().map(|name| {
+        let (min, max) = ranges.get(name).copied().unwrap_or((0, u32::MAX));
+        (u64::from(max - min) + 1, name, min)
+    });
+    let mut widths: Vec<_> = widths.collect();
+    widths.sort_unstable();
+    let (all, mut count) = (widths.len(), 1);
+    widths.retain(|(width, ..)| {
+        let few = count * width.min(&FEW) < FEW;
+        count *= if few { *width } else { 1 };
+        few
+    });
+    // With all of them or with none it is another way.
+    if widths.len() == all || count == 1 {
+        return Err(Error::Limit);
+    }
+    let chosen: BTreeSet<_> = widths.iter().map(|&(_, name, _)| name).collect();
+    let known = |names: Vec<&str>| names.iter().all(|name| chosen.contains(name));
+    let sizes = sets.iter().copied().filter(|set| known(set.symbols()));
+    let sizes: Vec<_> = sizes.collect();
+    let gap = number.filter(|n| known(n.symbols()));
+    // Other lengths may still be an answer if some have none.
+    let mut open = false;
+    for mut at in 0..count {
+        search.spend(all + sets.len())?;
+        let (mut lengths, mut narrow) = (Lengths::new(), ranges.clone());
+        for &(width, name, min) in &widths {
+            let n = min + (at % width) as u32;
+            at /= width;
+            lengths.insert(name.into(), n);
+            narrow.insert(name.into(), (n, n));
+        }
+        if one_size((&sizes, gap), &lengths) == Ok(false) {
+            continue;
+        }
+        let part = PART / 16;
+        match search.part(part, |search| fit_group(question, &narrow, search, false)) {
+            Ok(None) => (),
+            Err(Error::Limit) => open = true,
+            found => return found,
         }
     }
     if open { Err(Error::Limit) } else { Ok(None) }
@@ -1424,4 +1481,60 @@ fn meet_group(all: (BTreeSet<Sizes>, Vec<Need>), ranges: &Ranges, fuel: &mut usi
         }
     }
     none
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BoundedDim;
+
+    /// Line 3352. Two lengths have a small range and one has none, so the question is not a
+    /// finite one, and it has products of unknowns. For each choice of the two it is easy.
+    #[test]
+    fn a_few_narrow_lengths_decide_a_question() {
+        let add = |a: Dim, b: Dim| Dim::Add(Box::new(a), Box::new(b));
+        let length = |part: u32, name: &str| Dim::Var(format!("{name}{part}"));
+        let product = |part: u32, a: &str, b: &str| {
+            let factor = |name: &str| BoundedDim {
+                name: format!("{name}{part}"),
+                min: 0,
+                max: u32::MAX,
+            };
+            Dim::Product(factor(a), factor(b))
+        };
+        let half = |d: Dim| d.floor_div(2).unwrap();
+        let written = |part| half(add(length(part, "T"), length(part, "U")));
+        let spelled = |part| half(add(length(part, "U"), product(part, "T", "one")));
+        // The first length and 2 is a third of the product, so it is 2 to 4.
+        let sets = [
+            [
+                add(length(0, "T"), Dim::Lit(2)),
+                product(0, "T", "V").floor_div(3).unwrap(),
+            ],
+            [written(0), written(1)],
+            [spelled(0), written(1)],
+            [spelled(0), spelled(1)],
+            [product(0, "T", "V"), product(1, "T", "V")],
+        ];
+        let sets = sets.iter().map(|set| Sizes::from(0, set.iter().collect()));
+        let sets: BTreeSet<_> = sets.collect();
+        let ranges: Ranges = [0, 1]
+            .into_iter()
+            .flat_map(|part| {
+                let ranges = [("T", (2, 5)), ("V", (2, 7)), ("one", (1, 1))];
+                ranges.map(|(name, range)| (format!("{name}{part}"), range))
+            })
+            .collect();
+        let area = product(0, "T", "V");
+        for (more_than, some) in [(14, true), (19, true), (20, false)] {
+            let less = Dim::Lit(more_than);
+            let number = Number(vec![(1, vec![&area]), (-1, vec![&less])]);
+            let found = fit(&sets, Some(&number), &ranges, &mut (1 << 18));
+            match found {
+                Answer::Yes(lengths) => assert!(some, "{more_than} {lengths:?}"),
+                Answer::No => assert!(!some, "{more_than}"),
+                Answer::Unknown => panic!("{more_than}"),
+            }
+        }
+    }
 }

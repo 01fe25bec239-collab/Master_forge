@@ -2427,3 +2427,55 @@ fn a_size_that_is_decided_as_it_is_written_stays_decided() {
         assert_eq!(g.validate(root), Ok(()), "{max}");
     }
 }
+
+/// Lines 3351, 3352. A slot gives a length without a range the size of one that has a range.
+/// So a number of elements with it is decided, also through more than one slot.
+#[test]
+fn a_size_is_as_bounded_as_the_others_in_its_slot() {
+    let parity = |name: &str| v(name).modulo(2).unwrap();
+    for (slots, n, bounded) in [
+        (vec![vec![v("V"), parity("T")]], parity("T"), true),
+        (
+            vec![vec![v("V"), parity("U")], vec![parity("U"), parity("T")]],
+            parity("T"),
+            true,
+        ),
+        (vec![vec![v("W"), parity("T")]], parity("T"), false),
+    ] {
+        let mut g = AirBuilder::new();
+        let mut yields = known(&mut g, &slots, &[range("V", 0, 5)]);
+        let x = weight(&mut g, f(std::slice::from_ref(&n)), 0);
+        yields.push(new(&mut g, "reshape", f(&[n.clone(), n]), 0, &[x]));
+        let root = g.region(&[], &yields);
+        let expected = match bounded {
+            true => Ok(()),
+            false => Err(Error::Invalid("ElementCount")),
+        };
+        assert_eq!(g.validate(root), expected, "{slots:?}");
+    }
+}
+
+/// Lines 3351, 3382. Two lengths that a slot makes the same are the same in every size. So an
+/// easy question stays easy, also where the range is large and a size names them twice, and
+/// where one place has another spelling of the size than the other places.
+#[test]
+fn equal_lengths_are_equal_inside_of_other_sizes() {
+    let area = || area(range("T", 2, 8_388_610), range("T", 2, 8_388_610));
+    let over = |d: Dim, k: i64| d.floor_div(k).unwrap();
+    let less = Dim::Scale(-1, Box::new(over(area(), 6)));
+    let zero = add(over(over(area(), 3), 2), less);
+    let twice = Dim::Scale(2, Box::new(v("U")));
+    for to in [twice.clone(), add(zero, twice)] {
+        let mut g = AirBuilder::new();
+        let slots = [vec![v("T"), v("U")], vec![v("U"), v("V")]];
+        let mut yields = known(&mut g, &slots, &[range("T", 2, 8_388_610)]);
+        let x = weight(&mut g, f(&[v("U"), v("T")]), 0);
+        let y = weight(&mut g, f(&[v("V"), v("U")]), 1);
+        yields.push(new(&mut g, "reshape", f(&[v("U"), v("U")]), 0, &[x]));
+        let two = new(&mut g, "broadcast", f(&[v("V"), v("U"), lit(2)]), 4, &[y]);
+        yields.push(new(&mut g, "reshape", f(&[to, v("V")]), 0, &[two]));
+        yields.push(weight(&mut g, f(&[Dim::Scale(2, Box::new(v("U")))]), 2));
+        let root = g.region(&[], &yields);
+        assert_eq!(g.validate(root), Ok(()));
+    }
+}
