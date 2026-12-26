@@ -2282,6 +2282,33 @@ fn a_length_that_cancels_needs_no_range() {
     }
 }
 
+#[test]
+fn a_constant_extent_uses_only_legal_lengths() {
+    // Only odd W give a legal size, so each axis has two elements.
+    let triple = Dim::Scale(3, Box::new(v("W").modulo(2).unwrap()));
+    let d = add(triple, Dim::Scale(-1, Box::new(lit(1))));
+    for (count, expected) in [(1, Err(COUNT)), (4, Ok(()))] {
+        let mut g = AirBuilder::new();
+        let x = weight(&mut g, f(&[d.clone(), d.clone()]), 0);
+        let y = new(&mut g, "reshape", f(&[lit(count)]), 0, &[x]);
+        let root = g.region(&[], &[y]);
+        assert_eq!(g.validate(root), expected, "{count}");
+    }
+}
+
+#[test]
+fn an_unrelated_length_cannot_bound_a_product_by_its_name() {
+    for name in ["V", "other:W", "0:W", "1:W", "2:W"] {
+        let mut g = AirBuilder::new();
+        let mut yields = known(&mut g, &[], &[range(name, 0, 0)]);
+        let d = v("W").floor_div(1 << 31).unwrap();
+        let x = weight(&mut g, f(std::slice::from_ref(&d)), 0);
+        yields.push(new(&mut g, "reshape", f(&[d.clone(), d]), 0, &[x]));
+        let root = g.region(&[], &yields);
+        assert_eq!(g.validate(root), Err(COUNT), "{name}");
+    }
+}
+
 /// Line 3352. Small ranges are decided, and the same in every spelling: a record where the
 /// slots of the model say more about its lengths.
 #[test]
@@ -2396,6 +2423,21 @@ fn a_malformed_row_that_reads_no_design_refuses_every_design() {
             }
         }
     }
+}
+
+#[test]
+fn an_unread_roll_cannot_borrow_a_range_through_a_shared_constant() {
+    let ty = || f(&[v("T")]);
+    let mut g = AirBuilder::new();
+    let mut yields = known(&mut g, &[], &[range("T", 1, 4)]);
+    let x = weight(&mut g, ty(), 0);
+    yields.push(x);
+    let c = g.op(Op::builtin("const", ty(), 0), &[]);
+    new(&mut g, "roll", ty(), 0, &[c]);
+    new(&mut g, "add", ty(), 0, &[x, c]);
+    let root = g.region(&[], &yields);
+    let unread = Error::Invalid("return the terminal dependency of each mandatory effect");
+    assert_eq!(g.validate(root), Err(unread));
 }
 
 #[test]

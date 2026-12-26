@@ -480,8 +480,12 @@ impl<'a> Declared<'a> {
             let mut part = fuel / 4;
             fuel -= part;
             if depends(&d, &domain.ranges, &name, &mut part) == Answer::No {
-                d.specialize(&[(name, 0)].into());
-                d = d.normal()
+                // Independence compares only legal extents. Zero must give one too.
+                let mut at_zero = d.clone();
+                at_zero.specialize(&[(name, 0)].into());
+                if always(&at_zero, &domain.ranges) {
+                    d = at_zero.normal()
+                }
             }
             self.fuel.set(fuel + part)
         }
@@ -497,23 +501,29 @@ impl<'a> Declared<'a> {
         let Some(limits) = limits else {
             return (Answer::Unknown, d);
         };
-        let other = |name: &str| match self.finite(&Dim::Var(name.into())) {
-            true => name.into(),
-            false => format!("other:{name}"),
-        };
-        let twice = limits
+        // Both copies rename every symbol. Only finite lengths are shared.
+        let mut twice = Vec::<BTreeSet<_>>::new();
+        let [one, twin] = [0, 1].map(|side| {
+            let word = |name: &str| {
+                let shared = self.finite(&Dim::Var(name.into()));
+                format!("{}:{name}", if shared { 2 } else { side })
+            };
+            for set in &limits {
+                twice.push(set.iter().map(|d| d.renamed(&word)).collect());
+            }
+            d.renamed(&word)
+        });
+        let limits = twice.iter().map(|set| set.iter().collect());
+        let ranges = domain
+            .ranges
             .iter()
-            .map(|set| set.iter().map(|d| d.renamed(&other)).collect());
-        let twice: Vec<BTreeSet<_>> = twice.collect();
-        let twin = d.renamed(&other);
-        let limits = limits.into_iter().map(|set| set.iter().copied().collect());
-        let limits = limits.chain(twice.iter().map(|set| set.iter().collect()));
-        let ranges = domain.ranges.clone();
+            .map(|(name, &r)| (format!("2:{name}"), r))
+            .collect();
         let facts = Domain::with(ranges, limits.collect(), BTreeSet::new(), domain.broken);
         let facts = Declared::known(facts);
         facts.fuel.set(self.fuel.get());
         // Both have the same facts, so one of the two gaps is enough.
-        let known = match facts.less(&d, &twin, usize::MAX) {
+        let known = match facts.less(&one, &twin, usize::MAX) {
             Positive::Never => Answer::Yes(()),
             Positive::Yes(_) | Positive::NoLengths => Answer::No,
             Positive::Unknown => Answer::Unknown,

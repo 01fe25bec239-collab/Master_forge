@@ -169,7 +169,7 @@ struct Share {
     unread: Vec<usize>,
     /// Those that no other root reads either.
     unused: Vec<usize>,
-    /// The rows that read a row of the root, and these rows.
+    /// The rows that read a row of the root, and everything they read.
     reads: Vec<bool>,
     /// No other root is in the builder.
     alone: bool,
@@ -318,7 +318,7 @@ impl AirBuilder {
             counts,
             unread,
             unused,
-            reads,
+            reads: all(&|i| reads[i], &links),
             alone,
         }
     }
@@ -381,13 +381,12 @@ impl AirBuilder {
         if let Err(e) = self.reachable(share.unread.clone()) {
             return Err(fault.unwrap_or(e));
         }
-        let parts = self.connected(&unused);
-        let reads = |part: &Vec<usize>| part.iter().any(|&i| share.reads[i]);
-        let (own, loose): (Vec<_>, Vec<_>) = parts.into_iter().partition(reads);
+        // Sharing an operand with a reader of the design is not a read of the design.
+        let (own, loose): (Vec<_>, Vec<_>) = unused.iter().copied().partition(|&i| share.reads[i]);
+        let loose = self.connected(&loose);
         // Lines 3351, 3401. The unread rows that read a design have its lengths, so
         // their sizes are checked as those of an output. A part that reads no design
         // is a graph alone. It gives nothing to a design or to another part.
-        let own = own.concat();
         if fault.is_some() {
             // Lines 3351, 3409. The lengths that each of these graphs allows may say that no
             // size is zero where a number does not.
