@@ -2426,6 +2426,18 @@ fn a_malformed_row_that_reads_no_design_refuses_every_design() {
 }
 
 #[test]
+fn unread_sums_that_share_an_operand_must_agree_on_a_weight_slot() {
+    let mut g = AirBuilder::new();
+    let two = weight(&mut g, f(&[lit(2)]), 1);
+    let shared = weight(&mut g, f(&[lit(2)]), 0);
+    let x = weight(&mut g, f(&[v("T")]), 1);
+    new(&mut g, "add", f(&[lit(2)]), 0, &[two, shared]);
+    new(&mut g, "add", f(&[v("T")]), 0, &[x, shared]);
+    let root = g.region(&[], &[x]);
+    assert_eq!(g.validate(root), Ok(()));
+}
+
+#[test]
 fn an_unread_roll_cannot_borrow_a_range_through_a_shared_constant() {
     let ty = || f(&[v("T")]);
     let mut g = AirBuilder::new();

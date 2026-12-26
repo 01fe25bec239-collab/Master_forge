@@ -381,13 +381,10 @@ impl AirBuilder {
         if let Err(e) = self.reachable(share.unread.clone()) {
             return Err(fault.unwrap_or(e));
         }
-        // Sharing an operand with a reader of the design is not a read of the design.
-        let (own, loose): (Vec<_>, Vec<_>) = unused.iter().copied().partition(|&i| share.reads[i]);
-        let loose = self.connected(&loose);
-        // Lines 3351, 3401. The unread rows that read a design have its lengths, so
-        // their sizes are checked as those of an output. A part that reads no design
-        // is a graph alone. It gives nothing to a design or to another part.
         if fault.is_some() {
+            // Sharing an operand with a reader of the design does not prove a row safe.
+            let (own, loose): (Vec<_>, Vec<_>) =
+                unused.iter().copied().partition(|&i| share.reads[i]);
             // Lines 3351, 3409. The lengths that each of these graphs allows may say that no
             // size is zero where a number does not.
             let droppable = |rows: &[usize], graph: Self| {
@@ -396,10 +393,16 @@ impl AirBuilder {
                 self.droppable(rows, &|d| lengths.never_zero(d))
             };
             droppable(&own, self.with_unread(root, &own)?)?;
-            for part in &loose {
+            for part in &self.connected(&loose) {
                 droppable(part, self.unread_rows(part)?)?
             }
         }
+        // Lines 3351, 3382. Connected rows must agree on their slots and sizes,
+        // even when neither of two readers of the same operand reads the other.
+        let parts = self.connected(&unused);
+        let reads = |part: &Vec<usize>| part.iter().any(|&i| share.reads[i]);
+        let (own, loose): (Vec<_>, Vec<_>) = parts.into_iter().partition(reads);
+        let own = own.concat();
         // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
