@@ -37,9 +37,40 @@ pub(crate) struct Domain<'a> {
     /// The limits that name each symbol.
     named: HashMap<&'a str, Vec<usize>>,
 }
+/// A graph for its checks only: each size is in its normal form, so how it is written has no
+/// effect. The rows that are kept stay as they are written, and so do the declared ranges.
+pub(crate) struct Plain<'a> {
+    written: &'a AirBuilder,
+    /// Nothing if it is the same one.
+    normal: OnceCell<Option<AirBuilder>>,
+}
+impl<'a> Plain<'a> {
+    pub fn new(written: &'a AirBuilder) -> Self {
+        let normal = OnceCell::new();
+        Self { written, normal }
+    }
+    /// The same rules on the sizes as they are written.
+    fn written(written: &'a AirBuilder) -> Self {
+        let normal = None.into();
+        Self { written, normal }
+    }
+    /// Whether some size has another form here than it is written in.
+    fn changed(&self) -> bool {
+        !std::ptr::eq(self.graph(), self.written)
+    }
+    pub fn graph(&self) -> &AirBuilder {
+        let normal = self.normal.get_or_init(|| {
+            let dims = self.written.dims();
+            let changed = dims.iter().any(|d| !d.is_normal());
+            let normal = || self.written.with_sizes(&|d| *d = d.plain(), None).ok();
+            changed.then(normal).flatten()
+        });
+        normal.as_ref().unwrap_or(self.written)
+    }
+}
 impl<'a> Domain<'a> {
-    pub fn new(graph: &'a AirBuilder) -> Self {
-        Self::of([graph.conditions()], &[], graph.declared())
+    pub fn new(plain: &'a Plain) -> Self {
+        Self::of([plain.graph().conditions()], &[], plain.written.declared())
     }
     /// From all conditions of each design, the sizes of two of them that are equal, and
     /// the ranges of all.
@@ -235,13 +266,15 @@ fn apart(samples: &[Lengths], a: &Dim, b: &Dim) -> bool {
 /// The lengths that a graph allows, read when a shape needs them. A check of the
 /// types goes on row by row, so the range that makes a size zero may come later.
 pub(crate) struct Declared<'a> {
-    graph: Option<&'a AirBuilder>,
+    graph: Option<&'a Plain<'a>>,
     domain: OnceCell<Domain<'a>>,
     /// Lengths that the graph allows, from the answers so far. They answer most
     /// questions that come later.
     found: RefCell<Lengths>,
     /// The numbers of elements that are the same. Each is proven once.
     equal: RefCell<HashSet<[Count; 2]>>,
+    /// Whether each of these sizes is proven to be another one than zero.
+    some: RefCell<HashMap<Dim, bool>>,
     /// The symbols with a finite range (3352): a declared one, or a slot makes the
     /// length the same as a size of such symbols.
     finite: OnceCell<HashSet<&'a str>>,
@@ -249,19 +282,20 @@ pub(crate) struct Declared<'a> {
     fuel: Cell<usize>,
 }
 impl<'a> Declared<'a> {
-    pub fn new(graph: &'a AirBuilder) -> Self {
+    pub fn new(graph: &'a Plain<'a>) -> Self {
         Self::with(Some(graph), OnceCell::new())
     }
     /// The same for facts that are known.
     fn known(domain: Domain<'a>) -> Self {
         Self::with(None, domain.into())
     }
-    fn with(graph: Option<&'a AirBuilder>, domain: OnceCell<Domain<'a>>) -> Self {
+    fn with(graph: Option<&'a Plain<'a>>, domain: OnceCell<Domain<'a>>) -> Self {
         Self {
             graph,
             domain,
             found: RefCell::default(),
             equal: RefCell::default(),
+            some: RefCell::default(),
             finite: OnceCell::new(),
             fuel: Cell::new(1 << 22),
         }
@@ -419,6 +453,100 @@ impl<'a> Declared<'a> {
         let known = |name: &&str| domain.ranges.contains_key(*name) || finite.contains(*name);
         names.iter().all(known)
     }
+    /// Lines 3351, 3352. Whether the lengths with a finite range alone give this size its
+    /// value: no lengths that the graph allows differ only in the others and change it. With
+    /// the size without each length that it does not depend on.
+    fn bounded(&self, d: &Dim) -> (Answer, Dim) {
+        let mut d = d.clone();
+        if self.finite(&d) {
+            return (Answer::Yes(()), d);
+        }
+        let domain = self.domain();
+        // All sizes of a slot are the same, so another one of them may say it.
+        let sets = domain.limits.iter().filter(|set| set.contains(&d));
+        let same = sets.flatten().find(|other| self.finite(other));
+        if let Some(&other) = same {
+            return (Answer::Yes(()), other.clone());
+        }
+        let open = |d: &Dim| -> BTreeSet<String> {
+            let mut names = vec![];
+            symbols(d, &mut names);
+            let open = |name: &&str| !self.finite(&Dim::Var((*name).into()));
+            names.into_iter().filter(open).map(String::from).collect()
+        };
+        for name in open(&d) {
+            let mut fuel = self.fuel.get();
+            // Choice. The question that decides comes after this one.
+            let mut part = fuel / 4;
+            fuel -= part;
+            if depends(&d, &domain.ranges, &name, &mut part) == Answer::No {
+                // Independence compares only legal extents. Zero must give one too.
+                let mut at_zero = d.clone();
+                at_zero.specialize(&[(name, 0)].into());
+                if always(&at_zero, &domain.ranges) {
+                    d = at_zero.normal()
+                }
+            }
+            self.fuel.set(fuel + part)
+        }
+        if self.finite(&d) {
+            return (Answer::Yes(()), d);
+        }
+        // The same facts once more, with other names for these lengths.
+        let mut fuel = self.fuel.get();
+        let mut names = vec![];
+        symbols(&d, &mut names);
+        let limits = domain.around(names, &mut fuel);
+        self.fuel.set(fuel);
+        let Some(limits) = limits else {
+            return (Answer::Unknown, d);
+        };
+        // Both copies rename every symbol. Only finite lengths are shared.
+        let mut twice = Vec::<BTreeSet<_>>::new();
+        let [one, twin] = [0, 1].map(|side| {
+            let word = |name: &str| {
+                let shared = self.finite(&Dim::Var(name.into()));
+                format!("{}:{name}", if shared { 2 } else { side })
+            };
+            for set in &limits {
+                twice.push(set.iter().map(|d| d.renamed(&word)).collect());
+            }
+            d.renamed(&word)
+        });
+        let limits = twice.iter().map(|set| set.iter().collect());
+        let ranges = domain
+            .ranges
+            .iter()
+            .map(|(name, &r)| (format!("2:{name}"), r))
+            .collect();
+        let facts = Domain::with(ranges, limits.collect(), BTreeSet::new(), domain.broken);
+        let facts = Declared::known(facts);
+        facts.fuel.set(self.fuel.get());
+        // Both have the same facts, so one of the two gaps is enough.
+        let known = match facts.less(&one, &twin, usize::MAX) {
+            Positive::Never => Answer::Yes(()),
+            Positive::Yes(_) | Positive::NoLengths => Answer::No,
+            Positive::Unknown => Answer::Unknown,
+        };
+        self.fuel.set(facts.fuel.get());
+        (known, d)
+    }
+    /// Line 3409. Whether this size is proven to be another one than zero for all lengths that
+    /// the graph allows. If it allows none, nothing is proven.
+    pub fn never_zero(&self, d: &Dim) -> bool {
+        if let Some(&known) = self.some.borrow().get(d) {
+            return known;
+        }
+        let normal = d.normal();
+        if let Ok(Some(n)) = normal.extent(&Default::default()) {
+            return n > 0;
+        }
+        let empty = Number(vec![(1, vec![]), (-1, vec![&normal])]);
+        let never = self.positive(&[], Some(&empty), usize::MAX);
+        let known = matches!(never, Positive::Never);
+        self.some.borrow_mut().insert(d.clone(), known);
+        known
+    }
     /// Whether some lengths make a gap positive, or the same one with the other sign. An
     /// example for one of them is often easy where the other one has no answer, so both
     /// first get a part of the fuel, and then all that is left.
@@ -447,9 +575,20 @@ impl<'a> Declared<'a> {
         if self.equal.borrow().contains(&question) {
             return Some(Answer::Yes(()));
         }
-        let mut all = [a, b].into_iter().filter(|dims| dims.len() > 1).flatten();
-        if !all.all(|d| self.finite(d)) {
-            return None;
+        let own = |dims: &[Dim]| match dims {
+            // Nothing is multiplied with it.
+            [_] => (Answer::Yes(()), dims.to_vec()),
+            _ => {
+                let all = dims.iter().map(|d| self.bounded(d));
+                let (known, dims): (Vec<_>, _) = all.unzip();
+                (Answer::all(known), dims)
+            }
+        };
+        let ((known, a), (other, b)) = (own(a), own(b));
+        match Answer::all([known, other]) {
+            Answer::Yes(()) => (),
+            Answer::No => return None,
+            Answer::Unknown => return Some(Answer::Unknown),
         }
         let gap = |sign: i128, most| {
             let (n, m) = (sign * n, -sign * m);
@@ -492,7 +631,8 @@ impl<'a> Declared<'a> {
             Dim::Lit(_) => 0,
             Dim::Var(name) if domain.ranges.contains_key(name) => 1,
             Dim::Var(_) => 2,
-            _ => 3,
+            // The simple one is the easier one in each question.
+            d => 2 + d.depth(),
         });
         let place: HashMap<_, _> = dims.iter().zip(0..).map(|(&d, i)| (d, i)).collect();
         let mut group: Vec<_> = (0..dims.len()).collect();
@@ -810,6 +950,7 @@ impl<'a> Declared<'a> {
             return Answer::No;
         }
         Answer::any(dims.iter().map(|d| {
+            let d = &d.normal();
             let mut names = vec![];
             symbols(d, &mut names);
             let mut fuel = self.fuel.get();
@@ -1448,21 +1589,48 @@ impl AirBuilder {
         self.check_slots()?;
         self.check_lengths()
     }
+    /// Line 3354. A check of the sizes in their normal form. It has other numbers than the
+    /// written one, so it may be the one that passes the limit of the arithmetic or of the
+    /// work. What the check proves for the sizes as they are written is as good then.
+    pub(crate) fn either<T>(&self, check: impl Fn(&Plain) -> Result<T, Error>) -> Result<T, Error> {
+        let plain = Plain::new(self);
+        match check(&plain) {
+            Err(Error::Limit) if plain.changed() => {
+                check(&Plain::written(self)).map_err(|_| Error::Limit)
+            }
+            answer => answer,
+        }
+    }
     pub(crate) fn check_slots(&self) -> Result<(), Error> {
-        solve(self.slot_sizes()?, &self.ranges()?)
+        self.either(|plain| {
+            let ranges = self.checked_ranges(&Declared::new(plain))?;
+            solve(plain.graph().slot_sizes()?, &ranges)
+        })
     }
     /// All rules but the one on the slots, which binds the rows of one design.
     pub(crate) fn check_rows(&self) -> Result<(), Error> {
-        let declared = Declared::new(self);
-        let resolved = self.resolved(&declared)?;
-        if let Err(e) = resolved.check_resolved_ports(&declared) {
+        self.either(|plain| self.check_plain_rows(plain))
+    }
+    fn check_plain_rows(&self, plain: &Plain) -> Result<(), Error> {
+        let declared = Declared::new(plain);
+        let resolved = self.resolved(plain, &declared)?;
+        if let Err(e) = resolved.check_resolved_ports(None, &declared) {
             // Lines 3351, 3382. The types may still agree by what the ranges and the
             // slots say about their sizes. This is the only way that needs a proof.
-            let equal = Declared::new(self);
-            let names = equal.names(
-                self.dims().into_iter().chain(resolved.dims()).collect(),
-                &[],
-            );
+            let equal = Declared::new(plain);
+            let dims = plain.graph().dims().into_iter().chain(resolved.dims());
+            let names = equal.names(dims.collect(), &[]);
+            // A length that is the same as another one is so in every size that names it.
+            let other = |name: &str| match names.proven.get(&Dim::Var(name.into())) {
+                Some(Dim::Var(other)) => Some(other.clone()),
+                _ => None,
+            };
+            let inside = |d: &Dim| {
+                let mut parts = vec![];
+                symbols(d, &mut parts);
+                let some = parts.iter().any(|name| other(name).is_some());
+                some.then(|| d.renamed(&|name| other(name).unwrap_or(name.into())))
+            };
             let check = |names: &HashMap<Dim, Dim>, refusal: &Error| {
                 if names.is_empty() {
                     return Err(refusal.clone());
@@ -1471,11 +1639,18 @@ impl AirBuilder {
                     if let Some(name) = names.get(d) {
                         *d = name.clone()
                     }
+                    // Such a name may be a sum with that length too.
+                    if let Some(named) = inside(d) {
+                        *d = named
+                    }
                 };
                 let named = resolved.with_sizes(&size, Some(&declared));
+                // Choice. The first way may have taken all the work, also for a size that has
+                // a better name now.
+                let declared = Declared::new(plain);
                 named
                     .map_err(|_| refusal.clone())?
-                    .check_resolved_ports(&declared)
+                    .check_resolved_ports(Some(&resolved), &declared)
             };
             if let Err(e) = check(&names.proven, &e) {
                 // Line 3354. A pair without an answer is no mismatch. The refusal stands
@@ -1519,7 +1694,7 @@ impl AirBuilder {
     }
     /// The declared range of each symbol, after a check of every type.
     pub(crate) fn ranges(&self) -> Result<Ranges, Error> {
-        self.checked_ranges(&Declared::new(self))
+        self.either(|plain| self.checked_ranges(&Declared::new(plain)))
     }
     fn checked_ranges(&self, declared: &Declared) -> Result<Ranges, Error> {
         let mut ranges = Ranges::new();
@@ -1554,19 +1729,30 @@ impl AirBuilder {
     // Collect the entire constraint set before checking any use. Specialize
     // only the validation copy, preserving the original identity preimage.
     pub(crate) fn resolved_types(&self) -> Result<std::borrow::Cow<'_, Self>, Error> {
-        self.resolved(&Declared::new(self))
+        self.either(|plain| self.resolved(plain, &Declared::new(plain)))
     }
-    fn resolved(&self, declared: &Declared) -> Result<std::borrow::Cow<'_, Self>, Error> {
+    fn resolved(
+        &self,
+        plain: &Plain,
+        declared: &Declared,
+    ) -> Result<std::borrow::Cow<'_, Self>, Error> {
         let pins: std::collections::BTreeMap<_, _> = self
             .checked_ranges(declared)?
             .into_iter()
             .filter_map(|(name, (lo, hi))| (lo == hi).then_some((name, lo)))
             .collect();
-        if pins.is_empty() {
-            return Ok(std::borrow::Cow::Borrowed(self));
+        // Each step has its own check, so a size with numbers that are too large as they are
+        // written is refused as before.
+        let mut resolved = std::borrow::Cow::Borrowed(self);
+        if !pins.is_empty() {
+            let size = |d: &mut Dim| d.specialize(&pins);
+            resolved = std::borrow::Cow::Owned(self.with_sizes(&size, Some(declared))?)
         }
-        let resolved = self.with_sizes(&|d: &mut Dim| d.specialize(&pins), Some(declared))?;
-        Ok(std::borrow::Cow::Owned(resolved))
+        if plain.changed() && !resolved.dims().iter().all(|d| d.is_normal()) {
+            let size = |d: &mut Dim| *d = d.plain();
+            resolved = std::borrow::Cow::Owned(resolved.with_sizes(&size, Some(declared))?)
+        }
+        Ok(resolved)
     }
     /// The same rows with other words for their sizes. The new types are checked if
     /// there is something to check them with.
@@ -1599,10 +1785,12 @@ impl AirBuilder {
         Ok(graph)
     }
 
-    fn check_resolved_ports(&self, declared: &Declared) -> Result<(), Error> {
+    /// The rules of each row. The same graph with other words for its sizes says as much about
+    /// a row, so one of the two is enough.
+    fn check_resolved_ports(&self, same: Option<&Self>, declared: &Declared) -> Result<(), Error> {
         let mut defs = HashMap::new();
         let mut ranges = Ranges::new();
-        for row in &self.rows {
+        for (i, row) in self.rows.iter().enumerate() {
             let (children, operands) = row.links.split_at(row.regions);
             let mut args = vec![];
             for &j in operands {
@@ -1628,11 +1816,24 @@ impl AirBuilder {
             if let Some(old) = defs.insert((&d.name, d.version), d) {
                 old.check_registration(d)?
             }
-            self.check_ports(row, op, &args, &mut ranges, declared)?;
+            if let Err(e) = self.check_ports(row, op, &args, &mut ranges, declared) {
+                let same = same.ok_or(e.clone())?;
+                same.check_row(i, declared).map_err(|_| e)?
+            }
         }
         self.check_classes()?;
         self.trace()?;
         Ok(())
+    }
+    fn check_row(&self, i: usize, declared: &Declared) -> Result<(), Error> {
+        let row = &self.rows[i];
+        let Kind::Op(op) = &row.kind else {
+            return Ok(());
+        };
+        let operands = row.links[row.regions..].iter();
+        let args = operands.map(|&j| self.value_type(j));
+        let args = args.collect::<Result<Vec<_>, _>>()?;
+        self.check_ports(row, op, &args, &mut Ranges::new(), declared)
     }
 }
 
@@ -1667,7 +1868,18 @@ impl Type {
                     t.with_sizes(size, declared)?
                 }
             }
-            Self::Tensor(_, dims) => dims.iter_mut().for_each(size),
+            Self::Tensor(_, dims) => {
+                let first = dims.first().cloned();
+                dims.iter_mut().for_each(size);
+                // The reserved form, which has one size, is one only as it is written, or if the
+                // ranges leave the size no other value.
+                if crate::ports::marker(self)
+                    && let (Self::Tensor(_, dims), Some(first)) = (&mut *self, first)
+                    && first.normal() == dims[0]
+                {
+                    *dims = vec![first]
+                }
+            }
             Self::Set(t) | Self::Dist(t) | Self::State(t) => t.with_sizes(size, declared)?,
             _ => (),
         }
@@ -1676,19 +1888,256 @@ impl Type {
         })
     }
 }
+/// The parts of a sum, each with its factor. A number is the one of so many ones.
+type Terms = BTreeMap<Dim, i128>;
+/// Choice. A larger factor stays outside of its sum, so no part of the sum becomes too
+/// large for the arithmetic.
+fn small(n: Option<i128>) -> bool {
+    n.is_some_and(|n| n.unsigned_abs() <= 1 << 48)
+}
+/// Choice. A larger size stays as it is written. Without a limit, a size in which each part
+/// stands two times could grow with every level.
+const PARTS: usize = 256;
+/// Whether another form of a sum may stand for it: it is not much longer, and no part of it is
+/// too large for the arithmetic, whatever the lengths are.
+fn may_stand(terms: &Terms, before: &Terms) -> bool {
+    /// The number of parts, and how far from zero any of them may be.
+    fn most(d: &Dim) -> Option<(usize, i128)> {
+        let (parts, far) = match d {
+            Dim::Lit(n) => (0, i128::from(*n)),
+            Dim::Var(_) => (0, 1 << 32),
+            Dim::Product(..) => (0, 1 << 64),
+            Dim::Add(a, b) => {
+                let (a, b) = (most(a)?, most(b)?);
+                (a.0 + b.0, a.1.checked_add(b.1)?)
+            }
+            Dim::Scale(n, a) => {
+                let (parts, far) = most(a)?;
+                (parts, far.checked_mul(i128::from(*n).abs())?)
+            }
+            Dim::FloorDiv(a, k) => {
+                let (parts, far) = most(a)?;
+                (parts, far / i128::from(k.get()) + 1)
+            }
+            Dim::Mod(a, k) => (most(a)?.0, k.get().into()),
+        };
+        Some((parts + 1, far))
+    }
+    // A part that is in both is no reason.
+    let all = |terms: &Terms, other: &Terms| {
+        let mut terms = terms.iter().filter(|&(d, n)| other.get(d) != Some(n));
+        terms.try_fold((0, 0i128), |all, (d, n)| {
+            let (parts, far) = most(d)?;
+            let far = all.1.checked_add(far.checked_mul(n.abs())?)?;
+            small(Some(*n)).then_some((all.0 + parts, far))
+        })
+    };
+    let parts = all(before, terms).map_or(0, |(parts, _)| parts);
+    all(terms, before).is_some_and(|(more, _)| more <= parts.max(PARTS))
+}
+/// The parts of a sum that `Dim::sum` has made.
+fn unsummed(d: &Dim) -> Terms {
+    let (mut out, mut todo) = (Terms::new(), vec![d]);
+    while let Some(d) = todo.pop() {
+        let (d, n) = match d {
+            Dim::Add(a, b) => {
+                todo.extend([&**a, &**b]);
+                continue;
+            }
+            Dim::Lit(n) => (Dim::Lit(1), (*n).into()),
+            Dim::Scale(n, d) => match **d {
+                Dim::Lit(m) => (Dim::Lit(1), i128::from(*n) * i128::from(m)),
+                _ => ((**d).clone(), (*n).into()),
+            },
+            d => (d.clone(), 1),
+        };
+        plus(&mut out, [(d, n)].into(), 1)
+    }
+    out
+}
+fn plus(sum: &mut Terms, more: Terms, factor: i128) {
+    for (d, n) in more {
+        *sum.entry(d).or_default() += n * factor
+    }
+    sum.retain(|_, n| *n != 0)
+}
+/// A sum with a quotient, or with the remainder of the same division, as one of them: a size
+/// is the quotient so many times and the remainder.
+fn settled(sum: Terms) -> Terms {
+    let one = |(d, n): (&Dim, &i128)| match d {
+        Dim::Mod(..) => sum.len() > 1,
+        Dim::FloorDiv(_, k) => sum.len() > 1 && n % i128::from(k.get()) == 0,
+        _ => false,
+    };
+    if !sum.iter().any(one) {
+        return sum;
+    }
+    let mut out = sum.clone();
+    // Without any remainder first, where the quotient says it.
+    for (d, &n) in &sum {
+        if let Dim::Mod(a, k) = d {
+            let by = i128::from(k.get());
+            let mut inner = unsummed(a);
+            let quotient = Dim::FloorDiv(a.clone(), *k);
+            if small(n.checked_mul(by)) && inner.values().all(|m| small(m.checked_mul(n))) {
+                inner.values_mut().for_each(|m| *m *= n);
+                plus(&mut inner, [(quotient, -n * by)].into(), 1);
+                if may_stand(&inner, &Terms::new()) {
+                    // One before it may have added more of it.
+                    plus(&mut inner, [(d.clone(), -n)].into(), 1);
+                    plus(&mut out, inner, 1)
+                }
+            }
+        }
+    }
+    // Then with one where all of its size is there.
+    for (d, n) in out.clone().into_iter().rev() {
+        if let Dim::FloorDiv(a, k) = &d
+            && n % i128::from(k.get()) == 0
+        {
+            let times = -n / i128::from(k.get());
+            let inner = unsummed(a);
+            if !inner.values().all(|m| small(m.checked_mul(times))) {
+                continue;
+            }
+            let there = inner.iter().filter(|(d, _)| !matches!(d, Dim::Lit(_)));
+            let mut there = there.map(|(d, m)| (out.get(d).copied().unwrap_or(0), m * times));
+            if there.all(|(n, m)| n.signum() == m.signum() && n.abs() >= m.abs()) {
+                plus(&mut out, inner, -times);
+                plus(&mut out, [(d.clone(), -n)].into(), 1);
+                plus(&mut out, [(Dim::Mod(a.clone(), *k), times)].into(), 1)
+            }
+        }
+    }
+    if may_stand(&out, &sum) { out } else { sum }
+}
+/// The quotient of this sum and a number, or the remainder. What is a multiple of the number
+/// is in the quotient and not in the remainder, and both have no common divisor.
+fn divided(terms: Terms, k: NonZeroU64, quotient: bool) -> Terms {
+    let written = |terms: Terms| {
+        let whole = Box::new(Dim::sum(terms));
+        Terms::from([match quotient {
+            true => (Dim::FloorDiv(whole, k), 1),
+            false => (Dim::Mod(whole, k), 1),
+        }])
+    };
+    let by = i128::from(k.get());
+    let one = Dim::Lit(1);
+    // A number, also one by a divisor that is not small.
+    let number = terms.get(&one).copied().unwrap_or(0);
+    if terms.keys().all(|d| *d == one) {
+        let n = match quotient {
+            true => number.div_euclid(by),
+            false => number.rem_euclid(by),
+        };
+        if small(Some(n)) {
+            return [(one, n)].into_iter().filter(|(_, n)| *n != 0).collect();
+        }
+    }
+    if by == 1 {
+        return if quotient { terms } else { Terms::new() };
+    }
+    let factors = terms.iter().filter(|(d, _)| **d != one).map(|(_, &n)| n);
+    let sums = |d: &Dim| matches!(d, Dim::Add(..) | Dim::Scale(..) | Dim::Mod(..));
+    let reduced = terms
+        .iter()
+        .all(|(d, n)| (0..by).contains(n) && (quotient || !sums(d)));
+    let reduced = reduced && factors.fold(by, crate::slots::common) == 1;
+    if reduced || !small(Some(by)) {
+        return written(terms);
+    }
+    let (mut out, mut inner) = (Terms::new(), Terms::new());
+    let mut todo: Vec<_> = terms.clone().into_iter().collect();
+    while let Some((d, n)) = todo.pop() {
+        // It may be a multiple only together with the ones before it.
+        let n = n + inner.remove(&d).unwrap_or(0);
+        plus(&mut out, [(d.clone(), n.div_euclid(by))].into(), 1);
+        let n = n.rem_euclid(by);
+        let open = match &d {
+            _ if n == 0 => continue,
+            Dim::Add(..) | Dim::Scale(..) => Some(unsummed(&d)),
+            // The rest of a rest by a multiple of the number is the rest of its size.
+            Dim::Mod(a, m) if !quotient && i128::from(m.get()) % by * n % by == 0 => {
+                Some(unsummed(a))
+            }
+            _ => None,
+        };
+        let open = open.filter(|open| open.values().all(|m| small(m.checked_mul(n))));
+        match open {
+            Some(open) => todo.extend(open.into_iter().map(|(d, m)| (d, m * n))),
+            None => drop(inner.insert(d, n)),
+        }
+    }
+    let factors = inner.iter().filter(|(d, _)| **d != one).map(|(_, &n)| n);
+    let factor = factors.fold(by, crate::slots::common);
+    let rest = inner.get(&one).copied().unwrap_or(0) % factor;
+    plus(&mut inner, [(one.clone(), -rest)].into(), 1);
+    inner.values_mut().for_each(|n| *n /= factor);
+    let left = NonZeroU64::new((by / factor) as u64).expect("a divisor of the number");
+    let (whole, one_left) = (Box::new(Dim::sum(inner.clone())), left.get() == 1);
+    if quotient {
+        match one_left {
+            true => plus(&mut out, inner, 1),
+            false if inner.is_empty() => (),
+            false => plus(&mut out, [(Dim::FloorDiv(whole, left), 1)].into(), 1),
+        }
+    } else {
+        out = [(one, rest)].into();
+        if !one_left && !inner.is_empty() {
+            plus(&mut out, [(Dim::Mod(whole, left), factor)].into(), 1)
+        }
+        out.retain(|_, n| *n != 0);
+    }
+    let out = settled(out);
+    if may_stand(&out, &terms) {
+        out
+    } else {
+        written(terms)
+    }
+}
 impl Dim {
     /// This size with other names. It is written as a sum without the terms that cancel or
     /// that are zero, so they say nothing in a comparison. A product has no range of its
     /// own there: the one of a length is what its design declares, wherever it is used.
     pub(crate) fn renamed(&self, name: &impl Fn(&str) -> String) -> Self {
-        Self::sum(self.terms(name))
+        let mut d = Self::sum(self.terms(name));
+        if d.is_normal() {
+            return d;
+        }
+        // Choice. What was too large the first time may be small after it, so the same size
+        // comes from the result again.
+        for _ in 0..16 {
+            let next = Self::sum(d.terms(&|name| name.into()));
+            if next == d {
+                break;
+            }
+            d = next
+        }
+        // A sum may be deeper than what it stands for, and there is a limit.
+        if d.depth() > MAX_TYPE_DEPTH && d.depth() > self.depth() {
+            d = self.clone();
+            d.rename(name)
+        }
+        d
+    }
+    fn rename(&mut self, name: &impl Fn(&str) -> String) {
+        match self {
+            Self::Lit(_) => (),
+            Self::Var(v) => *v = name(v),
+            Self::Add(a, b) => {
+                a.rename(name);
+                b.rename(name)
+            }
+            Self::Scale(_, a) | Self::FloorDiv(a, _) | Self::Mod(a, _) => a.rename(name),
+            Self::Product(a, b) => [a, b].into_iter().for_each(|v| v.name = name(&v.name)),
+        }
     }
     fn sum(terms: BTreeMap<Self, i128>) -> Self {
         let mut parts = BTreeSet::new();
         for (part, n) in terms {
             let part = match (part, n as i64) {
                 (part, 1) => part,
-                (Self::Lit(_), n) if u32::try_from(n).is_ok() => Self::Lit(n as u32),
+                (Self::Lit(1), n) if u32::try_from(n).is_ok() => Self::Lit(n as u32),
                 (part, n) => Self::Scale(n, Box::new(part)),
             };
             parts.insert((part.depth(), part));
@@ -1702,17 +2151,30 @@ impl Dim {
         }
         Self::Lit(0)
     }
+    /// Whether it is in its normal form at first sight.
+    fn is_normal(&self) -> bool {
+        matches!(self, Self::Lit(_) | Self::Var(_))
+    }
     /// The same with the names it has.
     pub(crate) fn normal(&self) -> Self {
+        if self.is_normal() {
+            return self.clone();
+        }
         self.renamed(&|name| name.into())
     }
+    /// The normal form, or the size as it is written if only that one stays within the limit
+    /// of the arithmetic. A part that is always zero may have kept the written one there.
+    fn plain(&self) -> Self {
+        let normal = self.normal();
+        match normal.extent(&Default::default()) {
+            Err(Error::Limit) => self.clone(),
+            _ => normal,
+        }
+    }
     /// The parts of the sum, each with its factor. None is zero.
-    fn terms(&self, name: &impl Fn(&str) -> String) -> BTreeMap<Self, i128> {
-        let one = |d, n| BTreeMap::from([(d, n)]);
+    fn terms(&self, name: &impl Fn(&str) -> String) -> Terms {
+        let one = |d, n| Terms::from([(d, n)]);
         let whole = |terms| Box::new(Self::sum(terms));
-        // Choice. A larger factor stays outside of its sum, so no part of the sum becomes too
-        // large for the arithmetic.
-        let small = |n: Option<i128>| n.is_some_and(|n| n.unsigned_abs() <= 1 << 48);
         let mut terms = match self {
             Self::Lit(n) => one(Self::Lit(1), (*n).into()),
             Self::Var(v) => one(Self::Var(name(v)), 1),
@@ -1720,44 +2182,29 @@ impl Dim {
                 let (mut sum, more) = (a.terms(name), b.terms(name));
                 let now = |d| sum.get(d).copied().unwrap_or(0);
                 if more.iter().all(|(d, &n)| small(now(d).checked_add(n))) {
-                    for (d, n) in more {
-                        *sum.entry(d).or_default() += n
-                    }
-                    sum
+                    plus(&mut sum, more, 1);
+                    settled(sum)
                 } else {
                     one(Self::Add(whole(sum), whole(more)), 1)
                 }
             }
             Self::Scale(k, a) => {
-                let mut terms = a.terms(name);
+                let terms = a.terms(name);
                 let by = i128::from(*k);
-                if terms.values().all(|n| small(n.checked_mul(by))) {
-                    terms.values_mut().for_each(|n| *n *= by);
-                    terms
-                } else {
-                    one(Self::Scale(*k, whole(terms)), 1)
+                let more = |(d, n): (&Self, &i128)| {
+                    let n = n.checked_mul(by).filter(|&n| small(Some(n)))?;
+                    Some((d.clone(), n))
+                };
+                let more: Option<Terms> = terms.iter().map(more).collect();
+                // What is too large already may still cancel.
+                let large = || !may_stand(&terms, &Terms::new());
+                match more.filter(|more| by == 0 || may_stand(more, &terms) || large()) {
+                    Some(more) => more,
+                    None => one(Self::Scale(*k, whole(terms)), 1),
                 }
             }
             Self::FloorDiv(a, k) | Self::Mod(a, k) => {
-                let terms = a.terms(name);
-                let divided = matches!(self, Self::FloorDiv(..));
-                let number = match terms.first_key_value() {
-                    None => Some(0),
-                    Some((Self::Lit(1), &n)) if terms.len() == 1 => Some(n),
-                    _ => None,
-                };
-                let by = i128::from(k.get());
-                let number = number.map(|n| match divided {
-                    true => n.div_euclid(by),
-                    false => n.rem_euclid(by),
-                });
-                match number {
-                    Some(n) if small(Some(n)) => one(Self::Lit(1), n),
-                    _ if divided && by == 1 => terms,
-                    _ if by == 1 => BTreeMap::new(),
-                    _ if divided => one(Self::FloorDiv(whole(terms), *k), 1),
-                    _ => one(Self::Mod(whole(terms), *k), 1),
-                }
+                divided(a.terms(name), *k, matches!(self, Self::FloorDiv(..)))
             }
             Self::Product(a, b) => {
                 let mut names = [a, b].map(|v| name(&v.name));
@@ -1942,6 +2389,8 @@ mod tests {
         };
         let (mut more, mut fewer) = (0, 0);
         for round in 0..20_000 {
+            // Every second one has small numbers only, where much more cancels.
+            let kinds = [[8, 9], [6, 5]][round % 2];
             let mut parts: Vec<Dim> = vec![];
             for _ in 0..2 + next(12) {
                 let name = ["T", "U", "V"][next(3) as usize];
@@ -1951,7 +2400,7 @@ mod tests {
                     max: u32::MAX - 1,
                 };
                 let part = match next(4) {
-                    0 => Dim::Lit([0, 1, 7, u32::MAX][next(4) as usize]),
+                    0 => Dim::Lit([0, 1, 5, 7, 1000, u32::MAX - 1, u32::MAX][next(7) as usize]),
                     1 => Dim::Product(factor(name), factor("T")),
                     _ => Dim::Var(name.into()),
                 };
@@ -1959,9 +2408,10 @@ mod tests {
             }
             while parts.len() > 1 {
                 let a = parts.swap_remove(next(parts.len() as u64) as usize);
-                let k = [1, 2, 3, 1 << 40, u64::MAX][next(5) as usize];
+                let k = [1, 2, 3, 4, 6, 12, 1 << 40, u64::MAX][next(kinds[0]) as usize];
                 let k = NonZeroU64::new(k).unwrap();
-                let n = [0, 1, -1, 2, -3, i64::MAX, i64::MIN][next(7) as usize];
+                let n = [0, 1, -1, 2, -3, 1 << 31, -5 << 32, i64::MAX, i64::MIN];
+                let n = n[next(kinds[1]) as usize];
                 let d = match next(6) {
                     0 => Dim::FloorDiv(Box::new(a), k),
                     1 => Dim::Mod(Box::new(a), k),
@@ -1976,8 +2426,8 @@ mod tests {
             let (d, normal) = (&parts[0], parts[0].normal());
             assert_eq!(normal.normal(), normal, "{round} {d:?}");
             for _ in 0..4 {
-                let length = |i: u64| [0, 1, 5, 1000, u32::MAX - 1][i as usize];
-                let lengths = ["T", "U", "V"].map(|name| (name.into(), length(next(5))));
+                let length = |i: u64| [0, 1, 5, 7, 10, 23, 1000, u32::MAX - 1][i as usize];
+                let lengths = ["T", "U", "V"].map(|name| (name.into(), length(next(8))));
                 let lengths = lengths.into();
                 // A size may be too large for the arithmetic only until something cancels.
                 // Terms above 128 bits have no value, unless they cancel.

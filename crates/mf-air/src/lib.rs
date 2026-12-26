@@ -136,6 +136,7 @@ pub mod inspection {
         };
         let ty = crate::Type::Tensor(precision, dims);
         let none = crate::AirBuilder::new();
+        let none = crate::validate::Plain::new(&none);
         let declared = crate::validate::Declared::new(&none);
         ty.check(false, &mut Default::default(), &declared)?;
         Ok(ty)

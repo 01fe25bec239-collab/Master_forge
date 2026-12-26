@@ -2,7 +2,7 @@
 //! identities bind across an edit. Each holds a set of compatible schemas,
 //! independent of operand order, sharing and invocation counts.
 use crate::lengths::{Answer, Need};
-use crate::validate::{Between, Domain, Links, Part};
+use crate::validate::{Between, Domain, Links, Part, Plain};
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -389,7 +389,11 @@ impl AirBuilder {
     pub(crate) fn check_edit(&self, path: &[usize], other: &Self) -> Result<(), Error> {
         let (old, new) = (self.resolved_types()?, other.resolved_types()?);
         let written = old.check_boundary(path, &new, &Type::written);
-        if written.is_ok() && [self, other].iter().any(|g| Domain::new(g).free()) {
+        if written.is_ok()
+            && [self, other]
+                .iter()
+                .any(|g| Domain::new(&Plain::new(g)).free())
+        {
             return Ok(());
         }
         let between = Between::new(vec![
@@ -408,12 +412,19 @@ impl AirBuilder {
             // The facts have each fixed length, so the sizes stay as the links know them.
             self.check_boundary(path, other, &|a, b| between.same([0, 1], a, b))?
         }
-        match Domain::new(other).possible(Need::ALL, &mut (1 << 22)) {
-            Answer::Yes(()) => between.possible().or(BOUNDARY),
+        let possible = |plain: &Plain| {
+            let possible = Domain::new(plain).possible(Need::ALL, &mut (1 << 22));
+            match possible {
+                Answer::Unknown => Err(Error::Limit),
+                known => Ok(known == Answer::Yes(())),
+            }
+        };
+        match other.either(possible) {
+            Ok(true) => between.possible().or(BOUNDARY),
             // A finished design without any lengths has its own refusal.
-            Answer::No => Ok(()),
+            Ok(false) => Ok(()),
             // Joint lengths are also lengths of the finished design.
-            Answer::Unknown => match between.possible() {
+            Err(_) => match between.possible() {
                 Answer::Yes(()) => Ok(()),
                 Answer::No | Answer::Unknown => Err(Error::Limit),
             },

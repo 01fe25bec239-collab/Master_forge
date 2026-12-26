@@ -1,5 +1,6 @@
 use crate::memory::{Charge, Memory, scratch};
-use crate::{Error, MeaningDigest, RootId, Type};
+use crate::validate::{Declared, Plain};
+use crate::{Dim, Error, MeaningDigest, RootId, Type};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -168,7 +169,7 @@ struct Share {
     unread: Vec<usize>,
     /// Those that no other root reads either.
     unused: Vec<usize>,
-    /// The rows that read a row of the root, and these rows.
+    /// The rows that read a row of the root, and everything they read.
     reads: Vec<bool>,
     /// No other root is in the builder.
     alone: bool,
@@ -317,7 +318,7 @@ impl AirBuilder {
             counts,
             unread,
             unused,
-            reads,
+            reads: all(&|i| reads[i], &links),
             alone,
         }
     }
@@ -374,43 +375,38 @@ impl AirBuilder {
                 apart: Ok(()),
             });
         }
-        let droppable = |row: &Row| match &row.kind {
-            Kind::Op(op) => {
-                let rule = crate::registry::entry(&op.def.name, op.def.version.into());
-                self.check_unused(row, op, rule)
-            }
-            Kind::Region(_) => Ok(()),
-        };
-        for &i in &unused {
-            droppable(&self.rows[i])?
-        }
-        // Line 3409. What such a row runs is an occurrence of its own, also in a
-        // region that an operation in use names too. A region is closed, so
-        // this never comes to a row outside of it.
-        let regions = |i: usize| self.rows[i].links.iter().take(self.rows[i].regions);
-        let mut run: Vec<_> = unused.iter().copied().flat_map(regions).collect();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(&i) = run.pop() {
-            if let Some(row) = self.rows.get(i)
-                && seen.insert(i)
-            {
-                droppable(row)?;
-                run.extend(&row.links)
-            }
-        }
+        let number = |d: &Dim| matches!(d.extent(&Default::default()), Ok(Some(1..)));
+        let fault = self.droppable(&unused, &number).err();
         // Lines 3400, 3401. No rule below has an answer for rows with a wrong link.
-        self.reachable(share.unread.clone())?;
+        if let Err(e) = self.reachable(share.unread.clone()) {
+            return Err(fault.unwrap_or(e));
+        }
+        if fault.is_some() {
+            // Sharing an operand with a reader of the design does not prove a row safe.
+            let (own, loose): (Vec<_>, Vec<_>) =
+                unused.iter().copied().partition(|&i| share.reads[i]);
+            // Lines 3351, 3409. The lengths that each of these graphs allows may say that no
+            // size is zero where a number does not.
+            let droppable = |rows: &[usize], graph: Self| {
+                let graph = Plain::new(&graph);
+                let lengths = Declared::new(&graph);
+                self.droppable(rows, &|d| lengths.never_zero(d))
+            };
+            droppable(&own, self.with_unread(root, &own)?)?;
+            for part in &self.connected(&loose) {
+                droppable(part, self.unread_rows(part)?)?
+            }
+        }
+        // Lines 3351, 3382. Connected rows must agree on their slots and sizes,
+        // even when neither of two readers of the same operand reads the other.
+        let parts = self.connected(&unused);
+        let reads = |part: &Vec<usize>| part.iter().any(|&i| share.reads[i]);
+        let (own, loose): (Vec<_>, Vec<_>) = parts.into_iter().partition(reads);
+        let own = own.concat();
         // Lines 3401, 3409. Only a well-formed row may be dropped, so the unused
         // rows meet the rules of a graph too, with the regions they name. A
         // region that no operation names is another root and has its own check.
         let checked = self.unread_rows(&share.unread)?.check_rows();
-        let parts = self.connected(&unused);
-        let reads = |part: &Vec<usize>| part.iter().any(|&i| share.reads[i]);
-        let (own, loose): (Vec<_>, Vec<_>) = parts.into_iter().partition(reads);
-        // Lines 3351, 3401. The unread rows that read a design have its lengths, so
-        // their sizes are checked as those of an output. A part that reads no design
-        // is a graph alone. It gives nothing to a design or to another part.
-        let own = own.concat();
         let mut apart = loose
             .iter()
             .try_for_each(|part| self.unread_rows(part)?.check_graph());
@@ -527,6 +523,33 @@ impl AirBuilder {
         Ok((out, state))
     }
 
+    /// Line 3409. Whether these unread rows may be dropped. What such a row runs is an
+    /// occurrence of its own, also in a region that an operation in use names too. A region is
+    /// closed, so this never comes to a row outside of it. A size is not zero only if `some`
+    /// says so.
+    fn droppable(&self, rows: &[usize], some: &dyn Fn(&Dim) -> bool) -> Result<(), Error> {
+        let check = |row: &Row| match &row.kind {
+            Kind::Op(op) => {
+                let rule = crate::registry::entry(&op.def.name, op.def.version.into());
+                self.check_unused(row, op, rule, some)
+            }
+            Kind::Region(_) => Ok(()),
+        };
+        rows.iter().try_for_each(|&i| check(&self.rows[i]))?;
+        let regions = |i: usize| self.rows[i].links.iter().take(self.rows[i].regions);
+        let mut run: Vec<_> = rows.iter().copied().flat_map(regions).collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(&i) = run.pop() {
+            if let Some(row) = self.rows.get(i)
+                && seen.insert(i)
+            {
+                check(row)?;
+                run.extend(&row.links)
+            }
+        }
+        Ok(())
+    }
+
     // Lines 3409, 3504, 3510. Refuse an unbound fault at projection time
     // without changing the effect or sequencing of an operation in use.
     fn check_unused(
@@ -534,6 +557,7 @@ impl AirBuilder {
         row: &Row,
         op: &Op,
         rule: Option<&crate::registry::Entry>,
+        some: &dyn Fn(&Dim) -> bool,
     ) -> Result<(), Error> {
         let source = row
             .links
@@ -545,7 +569,7 @@ impl AirBuilder {
             });
         if matches!(op.def.name.as_str(), "state_in" | "state_out")
             || self.must_sequence(row, op)
-            || rule.is_some_and(|r| r.can_fail(op, source))
+            || rule.is_some_and(|r| r.can_fail(op, source, some))
         {
             return Err(Error::Invalid(crate::pruning::MANDATORY));
         }
@@ -914,7 +938,8 @@ mod tests {
             let x = graph.op(Op::builtin("input", ty.clone(), 0), &[]);
             let op = Op::new(rule.definition.clone(), ty, [0; 2]);
             let y = graph.op(op.clone(), &[x, x]);
-            let check = |entry: &Entry| graph.check_unused(&graph.rows()[y], &op, Some(entry));
+            let check =
+                |entry: &Entry| graph.check_unused(&graph.rows()[y], &op, Some(entry), &|_| false);
             rule.errors = "[]";
             assert_eq!(check(&rule), Ok(()));
             rule.errors = r#"["IntegerOverflow"]"#;
