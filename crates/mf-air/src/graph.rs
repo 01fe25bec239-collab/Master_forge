@@ -382,19 +382,21 @@ impl AirBuilder {
             return Err(fault.unwrap_or(e));
         }
         if fault.is_some() {
-            // Sharing an operand with a reader of the design does not prove a row safe.
-            let (own, loose): (Vec<_>, Vec<_>) =
-                unused.iter().copied().partition(|&i| share.reads[i]);
-            // Lines 3351, 3409. The lengths that each of these graphs allows may say that no
-            // size is zero where a number does not.
-            let droppable = |rows: &[usize], graph: Self| {
+            // Lines 3351, 3409. Only the row's dependencies and the design it belongs
+            // to can prove it safe. Another unread reader may narrow a range.
+            for &i in &unused {
+                let row = &[i];
+                if self.droppable(row, &number).is_ok() {
+                    continue;
+                }
+                let graph = if share.reads[i] {
+                    self.with_unread(root, row)?
+                } else {
+                    self.unread_rows(row)?
+                };
                 let graph = Plain::new(&graph);
                 let lengths = Declared::new(&graph);
-                self.droppable(rows, &|d| lengths.never_zero(d))
-            };
-            droppable(&own, self.with_unread(root, &own)?)?;
-            for part in &self.connected(&loose) {
-                droppable(part, self.unread_rows(part)?)?
+                self.droppable(row, &|d| lengths.never_zero(d))?
             }
         }
         // Lines 3351, 3382. Connected rows must agree on their slots and sizes,
