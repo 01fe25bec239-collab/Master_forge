@@ -306,28 +306,8 @@ impl AirBuilder {
         let others = all(&|i| other[i], &links);
         let reads = all(&|i| live[i], &readers);
         let theirs = all(&|i| others[i], &readers);
-        // The unread rows with links between them belong to the designs that one of them
-        // reads.
-        let unread = |i: &usize| !(live[*i] || others[*i]);
-        let unread: Vec<_> = (0..rows.len()).filter(unread).collect();
-        let mut group: Vec<_> = (0..rows.len()).collect();
-        for &i in &unread {
-            let links = links[i].iter().filter(|&&j| !(live[j] || others[j]));
-            links.for_each(|&j| join(&mut group, i, j))
-        }
-        let (mut near, mut far) = (reads.clone(), theirs.clone());
-        for &i in &unread {
-            let first = first(&mut group, i);
-            near[first] |= reads[i];
-            far[first] |= theirs[i]
-        }
-        let mut away = vec![false; rows.len()];
-        for &i in &unread {
-            let first = first(&mut group, i);
-            away[i] = far[first] && !near[first]
-        }
         // An unread row of another design, and what it reads.
-        let theirs = all(&|i| away[i] || theirs[i] && !reads[i], &links);
+        let theirs = all(&|i| theirs[i] && !reads[i], &links);
         let counts = all(&|i| live[i] || !(theirs[i] || others[i]), &links);
         let op = |&i: &usize| matches!(rows[i].kind, Kind::Op(_));
         let unread = |&i: &usize| counts[i] && !live[i];

@@ -2246,42 +2246,6 @@ fn an_unread_row_that_cannot_fail_may_be_dropped() {
     }
 }
 
-/// Lines 3401, 3409. Unread rows that have links between them belong together. If one of them
-/// reads a design, all of them are rows of this design and say nothing about another one.
-#[test]
-fn unread_rows_belong_to_the_design_that_one_of_them_reads() {
-    for swapped in [false, true] {
-        for linked in [false, true] {
-            let mut g = AirBuilder::new();
-            // Its two reads of one slot make T the number three.
-            let sizes = [v("T"), lit(3)];
-            let first = sizes.map(|d| weight(&mut g, f(&[d]), 1));
-            let second = weight(&mut g, f(&[lit(5)]), 2);
-            // These two have the same type only in the first design.
-            let a = g.op(Op::builtin("const", f(&[v("T")]), 0), &[]);
-            let b = g.op(Op::builtin("const", f(&[lit(3)]), 0), &[]);
-            new(&mut g, "add", f(&[lit(3)]), 0, &[a, b]);
-            // The link between them and the first design.
-            let read = if linked { first[0] } else { b };
-            new(&mut g, "add", f(&[v("T")]), 0, &[a, read]);
-            let mut roots = [&first[..], &[second]];
-            if swapped {
-                roots.reverse()
-            }
-            let roots = roots.map(|reads| g.region(&[], reads));
-            for root in roots {
-                let expected = match linked {
-                    true => Ok(()),
-                    false => Err(Error::Invalid(
-                        "match operand types, arity and result ports",
-                    )),
-                };
-                assert_eq!(g.validate(root), expected, "{swapped} {linked}");
-            }
-        }
-    }
-}
-
 /// Lines 3351, 3352. A length that a size does not depend on is no length of this size, so
 /// it does not need a range where the size is multiplied with another one.
 #[test]
@@ -2341,39 +2305,95 @@ fn small_ranges_are_decided_in_every_spelling() {
     }
 }
 
+/// An unread row counts for each design that it reads. One that reads no design counts for
+/// every design. What a row reads counts where the row counts.
 #[test]
-fn a_wrong_unread_row_is_refused_by_at_least_one_design() {
+fn a_wrong_unread_row_is_refused_by_every_design_that_it_counts_for() {
     let mut seed = 1_u64;
     let mut below = |n: usize| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         (seed >> 33) as usize % n
     };
+    let mut seen = std::collections::BTreeMap::new();
     for case in 0..4000 {
         let mut g = AirBuilder::new();
-        let reads = [1, 2].map(|k| weight(&mut g, f(&[lit(3)]), k));
-        let mut rows = reads.to_vec();
+        let mut rows: Vec<_> = [1, 2].map(|k| weight(&mut g, f(&[lit(3)]), k)).into();
         rows.push(g.op(Op::builtin("const", f(&[lit(3)]), 0), &[]));
         let count = 1 + below(7);
-        // One row in half of the cases says that its result has another size.
-        let wrong = (case % 2 == 0).then(|| below(count));
-        for i in 0..count {
+        // One row in most cases says that its result has another size.
+        let wrong = (case % 4 != 0).then(|| 3 + below(count));
+        let mut links = vec![vec![]; 3];
+        for i in 3..3 + count {
             // Few rows read a design directly.
             let mut read = || match below(4) {
-                0 => rows[below(2)],
-                _ => rows[2 + below(rows.len() - 2)],
+                0 => below(2),
+                _ => 2 + below(i - 2),
             };
             let from = [read(), read()];
             let size = if wrong == Some(i) { 4 } else { 3 };
-            let row = g.op(Op::builtin("add", f(&[lit(size)]), 0), &from);
-            if wrong != Some(i) {
-                rows.push(row)
+            let op = Op::builtin("add", f(&[lit(size)]), 0);
+            rows.push(g.op(op, &from.map(|j| rows[j])));
+            links.push(from.to_vec())
+        }
+        // The designs that a row reads, and those of the rows that read it.
+        let mut reads = vec![[true, false], [false, true], [false; 2]];
+        for links in &links[3..] {
+            let all = [0, 1].map(|d| links.iter().any(|&j| reads[j][d]));
+            reads.push(all)
+        }
+        let mut owners = reads.clone();
+        let mut counts = vec![[false; 2]; links.len()];
+        for i in (3..links.len()).rev() {
+            for d in [0, 1] {
+                counts[i][d] |= reads[i][d] || owners[i] == [false; 2]
+            }
+            for &j in &links[i] {
+                for d in [0, 1] {
+                    owners[j][d] |= owners[i][d];
+                    counts[j][d] |= counts[i][d]
+                }
             }
         }
-        let roots = reads.map(|read| g.region(&[], &[read]));
+        let expected = wrong.map_or([true; 2], |i| counts[i].map(|counts| !counts));
+        let roots = [0, 1].map(|d| g.region(&[], &[rows[d]]));
         let accepted = roots.map(|root| g.validate(root).is_ok());
-        match wrong {
-            Some(_) => assert_ne!(accepted, [true, true], "{case}"),
-            None => assert_eq!(accepted, [true, true], "{case}"),
+        assert_eq!(accepted, expected, "{case} {wrong:?} {links:?}");
+        *seen.entry(expected).or_insert(0) += 1
+    }
+    assert!(
+        seen.len() == 4 && seen.values().all(|&n| n > 100),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_malformed_row_that_reads_no_design_refuses_every_design() {
+    let ty = || f(&[lit(3)]);
+    // Rows 0 and 1 are the reads of the two designs, row 2 is a constant, row 3 is wrong.
+    let wrong = [
+        (vec![2, 999], "replace a dangling link"),
+        (
+            vec![2, 3],
+            "use explicit carry and delay instead of a cycle",
+        ),
+        (vec![2], "select two distinct operand ports"),
+    ];
+    for (links, expected) in wrong {
+        for reader in [0, 1] {
+            let mut g = AirBuilder::new();
+            for slot in [1, 2] {
+                weight(&mut g, ty(), slot);
+            }
+            g.op(Op::builtin("const", ty(), 0), &[]);
+            assert_eq!(new(&mut g, "add", ty(), 0, &links), 3);
+            // An unread row of one design reads the same constant. That does not make the wrong
+            // row one of this design.
+            new(&mut g, "add", ty(), 0, &[reader, 2]);
+            for read in [0, 1] {
+                let root = g.region(&[], &[read]);
+                let answer = g.validate(root);
+                assert_eq!(answer, Err(Error::Invalid(expected)), "{reader} {read}");
+            }
         }
     }
 }
