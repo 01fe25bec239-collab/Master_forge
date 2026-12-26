@@ -2479,3 +2479,27 @@ fn equal_lengths_are_equal_inside_of_other_sizes() {
         assert_eq!(g.validate(root), Ok(()));
     }
 }
+
+/// Lines 3351, 3382. A slot gives another name to a size, and one row needs it. A row that is
+/// right without this name stays right.
+#[test]
+fn another_name_for_a_size_takes_no_answer_away() {
+    let twice = |name: &str| Dim::Scale(2, Box::new(v(name)));
+    let sum = |name: &str| add(v(name), v(name));
+    let two: [&dyn Fn(&str) -> Dim; 2] = [&twice, &sum];
+    for (from, to) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let mut g = AirBuilder::new();
+        let slots = [
+            vec![v("V"), twice("U")],
+            vec![add(v("U"), lit(2)), twice("T")],
+        ];
+        let mut yields = known(&mut g, &slots, &[]);
+        let x = weight(&mut g, f(&[v("V")]), 0);
+        let y = weight(&mut g, f(&[twice("U")]), 1);
+        yields.push(new(&mut g, "add", f(&[v("V")]), 0, &[x, y]));
+        let z = weight(&mut g, f(&[two[from]("U"), v("T")]), 2);
+        yields.push(new(&mut g, "reshape", f(&[two[to]("T"), v("U")]), 0, &[z]));
+        let root = g.region(&[], &yields);
+        assert_eq!(g.validate(root), Ok(()), "{from} {to}");
+    }
+}

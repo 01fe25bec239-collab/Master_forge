@@ -1604,7 +1604,7 @@ impl AirBuilder {
     fn check_plain_rows(&self, plain: &Plain) -> Result<(), Error> {
         let declared = Declared::new(plain);
         let resolved = self.resolved(plain, &declared)?;
-        if let Err(e) = resolved.check_resolved_ports(&declared) {
+        if let Err(e) = resolved.check_resolved_ports(None, &declared) {
             // Lines 3351, 3382. The types may still agree by what the ranges and the
             // slots say about their sizes. This is the only way that needs a proof.
             let equal = Declared::new(plain);
@@ -1640,7 +1640,7 @@ impl AirBuilder {
                 let declared = Declared::new(plain);
                 named
                     .map_err(|_| refusal.clone())?
-                    .check_resolved_ports(&declared)
+                    .check_resolved_ports(Some(&resolved), &declared)
             };
             if let Err(e) = check(&names.proven, &e) {
                 // Line 3354. A pair without an answer is no mismatch. The refusal stands
@@ -1775,10 +1775,12 @@ impl AirBuilder {
         Ok(graph)
     }
 
-    fn check_resolved_ports(&self, declared: &Declared) -> Result<(), Error> {
+    /// The rules of each row. The same graph with other words for its sizes says as much about
+    /// a row, so one of the two is enough.
+    fn check_resolved_ports(&self, same: Option<&Self>, declared: &Declared) -> Result<(), Error> {
         let mut defs = HashMap::new();
         let mut ranges = Ranges::new();
-        for row in &self.rows {
+        for (i, row) in self.rows.iter().enumerate() {
             let (children, operands) = row.links.split_at(row.regions);
             let mut args = vec![];
             for &j in operands {
@@ -1804,11 +1806,24 @@ impl AirBuilder {
             if let Some(old) = defs.insert((&d.name, d.version), d) {
                 old.check_registration(d)?
             }
-            self.check_ports(row, op, &args, &mut ranges, declared)?;
+            if let Err(e) = self.check_ports(row, op, &args, &mut ranges, declared) {
+                let same = same.ok_or(e.clone())?;
+                same.check_row(i, declared).map_err(|_| e)?
+            }
         }
         self.check_classes()?;
         self.trace()?;
         Ok(())
+    }
+    fn check_row(&self, i: usize, declared: &Declared) -> Result<(), Error> {
+        let row = &self.rows[i];
+        let Kind::Op(op) = &row.kind else {
+            return Ok(());
+        };
+        let operands = row.links[row.regions..].iter();
+        let args = operands.map(|&j| self.value_type(j));
+        let args = args.collect::<Result<Vec<_>, _>>()?;
+        self.check_ports(row, op, &args, &mut Ranges::new(), declared)
     }
 }
 
