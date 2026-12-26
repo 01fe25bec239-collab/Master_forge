@@ -2397,3 +2397,16 @@ fn a_malformed_row_that_reads_no_design_refuses_every_design() {
         }
     }
 }
+
+#[test]
+fn a_range_with_one_value_names_the_marker_before_another_mistake() {
+    let marker = Error::Invalid("use the legacy marker only at aggregate ports");
+    for (min, expected) in [(u32::MAX, marker), (MOST, COUNT)] {
+        let mut g = AirBuilder::new();
+        let mut yields = known(&mut g, &[], &[range("T", min, u32::MAX)]);
+        let a = weight(&mut g, f(&[v("T")]), 0);
+        yields.push(new(&mut g, "reshape", f(&[lit(7), lit(0)]), 0, &[a]));
+        let root = g.region(&[], &yields);
+        assert_eq!(g.validate(root), Err(expected), "{min}");
+    }
+}

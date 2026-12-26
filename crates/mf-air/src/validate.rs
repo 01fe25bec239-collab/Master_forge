@@ -1791,9 +1791,11 @@ impl Type {
             Self::Tensor(_, dims) => {
                 let first = dims.first().cloned();
                 dims.iter_mut().for_each(size);
-                // The reserved form, which has one size, is one only as it is written.
+                // The reserved form, which has one size, is one only as it is written, or if the
+                // ranges leave the size no other value.
                 if crate::ports::marker(self)
                     && let (Self::Tensor(_, dims), Some(first)) = (&mut *self, first)
+                    && first.normal() == dims[0]
                 {
                     *dims = vec![first]
                 }
