@@ -412,12 +412,19 @@ impl AirBuilder {
             // The facts have each fixed length, so the sizes stay as the links know them.
             self.check_boundary(path, other, &|a, b| between.same([0, 1], a, b))?
         }
-        match Domain::new(&Plain::new(other)).possible(Need::ALL, &mut (1 << 22)) {
-            Answer::Yes(()) => between.possible().or(BOUNDARY),
+        let possible = |plain: &Plain| {
+            let possible = Domain::new(plain).possible(Need::ALL, &mut (1 << 22));
+            match possible {
+                Answer::Unknown => Err(Error::Limit),
+                known => Ok(known == Answer::Yes(())),
+            }
+        };
+        match other.either(possible) {
+            Ok(true) => between.possible().or(BOUNDARY),
             // A finished design without any lengths has its own refusal.
-            Answer::No => Ok(()),
+            Ok(false) => Ok(()),
             // Joint lengths are also lengths of the finished design.
-            Answer::Unknown => match between.possible() {
+            Err(_) => match between.possible() {
                 Answer::Yes(()) => Ok(()),
                 Answer::No | Answer::Unknown => Err(Error::Limit),
             },

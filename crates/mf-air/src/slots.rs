@@ -415,8 +415,10 @@ impl AirBuilder {
     /// operation needs. All of it together, as one run has one set of lengths. All
     /// rules on the slots hold.
     pub(crate) fn check_lengths(&self) -> Result<(), Error> {
-        let plain = Plain::new(self);
-        let declared = Declared::new(&plain);
+        self.either(Self::check_plain_lengths)
+    }
+    fn check_plain_lengths(plain: &Plain) -> Result<(), Error> {
+        let declared = Declared::new(plain);
         let domain = declared.domain();
         // The equal sizes have passed alone.
         if domain.needs.is_empty() && domain.limits.iter().all(|set| set.len() > 1) {

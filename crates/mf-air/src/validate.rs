@@ -49,11 +49,20 @@ impl<'a> Plain<'a> {
         let normal = OnceCell::new();
         Self { written, normal }
     }
+    /// The same rules on the sizes as they are written.
+    fn written(written: &'a AirBuilder) -> Self {
+        let normal = None.into();
+        Self { written, normal }
+    }
+    /// Whether some size has another form here than it is written in.
+    fn changed(&self) -> bool {
+        !std::ptr::eq(self.graph(), self.written)
+    }
     pub fn graph(&self) -> &AirBuilder {
         let normal = self.normal.get_or_init(|| {
             let dims = self.written.dims();
             let changed = dims.iter().any(|d| !d.is_normal());
-            let normal = || self.written.with_sizes(&|d| *d = d.normal(), None).ok();
+            let normal = || self.written.with_sizes(&|d| *d = d.plain(), None).ok();
             changed.then(normal).flatten()
         });
         normal.as_ref().unwrap_or(self.written)
@@ -1563,18 +1572,35 @@ impl AirBuilder {
         self.check_slots()?;
         self.check_lengths()
     }
+    /// Line 3354. A check of the sizes in their normal form. It has other numbers than the
+    /// written one, so it may be the one that passes the limit of the arithmetic or of the
+    /// work. What the check proves for the sizes as they are written is as good then.
+    pub(crate) fn either<T>(&self, check: impl Fn(&Plain) -> Result<T, Error>) -> Result<T, Error> {
+        let plain = Plain::new(self);
+        match check(&plain) {
+            Err(Error::Limit) if plain.changed() => {
+                check(&Plain::written(self)).map_err(|_| Error::Limit)
+            }
+            answer => answer,
+        }
+    }
     pub(crate) fn check_slots(&self) -> Result<(), Error> {
-        solve(Plain::new(self).graph().slot_sizes()?, &self.ranges()?)
+        self.either(|plain| {
+            let ranges = self.checked_ranges(&Declared::new(plain))?;
+            solve(plain.graph().slot_sizes()?, &ranges)
+        })
     }
     /// All rules but the one on the slots, which binds the rows of one design.
     pub(crate) fn check_rows(&self) -> Result<(), Error> {
-        let plain = Plain::new(self);
-        let declared = Declared::new(&plain);
-        let resolved = self.resolved(&declared)?;
+        self.either(|plain| self.check_plain_rows(plain))
+    }
+    fn check_plain_rows(&self, plain: &Plain) -> Result<(), Error> {
+        let declared = Declared::new(plain);
+        let resolved = self.resolved(plain, &declared)?;
         if let Err(e) = resolved.check_resolved_ports(&declared) {
             // Lines 3351, 3382. The types may still agree by what the ranges and the
             // slots say about their sizes. This is the only way that needs a proof.
-            let equal = Declared::new(&plain);
+            let equal = Declared::new(plain);
             let dims = plain.graph().dims().into_iter().chain(resolved.dims());
             let names = equal.names(dims.collect(), &[]);
             let check = |names: &HashMap<Dim, Dim>, refusal: &Error| {
@@ -1633,7 +1659,7 @@ impl AirBuilder {
     }
     /// The declared range of each symbol, after a check of every type.
     pub(crate) fn ranges(&self) -> Result<Ranges, Error> {
-        self.checked_ranges(&Declared::new(&Plain::new(self)))
+        self.either(|plain| self.checked_ranges(&Declared::new(plain)))
     }
     fn checked_ranges(&self, declared: &Declared) -> Result<Ranges, Error> {
         let mut ranges = Ranges::new();
@@ -1668,9 +1694,13 @@ impl AirBuilder {
     // Collect the entire constraint set before checking any use. Specialize
     // only the validation copy, preserving the original identity preimage.
     pub(crate) fn resolved_types(&self) -> Result<std::borrow::Cow<'_, Self>, Error> {
-        self.resolved(&Declared::new(&Plain::new(self)))
+        self.either(|plain| self.resolved(plain, &Declared::new(plain)))
     }
-    fn resolved(&self, declared: &Declared) -> Result<std::borrow::Cow<'_, Self>, Error> {
+    fn resolved(
+        &self,
+        plain: &Plain,
+        declared: &Declared,
+    ) -> Result<std::borrow::Cow<'_, Self>, Error> {
         let pins: std::collections::BTreeMap<_, _> = self
             .checked_ranges(declared)?
             .into_iter()
@@ -1683,8 +1713,8 @@ impl AirBuilder {
             let size = |d: &mut Dim| d.specialize(&pins);
             resolved = std::borrow::Cow::Owned(self.with_sizes(&size, Some(declared))?)
         }
-        if !resolved.dims().iter().all(|d| d.is_normal()) {
-            let size = |d: &mut Dim| *d = d.normal();
+        if plain.changed() && !resolved.dims().iter().all(|d| d.is_normal()) {
+            let size = |d: &mut Dim| *d = d.plain();
             resolved = std::borrow::Cow::Owned(resolved.with_sizes(&size, Some(declared))?)
         }
         Ok(resolved)
@@ -2081,6 +2111,15 @@ impl Dim {
             return self.clone();
         }
         self.renamed(&|name| name.into())
+    }
+    /// The normal form, or the size as it is written if only that one stays within the limit
+    /// of the arithmetic. A part that is always zero may have kept the written one there.
+    fn plain(&self) -> Self {
+        let normal = self.normal();
+        match normal.extent(&Default::default()) {
+            Err(Error::Limit) => self.clone(),
+            _ => normal,
+        }
     }
     /// The parts of the sum, each with its factor. None is zero.
     fn terms(&self, name: &impl Fn(&str) -> String) -> Terms {

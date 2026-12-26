@@ -2410,3 +2410,20 @@ fn a_range_with_one_value_names_the_marker_before_another_mistake() {
         assert_eq!(g.validate(root), Err(expected), "{min}");
     }
 }
+
+/// Line 3354. A normal form with larger numbers than the written size takes no answer away.
+#[test]
+fn a_size_that_is_decided_as_it_is_written_stays_decided() {
+    let scale = |k: i64, d: Dim| Dim::Scale(k, Box::new(d));
+    let huge = |d: Dim| scale(-(1 << 61), scale(1 << 31, scale(-(1 << 61), d)));
+    let zero = scale(1 << 40, v("V")).modulo(2).unwrap();
+    let d = add(v("T"), add(zero, huge(v("T")).floor_div(3).unwrap()));
+    for max in [0, 1] {
+        let mut g = AirBuilder::new();
+        let mut yields = known(&mut g, &[], &[range("T", 0, max)]);
+        yields.push(weight(&mut g, f(&[v("T")]), 0));
+        yields.push(weight(&mut g, f(std::slice::from_ref(&d)), 1));
+        let root = g.region(&[], &yields);
+        assert_eq!(g.validate(root), Ok(()), "{max}");
+    }
+}
