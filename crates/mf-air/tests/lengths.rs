@@ -1826,6 +1826,33 @@ fn placed(at: &str, [port, row]: [&Type; 2], ty: &Type) -> Result<(), Error> {
     record.check().map(drop)
 }
 
+#[test]
+fn a_cancelled_length_does_not_restrict_a_learning_port() {
+    let u = || v("U");
+    let scale = |n, d| Dim::Scale(n, Box::new(d));
+    let bounded = area(range("U", 1, 5), range("one", 1, 1));
+    let ty = f(&[add(lit(3), scale(0, bounded))]);
+    let row = f(&[lit(2)]);
+    let parity = |d: Dim| d.modulo(2).unwrap();
+    let half = |d: Dim| d.floor_div(2).unwrap();
+    for size in [
+        lit(3),
+        add(lit(3), scale(0, u())),
+        add(add(lit(3), u()), scale(-1, u())),
+        add(lit(3), scale(2, u()).modulo(2).unwrap()),
+        add(lit(2), add(parity(u()), parity(add(u(), lit(1))))),
+        add(
+            add(lit(3), half(half(u()))),
+            scale(-1, u().floor_div(4).unwrap()),
+        ),
+    ] {
+        let port = f(std::slice::from_ref(&size));
+        for at in ["signal", "model", "objective", "rule"] {
+            assert_eq!(placed(at, [&port, &row], &ty), Ok(()), "{at} {size:?}");
+        }
+    }
+}
+
 /// The design that a declared type belongs to has all its rows, also those that only a
 /// signal reads, and a length that they fix is this number in the declared type too.
 #[test]
@@ -2435,6 +2462,33 @@ fn unread_sums_that_share_an_operand_must_agree_on_a_weight_slot() {
     new(&mut g, "add", f(&[v("T")]), 0, &[x, shared]);
     let root = g.region(&[], &[x]);
     assert_eq!(g.validate(root), Ok(()));
+}
+
+#[test]
+fn an_unread_roll_cannot_borrow_a_range_from_an_unread_sum() {
+    let ty = || f(&[v("T")]);
+    let unread = Error::Invalid("return the terminal dependency of each mandatory effect");
+    let check = |reads_design, roll| {
+        let mut g = AirBuilder::new();
+        let x = weight(&mut g, ty(), 0);
+        let c = if reads_design {
+            x
+        } else {
+            new(&mut g, "const", ty(), 0, &[])
+        };
+        let size = area(range("T", 1, 4), range("one", 1, 1));
+        let e = new(&mut g, "const", f(&[size]), 0, &[]);
+        new(&mut g, "add", ty(), 0, &[c, e]);
+        if roll {
+            new(&mut g, "roll", ty(), 256, &[c]);
+        }
+        let root = g.region(&[], &[x]);
+        g.validate(root)
+    };
+    assert_eq!(check(false, false), Ok(()));
+    assert_eq!(check(true, false), Ok(()));
+    let answers = [false, true].map(|reads| check(reads, true));
+    assert_eq!(answers, [Err(unread.clone()), Err(unread)]);
 }
 
 #[test]

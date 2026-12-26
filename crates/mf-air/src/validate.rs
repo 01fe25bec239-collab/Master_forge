@@ -1685,12 +1685,25 @@ impl AirBuilder {
     /// declares for the symbols in its sizes.
     fn allows(&self, more: &Self) -> bool {
         let [own, all] = [self, more].map(Self::declared);
-        let range = |ranges: &Ranges, name| ranges.get(name).copied().unwrap_or((0, u32::MAX));
-        let mut names = vec![];
-        self.dims().iter().for_each(|d| symbols(d, &mut names));
-        names
-            .iter()
-            .all(|&name| range(&own, name) == range(&all, name))
+        let range =
+            |ranges: &Ranges, name: &str| ranges.get(name).copied().unwrap_or((0, u32::MAX));
+        let free = Declared::known(Domain::of([], &[], Ranges::new()));
+        self.dims().into_iter().all(|d| {
+            let size = d.normal();
+            let mut names = vec![];
+            symbols(&size, &mut names);
+            names.into_iter().all(|name| {
+                if range(&own, name) == range(&all, name) {
+                    return true;
+                }
+                // A division can hide a cancellation even in normal form. Prove it
+                // for all lengths, without the ranges or the limits of either design.
+                let [a, b] = [0, 1].map(|side| {
+                    size.renamed(&|n| format!("{}:{n}", if n == name { side } else { 2 }))
+                });
+                free.same((1, &[a]), (1, &[b])) == Some(Answer::Yes(()))
+            })
+        })
     }
     /// The declared range of each symbol, after a check of every type.
     pub(crate) fn ranges(&self) -> Result<Ranges, Error> {
